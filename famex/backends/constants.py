@@ -20,6 +20,7 @@ DEFAULT_UMA_TASK = "omol"
 # oc22/oc25 need UMA-1.2+ checkpoints; fine-tunes use model_name (not allowlisted).
 UMA_TASKS = ("omol", "omat", "omc", "oc20", "oc25", "odac", "oc22")
 DEFAULT_MACE_MODEL = "mace-omol-0"
+DEFAULT_SO3LR_MODEL = "so3lr-small"
 DEFAULT_PET_MODEL = "pet-mad-s"
 DEFAULT_TBLITE_MODEL = "GFN2-xTB"
 DEFAULT_PYSCF_MODEL = "b3lyp-d3bj/def2-svp"

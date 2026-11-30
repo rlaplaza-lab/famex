@@ -89,6 +89,9 @@ DHS_RUN_KEYS: frozenset[str] = frozenset(
         "local_optimizer_name",
         "verbose",
         "temperature",
+        "ts_refinement_steps",
+        "require_ts",
+        "initial_hessian",
     }
 )
 
@@ -96,6 +99,29 @@ DHS_RUN_KEYS: frozenset[str] = frozenset(
 def pick_pass_through_kwargs(kwargs: Mapping[str, Any], allowed: frozenset[str]) -> dict[str, Any]:
     """Return only keyword arguments that are allowed for downstream pass-through."""
     return {key: value for key, value in kwargs.items() if key in allowed}
+
+
+def reject_unknown_kwargs(
+    kwargs: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    context: str = "run",
+) -> None:
+    """Raise ``TypeError`` when ``kwargs`` contains keys outside ``allowed``."""
+    unknown = sorted(set(kwargs) - allowed)
+    if unknown:
+        raise TypeError(f"Unknown keyword arguments for {context}: {unknown}")
+
+
+def take_allowed_kwargs(
+    kwargs: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    context: str = "run",
+) -> dict[str, Any]:
+    """Reject unknown keys, then return the allowed subset."""
+    reject_unknown_kwargs(kwargs, allowed, context=context)
+    return pick_pass_through_kwargs(kwargs, allowed)
 
 
 __all__ = [
@@ -107,4 +133,6 @@ __all__ = [
     "PATH_INTERPOLATE_RUN_KEYS",
     "TS_GUESS_RUN_KEYS",
     "pick_pass_through_kwargs",
+    "reject_unknown_kwargs",
+    "take_allowed_kwargs",
 ]

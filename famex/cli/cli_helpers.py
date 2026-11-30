@@ -19,7 +19,7 @@ from famex.embed.api import smiles_to_atoms
 from famex.io import pubchem
 from famex.io.geometry import read_geometry
 from famex.io.pubchem import parse_pubchem_query
-from famex.io.xyz_io import read_xyz_with_metadata
+from famex.io.xyz_io import is_xyz_path, read_xyz_with_metadata
 from famex.utils.logging import MARK_FAIL, MARK_OK, get_famex_logger
 from famex.utils.validation import format_atom_count_mismatch
 
@@ -158,7 +158,7 @@ def load_path_structures(structures: tuple[str, ...], *, embedder: str = "pysmil
     if not structures:
         raise ValueError("At least one structure must be provided")
 
-    if len(structures) == 1 and structures[0].lower().endswith(".xyz"):
+    if len(structures) == 1 and is_xyz_path(structures[0]):
         path = Path(structures[0])
         if _path_is_file(path):
             try:

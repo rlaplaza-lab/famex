@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, HessianCalculator
-from famex.core.charge_spin import set_charge_spin_defaults
+from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.utils.device import resolve_backend_device
 from famex.utils.logging import get_famex_logger
 
@@ -159,7 +159,7 @@ class BasePotential:
     @staticmethod
     def _set_atoms_charge_spin(atoms: Atoms, charge: int, spin: int) -> None:
         """Ensure ``atoms.info`` contains integer charge and spin values."""
-        set_charge_spin_defaults(atoms, charge, spin, overwrite=False, coerce=True)
+        ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
 
     def get_potential_energy(
         self,

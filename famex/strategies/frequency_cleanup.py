@@ -9,6 +9,7 @@ import numpy as np
 from ase import Atoms
 
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
+from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
 from famex.optimizers.sella_utils import is_sella_optimizer
 from famex.strategies.helpers import (
     TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
@@ -70,8 +71,9 @@ def prepare_minima_hessian_optimizer_kwargs(optimizer_name: str, explorer: Any) 
         opt_kwargs.setdefault("hessian_update_freq", 1)
         opt_kwargs.setdefault("use_bfgs_update", False)
         if normalized_name in TRUST_OPTIMIZER_ALIASES:
-            opt_kwargs.setdefault("trust_radius", 0.1)
-            opt_kwargs.setdefault("max_trust_radius", 0.3)
+            trust, max_trust = TRUST_RADIUS_BY_MODE["trust-ncg-exact"]
+            opt_kwargs.setdefault("trust_radius", trust)
+            opt_kwargs.setdefault("max_trust_radius", max_trust)
 
     if getattr(explorer, "force_finite_diff_hessian", False):
         if normalized_name in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES:

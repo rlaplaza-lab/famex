@@ -8,6 +8,7 @@ from ase import Atoms
 from scipy.optimize import minimize
 
 from famex.optimizers._exceptions import ConvergedError
+from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
 from famex.optimizers.hessian_optimizer_base import HessianOptimizerBase
 
 __all__ = [
@@ -41,10 +42,12 @@ class TrustKrylov(_NamedSciPyHessianOptimizer):
         **kwargs: Any,
     ) -> None:
         ts_search = bool(kwargs.get("ts_search", False))
+        mode = "trust-krylov-ts" if ts_search else "trust-krylov-minima"
+        default_trust, default_max = TRUST_RADIUS_BY_MODE[mode]
         if trust_radius is None:
-            trust_radius = 0.05 if ts_search else 1.0
+            trust_radius = default_trust
         if max_trust_radius is None:
-            max_trust_radius = 0.15 if ts_search else 10.0
+            max_trust_radius = default_max
         super().__init__(
             atoms,
             trust_radius=trust_radius,

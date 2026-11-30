@@ -10,11 +10,12 @@ from famex.backends.constants import (
     DEFAULT_MACE_MODEL,
     DEFAULT_PET_MODEL,
     DEFAULT_PYSCF_MODEL,
+    DEFAULT_SO3LR_MODEL,
     DEFAULT_TBLITE_MODEL,
     DEFAULT_UMA_MODEL,
 )
 from famex.backends.registry import create_calculator
-from famex.core.charge_spin import extract_charge_spin_from_atoms, set_charge_spin_defaults
+from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.utils.device import resolve_backend_device
 from famex.utils.logging import get_famex_logger, is_in_quiet_context, print_model_info
@@ -63,7 +64,7 @@ class CalculatorManager:
         if backend_lower == "mace":
             return DEFAULT_MACE_MODEL
         if backend_lower == "so3lr":
-            return self.model_path or "so3lr-model"
+            return self.model_path or DEFAULT_SO3LR_MODEL
         if backend_lower == "pet":
             return DEFAULT_PET_MODEL
         if backend_lower == "mock":
@@ -107,7 +108,7 @@ class CalculatorManager:
                 )
             self._warned_about_defaults = True
 
-        set_charge_spin_defaults(atoms, charge, spin, overwrite=False, coerce=True)
+        ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
 
         if not self._model_info_printed:
             if not is_in_quiet_context():

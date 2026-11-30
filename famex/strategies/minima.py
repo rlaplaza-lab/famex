@@ -9,8 +9,9 @@ from ase import Atoms
 
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
+from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import _run_local_optimization_common, build_optimizer_kwargs
-from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, pick_pass_through_kwargs
+from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 
 
 class LocalMinimaStrategy(BaseStrategy):
@@ -28,13 +29,13 @@ class LocalMinimaStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: Sequence[Atoms],
-        fmax: float = 0.05,
-        steps: int = 1000,
+        fmax: float = DEFAULT_FMAX,
+        steps: int = DEFAULT_OPT_STEPS,
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool = False,
         **kwargs: Any,
     ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
-        run_extra = pick_pass_through_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS)
+        run_extra = take_allowed_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:local")
         local_optimizer_name = run_extra.get("local_optimizer_name", "lbfgs")
         verbose = run_extra.get("verbose", 1)
         temperature = run_extra.get("temperature", 298.15)

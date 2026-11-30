@@ -20,6 +20,7 @@ from famex.optimizers.messages import (
     MSG_OPTIMIZATION_STOPPED,
     MSG_STARTING_NAMED_OPTIMIZATION,
 )
+from famex.optimizers.sella_utils import SELLA_ANALYTICAL_ALIASES
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -458,6 +459,6 @@ def get_verbose_ase_optimizer_class(name: str) -> type[Optimizer] | None:
         return VerboseFIRE
     if normalized == "sella":
         return VerboseSella
-    if normalized in ("sella-analytical", "sella_analytical", "sellaanalytical"):
+    if normalized in SELLA_ANALYTICAL_ALIASES:
         return VerboseSellaAnalytical
     return None

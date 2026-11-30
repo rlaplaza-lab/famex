@@ -11,7 +11,8 @@ from ase import Atoms
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.io.path_manager import PathManager
-from famex.optimizers.sella_utils import is_sella_optimizer
+from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
+from famex.optimizers.sella_utils import SELLA_ANALYTICAL_ALIASES, is_sella_optimizer
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
 
@@ -74,13 +75,7 @@ TRUST_EXACT_ONLY_OPTIMIZER_ALIASES: frozenset[str] = frozenset(
     }
 )
 
-SELLA_ANALYTICAL_HESSIAN_ALIASES: frozenset[str] = frozenset(
-    {
-        "sella-analytical",
-        "sella_analytical",
-        "sellaanalytical",
-    }
-)
+SELLA_ANALYTICAL_HESSIAN_ALIASES: frozenset[str] = SELLA_ANALYTICAL_ALIASES
 
 MINIMA_DENSE_HESSIAN_OPTIMIZER_ALIASES = TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
 
@@ -152,23 +147,26 @@ def prepare_ts_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str,
         opt_kwargs.setdefault("order", 1)
         opt_kwargs.pop("hessian_method", None)
     elif normalized_name in RFO_OPTIMIZER_ALIASES:
+        trust, max_trust = TRUST_RADIUS_BY_MODE["rfo"]
         opt_kwargs.setdefault("hessian_update_freq", 1)
         opt_kwargs.setdefault("hessian_method", "auto")
-        opt_kwargs.setdefault("trust_radius", 0.02)
-        opt_kwargs.setdefault("max_trust_radius", 0.06)
+        opt_kwargs.setdefault("trust_radius", trust)
+        opt_kwargs.setdefault("max_trust_radius", max_trust)
     elif normalized_name in TRUST_KRYLOV_OPTIMIZER_ALIASES:
+        trust, max_trust = TRUST_RADIUS_BY_MODE["trust-krylov-ts"]
         opt_kwargs.setdefault("ts_search", True)
         opt_kwargs.setdefault("hessian_update_freq", 1)
         opt_kwargs.setdefault("hessian_method", "auto")
-        opt_kwargs.setdefault("trust_radius", 0.05)
-        opt_kwargs.setdefault("max_trust_radius", 0.15)
+        opt_kwargs.setdefault("trust_radius", trust)
+        opt_kwargs.setdefault("max_trust_radius", max_trust)
         opt_kwargs.setdefault("use_bfgs_update", False)
     elif normalized_name in TRUST_NCG_EXACT_OPTIMIZER_ALIASES:
+        trust, max_trust = TRUST_RADIUS_BY_MODE["trust-ncg-exact"]
         opt_kwargs.setdefault("ts_search", True)
         opt_kwargs.setdefault("hessian_update_freq", 1)
         opt_kwargs.setdefault("hessian_method", "auto")
-        opt_kwargs.setdefault("trust_radius", 0.1)
-        opt_kwargs.setdefault("max_trust_radius", 0.3)
+        opt_kwargs.setdefault("trust_radius", trust)
+        opt_kwargs.setdefault("max_trust_radius", max_trust)
         opt_kwargs.setdefault("use_bfgs_update", False)
 
     if getattr(explorer, "force_finite_diff_hessian", False):

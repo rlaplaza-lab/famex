@@ -112,6 +112,41 @@ def check_missing_charge_spin(atoms: Atoms) -> tuple[bool, bool]:
     return (not charge_present, not spin_present)
 
 
+def ensure_atoms_charge_spin(
+    atoms: Atoms,
+    charge: int = 0,
+    spin: int = 1,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """Ensure ``atoms.info`` has integer charge and spin.
+
+    Raises
+    ------
+    ValueError
+        If an existing charge/spin value cannot be parsed as an integer.
+    """
+    if getattr(atoms, "info", None) is None:
+        atoms.info = {}
+    info: dict[str, Any] = atoms.info
+
+    if overwrite or "charge" not in info:
+        info["charge"] = int(charge)
+    else:
+        parsed = optional_int(info.get("charge"))
+        if parsed is None:
+            raise ValueError(f"Invalid charge value in atoms.info: {info.get('charge')!r}")
+        info["charge"] = parsed
+
+    if overwrite or "spin" not in info:
+        info["spin"] = int(spin)
+    else:
+        parsed = optional_int(info.get("spin"))
+        if parsed is None:
+            raise ValueError(f"Invalid spin value in atoms.info: {info.get('spin')!r}")
+        info["spin"] = parsed
+
+
 def set_charge_spin_defaults(
     atoms: Atoms,
     charge: int = 0,
@@ -120,19 +155,10 @@ def set_charge_spin_defaults(
     overwrite: bool = False,
     coerce: bool = True,
 ) -> None:
-    """Ensure ``atoms.info`` has integer charge and spin."""
-    if getattr(atoms, "info", None) is None:
-        atoms.info = {}
-    info: dict[str, Any] = atoms.info
+    """Ensure ``atoms.info`` has integer charge and spin.
 
-    if overwrite or "charge" not in info:
-        info["charge"] = int(charge)
-    elif coerce:
-        parsed = optional_int(info.get("charge"))
-        info["charge"] = int(charge) if parsed is None else parsed
-
-    if overwrite or "spin" not in info:
-        info["spin"] = int(spin)
-    elif coerce:
-        parsed = optional_int(info.get("spin"))
-        info["spin"] = int(spin) if parsed is None else parsed
+    ``coerce`` is retained for call-site compatibility and ignored; invalid
+    existing values always raise (same as :func:`ensure_atoms_charge_spin`).
+    """
+    _ = coerce
+    ensure_atoms_charge_spin(atoms, charge, spin, overwrite=overwrite)

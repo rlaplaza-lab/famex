@@ -51,12 +51,11 @@ class TestBasePotential:
         assert call_count == 1
 
     def test_ensure_loaded_without_load_calculator(self):
-        """Test ensure_loaded() without _load_calculator method."""
+        """BasePotential._load_calculator must be overridden by subclasses."""
         potential = BasePotential()
         potential._calc = None
-        # Should return None if no _load_calculator
-        result = potential.ensure_loaded()
-        assert result is None
+        with pytest.raises(NotImplementedError, match="_load_calculator"):
+            potential.ensure_loaded()
 
     def test_ensure_loaded_already_loaded(self):
         """Test ensure_loaded() when calculator is already loaded."""

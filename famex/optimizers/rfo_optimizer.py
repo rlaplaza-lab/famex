@@ -14,7 +14,7 @@ from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.optimizers._exceptions import ConvergedError
-from famex.optimizers.constants import DEFAULT_FMAX
+from famex.optimizers.constants import DEFAULT_FMAX, TRUST_RADIUS_BY_MODE
 from famex.optimizers.hessian_optimizer_base import (
     ProjectedHessianOptimizerMixin,
     normalize_hessian_update_freq,
@@ -50,8 +50,8 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         hessian_method: str = "auto",
         hessian_delta: float = 0.01,
         initial_hessian: np.ndarray | None = None,
-        trust_radius: float = 0.02,
-        max_trust_radius: float = 0.06,
+        trust_radius: float | None = None,
+        max_trust_radius: float | None = None,
         min_trust_radius: float = 0.001,
         verbose: int = 1,
         **kwargs: Any,
@@ -62,6 +62,12 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
 
         filtered_kwargs = {k: v for k, v in kwargs.items() if k != "profiler"}
         Optimizer.__init__(self, atoms, None, logfile, trajectory, **filtered_kwargs)
+
+        default_trust, default_max = TRUST_RADIUS_BY_MODE["rfo"]
+        if trust_radius is None:
+            trust_radius = default_trust
+        if max_trust_radius is None:
+            max_trust_radius = default_max
 
         self.hessian_update_freq = normalize_hessian_update_freq(hessian_update_freq)
         self.hessian_method = hessian_method

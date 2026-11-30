@@ -15,6 +15,7 @@ from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.strategies.helpers import _get_local_optimizer_class, validate_ts_structure
+from famex.strategies.kwargs_policy import IRC_RUN_KEYS, take_allowed_kwargs
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -50,9 +51,10 @@ class LocalIRCStrategy(BaseStrategy):
             msg = f"Invalid direction: {direction}. Must be 'forward', 'backward', or 'both'"
             raise ValueError(msg)
 
-        local_optimizer_name = kwargs.get("local_optimizer_name", "bfgs")
-        verbose = kwargs.get("verbose", 1)
-        imag_threshold = float(kwargs.get("imag_threshold", IMAGINARY_MODE_THRESHOLD_CM))
+        run_extra = take_allowed_kwargs(kwargs, IRC_RUN_KEYS, context="path:irc")
+        local_optimizer_name = run_extra.get("local_optimizer_name", "bfgs")
+        verbose = run_extra.get("verbose", 1)
+        imag_threshold = float(run_extra.get("imag_threshold", IMAGINARY_MODE_THRESHOLD_CM))
 
         if self.profiler is not None:
             self.profiler.snapshot_memory()

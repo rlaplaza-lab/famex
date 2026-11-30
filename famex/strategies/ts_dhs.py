@@ -16,6 +16,7 @@ from famex.strategies.helpers import (
     take_optimization_trajectory,
     validate_ts_structure,
 )
+from famex.strategies.kwargs_policy import DHS_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.ts import LocalTSStrategy
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
@@ -114,13 +115,15 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             StrategyUtils.ensure_charge_spin_info(right)
             PathManager.attach_calculators(self.explorer, [left, right])
 
+        run_extra = take_allowed_kwargs(kwargs, DHS_RUN_KEYS, context="ts:dhs")
+
         logger.info(
             "DHS start: dist=%.4f Å",
             _euclidean_distance(left, right),
         )
 
-        max_macro = int(kwargs.get("max_macro_steps", steps))
-        record_history = bool(kwargs.get("record_history", False))
+        max_macro = int(run_extra.get("max_macro_steps", steps))
+        record_history = bool(run_extra.get("record_history", False))
         converged_bracket = False
         search_path: list[Atoms] = []
 
@@ -169,16 +172,27 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         right_energy = float(right.get_potential_energy())
         ts_guess = left if left_energy >= right_energy else right
 
-        local_optimizer_name = kwargs.get("local_optimizer_name", "rfo")
+        local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
         ts_kwargs = {
             k: v
-            for k, v in kwargs.items()
-            if k not in {"local_optimizer_name", "max_macro_steps", "ts_refinement_steps"}
+            for k, v in run_extra.items()
+            if k
+            not in {
+                "local_optimizer_name",
+                "max_macro_steps",
+                "ts_refinement_steps",
+                "record_history",
+                "verbose",
+            }
         }
+        if "verbose" in run_extra:
+            ts_kwargs["verbose"] = run_extra["verbose"]
+        if record_history:
+            ts_kwargs["record_history"] = True
         ts_result = LocalTSStrategy(self.explorer).run(
             [ts_guess],
             fmax=fmax,
-            steps=kwargs.get("ts_refinement_steps", 500),
+            steps=int(run_extra.get("ts_refinement_steps", 500)),
             local_optimizer_name=local_optimizer_name,
             calculate_frequencies=calculate_frequencies,
             **ts_kwargs,

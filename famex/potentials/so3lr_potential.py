@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from ase.calculators.calculator import all_changes
 
-from famex.backends.constants import BACKEND_SO3LR, format_install_command
+from famex.backends.constants import BACKEND_SO3LR, DEFAULT_SO3LR_MODEL, format_install_command
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
@@ -36,7 +36,7 @@ class SO3LRPotential(BasePotential):
     def __init__(
         self,
         model_path: str | None = None,
-        model_name: str = "so3lr-small",
+        model_name: str | None = None,
         device: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -62,7 +62,7 @@ class SO3LRPotential(BasePotential):
 
         super().__init__(
             backend="so3lr",
-            model_name=model_name,
+            model_name=model_name or DEFAULT_SO3LR_MODEL,
             device=device,
             **kwargs,
         )

@@ -7,7 +7,7 @@ from pathlib import Path
 from ase import Atoms
 from ase.io import write
 
-from famex.io.xyz_io import write_xyz_with_metadata
+from famex.io.xyz_io import is_xyz_path, write_xyz_with_metadata
 from famex.utils.path_security import validate_output_path
 
 __all__ = [
@@ -67,10 +67,10 @@ def _write_xyz_safely(
     *,
     entity_label: str,
 ) -> bool:
-    if not str(output_file).lower().endswith(".xyz"):
+    if not is_xyz_path(output_file):
         return False
     try:
-        write_xyz_with_metadata(payload, output_file)
+        write_xyz_with_metadata(payload, output_file, skip_path_validation=True)
     except (OSError, ValueError, TypeError) as e:
         raise RuntimeError(f"Failed to save XYZ {entity_label} to {output_file}: {e}") from e
     return True

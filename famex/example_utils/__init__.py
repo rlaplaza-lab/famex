@@ -27,7 +27,6 @@ from famex.backends.availability import (
     is_backend_available,
 )
 from famex.backends.cache import get_unified_cache
-from famex.backends.constants import DEFAULT_UMA_MODEL
 from famex.backends.registry import calculator_registry, create_calculator
 from famex.core.explorer import Explorer
 from famex.utils.device import get_optimal_device, print_device_info
@@ -904,29 +903,15 @@ def get_calculator_for_backend(
     RuntimeError
         If backend is not available or calculator creation fails
     """
-    import famex
-
     if not is_backend_available(backend):
         raise RuntimeError(f"Backend '{backend}' is not available")
 
     device = get_optimal_device(device)
-
-    if backend == "mace":
-        calc = famex.get_mace_calculator(device=device)
-    elif backend == "uma":
-        calc = famex.get_uma_calculator(model_name=model_name or DEFAULT_UMA_MODEL, device=device)
-    elif backend == "aimnet2":
-        calc = famex.get_aimnet2_calculator(device=device)
-    elif backend == "so3lr":
-        calc = famex.get_so3lr_calculator(device=device)
-    else:
-        calc = create_calculator(
-            backend=backend,
-            model_name=model_name,
-            model_path=None,
-            device=device,
-            default_charge=0,
-            default_spin=1,
-        )
-
-    return calc
+    return create_calculator(
+        backend=backend,
+        model_name=model_name,
+        model_path=None,
+        device=device,
+        default_charge=0,
+        default_spin=1,
+    )

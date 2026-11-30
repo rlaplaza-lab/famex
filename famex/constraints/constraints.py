@@ -21,6 +21,7 @@ from famex.constraints.constants import (
     DEFAULT_CLI_HARMONIC_FORCE_CONSTANT,
     DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT,
     DEFAULT_HARMONIC_FORCE_CONSTANT,
+    SUPPORTED_CLI_CONSTRAINT_TYPES,
     SUPPORTED_CLI_CONSTRAINT_TYPES_MSG,
 )
 from famex.utils.logging import get_famex_logger
@@ -530,6 +531,13 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
 
         constraint_type = parts[0]
 
+        if constraint_type not in SUPPORTED_CLI_CONSTRAINT_TYPES:
+            msg = (
+                f"Unknown constraint type: {constraint_type} "
+                f"(supported types: {SUPPORTED_CLI_CONSTRAINT_TYPES_MSG})"
+            )
+            raise ValueError(msg)
+
         if constraint_type == "fix":
             atom_indices = [int(x.strip()) for x in parts[1].split(",")]
             constraint_manager.add_fixed_atoms(atom_indices)
@@ -544,7 +552,8 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
 
             constraint_manager.add_harmonic_constraint(harmonic_type, atom_indices, force_constant)
 
-        elif constraint_type.startswith("fixinternals_"):
+        else:
+            # fixinternals_* (membership already checked against SUPPORTED_CLI_CONSTRAINT_TYPES)
             fixinternals_type = constraint_type.replace("fixinternals_", "")
             atom_indices = [int(x.strip()) for x in parts[1].split(",")]
             target_value = None
@@ -557,13 +566,6 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
                 atom_indices,
                 target_value,
             )
-
-        else:
-            msg = (
-                f"Unknown constraint type: {constraint_type} "
-                f"(supported types: {SUPPORTED_CLI_CONSTRAINT_TYPES_MSG})"
-            )
-            raise ValueError(msg)
 
     logger.debug("Parsed %d constraint specifications", len(constraint_specs))
     return constraint_manager

@@ -29,6 +29,7 @@ from famex.cli.cli_helpers import (
 from famex.core.explorer import Explorer
 from famex.io.modes import modes_output_dir, write_vibrational_modes
 from famex.io.run_output import write_run_outputs
+from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.utils.ml_warnings import quiet_backend_loading
 
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -843,8 +844,8 @@ def main() -> None:
     default=False,
     help="Also write the optimizer step history",
 )
-@click.option("--fmax", type=float, default=0.05, show_default=True, help="Convergence threshold")
-@click.option("--steps", type=int, default=1000, show_default=True, help="Max optimization steps")
+@click.option("--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold")
+@click.option("--steps", type=int, default=DEFAULT_OPT_STEPS, show_default=True, help="Max optimization steps")
 @click.option(
     "--npoints",
     type=int,
@@ -1005,7 +1006,7 @@ def minima(
     default=False,
     help="Also write the search path and the TS optimizer history",
 )
-@click.option("--fmax", type=float, default=0.05, show_default=True, help="Convergence threshold")
+@click.option("--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold")
 @click.option(
     "--steps",
     type=int,
@@ -1058,7 +1059,7 @@ def minima(
 @click.option(
     "--dhs-small-step",
     type=float,
-    default=0.05,
+    default=DEFAULT_FMAX,
     show_default=True,
     help="DHS small step size when images are close (dhs strategy only)",
 )
@@ -1246,7 +1247,7 @@ main.add_command(cache)
     default=False,
     help="Also write the NEB iteration history or IRC forward and reverse branches",
 )
-@click.option("--fmax", type=float, default=0.05, show_default=True, help="Convergence threshold")
+@click.option("--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold")
 @click.option(
     "--steps",
     type=int,

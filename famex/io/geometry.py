@@ -10,7 +10,7 @@ from ase import Atoms
 from ase.io import read
 
 from famex.core.file_io import write_atoms_safely
-from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
+from famex.io.xyz_io import is_xyz_path, read_xyz_with_metadata, write_xyz_with_metadata
 
 
 class Geometry(Atoms):
@@ -247,7 +247,7 @@ def read_geometry(filename: str | Path, **kwargs: Any) -> Geometry | list[Geomet
     path = Path(filename)
     path_str = str(path)
 
-    if path_str.lower().endswith(".xyz"):
+    if is_xyz_path(path_str):
         return read_xyz_with_metadata(path, **kwargs)
 
     atoms = read(path_str, **kwargs)
@@ -276,7 +276,7 @@ def write_geometry(geometry: Geometry | Atoms, filename: str | Path, **kwargs: A
     """
     path = Path(filename)
 
-    if str(path).lower().endswith(".xyz"):
+    if is_xyz_path(path):
         energy = kwargs.pop("energy", None)
         write_xyz_with_metadata(geometry, path, energy=energy, **kwargs)
         return
