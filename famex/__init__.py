@@ -19,7 +19,6 @@ main entry point is :class:`~famex.core.explorer.Explorer`.
 
 from __future__ import annotations
 
-import contextlib
 from typing import Any
 
 from famex.utils.ml_warnings import install_runtime_ml_filters as _install_ml_filters
@@ -28,17 +27,13 @@ __version__ = "0.3.1"
 __author__ = "FAMEX Development Team"
 
 # Ensure headless operation by default to avoid GUI popups from ASE/matplotlib
-try:
-    import os as _os
+import os as _os
 
-    _os.environ.setdefault("MPLBACKEND", "Agg")
-    # Some environments still try to connect to X; empty DISPLAY helps prevent that
-    _os.environ.setdefault("DISPLAY", "")
-    # Qt-based backends should also be disabled
-    _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-except Exception:
-    # Environment setting is best-effort; ignore failures
-    pass
+_os.environ.setdefault("MPLBACKEND", "Agg")
+# Some environments still try to connect to X; empty DISPLAY helps prevent that
+_os.environ.setdefault("DISPLAY", "")
+# Qt-based backends should also be disabled
+_os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Quiet FairChem/torch/triton noise as soon as famex is imported (verbosity < 2).
 _install_ml_filters(verbosity=0)
@@ -150,15 +145,4 @@ __all__ = [
 ]
 
 
-# Eagerly expose a few core singletons so `from famex import calculator_registry`
-# returns the registry instance instead of the submodule object. These are
-# lightweight and safe to import at package import time.
-try:
-    from famex.backends import calculator_registry as calculator_registry
-except Exception:
-    # Leave it to lazy import machinery if something goes wrong
-    pass
-
-
-with contextlib.suppress(Exception):
-    from famex.backends import deps as deps
+# calculator_registry / deps resolve via __getattr__ (lazy).

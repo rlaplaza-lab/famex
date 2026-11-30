@@ -297,10 +297,8 @@ def ts_has_one_imaginary_mode(freq_analysis: dict[str, Any] | None) -> bool:
     raw_ts = freq_analysis.get("ts_analysis")
     ts_info: dict[str, Any] = raw_ts if isinstance(raw_ts, dict) else {}
     n_imaginary: int | None = None
-    for key in ("n_imaginary_frequencies", "num_imaginary_modes", "n_imaginary_modes"):
-        if freq_analysis.get(key) is not None:
-            n_imaginary = int(freq_analysis[key])
-            break
+    if freq_analysis.get("n_imaginary_frequencies") is not None:
+        n_imaginary = int(freq_analysis["n_imaginary_frequencies"])
     if n_imaginary is None and ts_info.get("n_imaginary_frequencies") is not None:
         n_imaginary = int(ts_info["n_imaginary_frequencies"])
     # Explicit imag-count wins over boolean is_ts flags (0 must not be treated as missing).
@@ -446,11 +444,11 @@ def _get_local_optimizer_class(name: str) -> type[Any]:
         from famex.optimizers.rfo_optimizer import RFOTransitionState
 
         return RFOTransitionState
-    if name in ("trust-ncg", "trustncg", "trust_ncg"):
+    if name in TRUST_NCG_EXACT_OPTIMIZER_ALIASES - TRUST_EXACT_ONLY_OPTIMIZER_ALIASES:
         from famex.optimizers.scipy_optimizers import TrustNCG
 
         return TrustNCG
-    if name in ("trust-exact", "trustexact", "trust_exact"):
+    if name in TRUST_EXACT_ONLY_OPTIMIZER_ALIASES:
         from famex.optimizers.scipy_optimizers import TrustExact
 
         return TrustExact

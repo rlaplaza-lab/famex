@@ -145,7 +145,7 @@ def detect_symmetry_from_atoms(
         if symmetry_number <= 0:
             return 1, "C1"
         return symmetry_number, point_group
-    except (ValueError, TypeError, RuntimeError, AttributeError) as exc:
+    except (ValueError, TypeError, RuntimeError) as exc:
         _warn_assumption("molsymm symmetry detection failed; assuming C1 symmetry", exc)
         return 1, "C1"
 
@@ -193,7 +193,7 @@ def endpoints_share_point_group_axis(
     try:
         analysis_a = molsymm.analyze(_atomic_numbers(atoms_a), _positions(atoms_a), primary=primary)
         analysis_b = molsymm.analyze(_atomic_numbers(atoms_b), _positions(atoms_b), primary=primary)
-    except (ValueError, TypeError, RuntimeError, AttributeError):
+    except (ValueError, TypeError, RuntimeError):
         return False
 
     pg = str(analysis_a.point_group)

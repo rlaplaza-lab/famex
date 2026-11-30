@@ -327,14 +327,7 @@ def build_image_operators(
 
 def _get_trlib_subproblem_class(subproblem: str) -> Any:
     """Return SciPy trlib quadratic subproblem class for matrix-free TR solves."""
-    try:
-        from scipy.optimize._trlib import get_trlib_quadratic_subproblem
-    except ImportError as exc:
-        msg = (
-            "SciPy trust-region subproblem support is unavailable. "
-            "Install scipy>=1.9 for matrix-free TS optimizers."
-        )
-        raise ImportError(msg) from exc
+    from scipy.optimize._trlib import get_trlib_quadratic_subproblem
 
     # Krylov subproblem uses relaxed inner tolerances (SciPy trust-krylov convention).
     if subproblem == "krylov":

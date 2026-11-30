@@ -33,16 +33,14 @@ def _math_attention_context() -> Iterator[None]:
     """Force math SDPA so CUDA second-order autograd can run.
 
     Efficient/flash SDPA kernels do not implement higher-order backward.
-    No-op when torch is unavailable (CI without optional ML deps).
+    Requires torch (same as PET calculator load).
     """
+    deps.require("torch", purpose="PET Hessian math-attention context")
     try:
         from torch.nn.attention import SDPBackend, sdpa_kernel
     except ImportError:
-        try:
-            import torch
-        except ImportError:
-            yield
-            return
+        import torch
+
         with torch.backends.cuda.sdp_kernel(
             enable_flash=False,
             enable_math=True,

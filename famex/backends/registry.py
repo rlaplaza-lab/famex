@@ -147,7 +147,7 @@ class CalculatorRegistry:
         factory_kwargs["device"] = resolve_backend_device(backend, device)
 
         if backend == BACKEND_MOCK:
-            factory_kwargs["backend"] = kwargs.get("mock_backend", "generic")
+            factory_kwargs["backend"] = kwargs.get("backend", "generic")
 
         return calculator_cls(**factory_kwargs)
 

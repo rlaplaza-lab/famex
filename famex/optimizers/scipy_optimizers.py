@@ -14,14 +14,11 @@ __all__ = [
     "ConvergedError",
     "HessianOptimizerBase",
     "NewtonCG",
-    "SciPyHessianOptimizer",
     "TrustExact",
     "TrustKrylov",
     "TrustNCG",
     "minimize",
 ]
-
-SciPyHessianOptimizer = HessianOptimizerBase
 
 
 class _NamedSciPyHessianOptimizer(HessianOptimizerBase):

@@ -14,6 +14,7 @@ from tests.test_utils import requires_backend
 
 class TestMathAttentionContext:
     def test_context_is_usable(self):
+        pytest.importorskip("torch")
         with _math_attention_context():
             pass
 

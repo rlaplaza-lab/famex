@@ -24,6 +24,7 @@ from famex.backends.constants import (
 from famex.backends.registry import BACKEND_CLASSES
 from famex.potentials._load_utils import raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
+from famex.potentials.mock_potential import MockCalculator
 
 __all__ = [
     "BasePotential",
@@ -37,19 +38,6 @@ __all__ = [
     "get_tblite_calculator",
     "get_uma_calculator",
 ]
-
-try:
-    from famex.potentials.mock_potential import MockCalculator
-except ImportError:  # pragma: no cover - tests expect MockCalculator
-    # Provide a clear failing type if the mock implementation is missing
-    class _MissingMock:
-        """Placeholder class when MockCalculator implementation is missing."""
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            msg = "MockCalculator implementation is missing"
-            raise ImportError(msg)
-
-    MockCalculator = _MissingMock  # type: ignore[assignment,misc]
 
 
 _BACKEND_MODULES = {name: spec for name, spec in BACKEND_CLASSES.items() if name != BACKEND_MOCK}

@@ -8,15 +8,12 @@ convenience functions for logging and user-friendly interfaces.
 
 from __future__ import annotations
 
-import sys
-
 from famex.backends.constants import (
     ALL_BACKENDS,
     BACKEND_AIMNET2,
     BACKEND_MACE,
     BACKEND_MOCK,
     BACKEND_PACKAGE_NAMES,
-    BACKEND_PET,
     BACKEND_REQUIREMENTS,
     BACKEND_SO3LR,
     BACKEND_UMA,
@@ -73,12 +70,6 @@ class BackendAvailabilityChecker:
         self._cache: dict[str, bool] = {}
         self._conflict_cache: dict[str, str | None] = {}
 
-    def _check_python_version(self, backend: str) -> bool:
-        """Check Python version requirements for a backend."""
-        if backend == BACKEND_PET:
-            return sys.version_info >= (3, 11)
-        return True
-
     def _check_basic_dependencies(self, backend: str) -> bool:
         """Check basic package dependencies for a backend."""
         required = BACKEND_REQUIREMENTS.get(backend, ())
@@ -132,11 +123,6 @@ class BackendAvailabilityChecker:
             self._cache[backend] = True
             return True
 
-        # Check Python version requirements (fast)
-        if not self._check_python_version(backend):
-            self._cache[backend] = False
-            return False
-
         # Check basic dependencies first (fastest)
         if not self._check_basic_dependencies(backend):
             self._cache[backend] = False
@@ -160,9 +146,6 @@ class BackendAvailabilityChecker:
         """Get detailed reason why a backend is or isn't available."""
         if backend == BACKEND_MOCK:
             return "Always available"
-
-        if not self._check_python_version(backend):
-            return "Requires Python 3.11+ (UPET requirement)"
 
         if not self._check_basic_dependencies(backend):
             required = BACKEND_PACKAGE_NAMES.get(backend, ())

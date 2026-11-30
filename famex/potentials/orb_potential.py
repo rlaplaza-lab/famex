@@ -42,10 +42,8 @@ _ORB_LOADERS = {
 
 
 def _import_orb_calculator() -> Any:
-    try:
-        from orb_models.forcefield.inference.calculator import ORBCalculator
-    except ImportError:
-        from orb_models.forcefield.calculator import ORBCalculator
+    from orb_models.forcefield.inference.calculator import ORBCalculator
+
     return ORBCalculator
 
 

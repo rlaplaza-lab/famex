@@ -371,9 +371,9 @@ class TestOptimizerErrors:
         atoms = h2o_molecule_with_mock
 
         with pytest.raises(ValueError, match="Invalid method"):
-            from famex.optimizers.scipy_optimizers import SciPyHessianOptimizer
+            from famex.optimizers.hessian_optimizer_base import HessianOptimizerBase
 
-            SciPyHessianOptimizer(atoms, method="invalid-method", logfile=None)
+            HessianOptimizerBase(atoms, method="invalid-method", logfile=None)
 
     @pytest.mark.parametrize("update_freq", [-1, 0])
     def test_invalid_update_frequency(self, update_freq, h2o_molecule_with_mock):

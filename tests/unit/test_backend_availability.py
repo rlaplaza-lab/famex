@@ -47,13 +47,6 @@ class TestBackendAvailabilityChecker:
     def test_pyscf_backend_does_not_require_dispersion_for_availability(self):
         assert BACKEND_REQUIREMENTS[BACKEND_PYSCF] == ("pyscf",)
 
-    def test_pet_python_version_check(self, checker):
-        with patch("famex.backends.availability.sys.version_info", (3, 10, 0)):
-            assert checker._check_python_version(BACKEND_PET) is False
-
-        with patch("famex.backends.availability.sys.version_info", (3, 11, 0)):
-            assert checker._check_python_version(BACKEND_PET) is True
-
     def test_check_basic_dependencies_missing(self, checker):
         with patch("famex.backends.availability.deps") as mock_deps:
             mock_deps.has.return_value = False
