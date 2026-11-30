@@ -525,6 +525,17 @@ class TestCompleteThermodynamics:
         assert reported["zero_point_energy"] > 0.0
         assert thermo.calculate_complete_thermodynamics(energy=0.0)["zpe"] == pytest.approx(0.0)
 
+    def test_missing_energy_raises(self, simple_molecule):
+        thermo = ThermodynamicProperties(
+            np.array([1000.0]),
+            simple_molecule,
+            temperature=_TEMPERATURE,
+            symmetry_number=1,
+        )
+        simple_molecule.calc = None
+        with pytest.raises(ValueError, match="Electronic energy is required"):
+            thermo.calculate_complete_thermodynamics(energy=None)
+
     def test_read_free_energy_correction(self):
         assert read_free_energy_correction(None) is None
         assert read_free_energy_correction(

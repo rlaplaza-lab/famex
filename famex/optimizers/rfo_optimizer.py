@@ -14,6 +14,7 @@ from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.optimizers._exceptions import ConvergedError
+from famex.optimizers.constants import DEFAULT_FMAX
 from famex.optimizers.hessian_optimizer_base import (
     ProjectedHessianOptimizerMixin,
     normalize_hessian_update_freq,
@@ -84,7 +85,10 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         self._transition_mode: np.ndarray | None = None
         self._rfo_alpha = 1.0
         self._previous_energy: float | None = None
-        self.fmax: float = getattr(self, "fmax", 0.05)  # type: ignore[assignment]
+        existing_fmax = getattr(self, "fmax", None)
+        self.fmax: float = (
+            DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)
+        )  # type: ignore[assignment]
         self.max_steps: int = 0
 
         if self.verbose >= 2:
@@ -98,7 +102,7 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
                 )
             logger.info("Initial trust radius: %.4f Å", trust_radius)
 
-    def run(self, fmax: float = 0.05, steps: int = 100) -> bool:
+    def run(self, fmax: float = DEFAULT_FMAX, steps: int = 100) -> bool:
         """Run the RFO optimization."""
         self.fmax = float(fmax)
         self.max_steps = int(steps + self.nsteps)

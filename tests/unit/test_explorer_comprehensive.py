@@ -156,21 +156,18 @@ class TestExplorerExplainRun:
         atoms = water_molecule.copy()
         explorer = Explorer(atoms, backend="nonexistent_backend")
 
-        # Should either raise error or return explanation with valid=False
+        # Strategy resolution does not require a live backend calculator.
         explanation = explorer.explain_run()
-
-        # The explanation should indicate the issue
-        assert isinstance(explanation, dict)
+        assert explanation["valid"] is True
 
     def test_explain_run_invalid_strategy(self, water_molecule):
+        from famex.core.exceptions import StrategyNotFoundError
+
         atoms = water_molecule.copy()
         explorer = Explorer(atoms, backend="mock", target="minima", strategy="nonexistent")
 
-        explanation = explorer.explain_run()
-
-        assert isinstance(explanation, dict)
-        # Should indicate invalid strategy
-        assert "valid" in explanation or "error" in explanation or "strategy" in explanation
+        with pytest.raises(StrategyNotFoundError):
+            explorer.explain_run()
 
 
 class TestExplorerErrorHandling:
@@ -212,12 +209,13 @@ class TestExplorerErrorHandling:
         assert explorer.constraint_manager.constraints_spec == "invalid_constraint_string"
 
     def test_strategy_not_found_error(self, water_molecule):
+        from famex.core.exceptions import StrategyNotFoundError
+
         atoms = water_molecule.copy()
         explorer = Explorer(atoms, backend="mock", target="minima", strategy="nonexistent_strategy")
 
-        explanation = explorer.explain_run()
-        assert explanation["valid"] is False
-        assert "nonexistent_strategy" in str(explanation.get("error", ""))
+        with pytest.raises(StrategyNotFoundError):
+            explorer.explain_run()
 
 
 class TestExtractChargeSpin:

@@ -68,10 +68,12 @@ class StrategyUtils:
                 batch_results = calculator.calculate_batch(path, properties=["energy", "forces"])
 
                 for result in batch_results:
-                    energies.append(result.get("energy", float("inf")))
-                    forces_list.append(result.get("forces", np.zeros((len(path[0]), 3))))
+                    if "energy" not in result or "forces" not in result:
+                        raise KeyError("Batch result missing energy or forces")
+                    energies.append(result["energy"])
+                    forces_list.append(result["forces"])
 
-            except (RuntimeError, AttributeError, TypeError) as e:
+            except (RuntimeError, AttributeError, TypeError, KeyError) as e:
                 logger.warning(
                     "Batch evaluation failed, falling back to individual calculations: %s",
                     e,
@@ -82,14 +84,7 @@ class StrategyUtils:
 
         if not supports_batch:
             for atoms in path:
-                try:
-                    energy = atoms.get_potential_energy()
-                    forces = atoms.get_forces()
-                    energies.append(energy)
-                    forces_list.append(forces)
-                except (RuntimeError, ValueError, AttributeError) as e:
-                    logger.warning("Failed to calculate energy/forces: %s", e)
-                    energies.append(float("inf"))
-                    forces_list.append(np.zeros((len(atoms), 3)))
+                energies.append(atoms.get_potential_energy())
+                forces_list.append(atoms.get_forces())
 
         return energies, forces_list

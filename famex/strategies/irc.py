@@ -45,6 +45,11 @@ class LocalIRCStrategy(BaseStrategy):
         atoms_list = list(atoms_list)
         self.validate_inputs(atoms_list)
 
+        direction_key = direction.lower()
+        if direction_key not in ("forward", "backward", "both"):
+            msg = f"Invalid direction: {direction}. Must be 'forward', 'backward', or 'both'"
+            raise ValueError(msg)
+
         local_optimizer_name = kwargs.get("local_optimizer_name", "bfgs")
         verbose = kwargs.get("verbose", 1)
         imag_threshold = float(kwargs.get("imag_threshold", IMAGINARY_MODE_THRESHOLD_CM))
@@ -113,8 +118,6 @@ class LocalIRCStrategy(BaseStrategy):
             self.explorer._apply_constraints(displaced)
             return displaced
 
-        direction_key = direction.lower()
-
         def follow_irc_downhill(initial_atoms: Atoms, max_steps: int) -> list[Atoms]:
             path: list[Atoms] = []
             current = initial_atoms.copy()
@@ -178,13 +181,9 @@ class LocalIRCStrategy(BaseStrategy):
             ]
         elif direction_key == "forward":
             trajectory = [ts_snapshot, *forward_path]
-        elif direction_key == "backward":
-            trajectory = [*list(reversed(backward_path)), ts_snapshot]
         else:
-            msg = f"Invalid direction: {direction}. Must be 'forward', 'backward', or 'both'"
-            raise ValueError(
-                msg,
-            )
+            # direction_key == "backward" (validated at entry)
+            trajectory = [*list(reversed(backward_path)), ts_snapshot]
 
         if verbose >= 1:
             logger.info("IRC calculation completed: %s images generated", len(trajectory))

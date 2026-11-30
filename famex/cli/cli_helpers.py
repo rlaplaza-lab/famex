@@ -27,21 +27,26 @@ logger = get_famex_logger(__name__)
 
 
 def parse_kv_pairs(pairs: list[str]) -> dict[str, object]:
-    """Parse key=value pairs from CLI into a dict with best-effort typing."""
+    """Parse key=value pairs from CLI with strict numeric typing."""
     result: dict[str, object] = {}
     for item in pairs or []:
         if "=" not in item:
-            continue
+            raise click.BadParameter(f"Expected key=value pair, got {item!r}")
         key, value = item.split("=", 1)
         key = key.strip()
         value = value.strip()
+        if not key:
+            raise click.BadParameter(f"Empty key in pair {item!r}")
         if value.lower() in ("true", "false"):
             coerced: object = value.lower() == "true"
         else:
             try:
-                coerced = float(value) if "." in value else int(value)
+                coerced = int(value)
             except ValueError:
-                coerced = value
+                try:
+                    coerced = float(value)
+                except ValueError:
+                    coerced = value
         result[key] = coerced
     return result
 
@@ -159,12 +164,12 @@ def load_path_structures(structures: tuple[str, ...], *, embedder: str = "pysmil
             try:
                 geom_result = read_xyz_with_metadata(structures[0], frame="all")
             except (OSError, ValueError) as exc:
-                logger.debug("Failed to read XYZ path structure %s: %s", structures[0], exc)
-                geom_result = None
+                raise click.BadParameter(
+                    f"Failed to read XYZ path structure {structures[0]}: {exc}"
+                ) from exc
             if isinstance(geom_result, list):
                 return list(geom_result)
-            if geom_result is not None:
-                return [geom_result]
+            return [geom_result]
 
     return [load_structure_or_smiles(text, embedder=embedder) for text in structures]
 

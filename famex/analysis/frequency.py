@@ -203,9 +203,12 @@ class FrequencyAnalysis:
                 method = "finite_differences"
 
         if method == "direct_frequencies":
-            self._hessian = np.eye(3 * len(self.indices))  # Dummy hessian
+            # Frequencies come from the calculator; no Cartesian Hessian is available.
+            self._hessian = None
             self._direct_frequencies = self._calculate_direct_frequencies()
-        elif method == "direct":
+            return None  # type: ignore[return-value]
+
+        if method == "direct":
             self._hessian = self._calculate_direct_hessian()
         elif method == "batch":
             self._hessian = self._calculate_hessian_batch()
@@ -492,6 +495,13 @@ class FrequencyAnalysis:
             Normal mode vectors (3N x 3N-6/5 for vibrational modes only)
 
         """
+        if self._direct_frequencies is not None and self._hessian is None:
+            msg = (
+                "Normal modes are unavailable for direct_frequencies "
+                "(calculator provided frequencies without a Hessian)."
+            )
+            raise FAMEXError(msg)
+
         self._ensure_calculated()
 
         if self._normal_modes is None:

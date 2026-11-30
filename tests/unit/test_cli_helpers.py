@@ -58,11 +58,15 @@ class TestParseKVPairs:
         assert result == {}
 
     def test_parse_invalid_format(self):
-        pairs = ["invalid", "valid=value"]
-        result = parse_kv_pairs(pairs)
+        import click
 
-        assert "invalid" not in result
-        assert result["valid"] == "value"
+        with pytest.raises(click.BadParameter, match="Expected key=value"):
+            parse_kv_pairs(["invalid", "valid=value"])
+
+    def test_parse_scientific_float(self):
+        result = parse_kv_pairs(["hessian_delta=1e-3"])
+        assert result["hessian_delta"] == pytest.approx(1e-3)
+        assert isinstance(result["hessian_delta"], float)
 
     def test_parse_with_spaces(self):
         pairs = [" key = value ", "k2=v2"]

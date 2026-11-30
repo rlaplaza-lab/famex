@@ -10,6 +10,7 @@ from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.optimizers._exceptions import ConvergedError
+from famex.optimizers.constants import DEFAULT_FMAX
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_SCIPY_HESSIAN,
@@ -178,7 +179,15 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         self.max_trust_radius = max_trust_radius
         self.min_trust_radius = min_trust_radius
         existing_fmax = getattr(self, "fmax", None)
-        self.fmax: float = 0.05 if existing_fmax is None else float(existing_fmax)  # type: ignore[assignment]
+        self.fmax: float = DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)  # type: ignore[assignment]
+
+        if adaptive_hessian:
+            try:
+                _ = float(np.max(np.abs(atoms.get_forces())))
+            except (RuntimeError, ValueError, AttributeError, TypeError) as exc:
+                raise ValueError(
+                    "adaptive_hessian requires a calculator that can evaluate forces at init"
+                ) from exc
 
         if ts_search:
             if method == "Newton-CG":
@@ -341,11 +350,8 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             raise RuntimeError("Hessian is None after update logic")
         return self.hessian / self.alpha
 
-    def _get_current_fmax(self) -> float | None:
-        try:
-            return float(np.max(np.abs(self.atoms.get_forces())))
-        except Exception:
-            return None
+    def _get_current_fmax(self) -> float:
+        return float(np.max(np.abs(self.atoms.get_forces())))
 
     def objective(self, x: np.ndarray) -> float:
         self.atoms.set_positions(self._x_to_positions(x))
@@ -434,7 +440,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         self.atoms.set_positions(self._x_to_positions(x))
         return converged
 
-    def run(self, fmax: float = 0.05, steps: int = 100) -> bool:  # type: ignore[override]
+    def run(self, fmax: float = DEFAULT_FMAX, steps: int = 100) -> bool:  # type: ignore[override]
         self.fmax = float(fmax)
         self.max_steps = int(steps + self.nsteps)
 

@@ -97,20 +97,13 @@ def _handle_frequency_results(
                 for warning in warnings:
                     click.echo(f"  - {warning}", err=True)
             print_frequency_summary(freq_analysis, target=target, validate=False)
-            save_results_json(results, output_path)
         except KeyError as e:
             click.echo(
                 f"Error: Frequency analysis result is missing required key: {e}. "
                 "The frequency calculation may have been incomplete.",
                 err=True,
             )
-        except Exception as e:
-            click.echo(
-                f"Error: Failed to process frequency analysis results: {e}\n"
-                "The optimization completed successfully, but frequency analysis output "
-                "could not be processed. Check the error message above for details.",
-                err=True,
-            )
+            return
     elif not (write_modes and isinstance(freq_analysis, list)):
         click.echo(
             f"Warning: Frequency analysis result has unexpected type {type(freq_analysis)}. "
@@ -118,6 +111,20 @@ def _handle_frequency_results(
             err=True,
         )
         return
+
+    # Validate mode-file args before writing JSON so a bad request does not leave
+    # a results file that implies modes were produced.
+    if write_modes:
+        _validate_vibrational_mode_write(
+            results,
+            which=modes_which,
+            mode_indices=mode_indices,
+            nframes=mode_frames,
+            amplitude=mode_amplitude,
+        )
+
+    if isinstance(freq_analysis, dict):
+        save_results_json(results, output_path)
 
     if write_modes:
         _write_vibrational_mode_files(
@@ -147,6 +154,61 @@ def _prepare_mode_output(
     return True, list(mode_indices) or None
 
 
+def _vibrational_mode_jobs(
+    results: dict[str, Any],
+) -> list[tuple[Atoms, dict[str, Any], str]]:
+    """Build (atoms, freq_dict, prefix) jobs or raise if modes cannot be written."""
+    optimized = results["optimized_atoms"]
+    structures = [optimized] if isinstance(optimized, Atoms) else list(optimized)
+    freq_analysis = results["frequency_analysis"]
+
+    if isinstance(freq_analysis, dict):
+        if len(structures) != 1:
+            raise click.ClickException(
+                "Cannot write vibrational modes: expected one optimized structure."
+            )
+        return [(structures[0], freq_analysis, "")]
+
+    if len(structures) != len(freq_analysis):
+        raise click.ClickException(
+            "Cannot write vibrational modes: frequency analyses do not match "
+            "the optimized structures."
+        )
+    jobs: list[tuple[Atoms, dict[str, Any], str]] = []
+    for image_index, (atoms, item) in enumerate(zip(structures, freq_analysis, strict=True)):
+        if not isinstance(item, dict):
+            click.echo(
+                f"Warning: Skipping vibrational modes for image {image_index}; "
+                "frequency analysis is missing.",
+                err=True,
+            )
+            continue
+        jobs.append((atoms, item, f"image{image_index}_"))
+
+    if not jobs:
+        raise click.ClickException(
+            "Cannot write vibrational modes: no frequency analysis was available."
+        )
+    return jobs
+
+
+def _validate_vibrational_mode_write(
+    results: dict[str, Any],
+    *,
+    which: str,
+    mode_indices: list[int] | None,
+    nframes: int,
+    amplitude: float,
+) -> None:
+    """Validate mode-write inputs without writing files."""
+    if nframes < 2:
+        raise click.BadParameter("--mode-frames must be at least 2")
+    if amplitude <= 0:
+        raise click.BadParameter("--mode-amplitude must be positive")
+    _ = which, mode_indices
+    _vibrational_mode_jobs(results)
+
+
 def _write_vibrational_mode_files(
     results: dict[str, Any],
     output_path: str,
@@ -156,38 +218,8 @@ def _write_vibrational_mode_files(
     nframes: int,
     amplitude: float,
 ) -> None:
-    optimized = results["optimized_atoms"]
-    structures = [optimized] if isinstance(optimized, Atoms) else list(optimized)
-    freq_analysis = results["frequency_analysis"]
+    jobs = _vibrational_mode_jobs(results)
     output_dir = modes_output_dir(output_path)
-
-    if isinstance(freq_analysis, dict):
-        if len(structures) != 1:
-            raise click.ClickException(
-                "Cannot write vibrational modes: expected one optimized structure."
-            )
-        jobs = [(structures[0], freq_analysis, "")]
-    else:
-        if len(structures) != len(freq_analysis):
-            raise click.ClickException(
-                "Cannot write vibrational modes: frequency analyses do not match "
-                "the optimized structures."
-            )
-        jobs = []
-        for image_index, (atoms, item) in enumerate(zip(structures, freq_analysis, strict=True)):
-            if not isinstance(item, dict):
-                click.echo(
-                    f"Warning: Skipping vibrational modes for image {image_index}; "
-                    "frequency analysis is missing.",
-                    err=True,
-                )
-                continue
-            jobs.append((atoms, item, f"image{image_index}_"))
-
-    if not jobs:
-        raise click.ClickException(
-            "Cannot write vibrational modes: no frequency analysis was available."
-        )
 
     for atoms, freq_dict, prefix in jobs:
         try:
@@ -334,7 +366,13 @@ def _handle_dry_run(exp: Explorer) -> None:
     exp : Explorer
         Explorer instance
     """
-    explanation = exp.explain_run()
+    from famex.core.exceptions import StrategyNotFoundError
+
+    try:
+        explanation = exp.explain_run()
+    except StrategyNotFoundError as exc:
+        raise click.ClickException(f"Dry-run failed: {exc}") from exc
+
     click.echo("🔍 Dry-run analysis:")
     click.echo(f"   Target: {explanation['target']}")
     click.echo(f"   Strategy: {explanation['strategy']}")

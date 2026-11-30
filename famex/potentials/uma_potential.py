@@ -265,9 +265,8 @@ class UMAPotential(BasePotential):
     ) -> np.ndarray:
         """Return the analytical Hessian (3N x 3N) in eV/Å².
 
-        Uses fairchem's Hessian task. Reloads once without compile if needed;
-        falls back to finite differences if the analytical path still fails.
-        With DFT-D3, analytical Hessian omits D3 second derivatives; FD includes them.
+        Uses fairchem's Hessian task. Reloads once without compile if needed.
+        With DFT-D3, analytical Hessian omits D3 second derivatives.
         """
         if atoms is not None:
             self.atoms = atoms
@@ -286,12 +285,6 @@ class UMAPotential(BasePotential):
             raise ImportError(
                 f"PyTorch is required for analytical Hessian calculation. Install PyTorch: {exc}"
             ) from exc
-        except (ValueError, RuntimeError, TypeError) as exc:
-            logger.warning(
-                "UMA analytical Hessian failed (%s); falling back to finite differences.",
-                exc,
-            )
-            return self._hessian_via_finite_differences()
 
     def _finalize_hessian(self, hessian_np: np.ndarray, *, symmetrize: bool) -> np.ndarray:
         assert self.atoms is not None

@@ -276,12 +276,18 @@ class TestGetCurrentFmax:
         assert fmax is not None
         assert fmax >= 0
 
-    def test_get_current_fmax_failure_returns_none(self, h2o_molecule_with_mock):
+    def test_get_current_fmax_failure_propagates(self, h2o_molecule_with_mock):
         atoms = h2o_molecule_with_mock
 
         opt = TrustKrylov(atoms, logfile=None)
 
-        # Force error in get_forces
-        with patch.object(atoms, "get_forces", side_effect=Exception("Error")):
-            fmax = opt._get_current_fmax()
-            assert fmax is None
+        with patch.object(atoms, "get_forces", side_effect=RuntimeError("Error")):
+            with pytest.raises(RuntimeError, match="Error"):
+                opt._get_current_fmax()
+
+    def test_adaptive_hessian_requires_forces_at_init(self, h2o_molecule_with_mock):
+        atoms = h2o_molecule_with_mock
+
+        with patch.object(atoms, "get_forces", side_effect=RuntimeError("no forces")):
+            with pytest.raises(ValueError, match="adaptive_hessian requires"):
+                TrustKrylov(atoms, logfile=None, adaptive_hessian=True)

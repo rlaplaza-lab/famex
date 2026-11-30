@@ -77,13 +77,8 @@ class BasePotential:
         self.atoms: Atoms | None = None
         self.results: dict[str, Any] = {}
 
-        # Default implemented properties; subclasses may override
-        # Preserve class-level implemented_properties if it exists
-        if not hasattr(self, "implemented_properties"):
-            # No class-level definition, use from kwargs or default to empty list
-            self.implemented_properties: list[str] = kwargs.get("implemented_properties", [])
-        elif "implemented_properties" in kwargs:
-            # Class already defines implemented_properties, but override with kwargs
+        # Subclasses define class-level implemented_properties; kwargs may override.
+        if "implemented_properties" in kwargs:
             self.implemented_properties = kwargs["implemented_properties"]
 
         # Batch evaluation support
@@ -139,11 +134,17 @@ class BasePotential:
         if self._backend_obj() is not None:
             return self._backend_obj()
 
-        # Attempt to call subclass loader if available
-        if hasattr(self, "_load_calculator"):
-            self._load_calculator()
-
+        self._load_calculator()
         return self._backend_obj()
+
+    def _load_calculator(self) -> None:
+        """Load the backend calculator into ``self._calc``.
+
+        Subclasses must implement this.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement _load_calculator()"
+        )
 
     def _require_calc(self) -> Any:
         """Return the loaded backend calculator or raise ``RuntimeError``."""

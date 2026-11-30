@@ -128,13 +128,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         energies: list[float] = []
         forces_list: list[np.ndarray] = []
         for atoms in self.images:
-            try:
-                energies.append(float(atoms.get_potential_energy()))
-                forces_list.append(atoms.get_forces())
-            except Exception as exc:
-                logger.warning("Failed to calculate energy/forces: %s", exc)
-                energies.append(float("inf"))
-                forces_list.append(np.zeros((len(atoms), 3)))
+            energies.append(float(atoms.get_potential_energy()))
+            forces_list.append(atoms.get_forces())
         return energies, forces_list
 
     @property

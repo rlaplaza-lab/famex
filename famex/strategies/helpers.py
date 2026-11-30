@@ -222,7 +222,6 @@ def refine_ts_guess_workflow(
     search_path: Sequence[Atoms] | None = None,
 ) -> dict[str, Any]:
     """TS guess → local TS optimization → validate → result assembly."""
-    from famex.core.base_strategy import BaseStrategy
     from famex.strategies.ts import LocalTSStrategy
 
     ts_strategy = LocalTSStrategy(strategy.explorer)
@@ -251,17 +250,9 @@ def refine_ts_guess_workflow(
             **extra,
         )
     else:
-        fallback_atoms = (
-            optimized_atoms
-            if isinstance(optimized_atoms, Atoms | list)
-            else strategy.explorer.atoms_list[0]
-        )
-        result = BaseStrategy.prepare_result(
-            strategy,
-            fallback_atoms,
-            steps_taken=ts_result["steps_taken"],
-            converged=ts_result["converged"],
-            **extra,
+        raise TypeError(
+            "TS strategy returned unexpected optimized_atoms type: "
+            f"{type(optimized_atoms)!r}"
         )
 
     if validation_result is not None:

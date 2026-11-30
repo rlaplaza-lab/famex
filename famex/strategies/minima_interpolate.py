@@ -94,9 +94,17 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
                     f"type: {type(optimized_atoms)!r}"
                 )
                 raise TypeError(msg)
-            converged = run_result.get("converged", True)
+            if "converged" not in run_result:
+                raise KeyError(
+                    "Local minima strategy result is missing required key 'converged'"
+                )
+            converged = run_result["converged"]
             steps_val = run_result.get("steps_taken", 0)
-            converged_flags.append(bool(converged) if isinstance(converged, bool | int) else True)
+            if not isinstance(converged, bool | int):
+                raise TypeError(
+                    f"Local minima strategy returned unexpected converged type: {type(converged)!r}"
+                )
+            converged_flags.append(bool(converged))
             if isinstance(steps_val, int | float):
                 steps_taken.append(int(steps_val))
             else:
@@ -121,14 +129,15 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         # prepare_result expects Atoms | Sequence[Atoms]
         # optimized_structures is list[Atoms | list[Atoms]], which should be compatible
         # Use type narrowing to help mypy understand the type
+        if not optimized_structures:
+            raise RuntimeError(
+                "Minima interpolate produced no optimized structures"
+            )
         if len(optimized_structures) > 1:
             atoms_for_result: Atoms | Sequence[Atoms] = cast(Sequence[Atoms], optimized_structures)
-        elif len(optimized_structures) == 1:
-            first_item = optimized_structures[0]
-            # Ensure we return Atoms or list[Atoms], not list[Atoms | list[Atoms]]
-            atoms_for_result = first_item
         else:
-            atoms_for_result = self.explorer.atoms_list[0]
+            # Ensure we return Atoms or list[Atoms], not list[Atoms | list[Atoms]]
+            atoms_for_result = optimized_structures[0]
         result: dict[str, Any] = self.prepare_result(
             optimized_atoms=atoms_for_result,
             trajectory=optimized_structures,

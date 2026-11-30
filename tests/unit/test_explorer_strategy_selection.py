@@ -77,12 +77,13 @@ class TestExplorerStrategySelection:
         assert explanation["valid"] is True
 
     def test_explain_run_invalid_strategy(self):
+        from famex.core.exceptions import StrategyNotFoundError
+
         atoms = Atoms("H2")
         exp = Explorer(atoms, backend="mock", target="invalid", strategy="nonexistent")
 
-        explanation = exp.explain_run()
-        assert explanation["valid"] is False
-        assert "error" in explanation
+        with pytest.raises(StrategyNotFoundError):
+            exp.explain_run()
 
     @pytest.mark.parametrize(
         ("target", "strategy", "atoms_factory"),

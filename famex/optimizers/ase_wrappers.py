@@ -11,6 +11,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.optimize.optimize import Optimizer
 
+from famex.optimizers.constants import DEFAULT_FMAX
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_OPTIMIZER_VERBOSITY,
@@ -272,7 +273,7 @@ class VerboseOptimizerWrapper(Optimizer):
 
         logger.debug(MSG_INITIALIZED_OPTIMIZER_VERBOSITY, wrapped_optimizer_class.__name__)
 
-    def run(self, fmax: float = 0.05, steps: int = 1000) -> bool:
+    def run(self, fmax: float = DEFAULT_FMAX, steps: int = 1000) -> bool:
         logger.debug(MSG_STARTING_NAMED_OPTIMIZATION, self.wrapped_optimizer.__class__.__name__)
         logger.debug(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
         logger.debug(MSG_MAXIMUM_STEPS, steps)

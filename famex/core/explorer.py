@@ -19,7 +19,6 @@ from famex.analysis.symmetry import (
 )
 from famex.core.calculator_manager import CalculatorManager
 from famex.core.constraint_manager import ConstraintManager
-from famex.core.exceptions import StrategyNotFoundError
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.core.registry import REGISTRY
 from famex.io.geometry import Geometry, read_geometry
@@ -326,18 +325,6 @@ class Explorer:
                     out[alias] = entry.copy()
         return out
 
-    @staticmethod
-    def _invalid_explain_result(*, error: str, notes: str) -> dict[str, Any]:
-        return {
-            "target": "unknown",
-            "strategy": "unknown",
-            "strategy_key": "unknown",
-            "runner": None,
-            "valid": False,
-            "error": error,
-            "notes": notes,
-        }
-
     # --- Execution ---
 
     def _resolve_strategy_name(self) -> str:
@@ -354,38 +341,28 @@ class Explorer:
             Target, strategy, runner class, whether the selection is ``valid``,
             and a short description. Used by ``--dry-run``.
 
+        Raises
+        ------
+        StrategyNotFoundError
+            If the configured target/strategy is not registered.
         """
-        try:
-            strategy_name = self._resolve_strategy_name()
+        strategy_name = self._resolve_strategy_name()
+        strategy_class = REGISTRY.get(strategy_name)
+        metadata = strategy_class.metadata
+        effective_optimizer = self._get_effective_optimizer()
 
-            strategy_class = REGISTRY.get(strategy_name)
-            metadata = strategy_class.metadata
-
-            effective_optimizer = self._get_effective_optimizer()
-
-            return {
-                "target": metadata.target,
-                "strategy": metadata.strategy,
-                "strategy_key": strategy_name,
-                "runner": strategy_class.__name__,
-                "valid": True,
-                "strategy_type": (
-                    "multi-structure" if metadata.requires_multiple_structures else "local"
-                ),
-                "description": metadata.description,
-                "notes": f"Will use {effective_optimizer} optimizer",
-            }
-        except StrategyNotFoundError as e:
-            available = sorted(REGISTRY.list_strategies().keys())
-            return self._invalid_explain_result(
-                error=f"No strategy found for '{strategy_name}'. Available: {available}",
-                notes=f"Error resolving strategy: {e}",
-            )
-        except Exception as e:
-            return self._invalid_explain_result(
-                error=str(e),
-                notes=f"Error resolving strategy: {e}",
-            )
+        return {
+            "target": metadata.target,
+            "strategy": metadata.strategy,
+            "strategy_key": strategy_name,
+            "runner": strategy_class.__name__,
+            "valid": True,
+            "strategy_type": (
+                "multi-structure" if metadata.requires_multiple_structures else "local"
+            ),
+            "description": metadata.description,
+            "notes": f"Will use {effective_optimizer} optimizer",
+        }
 
     def run(
         self,

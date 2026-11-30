@@ -186,15 +186,24 @@ class ThermodynamicProperties:
 
         """
         if energy is None:
-            if hasattr(self.atoms, "calc") and self.atoms.calc is not None:
-                if hasattr(self.atoms.calc, "get_potential_energy"):
-                    energy = self.atoms.calc.get_potential_energy()
-                elif hasattr(self.atoms.calc, "results"):
-                    energy = self.atoms.calc.results.get("energy", 0.0)
-                else:
-                    energy = 0.0
+            calc = getattr(self.atoms, "calc", None)
+            if calc is None:
+                raise ValueError(
+                    "Electronic energy is required for thermochemistry; "
+                    "pass energy=... or attach a calculator that provides energy."
+                )
+            if hasattr(calc, "get_potential_energy"):
+                energy = calc.get_potential_energy()
+            elif hasattr(calc, "results") and "energy" in calc.results:
+                energy = calc.results["energy"]
             else:
-                energy = 0.0
+                raise ValueError(
+                    "Calculator does not provide an electronic energy for thermochemistry."
+                )
+            if energy is None:
+                raise ValueError(
+                    "Calculator returned no electronic energy for thermochemistry."
+                )
 
         energy_J_per_mol = energy / J_PER_MOL_TO_EV
         zpe_harmonic = self.calculate_zero_point_energy()

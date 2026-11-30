@@ -347,30 +347,17 @@ class PathManager:
 
         if not trust_energies:
             if energy1 is None:
-                try:
-                    energy1 = atoms1.get_potential_energy()
-                except (RuntimeError, ValueError, AttributeError):
-                    energy1 = None
-
+                energy1 = atoms1.get_potential_energy()
             if energy2 is None:
-                try:
-                    energy2 = atoms2.get_potential_energy()
-                except (RuntimeError, ValueError, AttributeError):
-                    energy2 = None
-
-        if energy1 is not None and energy2 is not None:
-            energy_diff = abs(energy1 - energy2)
-        else:
-            energy_diff = None
-
-        is_similar = rmsd < rmsd_threshold
-        if energy_diff is not None:
-            is_similar = is_similar and energy_diff < energy_threshold
-        elif is_similar:
-            logger.debug(
-                "Structure similarity check: RMSD=%.3f Å < threshold, but energy unavailable for comparison",
-                rmsd,
+                energy2 = atoms2.get_potential_energy()
+        elif energy1 is None or energy2 is None:
+            raise ValueError(
+                "trust_energies=True requires both energy1 and energy2; "
+                "cannot decide similarity on RMSD alone."
             )
+
+        energy_diff = abs(energy1 - energy2)
+        is_similar = rmsd < rmsd_threshold and energy_diff < energy_threshold
 
         return StructureSimilarity(
             is_similar=is_similar,
