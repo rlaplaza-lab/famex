@@ -72,7 +72,7 @@ class CalculatorManager:
             return DEFAULT_TBLITE_MODEL
         if backend_lower == "pyscf":
             return DEFAULT_PYSCF_MODEL
-        return "default-model"
+        raise ValueError(f"Unknown backend: {self.backend!r}")
 
     def create_and_attach_calculator(
         self,

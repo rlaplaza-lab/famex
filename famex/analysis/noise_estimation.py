@@ -124,7 +124,7 @@ def estimate_force_noise(
             # Symmetric ±δ cancels H·δ; residual is noise / higher-order terms.
             noise = np.abs(0.5 * (forces_plus + forces_minus) - forces_ref)
             noise_samples.append(noise)
-        except Exception:
+        except (RuntimeError, ValueError, OSError):
             logger.debug("Force calculation failed for perturbation sample %s, skipping", i)
             continue
 

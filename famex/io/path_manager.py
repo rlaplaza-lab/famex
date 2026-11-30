@@ -312,6 +312,8 @@ class PathManager:
         energy2: float | None = None,
         align: bool = True,
         rmsd: float | None = None,
+        *,
+        trust_energies: bool = False,
     ) -> StructureSimilarity:
         """Decide whether two structures are the same within thresholds.
 
@@ -324,11 +326,15 @@ class PathManager:
         energy_threshold : float
             Maximum energy difference in eV.
         energy1, energy2 : float, optional
-            Known energies in eV; computed from the calculators when omitted.
+            Known energies in eV; computed from the calculators when omitted
+            unless ``trust_energies`` is True.
         align : bool, default True
             Superimpose the structures before computing the RMSD.
         rmsd : float, optional
             Precomputed RMSD; calculated when omitted.
+        trust_energies : bool, default False
+            When True, use the provided ``energy1``/``energy2`` as-is (including
+            ``None``) and do not re-fetch from the calculators.
 
         Returns
         -------
@@ -339,17 +345,18 @@ class PathManager:
         if rmsd is None:
             rmsd = PathManager.calculate_rmsd(atoms1, atoms2, align=align)
 
-        if energy1 is None:
-            try:
-                energy1 = atoms1.get_potential_energy()
-            except (RuntimeError, ValueError, AttributeError):
-                energy1 = None
+        if not trust_energies:
+            if energy1 is None:
+                try:
+                    energy1 = atoms1.get_potential_energy()
+                except (RuntimeError, ValueError, AttributeError):
+                    energy1 = None
 
-        if energy2 is None:
-            try:
-                energy2 = atoms2.get_potential_energy()
-            except (RuntimeError, ValueError, AttributeError):
-                energy2 = None
+            if energy2 is None:
+                try:
+                    energy2 = atoms2.get_potential_energy()
+                except (RuntimeError, ValueError, AttributeError):
+                    energy2 = None
 
         if energy1 is not None and energy2 is not None:
             energy_diff = abs(energy1 - energy2)
@@ -485,6 +492,7 @@ class PathManager:
                     energy2=energy_j,
                     align=align_rmsd,
                     rmsd=rmsd,
+                    trust_energies=True,
                 )
 
                 if similarity.is_similar:

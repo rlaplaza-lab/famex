@@ -244,13 +244,17 @@ class MolecularSymmetry:
             user_pg = user_pg.strip()
             for atoms in structures:
                 self.apply_user_geometry(atoms, user_pg)
-            self.resolved_point_group = user_pg
-            if user_pg in POINT_GROUP_SYMMETRY_NUMBERS:
-                self.symmetry_number = POINT_GROUP_SYMMETRY_NUMBERS[user_pg]
-            else:
-                self.symmetry_number, _ = detect_symmetry_from_atoms(
-                    structures[0], primary=self.policy.primary
+            try:
+                self.symmetry_number = get_point_group_symmetry_number(user_pg)
+                self.resolved_point_group = user_pg
+            except ValueError as exc:
+                _warn_assumption(
+                    f"Could not determine symmetry number from point group "
+                    f"'{user_pg}'. Using C1 symmetry (symmetry_number=1).",
+                    exc,
                 )
+                self.resolved_point_group = "C1"
+                self.symmetry_number = 1
         else:
             self.symmetry_number, self.resolved_point_group = detect_symmetry_from_atoms(
                 structures[0], primary=self.policy.primary

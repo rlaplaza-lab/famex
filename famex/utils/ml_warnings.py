@@ -172,7 +172,7 @@ def _silence_torch_structured_logging() -> None:
         return
     try:
         torch_logging.set_logs(all=logging.ERROR)
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         pass
 
 

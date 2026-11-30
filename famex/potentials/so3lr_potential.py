@@ -146,20 +146,12 @@ class SO3LRPotential(BasePotential):
         # RuntimeError may occur due to calculation failures (convergence, numerical issues, etc.)
         self._calc.calculate(atoms, properties, system_changes)
 
-        # Extract results from the underlying calculator
-        if properties is not None and "energy" in properties:
-            results = getattr(self._calc, "results", None)
-            if isinstance(results, dict):
-                self.results["energy"] = results.get("energy", self.results.get("energy"))
-            else:
-                self.results["energy"] = self.results.get("energy")
-
-        if properties is not None and "forces" in properties:
-            results = getattr(self._calc, "results", None)
-            if isinstance(results, dict):
-                self.results["forces"] = results.get("forces", self.results.get("forces"))
-            else:
-                self.results["forces"] = self.results.get("forces")
+        if properties is not None:
+            results = self._calc.results
+            if "energy" in properties:
+                self.results["energy"] = results["energy"]
+            if "forces" in properties:
+                self.results["forces"] = results["forces"]
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Analytical Hessian (3N x 3N, eV/Å²) from SO3LR's JAX second derivatives."""

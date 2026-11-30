@@ -204,11 +204,7 @@ class TBLitePotential(BasePotential):
         # Extract all requested properties explicitly to ensure they're populated
         for prop in properties:
             if prop in self.implemented_properties and hasattr(self._calc, "results"):
-                try:
-                    self.results[prop] = self._calc.results[prop]
-                except (KeyError, AttributeError):
-                    # Try .get() as fallback, but this shouldn't happen for valid calculations
-                    self.results[prop] = self._calc.results.get(prop, None)
+                self.results[prop] = self._calc.results[prop]
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces on atoms."""

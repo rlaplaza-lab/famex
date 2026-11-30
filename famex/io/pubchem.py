@@ -156,7 +156,7 @@ def _smiles_from_properties(props: dict[str, Any]) -> str:
 def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
     try:
         loaded = ase_read(StringIO(sdf), format="sdf")
-    except Exception as exc:
+    except (OSError, ValueError, IndexError) as exc:
         raise ValueError(f"Could not read the PubChem 3D record for CID {cid}") from exc
     atoms = loaded[-1] if isinstance(loaded, list) else loaded
     if atoms is None or len(atoms) == 0:

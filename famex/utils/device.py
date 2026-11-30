@@ -49,10 +49,9 @@ def get_optimal_device(device: str | None = None) -> str:
 
 
 def _requests_cuda(device: str | None) -> bool:
-    if device is None:
+    if device is None or not device.strip():
         return False
-    text = device.strip().lower()
-    return bool(text) and (text == "gpu" or text == "cuda" or text.startswith("cuda:"))
+    return normalize_device(device) == "cuda"
 
 
 def resolve_backend_device(backend: str | None, device: str | None = None) -> str:

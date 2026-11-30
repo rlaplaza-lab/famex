@@ -161,7 +161,10 @@ class DependencyManager:
         """Require a dependency, raising DependencyError if not available."""
         if not self.has(name):
             raise DependencyError(name, purpose, format_install_command(name))
-        return self.get(name.lower())
+        value = self.get(name.lower())
+        if value is None:
+            raise DependencyError(name, purpose, format_install_command(name))
+        return value
 
 
 # Global dependency manager instance

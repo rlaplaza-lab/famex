@@ -35,7 +35,19 @@ from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
 
-__all__ = ["HessianOptimizerBase", "ProjectedHessianOptimizerMixin"]
+__all__ = [
+    "HessianOptimizerBase",
+    "ProjectedHessianOptimizerMixin",
+    "normalize_hessian_update_freq",
+]
+
+
+def normalize_hessian_update_freq(freq: int | None) -> int | None:
+    """Clamp ``hessian_update_freq``: ``<= 0`` disables periodic updates (``None``)."""
+    if freq is not None and freq <= 0:
+        logger.warning("hessian_update_freq <= 0 provided; disabling periodic Hessian updates")
+        return None
+    return freq
 
 
 class ProjectedHessianOptimizerMixin:
@@ -136,12 +148,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         Optimizer.__init__(self, atoms, restart, logfile, trajectory, **filtered_kwargs)
 
         self.method = method
-        freq = hessian_update_freq
-        if freq is not None and freq <= 0:
-            logger.warning("hessian_update_freq <= 0 provided; disabling periodic Hessian updates")
-            freq = None
-
-        self.hessian_update_freq = freq
+        self.hessian_update_freq = normalize_hessian_update_freq(hessian_update_freq)
         self.hessian_method = hessian_method
         self.alpha = alpha
         self.use_bfgs_update = use_bfgs_update
@@ -200,21 +207,21 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         if self.verbose >= 2:
             logger.info(MSG_INITIALIZED_SCIPY_HESSIAN, method)
             if adaptive_hessian:
-                if hessian_update_freq is None:
+                if self.hessian_update_freq is None:
                     logger.info(
                         "Adaptive Hessian updates enabled (force-triggered; no periodic updates)",
                     )
                 else:
                     logger.info(
                         "Adaptive Hessian updates enabled (base frequency: every %s step(s))",
-                        hessian_update_freq,
+                        self.hessian_update_freq,
                     )
-            elif hessian_update_freq is None:
+            elif self.hessian_update_freq is None:
                 logger.info("Periodic Hessian updates disabled (compute once and reuse)")
             else:
                 logger.info(
                     "Fixed Hessian update frequency: every %s step(s)",
-                    hessian_update_freq,
+                    self.hessian_update_freq,
                 )
             if use_bfgs_update:
                 logger.info("BFGS approximate updates enabled between full Hessians")

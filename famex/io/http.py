@@ -50,4 +50,4 @@ def get_with_retries(
         if owns_session:
             active.close()
 
-    raise RuntimeError(f"Failed to GET {url}")
+    raise AssertionError(f"unreachable: failed to GET {url}")  # pragma: no cover

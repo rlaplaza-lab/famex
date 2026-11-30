@@ -109,6 +109,11 @@ class UMAPotential(BasePotential):
     def _inference_settings_for_load(self, *, hessian_capable: bool) -> Any:
         """Return fairchem InferenceSettings, or "default" for force-only loads."""
         InferenceSettings = deps.get("fairchem_inference_settings")
+        if hessian_capable and not InferenceSettings:
+            raise RuntimeError(
+                "fairchem InferenceSettings required for needs_hessian=True; "
+                f"install/upgrade fairchem-core ({format_install_command(BACKEND_UMA)})"
+            )
         if not InferenceSettings:
             return "default"
         if hessian_capable:

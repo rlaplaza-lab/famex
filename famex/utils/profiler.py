@@ -127,7 +127,7 @@ class PerformanceProfiler:
                         gpu_percent = (torch.cuda.memory_allocated() / max_mem) * 100
                         if gpu_percent > 100:  # Handle case where current > max
                             gpu_percent = None
-            except Exception:
+            except (ImportError, RuntimeError, AttributeError):
                 pass
 
         return MemoryInfo(
@@ -279,10 +279,10 @@ class PerformanceProfiler:
                             "gpu_device_count": torch.cuda.device_count(),
                         },
                     )
-                except Exception:
+                except (ImportError, RuntimeError, AttributeError):
                     pass
 
             return stats
 
-        except Exception:
+        except (OSError, AttributeError, RuntimeError):
             return {"error": "Could not calculate resource stats"}

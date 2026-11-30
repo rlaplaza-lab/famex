@@ -43,18 +43,18 @@ class StrategyRegistry:
 
         meta = strategy_class.metadata
         logger.debug("Registering strategy: %s (aliases: %s)", meta.name, meta.aliases)
-        self._strategies[meta.name] = strategy_class
 
-        # Auto-register aliases
-        for alias in meta.aliases:
-            if alias in self._strategies:
-                # Fail hard on duplicate aliases
+        keys = [meta.name, *(a for a in meta.aliases if a != meta.name)]
+        for key in keys:
+            if key in self._strategies:
+                kind = "Strategy name" if key == meta.name else "Alias"
                 msg = (
-                    f"Alias '{alias}' already registered "
-                    f"(existing strategy: {self._strategies[alias].__name__})"
+                    f"{kind} '{key}' already registered "
+                    f"(existing strategy: {self._strategies[key].__name__})"
                 )
                 raise StrategyError(msg)
-            self._strategies[alias] = strategy_class
+        for key in keys:
+            self._strategies[key] = strategy_class
 
     def get(self, strategy_name: str) -> type[BaseStrategy]:
         """Get strategy by name or alias.

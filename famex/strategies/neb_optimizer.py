@@ -273,7 +273,7 @@ class NEBOptimizer:
         for atoms in self.images:
             StrategyUtils.ensure_charge_spin_info(atoms)
 
-        self.calculator = self.images[0].calc if self.images[0].calc is not None else None
+        self.calculator = self.images[0].calc
         self.supports_batch = StrategyUtils.check_batch_support(self.calculator)
 
         self._fire = _FIREBandStepper(
@@ -389,17 +389,3 @@ class NEBOptimizer:
             self.calculator,
             self.supports_batch,
         )
-
-    def _fire_update(self, neb_forces: list[np.ndarray]) -> None:
-        if len(self.images) < 3:
-            return
-
-        interior_pos = np.concatenate([img.positions.ravel() for img in self.images[1:-1]])
-        interior_f = np.concatenate([f.ravel() for f in neb_forces[1:-1]])
-        new_pos = self._fire.step(interior_pos, interior_f)
-
-        natoms = len(self.images[0])
-        ncoords = 3 * natoms
-        for idx, img in enumerate(self.images[1:-1]):
-            start = idx * ncoords
-            img.positions = new_pos[start : start + ncoords].reshape(natoms, 3)

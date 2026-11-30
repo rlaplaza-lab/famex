@@ -14,7 +14,10 @@ from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.optimizers._exceptions import ConvergedError
-from famex.optimizers.hessian_optimizer_base import ProjectedHessianOptimizerMixin
+from famex.optimizers.hessian_optimizer_base import (
+    ProjectedHessianOptimizerMixin,
+    normalize_hessian_update_freq,
+)
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_RFO,
@@ -59,12 +62,7 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         filtered_kwargs = {k: v for k, v in kwargs.items() if k != "profiler"}
         Optimizer.__init__(self, atoms, None, logfile, trajectory, **filtered_kwargs)
 
-        freq = hessian_update_freq
-        if freq is not None and freq <= 0:
-            logger.warning("hessian_update_freq <= 0 provided; disabling periodic Hessian updates")
-            freq = None
-
-        self.hessian_update_freq = freq
+        self.hessian_update_freq = normalize_hessian_update_freq(hessian_update_freq)
         self.hessian_method = hessian_method
         self.trust_radius = trust_radius
         self.max_trust_radius = max_trust_radius
@@ -91,10 +89,13 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
 
         if self.verbose >= 2:
             logger.info(MSG_INITIALIZED_RFO)
-            if hessian_update_freq is None:
+            if self.hessian_update_freq is None:
                 logger.info("Periodic Hessian updates disabled (compute once and reuse)")
             else:
-                logger.info("Hessian update frequency: every %s step(s)", hessian_update_freq)
+                logger.info(
+                    "Hessian update frequency: every %s step(s)",
+                    self.hessian_update_freq,
+                )
             logger.info("Initial trust radius: %.4f Å", trust_radius)
 
     def run(self, fmax: float = 0.05, steps: int = 100) -> bool:

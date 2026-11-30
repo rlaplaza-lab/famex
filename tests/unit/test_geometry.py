@@ -143,11 +143,8 @@ class TestGeometryProperties:
 
         # Energy should come from calculator
         energy = geom.energy
-        # get_potential_energy might fail, so fallback to _energy
-        # Either way, verify calculator was accessed
         assert geom.calc is not None
-        # If calculator worked, energy should be -1.0, otherwise None
-        assert energy is None or energy == -1.0
+        assert energy == -1.0
 
     def test_energy_property_without_calculator(self):
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
@@ -159,24 +156,20 @@ class TestGeometryProperties:
         geom.energy = -2.0
         assert geom.energy == -2.0
 
-    def test_energy_property_handles_calculator_error(self):
+    def test_energy_property_propagates_calculator_error(self):
+        from unittest.mock import MagicMock
+
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
 
-        # Mock calculator that raises error
-        mock_calc = type(
-            "MockCalc",
-            (),
-            {
-                "calculate": lambda self, atoms: None,
-                "get_potential_energy": lambda self: (_ for _ in ()).throw(ValueError("Error")),
-            },
-        )()
+        mock_calc = MagicMock()
+        mock_calc.get_potential_energy.side_effect = ValueError("Error")
+        mock_calc.calculate.return_value = None
 
         geom.calc = mock_calc
-        geom.energy = -3.0  # Set fallback energy
+        geom.energy = -3.0
 
-        # Should return fallback energy when calculator fails
-        assert geom.energy == -3.0
+        with pytest.raises(ValueError, match="Error"):
+            _ = geom.energy
 
     def test_get_forces_with_calculator(self):
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
@@ -192,11 +185,8 @@ class TestGeometryProperties:
         geom.calc = mock_calc
 
         forces = geom.get_forces()
-        # get_forces might fail, so fallback to _forces
-        # Either way, verify calculator was accessed
         assert geom.calc is not None
-        # If calculator worked, forces should match, otherwise None
-        assert forces is None or np.allclose(forces, mock_forces)
+        assert np.allclose(forces, mock_forces)
 
     def test_get_forces_without_calculator(self):
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])

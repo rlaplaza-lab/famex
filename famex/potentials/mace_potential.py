@@ -137,17 +137,7 @@ class MACEPotential(BasePotential):
             logger.exception("Unexpected error during MACE calculation")
             raise e from e
 
-        try:
-            self.results = calc.results.copy()
-        except (AttributeError, KeyError, TypeError):
-            if properties is None:
-                properties = self.implemented_properties
-            if "energy" in properties and hasattr(calc, "results"):
-                results = calc.results
-                if isinstance(results, dict):
-                    self.results["energy"] = results.get("energy")
-                else:
-                    self.results["energy"] = getattr(results, "energy", None)
+        self.results = calc.results.copy()
 
     def get_potential_energy(
         self, atoms: Atoms | None = None, force_consistent: bool = False

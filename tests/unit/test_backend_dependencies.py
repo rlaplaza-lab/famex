@@ -95,6 +95,19 @@ class TestDependencyManager:
         with pytest.raises(DependencyError, match="Missing dependency"):
             manager.require("nonexistent_package_xyz123", purpose="testing")
 
+    def test_require_raises_when_get_returns_none(self, manager):
+        """require() must not return None when has() is True but import fails."""
+        from unittest.mock import patch
+
+        from famex.core.exceptions import DependencyError
+
+        with (
+            patch.object(manager, "has", return_value=True),
+            patch.object(manager, "get", return_value=None),
+            pytest.raises(DependencyError, match="Missing dependency"),
+        ):
+            manager.require("broken_dep", purpose="testing")
+
     def test_require_so3lr_uses_full_install_command(self, manager):
         from famex.backends.constants import BACKEND_FULL_INSTALL_COMMANDS, BACKEND_SO3LR
 

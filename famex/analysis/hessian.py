@@ -561,7 +561,7 @@ class HessianCalculator:
         for attempt in range(self.max_retries):
             try:
                 return self._get_forces_displaced(atom_index, direction, displacement)
-            except Exception as e:
+            except (RuntimeError, ValueError, OSError) as e:
                 last_error = e
                 if attempt < self.max_retries - 1 and self.verbose >= 2:
                     coord_name = COORD_NAMES[direction]
@@ -580,7 +580,7 @@ class HessianCalculator:
             f"Force calculation failed after {self.max_retries} attempts "
             f"for atom {atom_index}, {coord_name}-displacement {displacement:+.4f} Å: {last_error}"
         )
-        raise RuntimeError(msg) from last_error
+        raise RuntimeError(msg) from (last_error.__cause__ or last_error)
 
     def _supports_parallel_workers(self) -> bool:
         return isinstance(self.calculator, CopyableCalculator)
@@ -632,7 +632,7 @@ class HessianCalculator:
 
         try:
             forces = atoms_displaced.get_forces()
-        except Exception as e:
+        except (RuntimeError, ValueError, OSError) as e:
             msg = (
                 f"Force calculation failed for atom {atom_index}, "
                 f"{coord_name}-displacement {displacement:+.4f} Å: {e}"
@@ -766,7 +766,7 @@ class HessianCalculator:
             # Compute Hessian at current delta
             try:
                 hessian_current = self._calculate_hessian_at_delta(current_delta)
-            except Exception as e:
+            except RuntimeError as e:
                 if self.verbose >= 1:
                     logger.warning("  Failed at delta=%.4f: %s", current_delta, e)
                 # Try smaller delta
@@ -779,7 +779,7 @@ class HessianCalculator:
             half_delta = current_delta / 2.0
             try:
                 hessian_half = self._calculate_hessian_at_delta(half_delta)
-            except Exception as e:
+            except RuntimeError as e:
                 if self.verbose >= 1:
                     logger.warning("  Failed at half-delta=%.4f: %s", half_delta, e)
                 # Use current result
@@ -939,7 +939,7 @@ class HessianCalculator:
                                 rate,
                                 eta,
                             )
-                    except Exception as e:
+                    except RuntimeError as e:
                         coord_j = j % 3
                         coord_name = COORD_NAMES[coord_j]
                         atom_j = self.indices[j // 3]
@@ -957,7 +957,7 @@ class HessianCalculator:
                 try:
                     _, column = self._compute_hessian_column(j, forces_ref)
                     hessian[:, j] = column
-                except Exception as e:
+                except RuntimeError as e:
                     atom_j = self.indices[j // 3]
                     coord_name = COORD_NAMES[j % 3]
                     msg = (

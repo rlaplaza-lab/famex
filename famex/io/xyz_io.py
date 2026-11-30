@@ -223,7 +223,7 @@ def read_xyz_with_metadata(
 
     try:
         atoms_list = ase_read(str(filename), ":", **kwargs)
-    except Exception as e:
+    except (OSError, ValueError, IndexError) as e:
         logger.exception("Failed to read XYZ file %s", filename)
         raise ValueError(f"Failed to read XYZ file {filename}: {e}") from e
 

@@ -135,7 +135,7 @@ class TestEstimateForceNoise:
                 return np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
             else:
                 # All perturbation samples fail
-                raise Exception("Calculation failed")
+                raise RuntimeError("Calculation failed")
 
         calculator.get_forces = MagicMock(side_effect=failing_forces)
 
@@ -157,7 +157,7 @@ class TestEstimateForceNoise:
                 return np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
             elif call_count <= 3:
                 # First two perturbation samples fail
-                raise Exception("Failed")
+                raise RuntimeError("Failed")
             else:
                 # Remaining samples succeed
                 return np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])

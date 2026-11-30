@@ -175,7 +175,7 @@ class BasePotential:
         if backend is None:
             # Fallback: run a calculation to populate results
             self.calculate(self.atoms, properties=["energy"], system_changes=None)
-            return float(self.results.get("energy", 0.0))
+            return float(self.results["energy"])
 
         if hasattr(backend, "get_potential_energy"):
             # Delegate to backend implementation
@@ -183,7 +183,7 @@ class BasePotential:
 
         # Backend does not implement the ASE helper -> run calculate
         self.calculate(self.atoms, properties=["energy"], system_changes=None)
-        return float(self.results.get("energy", 0.0))
+        return float(self.results["energy"])
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray | None:
         """Get forces by delegating to underlying backend.

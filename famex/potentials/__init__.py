@@ -23,6 +23,7 @@ from famex.backends.constants import (
 )
 from famex.backends.registry import BACKEND_CLASSES
 from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials.base_potential import BasePotential
 
 __all__ = [
     "BasePotential",
@@ -36,12 +37,6 @@ __all__ = [
     "get_tblite_calculator",
     "get_uma_calculator",
 ]
-
-# Lightweight core imports (may be None if import fails)
-try:
-    from famex.potentials.base_potential import BasePotential
-except ImportError:  # pragma: no cover - very unlikely
-    BasePotential = type(None)  # type: ignore[assignment,misc]
 
 try:
     from famex.potentials.mock_potential import MockCalculator

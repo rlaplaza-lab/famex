@@ -488,7 +488,7 @@ class FixInternalsConstraint:
             return [FixInternals(angles_deg=[internal_coordinate])]
         if self.constraint_type == "dihedral":
             return [FixInternals(dihedrals_deg=[internal_coordinate])]
-        return []
+        raise RuntimeError(f"Unhandled FixInternals constraint type: {self.constraint_type}")
 
 
 def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAMEXConstraintManager:

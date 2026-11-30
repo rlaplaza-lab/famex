@@ -516,9 +516,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
     ) -> list[tuple[int, float]]:
         """Rank interior images by energy for TS refinement (highest first)."""
         nimages = len(full_path)
-        if not energies:
-            raise RuntimeError("Cannot rank TS guess candidates without path energies")
-
         margin = max(2, nimages // 5)
         search_start = margin
         search_end = nimages - margin
@@ -941,18 +938,13 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         if require_ts:
             freq_analysis = enforce_require_ts(
                 require_ts=True,
-                atoms=ts_structure if isinstance(ts_structure, Atoms) else None,
+                atoms=ts_structure,
                 explorer=self.explorer,
                 freq_analysis=freq_analysis,
                 check_converged=(False if (refine_ts and not ts_converged) else None),
                 temperature=temperature,
             )
-        elif (
-            calculate_frequencies
-            and freq_analysis is None
-            and isinstance(ts_structure, Atoms)
-            and self.explorer is not None
-        ):
+        elif calculate_frequencies and freq_analysis is None and self.explorer is not None:
             freq_analysis = self.explorer.calculate_frequencies(
                 atoms=ts_structure,
                 temperature=temperature,

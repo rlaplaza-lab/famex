@@ -108,6 +108,27 @@ class TestStrategyRegistry:
         with pytest.raises(StrategyError, match="already registered"):
             strategy_registry.register(Strategy2)
 
+        assert "test:strategy2" not in strategy_registry._strategies
+
+    def test_register_strategy_duplicate_primary_name(self, strategy_registry):
+        Strategy1 = _make_strategy(name="test:same", aliases=["a1"])
+        Strategy2 = _make_strategy(name="test:same", aliases=["a2"])
+
+        strategy_registry.register(Strategy1)
+
+        with pytest.raises(StrategyError, match="already registered"):
+            strategy_registry.register(Strategy2)
+
+        assert strategy_registry._strategies["test:same"] is Strategy1
+        assert "a2" not in strategy_registry._strategies
+
+    def test_register_alias_equal_to_canonical_name(self, strategy_registry):
+        Strategy = _make_strategy(name="test:self", aliases=["test:self", "other"])
+        strategy_registry.register(Strategy)
+
+        assert strategy_registry._strategies["test:self"] is Strategy
+        assert strategy_registry._strategies["other"] is Strategy
+
     def test_get_strategy_by_name(self, strategy_registry):
         class TestStrategy(BaseStrategy):
             metadata = StrategyMetadata(

@@ -117,11 +117,8 @@ class Geometry(Atoms):
 
         """
         if self.calc is not None:
-            try:
-                energy_val = self.get_potential_energy()
-                return float(energy_val) if energy_val is not None else None
-            except Exception:
-                return self._energy
+            energy_val = self.get_potential_energy()
+            return float(energy_val) if energy_val is not None else None
         return self._energy
 
     @energy.setter
@@ -131,8 +128,8 @@ class Geometry(Atoms):
     def get_forces(self, apply_constraint: bool = True, md: bool = False) -> np.ndarray | None:
         """Return the forces in eV/Å.
 
-        Uses the attached calculator when there is one; otherwise, or if the
-        calculation fails, returns the stored forces.
+        Uses the attached calculator when there is one; otherwise returns the
+        stored forces. Calculator failures propagate.
 
         Parameters
         ----------
@@ -148,11 +145,8 @@ class Geometry(Atoms):
 
         """
         if self.calc is not None:
-            try:
-                forces = super().get_forces(apply_constraint, md)
-                return np.array(forces) if forces is not None else None
-            except Exception:
-                return getattr(self, "_forces", None)
+            forces = super().get_forces(apply_constraint, md)
+            return np.array(forces) if forces is not None else None
         return getattr(self, "_forces", None)
 
     def copy(self) -> Geometry:

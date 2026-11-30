@@ -43,7 +43,6 @@ def sanitize_filename(filename: str, allow_path_sep: bool = False) -> str:
     safe = os.path.basename(filename).strip(". ").replace("..", "_")
     if not allow_path_sep:
         safe = re.sub(r"[^\w\-.]", "_", safe)
-    safe = safe.lstrip(".")
     if not safe or safe.isspace():
         raise PathSecurityError(f"Filename '{filename}' contains no safe characters")
     return safe
