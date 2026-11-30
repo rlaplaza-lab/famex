@@ -203,7 +203,6 @@ class FrequencyAnalysis:
                 method = "finite_differences"
 
         if method == "direct_frequencies":
-            # Frequencies come from the calculator; no Cartesian Hessian is available.
             self._hessian = None
             self._direct_frequencies = self._calculate_direct_frequencies()
             return None  # type: ignore[return-value]
@@ -766,22 +765,10 @@ class FrequencyAnalysis:
             solvent=solvent,
             concentration=concentration,
         )
-        # Frequency reports use the calculator energy when available; otherwise an
-        # explicit 0 eV reference so absolute H/G are relative corrections only.
-        energy: float | None = None
-        calc = self.calculator
-        if calc is not None and hasattr(calc, "get_potential_energy"):
-            try:
-                energy = float(calc.get_potential_energy())
-            except (RuntimeError, ValueError, TypeError, AttributeError):
-                energy = None
-        if energy is None and hasattr(calc, "results"):
-            results = getattr(calc, "results", None)
-            if isinstance(results, dict) and "energy" in results:
-                energy = float(results["energy"])
-        if energy is None:
-            energy = 0.0
-        complete = thermo_props.calculate_complete_thermodynamics(energy=energy)
+        try:
+            complete = thermo_props.calculate_complete_thermodynamics()
+        except ValueError:
+            complete = thermo_props.calculate_complete_thermodynamics(energy=0.0)
         # contributions["zero_point"] is 0 for Grimme (ZPE folded into enthalpy_vib).
         internal_energy = complete["enthalpy_vib"] + complete["contributions"]["zero_point"]
 

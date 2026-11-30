@@ -75,12 +75,8 @@ TRUST_EXACT_ONLY_OPTIMIZER_ALIASES: frozenset[str] = frozenset(
     }
 )
 
-SELLA_ANALYTICAL_HESSIAN_ALIASES: frozenset[str] = SELLA_ANALYTICAL_ALIASES
-
-MINIMA_DENSE_HESSIAN_OPTIMIZER_ALIASES = TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
-
 SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES: frozenset[str] = (
-    RFO_OPTIMIZER_ALIASES | TRUST_EXACT_ONLY_OPTIMIZER_ALIASES | SELLA_ANALYTICAL_HESSIAN_ALIASES
+    RFO_OPTIMIZER_ALIASES | TRUST_EXACT_ONLY_OPTIMIZER_ALIASES | SELLA_ANALYTICAL_ALIASES
 )
 
 
@@ -103,7 +99,6 @@ FORBIDDEN_OPTIMIZERS_FOR_TS: frozenset[str] = frozenset(
     }
 )
 
-# Not an optimizer keyword; stored on explorer.ts_kwargs by the CLI for strategy use.
 _REQUIRE_TS_KWARG = "require_ts"
 
 
@@ -249,8 +244,7 @@ def refine_ts_guess_workflow(
         )
     else:
         raise TypeError(
-            "TS strategy returned unexpected optimized_atoms type: "
-            f"{type(optimized_atoms)!r}"
+            f"TS strategy returned unexpected optimized_atoms type: {type(optimized_atoms)!r}"
         )
 
     if validation_result is not None:
@@ -264,11 +258,7 @@ def refine_ts_guess_workflow(
 
 
 def resolve_require_ts(require_ts: bool | None, explorer: Any) -> bool:
-    """Resolve whether a first-order saddle is required.
-
-    An explicit ``require_ts`` argument wins. Otherwise read
-    ``explorer.ts_kwargs["require_ts"]`` (set by ``--require-ts``).
-    """
+    """Resolve ``require_ts`` from the argument or ``explorer.ts_kwargs``."""
     if require_ts is not None:
         return bool(require_ts)
     explorer_ts_kwargs = getattr(explorer, "ts_kwargs", None) or {}
@@ -290,7 +280,6 @@ def ts_has_one_imaginary_mode(freq_analysis: dict[str, Any] | None) -> bool:
         n_imaginary = int(freq_analysis["n_imaginary_frequencies"])
     if n_imaginary is None and ts_info.get("n_imaginary_frequencies") is not None:
         n_imaginary = int(ts_info["n_imaginary_frequencies"])
-    # Explicit imag-count wins over boolean is_ts flags (0 must not be treated as missing).
     if n_imaginary is not None:
         return n_imaginary == 1
     if freq_analysis.get("is_ts") is True:
@@ -390,7 +379,7 @@ def validate_ts_structure(
     except Exception as e:
         if verbose >= 1:
             logger.warning("Could not validate transition state: %s", e)
-        raise e from e
+        raise
 
 
 def _validate_ts_optimization_setup(backend: str, optimizer_name: str) -> None:

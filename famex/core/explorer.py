@@ -24,8 +24,8 @@ from famex.core.registry import REGISTRY
 from famex.io.geometry import Geometry, read_geometry
 from famex.io.modes import write_vibrational_modes
 from famex.strategies.helpers import (
-    MINIMA_DENSE_HESSIAN_OPTIMIZER_ALIASES,
     SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES,
+    TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
 )
 from famex.utils.device import resolve_backend_device
 from famex.utils.profiler import PerformanceProfiler
@@ -52,7 +52,7 @@ def compute_needs_hessian(
 
     if target_norm in {"ts", "saddle"} and opt in SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES:
         return True
-    return target_norm == "minima" and opt in MINIMA_DENSE_HESSIAN_OPTIMIZER_ALIASES
+    return target_norm == "minima" and opt in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
 
 
 class Explorer:

@@ -552,8 +552,7 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
 
             constraint_manager.add_harmonic_constraint(harmonic_type, atom_indices, force_constant)
 
-        else:
-            # fixinternals_* (membership already checked against SUPPORTED_CLI_CONSTRAINT_TYPES)
+        elif constraint_type.startswith("fixinternals_"):
             fixinternals_type = constraint_type.replace("fixinternals_", "")
             atom_indices = [int(x.strip()) for x in parts[1].split(",")]
             target_value = None

@@ -56,19 +56,16 @@ class LocalTSStrategy(BaseStrategy):
             cleanup_frequencies = bool(getattr(self.explorer, "cleanup_frequencies", False))
 
         require_ts = resolve_require_ts(require_ts, self.explorer)
-        kwargs.pop("require_ts", None)
-
         _validate_ts_optimization_setup(self.explorer.backend, local_optimizer_name)
 
         def post_ts_optimization_hook(opt: Any, atoms: Atoms, opt_kwargs: dict[str, Any]) -> None:
-            if hasattr(opt, "hessian_calls"):
-                if verbose >= 1:
-                    logger.info(
-                        "Hessian computed %s time(s) over %s steps (update_freq=%s)",
-                        opt.hessian_calls,
-                        StrategyUtils.get_step_count(opt),
-                        opt_kwargs.get("hessian_update_freq", "default"),
-                    )
+            if hasattr(opt, "hessian_calls") and verbose >= 1:
+                logger.info(
+                    "Hessian computed %s time(s) over %s steps (update_freq=%s)",
+                    opt.hessian_calls,
+                    StrategyUtils.get_step_count(opt),
+                    opt_kwargs.get("hessian_update_freq", "default"),
+                )
 
         def ts_validation_hook(results: list[Atoms]) -> list[dict[str, Any] | None]:
             validation_results: list[dict[str, Any] | None] = []
@@ -85,10 +82,6 @@ class LocalTSStrategy(BaseStrategy):
         def prepare_frequency_kwargs(_atoms: Atoms) -> dict[str, Any]:
             return {"method": "finite_differences"} if force_fd else {}
 
-        # When frequencies will be computed next, skip the validation Hessian and
-        # derive ts_validation from the frequency analysis instead.
-        run_validation_hook = validate_ts and not calculate_frequencies
-
         result = _run_local_optimization_common(
             strategy=self,
             atoms_list=atoms_list,
@@ -102,7 +95,9 @@ class LocalTSStrategy(BaseStrategy):
                 name, explorer, target="ts"
             ),
             post_optimization_hook=post_ts_optimization_hook if verbose >= 1 else None,
-            validation_hook=ts_validation_hook if run_validation_hook else None,
+            validation_hook=(
+                ts_validation_hook if validate_ts and not calculate_frequencies else None
+            ),
             prepare_frequency_kwargs=prepare_frequency_kwargs,
             result_key_name="is_ts",
             log_prefix="Transition state",
@@ -120,13 +115,14 @@ class LocalTSStrategy(BaseStrategy):
 
         if validate_ts and calculate_frequencies and isinstance(freq_analysis, dict):
             ts_info = freq_analysis.get("ts_analysis")
-            if isinstance(ts_info, dict):
-                result["ts_validation"] = ts_info
-            else:
-                result["ts_validation"] = {
+            result["ts_validation"] = (
+                ts_info
+                if isinstance(ts_info, dict)
+                else {
                     "is_transition_state": bool(freq_analysis.get("is_ts")),
                     "n_imaginary_frequencies": freq_analysis.get("n_imaginary_frequencies"),
                 }
+            )
 
         if freq_analysis is None:
             ts_val = result.get("ts_validation")

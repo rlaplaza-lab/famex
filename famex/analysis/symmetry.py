@@ -231,9 +231,6 @@ class MolecularSymmetry:
         self.resolved_point_group = "C1"
         self.symmetry_number = 1
         self._projection_warned = False
-        self._user_explicit_point_group = bool(
-            self.policy.point_group and str(self.policy.point_group).strip()
-        )
 
         if not self.policy.enabled:
             return
@@ -349,7 +346,7 @@ class MolecularSymmetry:
                 primary=self.policy.primary,
             )
         except RuntimeError as exc:
-            if self._user_explicit_point_group:
+            if self.policy.point_group and str(self.policy.point_group).strip():
                 raise RuntimeError(
                     f"Point-group projection with explicit '{self.resolved_point_group}' "
                     f"failed: {exc}"

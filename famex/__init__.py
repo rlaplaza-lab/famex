@@ -143,6 +143,3 @@ __all__ = [
     "embed_smiles",
     "fetch_pubchem",
 ]
-
-
-# calculator_registry / deps resolve via __getattr__ (lazy).

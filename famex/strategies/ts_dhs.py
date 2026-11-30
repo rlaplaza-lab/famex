@@ -176,19 +176,8 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         ts_kwargs = {
             k: v
             for k, v in run_extra.items()
-            if k
-            not in {
-                "local_optimizer_name",
-                "max_macro_steps",
-                "ts_refinement_steps",
-                "record_history",
-                "verbose",
-            }
+            if k not in {"local_optimizer_name", "max_macro_steps", "ts_refinement_steps"}
         }
-        if "verbose" in run_extra:
-            ts_kwargs["verbose"] = run_extra["verbose"]
-        if record_history:
-            ts_kwargs["record_history"] = True
         ts_result = LocalTSStrategy(self.explorer).run(
             [ts_guess],
             fmax=fmax,

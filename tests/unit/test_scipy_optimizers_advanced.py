@@ -281,13 +281,17 @@ class TestGetCurrentFmax:
 
         opt = TrustKrylov(atoms, logfile=None)
 
-        with patch.object(atoms, "get_forces", side_effect=RuntimeError("Error")):
-            with pytest.raises(RuntimeError, match="Error"):
-                opt._get_current_fmax()
+        with (
+            patch.object(atoms, "get_forces", side_effect=RuntimeError("Error")),
+            pytest.raises(RuntimeError, match="Error"),
+        ):
+            opt._get_current_fmax()
 
     def test_adaptive_hessian_requires_forces_at_init(self, h2o_molecule_with_mock):
         atoms = h2o_molecule_with_mock
 
-        with patch.object(atoms, "get_forces", side_effect=RuntimeError("no forces")):
-            with pytest.raises(ValueError, match="adaptive_hessian requires"):
-                TrustKrylov(atoms, logfile=None, adaptive_hessian=True)
+        with (
+            patch.object(atoms, "get_forces", side_effect=RuntimeError("no forces")),
+            pytest.raises(ValueError, match="adaptive_hessian requires"),
+        ):
+            TrustKrylov(atoms, logfile=None, adaptive_hessian=True)

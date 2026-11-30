@@ -276,17 +276,10 @@ def read_xyz_with_metadata(
     return geometries
 
 
-def is_xyz_path(path: str | Path) -> bool:
-    """Return True when ``path`` looks like an XYZ filename."""
-    return str(path).lower().endswith(".xyz")
-
-
 def write_xyz_with_metadata(
     atoms: Atoms | Geometry | list[Atoms | Geometry],
     filename: str | Path,
     energy: float | None = None,
-    *,
-    skip_path_validation: bool = False,
     **kwargs: Any,
 ) -> None:
     """Write one or more structures to an XYZ file with metadata in the comment line.
@@ -299,8 +292,6 @@ def write_xyz_with_metadata(
         Output path. Parent directories are created if needed.
     energy : float, optional
         Energy in eV written to every frame's comment line.
-    skip_path_validation : bool, default False
-        When True, assume ``filename`` was already validated by the caller.
     **kwargs
         Passed to :func:`ase.io.write`.
 
@@ -310,10 +301,7 @@ def write_xyz_with_metadata(
         If the file cannot be written.
 
     """
-    if not skip_path_validation:
-        filename = validate_output_path(filename)
-    else:
-        filename = Path(filename)
+    filename = validate_output_path(filename)
     filename.parent.mkdir(parents=True, exist_ok=True)
 
     if not isinstance(atoms, list):

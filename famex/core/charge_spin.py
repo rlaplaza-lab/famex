@@ -119,13 +119,7 @@ def ensure_atoms_charge_spin(
     *,
     overwrite: bool = False,
 ) -> None:
-    """Ensure ``atoms.info`` has integer charge and spin.
-
-    Raises
-    ------
-    ValueError
-        If an existing charge/spin value cannot be parsed as an integer.
-    """
+    """Ensure integer charge/spin on ``atoms.info``; raise on invalid values."""
     if getattr(atoms, "info", None) is None:
         atoms.info = {}
     info: dict[str, Any] = atoms.info
@@ -145,20 +139,3 @@ def ensure_atoms_charge_spin(
         if parsed is None:
             raise ValueError(f"Invalid spin value in atoms.info: {info.get('spin')!r}")
         info["spin"] = parsed
-
-
-def set_charge_spin_defaults(
-    atoms: Atoms,
-    charge: int = 0,
-    spin: int = 1,
-    *,
-    overwrite: bool = False,
-    coerce: bool = True,
-) -> None:
-    """Ensure ``atoms.info`` has integer charge and spin.
-
-    ``coerce`` is retained for call-site compatibility and ignored; invalid
-    existing values always raise (same as :func:`ensure_atoms_charge_spin`).
-    """
-    _ = coerce
-    ensure_atoms_charge_spin(atoms, charge, spin, overwrite=overwrite)

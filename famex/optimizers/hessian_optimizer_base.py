@@ -10,7 +10,7 @@ from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.optimizers._exceptions import ConvergedError
-from famex.optimizers.constants import DEFAULT_FMAX, TRUST_RADIUS_BY_MODE
+from famex.optimizers.constants import DEFAULT_FMAX, resolve_trust_radii
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_SCIPY_HESSIAN,
@@ -137,11 +137,9 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         **kwargs: Any,
     ) -> None:
         """Initialize SciPy Hessian-based optimizer."""
-        default_trust, default_max = TRUST_RADIUS_BY_MODE["default"]
-        if trust_radius is None:
-            trust_radius = default_trust
-        if max_trust_radius is None:
-            max_trust_radius = default_max
+        trust_radius, max_trust_radius = resolve_trust_radii(
+            "default", trust_radius, max_trust_radius
+        )
         self.verbose = verbose
         self.ts_search = ts_search
         self.hessian_delta = hessian_delta

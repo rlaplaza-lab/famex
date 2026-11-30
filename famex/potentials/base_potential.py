@@ -142,9 +142,7 @@ class BasePotential:
 
         Subclasses must implement this.
         """
-        raise NotImplementedError(
-            f"{type(self).__name__} must implement _load_calculator()"
-        )
+        raise NotImplementedError(f"{type(self).__name__} must implement _load_calculator()")
 
     def _require_calc(self) -> Any:
         """Return the loaded backend calculator or raise ``RuntimeError``."""

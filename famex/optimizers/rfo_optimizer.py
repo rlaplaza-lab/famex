@@ -14,7 +14,7 @@ from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.optimizers._exceptions import ConvergedError
-from famex.optimizers.constants import DEFAULT_FMAX, TRUST_RADIUS_BY_MODE
+from famex.optimizers.constants import DEFAULT_FMAX, resolve_trust_radii
 from famex.optimizers.hessian_optimizer_base import (
     ProjectedHessianOptimizerMixin,
     normalize_hessian_update_freq,
@@ -63,12 +63,7 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         filtered_kwargs = {k: v for k, v in kwargs.items() if k != "profiler"}
         Optimizer.__init__(self, atoms, None, logfile, trajectory, **filtered_kwargs)
 
-        default_trust, default_max = TRUST_RADIUS_BY_MODE["rfo"]
-        if trust_radius is None:
-            trust_radius = default_trust
-        if max_trust_radius is None:
-            max_trust_radius = default_max
-
+        trust_radius, max_trust_radius = resolve_trust_radii("rfo", trust_radius, max_trust_radius)
         self.hessian_update_freq = normalize_hessian_update_freq(hessian_update_freq)
         self.hessian_method = hessian_method
         self.trust_radius = trust_radius
@@ -92,9 +87,7 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         self._rfo_alpha = 1.0
         self._previous_energy: float | None = None
         existing_fmax = getattr(self, "fmax", None)
-        self.fmax: float = (
-            DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)
-        )  # type: ignore[assignment]
+        self.fmax: float = DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)  # type: ignore[assignment]
         self.max_steps: int = 0
 
         if self.verbose >= 2:

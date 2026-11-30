@@ -184,7 +184,6 @@ class LocalIRCStrategy(BaseStrategy):
         elif direction_key == "forward":
             trajectory = [ts_snapshot, *forward_path]
         else:
-            # direction_key == "backward" (validated at entry)
             trajectory = [*list(reversed(backward_path)), ts_snapshot]
 
         if verbose >= 1:

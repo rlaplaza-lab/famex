@@ -26,6 +26,7 @@ from famex.cli.cli_helpers import (
     save_results_json,
     validate_frequency_analysis,
 )
+from famex.core.exceptions import StrategyNotFoundError
 from famex.core.explorer import Explorer
 from famex.io.modes import modes_output_dir, write_vibrational_modes
 from famex.io.run_output import write_run_outputs
@@ -113,23 +114,14 @@ def _handle_frequency_results(
         )
         return
 
-    # Validate mode-file args before writing JSON so a bad request does not leave
-    # a results file that implies modes were produced.
-    if write_modes:
-        _validate_vibrational_mode_write(
-            results,
-            which=modes_which,
-            mode_indices=mode_indices,
-            nframes=mode_frames,
-            amplitude=mode_amplitude,
-        )
+    jobs = _vibrational_mode_jobs(results) if write_modes else None
 
     if isinstance(freq_analysis, dict):
         save_results_json(results, output_path)
 
-    if write_modes:
+    if jobs is not None:
         _write_vibrational_mode_files(
-            results,
+            jobs,
             output_path,
             which=modes_which,
             mode_indices=mode_indices,
@@ -193,25 +185,8 @@ def _vibrational_mode_jobs(
     return jobs
 
 
-def _validate_vibrational_mode_write(
-    results: dict[str, Any],
-    *,
-    which: str,
-    mode_indices: list[int] | None,
-    nframes: int,
-    amplitude: float,
-) -> None:
-    """Validate mode-write inputs without writing files."""
-    if nframes < 2:
-        raise click.BadParameter("--mode-frames must be at least 2")
-    if amplitude <= 0:
-        raise click.BadParameter("--mode-amplitude must be positive")
-    _ = which, mode_indices
-    _vibrational_mode_jobs(results)
-
-
 def _write_vibrational_mode_files(
-    results: dict[str, Any],
+    jobs: list[tuple[Atoms, dict[str, Any], str]],
     output_path: str,
     *,
     which: str,
@@ -219,7 +194,6 @@ def _write_vibrational_mode_files(
     nframes: int,
     amplitude: float,
 ) -> None:
-    jobs = _vibrational_mode_jobs(results)
     output_dir = modes_output_dir(output_path)
 
     for atoms, freq_dict, prefix in jobs:
@@ -360,15 +334,7 @@ def _create_explorer(
 
 
 def _handle_dry_run(exp: Explorer) -> None:
-    """Handle dry-run mode by printing analysis and exiting.
-
-    Parameters
-    ----------
-    exp : Explorer
-        Explorer instance
-    """
-    from famex.core.exceptions import StrategyNotFoundError
-
+    """Print dry-run analysis and exit."""
     try:
         explanation = exp.explain_run()
     except StrategyNotFoundError as exc:
@@ -844,8 +810,12 @@ def main() -> None:
     default=False,
     help="Also write the optimizer step history",
 )
-@click.option("--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold")
-@click.option("--steps", type=int, default=DEFAULT_OPT_STEPS, show_default=True, help="Max optimization steps")
+@click.option(
+    "--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold"
+)
+@click.option(
+    "--steps", type=int, default=DEFAULT_OPT_STEPS, show_default=True, help="Max optimization steps"
+)
 @click.option(
     "--npoints",
     type=int,
@@ -1006,7 +976,9 @@ def minima(
     default=False,
     help="Also write the search path and the TS optimizer history",
 )
-@click.option("--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold")
+@click.option(
+    "--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold"
+)
 @click.option(
     "--steps",
     type=int,
@@ -1247,7 +1219,9 @@ main.add_command(cache)
     default=False,
     help="Also write the NEB iteration history or IRC forward and reverse branches",
 )
-@click.option("--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold")
+@click.option(
+    "--fmax", type=float, default=DEFAULT_FMAX, show_default=True, help="Convergence threshold"
+)
 @click.option(
     "--steps",
     type=int,

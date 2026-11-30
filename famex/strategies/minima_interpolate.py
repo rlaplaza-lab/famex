@@ -95,9 +95,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
                 )
                 raise TypeError(msg)
             if "converged" not in run_result:
-                raise KeyError(
-                    "Local minima strategy result is missing required key 'converged'"
-                )
+                raise KeyError("Local minima strategy result is missing required key 'converged'")
             converged = run_result["converged"]
             steps_val = run_result.get("steps_taken", 0)
             if not isinstance(converged, bool | int):
@@ -126,17 +124,11 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
             else:
                 frequency_results.append(None)
 
-        # prepare_result expects Atoms | Sequence[Atoms]
-        # optimized_structures is list[Atoms | list[Atoms]], which should be compatible
-        # Use type narrowing to help mypy understand the type
         if not optimized_structures:
-            raise RuntimeError(
-                "Minima interpolate produced no optimized structures"
-            )
+            raise RuntimeError("Minima interpolate produced no optimized structures")
         if len(optimized_structures) > 1:
             atoms_for_result: Atoms | Sequence[Atoms] = cast(Sequence[Atoms], optimized_structures)
         else:
-            # Ensure we return Atoms or list[Atoms], not list[Atoms | list[Atoms]]
             atoms_for_result = optimized_structures[0]
         result: dict[str, Any] = self.prepare_result(
             optimized_atoms=atoms_for_result,

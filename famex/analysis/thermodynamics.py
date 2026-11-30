@@ -201,9 +201,7 @@ class ThermodynamicProperties:
                     "Calculator does not provide an electronic energy for thermochemistry."
                 )
             if energy is None:
-                raise ValueError(
-                    "Calculator returned no electronic energy for thermochemistry."
-                )
+                raise ValueError("Calculator returned no electronic energy for thermochemistry.")
 
         energy_J_per_mol = energy / J_PER_MOL_TO_EV
         zpe_harmonic = self.calculate_zero_point_energy()
