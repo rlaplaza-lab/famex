@@ -5,6 +5,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+# Injected by Explorer.run for every strategy; ignored when unused.
+EXPLORER_INJECTED_KEYS: frozenset[str] = frozenset(
+    {
+        "local_optimizer_name",
+        "verbose",
+        "calculate_frequencies",
+        "cleanup_frequencies",
+        "temperature",
+        "record_history",
+    }
+)
+
 LOCAL_OPTIMIZATION_RUN_KEYS: frozenset[str] = frozenset(
     {
         "local_optimizer_name",
@@ -106,9 +118,10 @@ def reject_unknown_kwargs(
     allowed: frozenset[str],
     *,
     context: str = "run",
+    ignore: frozenset[str] = EXPLORER_INJECTED_KEYS,
 ) -> None:
     """Raise ``TypeError`` when ``kwargs`` contains keys outside ``allowed``."""
-    unknown = sorted(set(kwargs) - allowed)
+    unknown = sorted(set(kwargs) - allowed - ignore)
     if unknown:
         raise TypeError(f"Unknown keyword arguments for {context}: {unknown}")
 
@@ -126,6 +139,7 @@ def take_allowed_kwargs(
 
 __all__ = [
     "DHS_RUN_KEYS",
+    "EXPLORER_INJECTED_KEYS",
     "GSM_RUN_KEYS",
     "IRC_RUN_KEYS",
     "LOCAL_OPTIMIZATION_RUN_KEYS",

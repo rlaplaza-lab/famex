@@ -461,7 +461,6 @@ class TestBackendMinimaIntegration:
                 strategy="local",
             )
             result = explorer.run(
-                mode="minima",
                 local_optimizer_name="BFGS",
                 fmax=DEFAULT_FMAX,
                 steps=COMPREHENSIVE_STEPS,
