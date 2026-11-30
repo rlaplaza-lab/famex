@@ -219,14 +219,18 @@ class TestCreateCalculatorFunction:
             assert calc == mock_cached_calc
             mock_create.assert_not_called()
 
-    def test_create_calculator_handles_cache_errors(self):
+    def test_create_calculator_propagates_cache_errors(self):
         with patch("famex.backends.registry.calculator_registry.create_calculator") as mock_create:
-            mock_calc = MagicMock()
-            mock_create.return_value = mock_calc
+            mock_create.return_value = MagicMock()
 
-            # Test cache import error
-            with patch("famex.backends.cache.get_cached_calculator", side_effect=ImportError):
-                calc = create_calculator(
+            with (
+                patch(
+                    "famex.backends.cache.get_cached_calculator",
+                    side_effect=ImportError("cache unavailable"),
+                ),
+                pytest.raises(ImportError, match="cache unavailable"),
+            ):
+                create_calculator(
                     backend=BACKEND_MOCK,
                     model_name=None,
                     model_path=None,
@@ -235,14 +239,16 @@ class TestCreateCalculatorFunction:
                     default_spin=1,
                     use_cache=True,
                 )
-                assert calc is not None
 
-            # Test cache calculator error
             with (
                 patch("famex.backends.cache.get_cached_calculator", return_value=None),
-                patch("famex.backends.cache.cache_calculator", side_effect=ImportError),
+                patch(
+                    "famex.backends.cache.cache_calculator",
+                    side_effect=ImportError("cache write failed"),
+                ),
+                pytest.raises(ImportError, match="cache write failed"),
             ):
-                calc = create_calculator(
+                create_calculator(
                     backend=BACKEND_MOCK,
                     model_name=None,
                     model_path=None,
@@ -251,7 +257,6 @@ class TestCreateCalculatorFunction:
                     default_spin=1,
                     use_cache=True,
                 )
-                assert calc is not None
 
     def test_create_calculator_backend_error_includes_available(self):
         with pytest.raises(BackendError) as exc_info:
