@@ -164,50 +164,120 @@ class TestWriteAtoms:
             assert mock_write.call_args.args[1] == out
 
 
+def _full_thermo_props(**overrides):
+    props = {
+        "temperature": 298.15,
+        "method": "rrho",
+        "freq_cutoff": 100.0,
+        "entropy_total": 0.002,
+        "enthalpy_trans": 0.01,
+        "enthalpy_rot": 0.02,
+        "enthalpy_vib": 0.03,
+        "entropy_trans": 0.0005,
+        "entropy_rot": 0.0004,
+        "entropy_vib": 0.0008,
+        "entropy_elec": 0.0003,
+        "free_energy_correction": 0.25,
+    }
+    props.update(overrides)
+    return props
+
+
+def _freq_analysis(*, frequencies, zpe=0.5, thermo=None, **meta):
+    result = {
+        "frequencies": frequencies,
+        "zero_point_energy": zpe,
+        "thermodynamic_properties": thermo if thermo is not None else _full_thermo_props(),
+    }
+    result.update(meta)
+    return result
+
+
 class TestPrintFrequencySummary:
     def test_print_minima_summary(self, capsys):
-        frequency_analysis = {
-            "frequencies": [100.0, 200.0, 300.0, 400.0],
-            "zero_point_energy": 0.5,
-            "thermodynamic_properties": {
-                "temperature": 298.15,
-                "entropy": 0.1,
-                "free_energy_correction": 0.25,
-            },
-            "is_minimum": True,
-            "minima_analysis": {"n_significant_imaginary_frequencies": 0},
-        }
-
-        print_frequency_summary(frequency_analysis, target="minima")
-        captured = capsys.readouterr()
-
-        assert "Frequency analysis" in captured.out
-        assert "Zero-point energy" in captured.out
-        assert "Valid minimum" in captured.out
+        print_frequency_summary(
+            _freq_analysis(
+                frequencies=[100.0, 200.0, 300.0, 400.0],
+                is_minimum=True,
+                minima_analysis={"n_significant_imaginary_frequencies": 0},
+            ),
+            target="minima",
+        )
+        out = capsys.readouterr().out
+        assert "Frequency analysis" in out
+        assert "Zero-point energy (ZPE)" in out
+        assert "Thermal correction to U (U − E)" in out
+        assert "Thermal correction to H (H − E)" in out
+        assert "Thermal correction to G (G − E)" in out
+        assert "G − E breakdown" in out
+        assert "RRHO" in out
+        assert "Valid minimum" in out
 
     def test_print_ts_summary(self, capsys):
-        frequency_analysis = {
-            "frequencies": [-100.0, 200.0, 300.0],
-            "zero_point_energy": 0.4,
-            "thermodynamic_properties": {
-                "temperature": 298.15,
-                "entropy": 0.1,
-                "free_energy_correction": 0.25,
-            },
-            "is_ts": True,
-            "ts_analysis": {"n_imaginary_frequencies": 1},
-        }
+        print_frequency_summary(
+            _freq_analysis(
+                frequencies=[-100.0, 200.0, 300.0],
+                zpe=0.4,
+                is_ts=True,
+                ts_analysis={"n_imaginary_frequencies": 1},
+            ),
+            target="ts",
+        )
+        out = capsys.readouterr().out.lower()
+        assert "transition state" in out
+        assert "imaginary frequency" in out
 
-        print_frequency_summary(frequency_analysis, target="ts")
-        captured = capsys.readouterr()
+    def test_print_grimme_labels_method_and_note(self, capsys):
+        print_frequency_summary(
+            _freq_analysis(
+                frequencies=[100.0, 200.0, 300.0],
+                thermo=_full_thermo_props(method="grimme", enthalpy_vib=0.53),
+                is_minimum=True,
+                minima_analysis={"n_significant_imaginary_frequencies": 0},
+            ),
+            target="minima",
+        )
+        out = capsys.readouterr().out
+        assert "Grimme qRRHO (cutoff=100 cm⁻¹)" in out
+        assert "G − E uses Grimme qRRHO" in out
+        assert "folded into the vibrational enthalpy" in out
+        assert "H_vib (incl. ZPE, Grimme qRRHO)" in out
 
-        assert "transition state" in captured.out.lower()
-        assert "imaginary frequency" in captured.out.lower()
+    def test_print_truhlar_labels_method_and_note(self, capsys):
+        print_frequency_summary(
+            _freq_analysis(
+                frequencies=[100.0, 200.0, 300.0],
+                thermo=_full_thermo_props(method="truhlar", freq_cutoff=50.0),
+                is_minimum=True,
+                minima_analysis={"n_significant_imaginary_frequencies": 0},
+            ),
+            target="minima",
+        )
+        out = capsys.readouterr().out
+        assert "Truhlar qRRHO (cutoff=50 cm⁻¹)" in out
+        assert "vibrational entropy uses Truhlar qRRHO" in out
+
+    def test_print_falls_back_without_components(self, capsys):
+        print_frequency_summary(
+            _freq_analysis(
+                frequencies=[100.0, 200.0],
+                thermo={
+                    "temperature": 298.15,
+                    "method": "rrho",
+                    "free_energy_correction": 0.25,
+                },
+                is_minimum=True,
+                minima_analysis={"n_significant_imaginary_frequencies": 0},
+            ),
+            target="minima",
+        )
+        out = capsys.readouterr().out
+        assert "Thermal correction to G (G − E)" in out
+        assert "G − E breakdown" not in out
 
     def test_print_empty_summary(self, capsys):
         print_frequency_summary({}, target="minima")
-        captured = capsys.readouterr()
-        assert captured.out == ""
+        assert capsys.readouterr().out == ""
 
 
 class TestSaveResultsJSON:

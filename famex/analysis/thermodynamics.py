@@ -179,8 +179,8 @@ class ThermodynamicProperties:
             - ``entropy_total``: Total entropy S
             - ``gibbs_free_energy``: G = H − T·S
             - ``free_energy_correction``: G − ``energy``
-            - ``temperature``, ``method``, ``symmetry_number``,
-              ``point_group``, ``concentration``: Settings used
+            - ``temperature``, ``method``, ``freq_cutoff``, ``freq_scale_factor``,
+              ``symmetry_number``, ``point_group``, ``concentration``: Settings used
             - ``contributions``: The same terms grouped by translational,
               rotational, vibrational and electronic parts
 
@@ -270,6 +270,8 @@ class ThermodynamicProperties:
             "free_energy_correction": free_energy_correction,
             "temperature": self.temperature,
             "method": self.qh_handler.method,
+            "freq_cutoff": self.qh_handler.freq_cutoff,
+            "freq_scale_factor": self.qh_handler.freq_scale_factor,
             "symmetry_number": self.symmetry_handler.symmetry_number,
             "point_group": self.symmetry_handler.point_group,
             "concentration": self.solvation_handler.concentration,

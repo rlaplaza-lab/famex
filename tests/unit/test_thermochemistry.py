@@ -98,6 +98,28 @@ def _h2_rotational_temperature(atoms: Atoms) -> float:
     return (PLANCK_CONSTANT**2) / (8.0 * math.pi**2 * inertia * BOLTZMANN_CONSTANT)
 
 
+def _fixed_frequency_thermo_report(
+    atoms: Atoms,
+    frequencies: np.ndarray,
+    *,
+    method: str,
+) -> dict:
+    class _FixedFrequencies(FrequencyAnalysis):
+        def get_frequencies(
+            self,
+            unit: str = "cm-1",
+            imag_threshold: float = 50.0,
+        ) -> np.ndarray:
+            return frequencies
+
+    return _FixedFrequencies(atoms, calculator=object(), nfree=0).get_thermodynamic_properties(
+        temperature=_TEMPERATURE,
+        method=method,
+        symmetry_number=2,
+        linear=True,
+    )
+
+
 @pytest.fixture
 def simple_molecule():
     return Atoms("H2O", positions=[[0, 0, 0], [0, 0, 0.96], [0.82, 0, -0.26]])
@@ -496,23 +518,7 @@ class TestCompleteThermodynamics:
     def test_frequency_report_keeps_harmonic_zpe_for_grimme(self):
         atoms = _h2()
         frequencies = np.array([4401.0])
-
-        class _FixedFrequencies(FrequencyAnalysis):
-            def get_frequencies(
-                self,
-                unit: str = "cm-1",
-                imag_threshold: float = 50.0,
-            ) -> np.ndarray:
-                return frequencies
-
-        reported = _FixedFrequencies(
-            atoms, calculator=object(), nfree=0
-        ).get_thermodynamic_properties(
-            temperature=_TEMPERATURE,
-            method="grimme",
-            symmetry_number=2,
-            linear=True,
-        )
+        reported = _fixed_frequency_thermo_report(atoms, frequencies, method="grimme")
         thermo = ThermodynamicProperties(
             frequencies,
             atoms,
@@ -524,6 +530,29 @@ class TestCompleteThermodynamics:
         assert reported["zero_point_energy"] == pytest.approx(thermo.calculate_zero_point_energy())
         assert reported["zero_point_energy"] > 0.0
         assert thermo.calculate_complete_thermodynamics(energy=0.0)["zpe"] == pytest.approx(0.0)
+
+    def test_get_thermodynamic_properties_exposes_component_fields(self):
+        reported = _fixed_frequency_thermo_report(_h2(), np.array([4401.0]), method="rrho")
+        for key in (
+            "method",
+            "freq_cutoff",
+            "freq_scale_factor",
+            "energy",
+            "enthalpy_trans",
+            "enthalpy_rot",
+            "enthalpy_vib",
+            "entropy_trans",
+            "entropy_rot",
+            "entropy_vib",
+            "entropy_elec",
+            "gibbs_free_energy",
+            "free_energy_correction",
+            "contributions",
+        ):
+            assert key in reported
+        assert reported["method"] == "rrho"
+        assert reported["freq_cutoff"] == pytest.approx(100.0)
+        assert reported["freq_scale_factor"] == pytest.approx(1.0)
 
     def test_missing_energy_raises(self, simple_molecule):
         thermo = ThermodynamicProperties(

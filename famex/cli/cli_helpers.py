@@ -6,13 +6,14 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import click
 import numpy as np
 from ase import Atoms
 from ase.io import read as ase_read
 
+from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.embed.api import smiles_to_atoms
@@ -254,6 +255,119 @@ def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
     return warnings
 
 
+_THERMO_COMPONENT_KEYS = (
+    "enthalpy_trans",
+    "enthalpy_rot",
+    "enthalpy_vib",
+    "entropy_trans",
+    "entropy_rot",
+    "entropy_vib",
+    "entropy_elec",
+    "entropy_total",
+)
+
+_THERMO_METHOD_LABELS = {
+    "rrho": "RRHO",
+    "grimme": "Grimme qRRHO",
+    "truhlar": "Truhlar qRRHO",
+}
+
+
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not (np.isnan(value) or np.isinf(value))
+
+
+def _format_thermo_method_label(method: str, freq_cutoff: Any = None) -> str:
+    """Human-readable vibrational thermochemistry method label."""
+    label = _THERMO_METHOD_LABELS.get(method, method or "RRHO")
+    if method in {"grimme", "truhlar"} and _is_finite_number(freq_cutoff):
+        return f"{label} (cutoff={float(freq_cutoff):.0f} cm⁻¹)"
+    return label
+
+
+def _format_signed_ev(value: float) -> str:
+    return f"{value:+.4f} eV"
+
+
+def _echo_aligned(label: str, value: str) -> None:
+    click.echo(f"    {label:<40}{value}")
+
+
+def _print_thermochemistry_summary(
+    *,
+    zpe: Any,
+    thermo: dict[str, Any],
+    free_energy_correction: float | None,
+) -> None:
+    """Print correction ladder and optional G−E component breakdown."""
+    temperature = float(thermo.get("temperature", 298.15))
+    method = str(thermo.get("method", "rrho") or "rrho")
+    method_label = _format_thermo_method_label(method, thermo.get("freq_cutoff"))
+    click.echo(f"  Thermochemistry ({temperature:.2f} K, {method_label}):")
+
+    if method == "grimme":
+        click.echo(
+            "    Note: G − E uses Grimme qRRHO; harmonic ZPE is folded into "
+            "the vibrational enthalpy term (not added again)."
+        )
+    elif method == "truhlar":
+        click.echo(
+            "    Note: vibrational entropy uses Truhlar qRRHO "
+            "(low modes raised to the cutoff); energy/ZPE remain RRHO."
+        )
+
+    zpe_text = f"{float(zpe):.4f} eV" if _is_finite_number(zpe) else "N/A"
+    _echo_aligned("Zero-point energy (ZPE):", zpe_text)
+
+    g_corr = (
+        float(free_energy_correction)
+        if free_energy_correction is not None and _is_finite_number(free_energy_correction)
+        else None
+    )
+    entropy_total = thermo.get("entropy_total")
+    if g_corr is not None and _is_finite_number(entropy_total):
+        h_minus_e = g_corr + temperature * float(entropy_total)
+        u_minus_e = h_minus_e - GAS_CONSTANT * temperature * J_PER_MOL_TO_EV
+        _echo_aligned("Thermal correction to U (U − E):", f"{u_minus_e:.4f} eV")
+        _echo_aligned("Thermal correction to H (H − E):", f"{h_minus_e:.4f} eV")
+    _echo_aligned(
+        "Thermal correction to G (G − E):",
+        f"{g_corr:.4f} eV" if g_corr is not None else "N/A",
+    )
+
+    if g_corr is None or not all(
+        _is_finite_number(thermo.get(key)) for key in _THERMO_COMPONENT_KEYS
+    ):
+        return
+
+    click.echo()
+    click.echo(f"  G − E breakdown ({temperature:.2f} K, {method_label}):")
+    h_trans = float(thermo["enthalpy_trans"])
+    h_rot = float(thermo["enthalpy_rot"])
+    h_vib = float(thermo["enthalpy_vib"])
+    pv = GAS_CONSTANT * temperature * J_PER_MOL_TO_EV
+
+    if method == "grimme":
+        if _is_finite_number(zpe):
+            _echo_aligned("ZPE (harmonic, folded into H_vib)", f"{float(zpe):.4f} eV")
+        h_vib_label = "H_vib (incl. ZPE, Grimme qRRHO)"
+    else:
+        zpe_term = float(zpe) if _is_finite_number(zpe) else 0.0
+        _echo_aligned("ZPE", _format_signed_ev(zpe_term))
+        h_vib_label = "H_vib (thermal)"
+
+    _echo_aligned("H_trans", _format_signed_ev(h_trans))
+    _echo_aligned("H_rot", _format_signed_ev(h_rot))
+    _echo_aligned(h_vib_label, _format_signed_ev(h_vib))
+    _echo_aligned("PV (= kT)", _format_signed_ev(pv))
+    _echo_aligned("−T·S_trans", _format_signed_ev(-temperature * float(thermo["entropy_trans"])))
+    _echo_aligned("−T·S_rot", _format_signed_ev(-temperature * float(thermo["entropy_rot"])))
+    _echo_aligned("−T·S_vib", _format_signed_ev(-temperature * float(thermo["entropy_vib"])))
+    _echo_aligned("−T·S_elec", _format_signed_ev(-temperature * float(thermo["entropy_elec"])))
+    click.echo("    ─────────────────────────────────────")
+    _echo_aligned("G − E", _format_signed_ev(g_corr))
+
+
 def print_frequency_summary(
     frequency_analysis: dict[str, Any],
     target: str = "minima",
@@ -279,24 +393,14 @@ def print_frequency_summary(
     thermo = frequency_analysis.get("thermodynamic_properties", {})
     if not isinstance(thermo, dict):
         thermo = {}
-    temperature = thermo.get("temperature", 298.15)
     free_energy_correction = read_free_energy_correction(frequency_analysis)
 
     click.echo(f"Frequency analysis completed ({n_modes} modes):")
-    if isinstance(zpe, int | float) and not (np.isnan(zpe) or np.isinf(zpe)):
-        click.echo(f"  Zero-point energy: {zpe:.4f} eV")
-    else:
-        click.echo("  Zero-point energy: N/A")
-
-    if free_energy_correction is not None and not (
-        np.isnan(free_energy_correction) or np.isinf(free_energy_correction)
-    ):
-        click.echo(
-            f"  Free energy correction ({float(temperature):.1f} K): "
-            f"{free_energy_correction:.4f} eV"
-        )
-    else:
-        click.echo(f"  Free energy correction ({float(temperature):.1f} K): N/A")
+    _print_thermochemistry_summary(
+        zpe=zpe,
+        thermo=thermo,
+        free_energy_correction=free_energy_correction,
+    )
 
     if target == "ts":
         is_ts = frequency_analysis.get("is_ts", False)

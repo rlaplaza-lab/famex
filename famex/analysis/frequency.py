@@ -697,7 +697,7 @@ class FrequencyAnalysis:
         # Solvation parameters
         solvent: str = "none",
         concentration: float | None = None,
-    ) -> dict[str, float | int | list[float]]:
+    ) -> dict[str, Any]:
         """Calculate thermodynamic properties from the vibrational frequencies.
 
         Parameters
@@ -730,7 +730,7 @@ class FrequencyAnalysis:
 
         Returns
         -------
-        dict[str, float | int | list[float]]
+        dict[str, Any]
             Energies in eV, entropies and heat capacity in eV/K:
 
             - ``temperature``: Temperature used (K)
@@ -742,6 +742,10 @@ class FrequencyAnalysis:
             - ``enthalpy_total``: Total enthalpy H, including the electronic energy
             - ``entropy_total``: Total entropy S
             - ``free_energy_correction``: G − E
+            - ``energy``, ``method``, ``freq_cutoff``, ``freq_scale_factor``
+            - ``enthalpy_trans``, ``enthalpy_rot``, ``enthalpy_vib``
+            - ``entropy_trans``, ``entropy_rot``, ``entropy_vib``, ``entropy_elec``
+            - ``gibbs_free_energy``, ``contributions``
             - ``n_vibrational_modes``: Number of real vibrational modes used
             - ``frequencies_cm_1``: Those frequencies in cm⁻¹
 
@@ -772,18 +776,35 @@ class FrequencyAnalysis:
         # contributions["zero_point"] is 0 for Grimme (ZPE folded into enthalpy_vib).
         internal_energy = complete["enthalpy_vib"] + complete["contributions"]["zero_point"]
 
-        return {
+        report: dict[str, Any] = {
             "temperature": temperature,
             "zero_point_energy": thermo_props.calculate_zero_point_energy(),
             "internal_energy": internal_energy,
             "heat_capacity": thermo_props.heat_capacity_vibrational(),
             "entropy": complete["entropy_vib"],
-            "enthalpy_total": complete["enthalpy_total"],
-            "entropy_total": complete["entropy_total"],
-            "free_energy_correction": complete["free_energy_correction"],
             "n_vibrational_modes": len(real_frequencies),
             "frequencies_cm_1": real_frequencies.tolist(),
         }
+        for key in (
+            "energy",
+            "method",
+            "freq_cutoff",
+            "freq_scale_factor",
+            "enthalpy_trans",
+            "enthalpy_rot",
+            "enthalpy_vib",
+            "enthalpy_total",
+            "entropy_trans",
+            "entropy_rot",
+            "entropy_vib",
+            "entropy_elec",
+            "entropy_total",
+            "gibbs_free_energy",
+            "free_energy_correction",
+            "contributions",
+        ):
+            report[key] = complete[key]
+        return report
 
 
 __all__ = [

@@ -605,6 +605,8 @@ props = thermo.calculate_complete_thermodynamics(energy=energy)
 
 `pressure` is in pascal (default 1 atm). `method` is `rrho`, `grimme`, or `truhlar`. `freq_scale_factor` (default 1) is applied before the zero-point energy, vibrational entropy, and heat capacity. `gibbs_free_energy` is the enthalpy minus temperature times entropy, in eV. `free_energy_correction` is that value minus the electronic energy.
 
+With `--freq`, the CLI prints a thermochemistry summary: ZPE, thermal corrections to U/H/G (so you can choose which correction to apply), and a G−E component breakdown (trans/rot/vib/elec + PV). The header labels the vibrational treatment as `RRHO`, `Grimme qRRHO (cutoff=…)`, or `Truhlar qRRHO (cutoff=…)`. For Grimme, the log notes that harmonic ZPE is folded into vibrational enthalpy; for Truhlar, that entropy uses the raised-cutoff treatment.
+
 ```{list-table}
 :class: fit-table
 :header-rows: 1
