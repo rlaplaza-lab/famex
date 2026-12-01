@@ -166,8 +166,9 @@ class SO3LRPotential(BasePotential):
         hessian_calc = self._ensure_hessian_calculator()
         hessian_calc.calculate(self.atoms, ["energy", "forces", "hessian"], all_changes)
         n = 3 * len(self.atoms)
-        hessian = np.asarray(hessian_calc.results["hessian"], dtype=np.float64).reshape(n, n)
-        hessian = symmetrize_hessian(hessian)
+        hessian = symmetrize_hessian(
+            np.asarray(hessian_calc.results["hessian"], dtype=np.float64).reshape(n, n)
+        )
 
         self.results["hessian"] = hessian
         return hessian

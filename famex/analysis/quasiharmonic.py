@@ -207,7 +207,7 @@ def calculate_free_rotor_entropy(
     mu = PLANCK_CONSTANT / (8 * math.pi**2 * frequencies_scaled * SPEED_OF_LIGHT)
     mu_primed = mu * average_moment_of_inertia / (mu + average_moment_of_inertia)
     factor = 8 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temperature / PLANCK_CONSTANT**2
-    return (0.5 + np.log(np.sqrt(factor))) * GAS_CONSTANT
+    return np.asarray((0.5 + np.log(np.sqrt(factor))) * GAS_CONSTANT, dtype=np.float64)
 
 
 def calculate_qRRHO_entropy(  # noqa: N802
