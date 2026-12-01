@@ -67,6 +67,8 @@ def compute_rmsd(reference: np.ndarray, target: np.ndarray) -> float:
     """Compute RMSD between two coordinate arrays using Kabsch alignment.
 
     Both arrays must be shape (N,3) and represent the same atoms in the same order.
+    Uses a proper rotation (det = +1) with the row-vector convention
+    ``aligned = tar @ R`` where ``R`` comes from SVD of ``tar.T @ ref``.
     """
     # Center both structures
     ref_cent = reference.mean(axis=0)
@@ -74,14 +76,16 @@ def compute_rmsd(reference: np.ndarray, target: np.ndarray) -> float:
     ref = reference - ref_cent
     tar = target - tar_cent
 
-    # Kabsch alignment
+    # Kabsch alignment: minimize ||tar @ R - ref|| over proper rotations R.
     C = np.dot(tar.T, ref)
     V, _S, Wt = np.linalg.svd(C)
     d = np.sign(np.linalg.det(np.dot(V, Wt)))
+    if d == 0.0:
+        d = 1.0
     D = np.diag([1.0, 1.0, d])
-    U = np.dot(np.dot(V, D), Wt)
+    rotation = np.dot(np.dot(V, D), Wt)
 
-    aligned = np.dot(tar, U.T)
+    aligned = np.dot(tar, rotation)
     rmsd = np.sqrt(np.mean(np.sum((aligned - ref) ** 2, axis=1)))
     return float(rmsd)
 

@@ -289,13 +289,17 @@ class PathManager:
             diff = ref - tar
             return float(np.sqrt(np.mean(np.sum(diff**2, axis=1))))
 
+        # Kabsch with row-vector convention: minimize ||tar @ R - ref||.
+        # Covariance is tar.T @ ref; optimal R is applied as tar @ R (not R.T).
         C = np.dot(tar.T, ref)
         try:
             V, _S, Wt = np.linalg.svd(C)
             d = np.sign(np.linalg.det(np.dot(V, Wt)))
+            if d == 0.0:
+                d = 1.0
             D = np.diag([1.0, 1.0, d])
-            U = np.dot(np.dot(V, D), Wt)
-            aligned = np.dot(tar, U.T)
+            rotation = np.dot(np.dot(V, D), Wt)
+            aligned = np.dot(tar, rotation)
             rmsd = np.sqrt(np.mean(np.sum((aligned - ref) ** 2, axis=1)))
             return float(rmsd)
         except np.linalg.LinAlgError:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from ase import Atoms
 
@@ -56,6 +57,36 @@ class TestPathManager:
         assert isinstance(rmsd, float)
         assert rmsd >= 0
         assert rmsd < 1.0  # Should be small for similar structures
+
+    def test_calculate_rmsd_kabsch_invariant_to_rotation(self):
+        """Proper Kabsch RMSD must be ~0 for a rigidly rotated copy."""
+        atoms1 = Atoms(
+            "CH4",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [1.09, 0.0, 0.0],
+                [-0.36, 1.03, 0.0],
+                [-0.36, -0.51, 0.89],
+                [-0.36, -0.51, -0.89],
+            ],
+        )
+        rng = np.random.default_rng(0)
+        rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        if np.linalg.det(rotation) < 0:
+            rotation[:, 0] *= -1.0
+        atoms2 = atoms1.copy()
+        atoms2.set_positions(atoms1.get_positions() @ rotation.T + np.array([2.0, -3.0, 1.5]))
+
+        rmsd = famex.PathManager.calculate_rmsd(atoms1, atoms2, align=True)
+        assert rmsd < 1e-8
+
+        # Mirror image must not collapse to ~0 under a proper-rotation Kabsch.
+        mirror = atoms1.copy()
+        pos = atoms1.get_positions().copy()
+        pos[:, 0] *= -1.0
+        mirror.set_positions(pos)
+        mirror_rmsd = famex.PathManager.calculate_rmsd(atoms1, mirror, align=True)
+        assert mirror_rmsd > 0.5
 
     def test_find_ts_guess(self, mock_backend):
         # Create a simple path with known energies
