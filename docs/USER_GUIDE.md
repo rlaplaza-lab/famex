@@ -376,7 +376,7 @@ Generate and optimize reaction pathways.
   - Description
 * - `STRUCTURES...`
   - required
-  - One or more endpoints. Each may be a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID. A bare name is SMILES. A single multi-frame XYZ is used as the path guess. Endpoints must have the same number of atoms. (positional)
+  - One or more endpoints. Each may be a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, a bare numeric CID, or a single `R>>P` reaction SMILES. A bare name is SMILES. A single multi-frame XYZ is used as the path guess. Endpoints must share atom count and per-index elements. (positional)
 * - `--strategy`
   - `neb`
   - Path optimization strategy: `interpolate`, `neb`, `cineb`, `irc`
@@ -456,7 +456,9 @@ famex cache clear --yes       # Skip confirmation prompt
 
 ### Structure Inputs (File, SMILES, PubChem)
 
-`famex minima`, `famex ts`, and `famex path` accept a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID anywhere a structure is expected (including `--product` and path endpoints). A bare non-numeric name is SMILES, not a PubChem lookup. Endpoints of one calculation must have the same number of atoms.
+`famex minima`, `famex ts`, and `famex path` accept a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID anywhere a structure is expected (including `--product` and path endpoints). A bare non-numeric name is SMILES, not a PubChem lookup. Endpoints of one calculation must have the same number of atoms **and the same element at each shared index** (two-ended methods treat index `i` as one nucleus). Mismatched counts or elements are rejected as soon as both structures are loaded, including under `--dry-run`.
+
+When both endpoints are SMILES (or a single `reactant>>product` reaction SMILES is given to `famex path`), FAMEX builds a shared atom index before coordinates are used. Explicit OpenSMILES atom-map numbers (`[C:1]`, `[O:2]`, …) are validated and followed when present. Without maps, both sides must have the same element composition; a maximum common substructure match then pairs heavy atoms by element (preserving induced bonds), leftover heavies by element (with a warning if ambiguous), hydrogens by parent when counts match, and any remaining hydrogens as a pool so migrating H (epoxide opening, etc.) can still be paired. Prefer explicit maps—including `[H:n]` for migrating hydrogens—when the correspondence matters. This graph mapping is independent of `--embedder`.
 
 When the input is SMILES (or PubChem has no 3D conformer), coordinates are built internally. `--embedder` selects the method:
 
@@ -485,11 +487,12 @@ famex minima --strategy local cid:2244 --backend aimnet2
 ```
 
 ```python
-from famex import Explorer, smiles_to_atoms
+from famex import Explorer, smiles_pair_to_atoms, smiles_to_atoms
 from famex.io.geometry import Geometry
 
 geom = smiles_to_atoms("CCO")
 rdkit_geom = smiles_to_atoms("CCO", embedder="rdkit")
+reactant, product = smiles_pair_to_atoms("[C:1][C:2][O:3]", "[C:1]([O:3])[C:2]")
 explorer = Explorer.from_smiles(
     "CCO", backend="uma", target="minima", strategy="local", embedder="pysmiles"
 )

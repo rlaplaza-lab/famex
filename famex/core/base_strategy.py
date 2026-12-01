@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from ase import Atoms
 
-from famex.utils.validation import format_atom_count_mismatch
+from famex.utils.validation import require_compatible_structures
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -96,22 +96,8 @@ class BaseStrategy(ABC):
             self._validate_structure_compatibility(atoms_list)
 
     def _validate_structure_compatibility(self, atoms_list: list[Atoms]) -> None:
-        n_atoms = len(atoms_list[0])
-        symbols_0 = atoms_list[0].get_chemical_symbols()
-        for i, atoms in enumerate(atoms_list[1:], start=1):
-            if len(atoms) != n_atoms:
-                raise ValueError(
-                    format_atom_count_mismatch(
-                        [("structure 0", n_atoms), (f"structure {i}", len(atoms))]
-                    )
-                )
-            symbols_i = atoms.get_chemical_symbols()
-            if symbols_i != symbols_0:
-                msg = (
-                    f"Incompatible structures: structure 0 has composition {symbols_0}, "
-                    f"but structure {i} has composition {symbols_i}"
-                )
-                raise ValueError(msg)
+        labels = [f"structure {i}" for i in range(len(atoms_list))]
+        require_compatible_structures(atoms_list, labels)
 
     def _merge_profiler_results(self, result: dict[str, Any]) -> dict[str, Any]:
         if self.profiler is not None:
@@ -144,7 +130,7 @@ class BaseStrategy(ABC):
             "strategy": self.metadata.name,
         }
         for key, value in metadata.items():
-            if isinstance(value, (Atoms, list, bool, int, float, str)):  # noqa: UP038
+            if isinstance(value, (Atoms, list, bool, int, float, str)):
                 result[key] = value
             else:
                 warnings.warn(

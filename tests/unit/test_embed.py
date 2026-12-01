@@ -364,13 +364,30 @@ class TestEmbedCLI:
                 "interpolate",
                 "CCO",
                 "--product",
-                "COC",
+                "CCO",
                 "--backend",
                 "mock",
                 "--dry-run",
             ],
         )
         assert interpolated.exit_code == 0, interpolated.output
+
+        # Same formula, different connectivity: MCS still builds a shared index.
+        isomer_pair = runner.invoke(
+            main,
+            [
+                "minima",
+                "--strategy",
+                "interpolate",
+                "CCO",
+                "--product",
+                "COC",
+                "--backend",
+                "mock",
+                "--dry-run",
+            ],
+        )
+        assert isomer_pair.exit_code == 0, isomer_pair.output
 
         missing = runner.invoke(
             main,
@@ -400,7 +417,7 @@ class TestEmbedCLI:
             ],
         )
         assert mismatch.exit_code != 0
-        assert "Atom counts do not match" in mismatch.output
+        assert "Element composition differs" in mismatch.output
 
         path = runner.invoke(
             main,
@@ -409,7 +426,7 @@ class TestEmbedCLI:
                 "--strategy",
                 "interpolate",
                 "CCO",
-                "COC",
+                "OCC",
                 "--backend",
                 "mock",
                 "--dry-run",

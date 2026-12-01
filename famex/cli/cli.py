@@ -18,11 +18,11 @@ from famex.backends.constants import UMA_TASKS
 from famex.cli.cache_commands import cache
 from famex.cli.cli_helpers import (
     input_stem,
+    load_endpoint_pair,
     load_path_structures,
     load_structure_or_smiles,
     parse_kv_pairs,
     print_frequency_summary,
-    require_same_atom_count,
     save_results_json,
     validate_frequency_analysis,
 )
@@ -32,6 +32,7 @@ from famex.io.modes import modes_output_dir, write_vibrational_modes
 from famex.io.run_output import write_run_outputs
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.utils.ml_warnings import quiet_backend_loading
+from famex.utils.validation import require_compatible_structures
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -57,9 +58,9 @@ def _validate_temperature(ctx: Any, _param: Any, value: float) -> float:
     return value
 
 
-def _require_same_atom_count_cli(atoms_list: list[Atoms], labels: list[str]) -> None:
+def _require_compatible_structures_cli(atoms_list: list[Atoms], labels: list[str]) -> None:
     try:
-        require_same_atom_count(atoms_list, labels)
+        require_compatible_structures(atoms_list, labels)
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from exc
 
@@ -883,13 +884,11 @@ def minima(
     )
 
     # Load structures (existing files, or SMILES when the path does not exist)
-    atoms = load_structure_or_smiles(input, embedder=embedder)
-    atoms_list = [atoms]
-
     if strategy == "interpolate" and product is not None:
-        atoms_product = load_structure_or_smiles(product, embedder=embedder)
-        atoms_list = [atoms, atoms_product]
-        _require_same_atom_count_cli(atoms_list, ["reactant", "product"])
+        atoms_list = load_endpoint_pair(input, product, embedder=embedder)
+        _require_compatible_structures_cli(atoms_list, ["reactant", "product"])
+    else:
+        atoms_list = [load_structure_or_smiles(input, embedder=embedder)]
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))
@@ -1109,13 +1108,11 @@ def ts(
     )
 
     # Load structures (existing files, or SMILES when the path does not exist)
-    atoms = load_structure_or_smiles(input, embedder=embedder)
-    atoms_list = [atoms]
-
     if strategy in _PRODUCT_REQUIRED_STRATEGIES and product is not None:
-        atoms_product = load_structure_or_smiles(product, embedder=embedder)
-        atoms_list = [atoms, atoms_product]
-        _require_same_atom_count_cli(atoms_list, ["reactant", "product"])
+        atoms_list = load_endpoint_pair(input, product, embedder=embedder)
+        _require_compatible_structures_cli(atoms_list, ["reactant", "product"])
+    else:
+        atoms_list = [load_structure_or_smiles(input, embedder=embedder)]
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))
@@ -1333,7 +1330,7 @@ def path(
         labels = list(structures)
     else:
         labels = [f"{structures[0]} frame {index}" for index in range(len(atoms_list))]
-    _require_same_atom_count_cli(atoms_list, labels)
+    _require_compatible_structures_cli(atoms_list, labels)
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))

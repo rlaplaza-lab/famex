@@ -18,6 +18,7 @@ __all__ = [
     "DependencyError",
     "FAMEXError",
     "format_atom_count_mismatch",
+    "require_compatible_structures",
     "validate_atoms_compatibility",
 ]
 
@@ -27,15 +28,32 @@ def format_atom_count_mismatch(labels_and_counts: list[tuple[str, int]]) -> str:
     return f"Atom counts do not match: {detail}"
 
 
+def require_compatible_structures(structures: list[Atoms], labels: list[str]) -> None:
+    """Reject endpoint sets with different sizes or per-index elements.
+
+    Every structure is compared to the first. Empty or single-structure lists
+    are accepted.
+    """
+    if len(structures) < 2:
+        return
+
+    counts = [len(atoms) for atoms in structures]
+    if len(set(counts)) != 1:
+        raise ValueError(format_atom_count_mismatch(list(zip(labels, counts, strict=True))))
+
+    symbols_0 = structures[0].get_chemical_symbols()
+    for atoms, label in zip(structures[1:], labels[1:], strict=True):
+        symbols_i = atoms.get_chemical_symbols()
+        for index, (elem_0, elem_i) in enumerate(zip(symbols_0, symbols_i, strict=True)):
+            if elem_0 != elem_i:
+                raise ValueError(
+                    f"Bad atom mapping at index {index}: {labels[0]} has {elem_0}, "
+                    f"{label} has {elem_i}"
+                )
+
+
 def validate_atoms_compatibility(atoms1: Atoms, atoms2: Atoms, context: str = "operation") -> None:
-    if len(atoms1) != len(atoms2):
-        raise ValueError(
-            format_atom_count_mismatch(
-                [(f"{context} structure 0", len(atoms1)), (f"{context} structure 1", len(atoms2))]
-            )
-        )
-    if list(atoms1.symbols) != list(atoms2.symbols):
-        raise ValueError(
-            f"Incompatible atoms for {context}: different atomic symbols "
-            f"({list(atoms1.symbols)} vs {list(atoms2.symbols)})"
-        )
+    require_compatible_structures(
+        [atoms1, atoms2],
+        [f"{context} structure 0", f"{context} structure 1"],
+    )

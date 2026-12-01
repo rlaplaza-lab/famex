@@ -49,6 +49,7 @@ class MolGraph:
     total_charge: int
     multiplicity: int
     implicit_h: list[int]
+    atom_maps: list[int]
 
     @property
     def n_atoms(self) -> int:
@@ -187,6 +188,7 @@ def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
     charges: list[int] = []
     aromatic: list[bool] = []
     implicit_h: list[int] = []
+    atom_maps: list[int] = []
 
     for old in raw_ids:
         data = mol.nodes[old]
@@ -203,6 +205,11 @@ def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
         charges.append(int(data.get("charge") or 0))
         aromatic.append(bool(data.get("aromatic", False)))
         implicit_h.append(int(data.get("hcount") or 0))
+        raw_map = data.get("class") or 0
+        try:
+            atom_maps.append(int(raw_map))
+        except (TypeError, ValueError):
+            atom_maps.append(0)
 
     bond_orders: dict[tuple[int, int], float] = {}
     for u, v, data in mol.edges(data=True):
@@ -283,4 +290,5 @@ def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
         total_charge=total_charge,
         multiplicity=_guess_multiplicity(numbers, implicit_h, total_charge),
         implicit_h=implicit_h,
+        atom_maps=atom_maps,
     )

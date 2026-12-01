@@ -7,6 +7,7 @@ from typing import Literal, overload
 import numpy as np
 
 from famex.embed.dgeom import embed_coordinates, geometry_score
+from famex.embed.mapping import AtomMapSpec, shared_atom_orders, split_reaction_smiles
 from famex.embed.parse import parse_smiles
 from famex.embed.typing import assign_parameters
 from famex.io.geometry import Geometry
@@ -36,6 +37,7 @@ def _to_geometry(
     elements: list[str],
     coords: np.ndarray,
     embedder: EmbedderName,
+    atom_maps: list[int] | None = None,
 ) -> Geometry:
     geom = Geometry(
         atoms=elements,
@@ -47,6 +49,8 @@ def _to_geometry(
     geom.info["spin"] = graph_mult
     geom.info["smiles"] = smiles
     geom.info["embedder"] = embedder
+    if atom_maps is not None:
+        geom.info["atom_maps"] = list(atom_maps)
     return geom
 
 
@@ -101,9 +105,21 @@ def _embed_pysmiles(
             graph.elements,
             coords,
             "pysmiles",
+            atom_maps=graph.atom_maps,
         )
         for _score, coords in chosen
     ]
+
+
+def _map_spec_for_smiles(smiles: str, *, add_h: bool, embedder: EmbedderName) -> AtomMapSpec:
+    match embedder:
+        case "pysmiles":
+            return AtomMapSpec.from_mol_graph(parse_smiles(smiles, add_h=add_h))
+        case "rdkit":
+            # RDKit is an optional extra. Import it only when this backend is selected.
+            from famex.embed.rdkit_embed import prepare_rdkit_map_spec
+
+            return prepare_rdkit_map_spec(smiles, add_h=add_h)
 
 
 def embed_smiles(
@@ -144,20 +160,50 @@ def embed_smiles(
     if n_conf < 1:
         raise ValueError(f"n_conf must be >= 1, got {n_conf}")
     chosen = normalize_embedder(embedder)
-    if chosen == "pysmiles":
-        return _embed_pysmiles(smiles, n_conf=n_conf, seed=seed, add_h=add_h)
-    # RDKit is an optional extra. Import it only when this backend is selected.
-    from famex.embed.rdkit_embed import embed_with_rdkit
+    match chosen:
+        case "pysmiles":
+            return _embed_pysmiles(smiles, n_conf=n_conf, seed=seed, add_h=add_h)
+        case "rdkit":
+            # RDKit is an optional extra. Import it only when this backend is selected.
+            from famex.embed.rdkit_embed import embed_with_rdkit
 
-    return embed_with_rdkit(
-        smiles,
-        n_conf=n_conf,
-        seed=seed,
-        add_h=add_h,
-        to_geometry=lambda text, charge, mult, elements, coords: _to_geometry(
-            text, charge, mult, elements, coords, "rdkit"
-        ),
+            return embed_with_rdkit(
+                smiles,
+                n_conf=n_conf,
+                seed=seed,
+                add_h=add_h,
+                to_geometry=lambda text, charge, mult, elements, coords, maps: _to_geometry(
+                    text, charge, mult, elements, coords, "rdkit", atom_maps=maps
+                ),
+            )
+
+
+def embed_smiles_pair(
+    reactant: str,
+    product: str,
+    *,
+    seed: int = 0,
+    add_h: bool = True,
+    embedder: str = DEFAULT_EMBEDDER,
+) -> tuple[Geometry, Geometry]:
+    """Embed reactant and product SMILES onto one shared atom index.
+
+    Uses explicit OpenSMILES maps when present, otherwise MCS on heavy atoms.
+    See :func:`~famex.embed.mapping.shared_atom_orders`.
+    """
+    chosen = normalize_embedder(embedder)
+    reactant_text = reactant.strip()
+    product_text = product.strip()
+    reactant_order, product_order = shared_atom_orders(
+        _map_spec_for_smiles(reactant_text, add_h=add_h, embedder=chosen),
+        _map_spec_for_smiles(product_text, add_h=add_h, embedder=chosen),
     )
+
+    reactant_geom = embed_smiles(reactant_text, n_conf=1, seed=seed, add_h=add_h, embedder=chosen)[
+        0
+    ]
+    product_geom = embed_smiles(product_text, n_conf=1, seed=seed, add_h=add_h, embedder=chosen)[0]
+    return reactant_geom.reorder_atoms(reactant_order), product_geom.reorder_atoms(product_order)
 
 
 @overload
@@ -203,3 +249,31 @@ def smiles_to_atoms(
     if n_conf == 1:
         return geoms[0]
     return geoms
+
+
+def smiles_pair_to_atoms(
+    reactant: str,
+    product: str | None = None,
+    *,
+    seed: int = 0,
+    add_h: bool = True,
+    embedder: str = DEFAULT_EMBEDDER,
+) -> tuple[Geometry, Geometry]:
+    """Embed a reactant/product SMILES pair onto one shared atom index.
+
+    ``reactant`` may be a reaction SMILES ``R>>P``. Otherwise pass both sides.
+    """
+    if product is None:
+        split = split_reaction_smiles(reactant)
+        if split is None:
+            raise ValueError(
+                f"Expected reactant and product SMILES, or a single 'R>>P' string; got {reactant!r}"
+            )
+        reactant, product = split
+    return embed_smiles_pair(
+        reactant,
+        product,
+        seed=seed,
+        add_h=add_h,
+        embedder=embedder,
+    )

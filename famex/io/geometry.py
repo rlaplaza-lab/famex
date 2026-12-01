@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +156,27 @@ class Geometry(Atoms):
         new_geom._energy = self._energy
         new_geom._forces = self._forces
         return new_geom
+
+    def reorder_atoms(self, order: Sequence[int]) -> Geometry:
+        """Return a copy with atoms reordered; ``order[new] = old``."""
+        n_atoms = len(self)
+        if sorted(order) != list(range(n_atoms)):
+            raise ValueError(
+                f"Permutation must be a rearrangement of 0..{n_atoms - 1}, got {list(order)!r}"
+            )
+        symbols = list(self.get_chemical_symbols())
+        positions = self.get_positions()
+        geom = Geometry(
+            atoms=[symbols[old] for old in order],
+            positions=positions[list(order)],
+            charge=self.charge,
+            mult=self.mult,
+        )
+        geom.info.update(dict(self.info))
+        maps = geom.info.get("atom_maps")
+        if maps is not None:
+            geom.info["atom_maps"] = [maps[old] for old in order]
+        return geom
 
     def __str__(self) -> str:
         return f"Geometry({len(self)} atoms, charge={self.charge}, mult={self.mult})"

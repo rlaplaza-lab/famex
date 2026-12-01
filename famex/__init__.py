@@ -56,7 +56,9 @@ def __getattr__(name: str) -> Any:
         "Geometry": (f"{__name__}.io.geometry", "Geometry"),
         "read_geometry": (f"{__name__}.io.geometry", "read_geometry"),
         "smiles_to_atoms": (f"{__name__}.embed.api", "smiles_to_atoms"),
+        "smiles_pair_to_atoms": (f"{__name__}.embed.api", "smiles_pair_to_atoms"),
         "embed_smiles": (f"{__name__}.embed.api", "embed_smiles"),
+        "embed_smiles_pair": (f"{__name__}.embed.api", "embed_smiles_pair"),
         "fetch_pubchem": (f"{__name__}.io.pubchem", "fetch_pubchem"),
         "write_geometry": (f"{__name__}.io.geometry", "write_geometry"),
         "read_gaussian_input": (f"{__name__}.io.geometry", "read_gaussian_input"),
@@ -140,6 +142,8 @@ __all__ = [
     "read_gaussian_input",
     "write_geometry",
     "smiles_to_atoms",
+    "smiles_pair_to_atoms",
     "embed_smiles",
+    "embed_smiles_pair",
     "fetch_pubchem",
 ]
