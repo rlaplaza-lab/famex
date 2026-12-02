@@ -176,6 +176,20 @@ class Geometry(Atoms):
         maps = geom.info.get("atom_maps")
         if maps is not None:
             geom.info["atom_maps"] = [maps[old] for old in order]
+        atom_map = geom.info.get("atom_map")
+        if atom_map is not None:
+            geom.info["atom_map"] = [atom_map[old] for old in order]
+        bonds = geom.info.get("bonds")
+        if bonds is not None:
+            inverse = [0] * n_atoms
+            for new, old in enumerate(order):
+                inverse[old] = new
+            remapped: list[list[int]] = []
+            for pair in bonds:
+                i, j = int(pair[0]), int(pair[1])
+                a, b = inverse[i], inverse[j]
+                remapped.append([a, b] if a < b else [b, a])
+            geom.info["bonds"] = sorted(remapped)
         return geom
 
     def __str__(self) -> str:

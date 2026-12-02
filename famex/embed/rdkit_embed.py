@@ -16,7 +16,7 @@ from famex.embed.mapping import AtomMapSpec
 from famex.embed.parse import _guess_multiplicity
 from famex.io.geometry import Geometry
 
-ToGeometry = Callable[[str, int, int, list[str], np.ndarray, list[int]], Geometry]
+ToGeometry = Callable[..., Geometry]
 
 
 def _import_rdkit() -> tuple[Any, Any, Any]:
@@ -116,6 +116,12 @@ def embed_with_rdkit(
     charge, multiplicity = _charge_and_multiplicity(mol)
     elements = [atom.GetSymbol() for atom in mol.GetAtoms()]
     maps = [int(atom.GetAtomMapNum()) for atom in mol.GetAtoms()]
+    bonds: list[list[int]] = []
+    for bond in mol.GetBonds():
+        i = int(bond.GetBeginAtomIdx())
+        j = int(bond.GetEndAtomIdx())
+        bonds.append([i, j] if i < j else [j, i])
+    bonds.sort()
     return [
         to_geometry(
             text,
@@ -124,6 +130,7 @@ def embed_with_rdkit(
             elements,
             _conformer_coordinates(mol, conf_id),
             maps,
+            bonds=bonds,
         )
         for conf_id in conf_ids
     ]

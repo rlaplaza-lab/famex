@@ -212,7 +212,7 @@ class TestPubChemAPI:
             ],
         )
         assert mismatched.exit_code != 0
-        assert "Atom counts do not match" in mismatched.output
+        assert "formulas do not match" in mismatched.output
 
     def test_smiles_input_does_not_call_pubchem(self, monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.importorskip("pysmiles")

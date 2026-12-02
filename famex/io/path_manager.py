@@ -11,6 +11,7 @@ from ase import Atoms
 from famex.interpolation.strategies import get_interpolation_strategy
 from famex.io.geometry import Geometry
 from famex.utils.hessian_ops import bond_key
+from famex.utils.kabsch import kabsch_rmsd
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import validate_atoms_compatibility
 
@@ -280,31 +281,7 @@ class PathManager:
             diff = pos1 - pos2
             return float(np.sqrt(np.mean(np.sum(diff**2, axis=1))))
 
-        ref_cent = pos1.mean(axis=0)
-        tar_cent = pos2.mean(axis=0)
-        ref = pos1 - ref_cent
-        tar = pos2 - tar_cent
-
-        if len(pos1) == 1:
-            diff = ref - tar
-            return float(np.sqrt(np.mean(np.sum(diff**2, axis=1))))
-
-        # Kabsch with row-vector convention: minimize ||tar @ R - ref||.
-        # Covariance is tar.T @ ref; optimal R is applied as tar @ R (not R.T).
-        C = np.dot(tar.T, ref)
-        try:
-            V, _S, Wt = np.linalg.svd(C)
-            d = np.sign(np.linalg.det(np.dot(V, Wt)))
-            if d == 0.0:
-                d = 1.0
-            D = np.diag([1.0, 1.0, d])
-            rotation = np.dot(np.dot(V, D), Wt)
-            aligned = np.dot(tar, rotation)
-            rmsd = np.sqrt(np.mean(np.sum((aligned - ref) ** 2, axis=1)))
-            return float(rmsd)
-        except np.linalg.LinAlgError:
-            diff = ref - tar
-            return float(np.sqrt(np.mean(np.sum(diff**2, axis=1))))
+        return kabsch_rmsd(pos1, pos2)
 
     @staticmethod
     def calculate_structure_similarity(

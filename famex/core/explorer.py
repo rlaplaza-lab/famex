@@ -7,6 +7,7 @@ combined with machine learning potentials.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,7 @@ from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.core.registry import REGISTRY
 from famex.io.geometry import Geometry, read_geometry
 from famex.io.modes import write_vibrational_modes
+from famex.io.reaction import load_reaction_endpoints
 from famex.strategies.helpers import (
     SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES,
     TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
@@ -32,7 +34,7 @@ from famex.utils.profiler import PerformanceProfiler
 from famex.utils.validation import require_compatible_structures
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
     import numpy as np
 
@@ -639,6 +641,56 @@ class Explorer:
         geom = Geometry.from_smiles(smiles, seed=seed, add_h=add_h, embedder=embedder)
         return cls._from_geometry(
             geom,
+            backend=backend,
+            model_name=model_name,
+            model_path=model_path,
+            device=device,
+            default_charge=default_charge,
+            default_spin=default_spin,
+            verbose=verbose,
+            profile=profile,
+            **kwargs,
+        )
+
+    @classmethod
+    def from_reaction(
+        cls,
+        reactants: str | Sequence[str],
+        products: str | Sequence[str] | None = None,
+        backend: str = "uma",
+        model_name: str | None = None,
+        model_path: str | None = None,
+        device: str | None = None,
+        default_charge: int = 0,
+        default_spin: int = 1,
+        verbose: int = 1,
+        profile: bool = False,
+        *,
+        embedder: str = "pysmiles",
+        **kwargs: Any,
+    ) -> Explorer:
+        """Create an Explorer from reactant/product fragments or reaction SMILES.
+
+        ``products`` is optional when ``reactants`` is a reaction SMILES with
+        ``>>``. Overall ``default_charge`` / ``default_spin`` apply to assembled
+        complexes. Remaining keyword arguments go to :class:`Explorer`.
+        """
+        reactant_tokens = (reactants,) if isinstance(reactants, str) else tuple(reactants)
+        if products is None:
+            product_tokens: tuple[str, ...] | None = None
+        elif isinstance(products, str):
+            product_tokens = (products,)
+        else:
+            product_tokens = tuple(products)
+        atoms_list = load_reaction_endpoints(
+            reactant_tokens,
+            product_tokens,
+            embedder=embedder,
+            charge=default_charge,
+            spin=default_spin,
+        )
+        return cls(
+            atoms=atoms_list,
             backend=backend,
             model_name=model_name,
             model_path=model_path,

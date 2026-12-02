@@ -149,6 +149,7 @@ cython_debug/
 !examples/example_files/*.xyz
 !examples/*/dataset/*.xyz
 !examples/*/*_dataset/*.xyz
+!tests/data/**/*.xyz
 *.png
 *.pdf
 *.log

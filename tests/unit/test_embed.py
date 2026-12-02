@@ -417,7 +417,10 @@ class TestEmbedCLI:
             ],
         )
         assert mismatch.exit_code != 0
-        assert "Element composition differs" in mismatch.output
+        assert (
+            "Element composition differs" in mismatch.output
+            or "formulas do not match" in mismatch.output
+        )
 
         path = runner.invoke(
             main,

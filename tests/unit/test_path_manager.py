@@ -5,6 +5,7 @@ import pytest
 from ase import Atoms
 
 import famex
+from famex.utils.kabsch import kabsch_rmsd
 from tests.test_utils import StandardTestAssertions
 
 
@@ -86,7 +87,9 @@ class TestPathManager:
         pos[:, 0] *= -1.0
         mirror.set_positions(pos)
         mirror_rmsd = famex.PathManager.calculate_rmsd(atoms1, mirror, align=True)
-        assert mirror_rmsd > 0.5
+        assert mirror_rmsd > 1.0
+        assert kabsch_rmsd(atoms1.get_positions(), atoms2.get_positions()) < 1e-8
+        assert kabsch_rmsd(atoms1.get_positions(), mirror.get_positions()) > 1.0
 
     def test_find_ts_guess(self, mock_backend):
         # Create a simple path with known energies

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import molsymm
 import numpy as np
 import pytest
 from ase import Atoms
@@ -10,6 +11,7 @@ from ase.calculators.emt import EMT
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
+    _principal_axis_lab,
     endpoints_share_point_group_axis,
 )
 from famex.core.explorer import Explorer
@@ -101,6 +103,21 @@ def test_symmetry_disabled_passthrough(water_c2v: Atoms) -> None:
     assert sym.should_project is False
     forces = np.arange(9, dtype=np.float64).reshape(3, 3)
     np.testing.assert_allclose(sym.project_forces(water_c2v, forces), forces)
+
+
+def test_principal_axis_follows_rotated_water(water_c2v: Atoms) -> None:
+    rotated = water_c2v.copy()
+    rotated.rotate(90, "x")
+    analysis = molsymm.analyze(
+        np.asarray(rotated.get_atomic_numbers()),
+        rotated.get_positions(),
+        primary=1e-3,
+    )
+    assert str(analysis.point_group) == "C2v"
+    axis = _principal_axis_lab(rotated, analysis)
+    assert axis is not None
+    expected = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    assert abs(float(np.dot(axis, expected))) > 0.99
 
 
 def test_endpoints_compatible_same_water(water_c2v: Atoms) -> None:

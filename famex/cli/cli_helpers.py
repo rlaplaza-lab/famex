@@ -16,13 +16,18 @@ from ase.io import read as ase_read
 from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
-from famex.embed.api import smiles_pair_to_atoms, smiles_to_atoms
-from famex.embed.mapping import split_reaction_smiles
-from famex.io import pubchem
-from famex.io.geometry import read_geometry
-from famex.io.pubchem import parse_pubchem_query
+from famex.io.reaction import (
+    align_endpoints,
+    load_complex,
+)
+from famex.io.reaction import (
+    load_reaction_endpoints as _load_reaction_endpoints,
+)
+from famex.io.structure_load import load_atoms_from_path
+from famex.io.structure_load import load_structure_or_smiles as _load_structure_or_smiles
 from famex.io.xyz_io import read_xyz_with_metadata
 from famex.utils.logging import MARK_FAIL, MARK_OK, get_famex_logger
+from famex.utils.validation import format_atom_count_mismatch
 
 logger = get_famex_logger(__name__)
 
@@ -52,9 +57,6 @@ def parse_kv_pairs(pairs: list[str]) -> dict[str, object]:
     return result
 
 
-_GEOM_SUFFIXES = {".xyz", ".cif", ".pdb", ".vasp", ".json", ".com", ".gjf", ".mol", ".sdf"}
-
-
 def _path_is_file(path: Path) -> bool:
     try:
         return path.is_file()
@@ -71,91 +73,95 @@ def input_stem(text: str) -> str:
     return (slug or "smiles")[:48]
 
 
-def _is_pubchem_query(text: str) -> bool:
-    """Return whether ``text`` is ``pubchem:``, ``cid:``, or a bare numeric CID.
-
-    A bare compound name is not detected. Pass ``pubchem:NAME`` for that.
-    """
-    stripped = text.strip()
-    if not stripped:
-        return False
-    lowered = stripped.lower()
-    if lowered.startswith(("pubchem:", "cid:")):
-        return True
-    if stripped.isdigit():
-        try:
-            parse_pubchem_query(stripped)
-        except ValueError:
-            return False
-        return True
-    return False
-
-
-def _looks_like_geometry_path(text: str) -> bool:
-    path = Path(text)
-    return path.suffix.lower() in _GEOM_SUFFIXES or text.startswith(("/", "./", "../"))
-
-
-def _is_smiles_text(text: str) -> bool:
-    """Return whether ``text`` should be parsed as SMILES (not a file or PubChem id)."""
-    if _path_is_file(Path(text)) or _looks_like_geometry_path(text):
-        return False
-    stripped = text.strip()
-    return bool(stripped) and not _is_pubchem_query(stripped)
-
-
-def _embed_smiles_pair(reactant: str, product: str, *, embedder: str) -> tuple[Atoms, Atoms]:
-    try:
-        return smiles_pair_to_atoms(reactant, product, embedder=embedder)
-    except ImportError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except (ValueError, RuntimeError) as exc:
-        raise click.BadParameter(str(exc)) from exc
+def require_same_atom_count(structures: list[Atoms], labels: list[str]) -> None:
+    """Reject a reactant/product set whose structures have different sizes."""
+    if len(structures) < 2:
+        return
+    counts = [len(atoms) for atoms in structures]
+    if len(set(counts)) == 1:
+        return
+    raise ValueError(format_atom_count_mismatch(list(zip(labels, counts, strict=True))))
 
 
 def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
-    """Load a geometry file, a PubChem compound, or a SMILES string.
-
-    Paths that look like geometry files and do not exist are reported as
-    missing files. ``pubchem:NAME``, ``cid:2244``, and a bare CID download
-    from PubChem. Any other missing path is parsed as SMILES.
-    ``embedder`` is ``pysmiles`` or ``rdkit``. An existing file is loaded as a
-    geometry even if its name looks like a CID.
-    """
-    path = Path(text)
+    """CLI wrapper around :func:`famex.io.structure_load.load_structure_or_smiles`."""
     try:
-        is_existing_file = path.is_file()
-    except OSError as exc:
-        raise click.BadParameter(f"Cannot read {text!r}: {exc}") from exc
-    if is_existing_file:
-        return load_atoms_from_xyz(text)
-
-    if _looks_like_geometry_path(text):
-        raise click.BadParameter(f"File not found: {text}")
-
-    stripped = text.strip()
-    if _is_pubchem_query(stripped):
-        try:
-            return pubchem.fetch_pubchem(stripped, embedder=embedder)
-        except ImportError as exc:
-            raise click.ClickException(str(exc)) from exc
-        except (ValueError, RuntimeError) as exc:
-            raise click.BadParameter(str(exc)) from exc
-
-    if split_reaction_smiles(stripped) is not None:
-        raise click.BadParameter(
-            f"{text!r} looks like a reaction SMILES (R>>P). Pass it as a single "
-            "path endpoint, or provide reactant and product separately."
-        )
-
-    try:
-        return smiles_to_atoms(text, embedder=embedder)
+        return _load_structure_or_smiles(text, embedder=embedder)
     except ImportError as exc:
         raise click.ClickException(str(exc)) from exc
-    except (ValueError, RuntimeError) as exc:
-        raise click.BadParameter(
-            f"{text!r} is not an existing file or a valid SMILES string ({exc})"
-        ) from exc
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
+def load_atoms_from_xyz(path: str | Path) -> Atoms:
+    """Load atoms from a structure file (XYZ uses FAMEX metadata-aware I/O)."""
+    return load_atoms_from_path(path)
+
+
+def load_path_structures(
+    structures: tuple[str, ...],
+    *,
+    embedder: str = "pysmiles",
+    charge: int = 0,
+    spin: int = 1,
+) -> list[Atoms]:
+    """Load path endpoints from files, PubChem IDs, or SMILES strings.
+
+    One existing XYZ may be a multi-frame trajectory. Exactly two inputs are
+    index-matched (and docked when embedded). Three or more inputs are left as
+    a path guess with no mapping. A token may join several fragments with ``::``.
+    """
+    if not structures:
+        raise ValueError("At least one structure must be provided")
+
+    if len(structures) == 1 and structures[0].lower().endswith(".xyz"):
+        path = Path(structures[0])
+        if _path_is_file(path):
+            try:
+                geom_result = read_xyz_with_metadata(structures[0], frame="all")
+            except (OSError, ValueError) as exc:
+                raise click.BadParameter(
+                    f"Failed to read XYZ path structure {structures[0]}: {exc}"
+                ) from exc
+            if isinstance(geom_result, list):
+                return list(geom_result)
+            return [geom_result]
+
+    try:
+        atoms_list = [
+            load_complex((text,), embedder=embedder, charge=charge, spin=spin)
+            for text in structures
+        ]
+        if len(atoms_list) == 2:
+            return align_endpoints(atoms_list)
+    except ImportError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+    return atoms_list
+
+
+def load_reaction_endpoints(
+    reactants: tuple[str, ...] | list[str],
+    products: tuple[str, ...] | list[str] | None = None,
+    *,
+    embedder: str = "pysmiles",
+    charge: int = 0,
+    spin: int = 1,
+) -> list[Atoms]:
+    """CLI wrapper around :func:`famex.io.reaction.load_reaction_endpoints`."""
+    try:
+        return _load_reaction_endpoints(
+            reactants,
+            products,
+            embedder=embedder,
+            charge=charge,
+            spin=spin,
+        )
+    except ImportError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
 
 
 def load_endpoint_pair(
@@ -164,56 +170,8 @@ def load_endpoint_pair(
     *,
     embedder: str = "pysmiles",
 ) -> list[Atoms]:
-    """Load reactant/product from files, PubChem, or SMILES with mapping when needed."""
-    if _is_smiles_text(reactant) and _is_smiles_text(product):
-        return list(_embed_smiles_pair(reactant, product, embedder=embedder))
-    return [
-        load_structure_or_smiles(reactant, embedder=embedder),
-        load_structure_or_smiles(product, embedder=embedder),
-    ]
-
-
-def load_atoms_from_xyz(path: str | Path) -> Atoms:
-    """Load atoms from a structure file (XYZ uses FAMEX metadata-aware I/O)."""
-    geom = read_geometry(path)
-    if isinstance(geom, list):
-        geom = geom[-1]
-    return geom
-
-
-def load_path_structures(structures: tuple[str, ...], *, embedder: str = "pysmiles") -> list[Atoms]:
-    """Load path endpoints from files, PubChem IDs, or SMILES strings.
-
-    One existing XYZ may be a multi-frame trajectory. A single ``R>>P`` reaction
-    SMILES is split and embedded as a mapped pair. Two SMILES inputs are also
-    embedded as a pair. Otherwise inputs are loaded one by one, so a reactant
-    file can be paired with a product SMILES or ``cid:``.
-    """
-    if not structures:
-        raise ValueError("At least one structure must be provided")
-
-    if len(structures) == 1:
-        single = structures[0]
-        if _is_smiles_text(single):
-            reaction = split_reaction_smiles(single)
-            if reaction is not None:
-                return list(_embed_smiles_pair(reaction[0], reaction[1], embedder=embedder))
-        if single.lower().endswith(".xyz") and _path_is_file(Path(single)):
-            try:
-                geom_result = read_xyz_with_metadata(single, frame="all")
-            except (OSError, ValueError) as exc:
-                raise click.BadParameter(
-                    f"Failed to read XYZ path structure {single}: {exc}"
-                ) from exc
-            if isinstance(geom_result, list):
-                return list(geom_result)
-            return [geom_result]
-        return [load_structure_or_smiles(single, embedder=embedder)]
-
-    if len(structures) == 2 and all(_is_smiles_text(text) for text in structures):
-        return load_endpoint_pair(structures[0], structures[1], embedder=embedder)
-
-    return [load_structure_or_smiles(text, embedder=embedder) for text in structures]
+    """Load a reactant/product pair (files, PubChem, or SMILES) and align them."""
+    return load_reaction_endpoints([reactant], [product], embedder=embedder)
 
 
 def _coerce_to_atoms(obj: Any) -> Atoms:
@@ -595,9 +553,11 @@ __all__ = [
     "load_atoms_from_xyz",
     "load_endpoint_pair",
     "load_path_structures",
+    "load_reaction_endpoints",
     "load_structure_or_smiles",
     "parse_kv_pairs",
     "print_frequency_summary",
+    "require_same_atom_count",
     "save_results_json",
     "validate_frequency_analysis",
     "write_atoms",

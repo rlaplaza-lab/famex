@@ -18,21 +18,21 @@ from famex.backends.constants import UMA_TASKS
 from famex.cli.cache_commands import cache
 from famex.cli.cli_helpers import (
     input_stem,
-    load_endpoint_pair,
     load_path_structures,
-    load_structure_or_smiles,
+    load_reaction_endpoints,
     parse_kv_pairs,
     print_frequency_summary,
+    require_same_atom_count,
     save_results_json,
     validate_frequency_analysis,
 )
 from famex.core.exceptions import StrategyNotFoundError
 from famex.core.explorer import Explorer
 from famex.io.modes import modes_output_dir, write_vibrational_modes
+from famex.io.reaction import split_reaction_smiles
 from famex.io.run_output import write_run_outputs
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.utils.ml_warnings import quiet_backend_loading
-from famex.utils.validation import require_compatible_structures
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -58,9 +58,9 @@ def _validate_temperature(ctx: Any, _param: Any, value: float) -> float:
     return value
 
 
-def _require_compatible_structures_cli(atoms_list: list[Atoms], labels: list[str]) -> None:
+def _require_same_atom_count_cli(atoms_list: list[Atoms], labels: list[str]) -> None:
     try:
-        require_compatible_structures(atoms_list, labels)
+        require_same_atom_count(atoms_list, labels)
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from exc
 
@@ -218,18 +218,20 @@ def _write_vibrational_mode_files(
 def _validate_strategy_requirements(
     strategy: str,
     target: str,
-    product: str | None,
+    product: str | tuple[str, ...] | None,
     structures_count: int = 1,
+    *,
+    has_product: bool | None = None,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
+    product_present = bool(product) if has_product is None else has_product
 
     if target != "path" and strategy in _PRODUCT_REQUIRED_STRATEGIES:
-        if product is None:
+        if not product_present:
             errors.append(f"--product is required for {strategy} strategy")
 
-    # Strategies that don't use product file
-    if strategy == "local" and product is not None:
+    if strategy == "local" and product_present:
         warnings.append("--product ignored for local strategy")
 
     # Path-specific validations
@@ -252,8 +254,10 @@ def _validate_strategy_requirements(
 def _raise_or_warn_strategy_requirements(
     strategy: str,
     target: str,
-    product: str | None,
+    product: str | tuple[str, ...] | None,
     structures_count: int = 1,
+    *,
+    has_product: bool | None = None,
 ) -> list[str]:
     """Validate strategy requirements; raise on errors and echo warnings to stderr."""
     errors, warnings = _validate_strategy_requirements(
@@ -261,12 +265,59 @@ def _raise_or_warn_strategy_requirements(
         target=target,
         product=product,
         structures_count=structures_count,
+        has_product=has_product,
     )
     for error in errors:
         raise click.BadParameter(error)
     for warning in warnings:
         click.echo(f"Warning: {warning}", err=True)
     return warnings
+
+
+def _load_two_ended_inputs(
+    inputs: tuple[str, ...],
+    product: tuple[str, ...],
+    *,
+    strategy: str,
+    target: str,
+    embedder: str,
+    default_charge: int,
+    default_spin: int,
+) -> list[Atoms]:
+    """Shared minima/ts loading for reaction SMILES and ``--product`` fragments."""
+    reaction = split_reaction_smiles(inputs[0]) if len(inputs) == 1 else None
+    has_reaction_smiles = reaction is not None
+    _raise_or_warn_strategy_requirements(
+        strategy=strategy,
+        target=target,
+        product=product or None,
+        structures_count=1,
+        has_product=bool(product) or has_reaction_smiles,
+    )
+
+    reactant_inputs: tuple[str, ...] = inputs
+    if strategy == "local" and has_reaction_smiles:
+        assert reaction is not None
+        click.echo(
+            "Warning: reaction SMILES product side ignored for local strategy",
+            err=True,
+        )
+        reactant_inputs = (reaction[0],)
+
+    needs_product = (target == "minima" and strategy == "interpolate") or (
+        target == "ts" and strategy in _PRODUCT_REQUIRED_STRATEGIES
+    )
+    use_product = needs_product and (bool(product) or has_reaction_smiles)
+    atoms_list = load_reaction_endpoints(
+        reactant_inputs,
+        product if use_product else None,
+        embedder=embedder,
+        charge=default_charge,
+        spin=default_spin,
+    )
+    if len(atoms_list) > 1:
+        _require_same_atom_count_cli(atoms_list, ["reactant", "product"])
+    return atoms_list
 
 
 def _create_explorer(
@@ -793,11 +844,14 @@ def main() -> None:
     show_default=True,
     help="Optimization strategy",
 )
-@click.argument("input", metavar="INPUT")
+@click.argument("inputs", nargs=-1, required=True, metavar="INPUT")
 @click.option(
     "--product",
-    default=None,
-    help="Product structure or SMILES (required for interpolate strategy)",
+    multiple=True,
+    help=(
+        "Product structure, SMILES, or fragment (repeatable). "
+        "Required for interpolate. A reaction SMILES with >> also supplies the product."
+    ),
 )
 @click.option(
     "--output",
@@ -835,8 +889,8 @@ def main() -> None:
 @_common_explorer_options()
 def minima(
     strategy: str,
-    input: str,
-    product: str | None,
+    inputs: tuple[str, ...],
+    product: tuple[str, ...],
     embedder: str,
     output: str | None,
     history: bool,
@@ -879,16 +933,15 @@ def minima(
         mode_amplitude,
         mode_indices,
     )
-    _raise_or_warn_strategy_requirements(
-        strategy=strategy, target="minima", product=product, structures_count=1
+    atoms_list = _load_two_ended_inputs(
+        inputs,
+        product,
+        strategy=strategy,
+        target="minima",
+        embedder=embedder,
+        default_charge=default_charge,
+        default_spin=default_spin,
     )
-
-    # Load structures (existing files, or SMILES when the path does not exist)
-    if strategy == "interpolate" and product is not None:
-        atoms_list = load_endpoint_pair(input, product, embedder=embedder)
-        _require_compatible_structures_cli(atoms_list, ["reactant", "product"])
-    else:
-        atoms_list = [load_structure_or_smiles(input, embedder=embedder)]
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))
@@ -934,7 +987,7 @@ def minima(
             interp=interp if strategy == "interpolate" else None,
             record_history=history,
         ),
-        input_path=input,
+        input_path=inputs[0],
         strategy=strategy,
         target="minima",
         output=output,
@@ -957,11 +1010,15 @@ def minima(
     show_default=True,
     help="Optimization strategy",
 )
-@click.argument("input", metavar="INPUT")
+@click.argument("inputs", nargs=-1, required=True, metavar="INPUT")
 @click.option(
     "--product",
-    default=None,
-    help="Product structure or SMILES (required for interpolate/cineb/growing_string/dhs)",
+    multiple=True,
+    help=(
+        "Product structure, SMILES, or fragment (repeatable). "
+        "Required for interpolate/cineb/growing_string/dhs. "
+        "A reaction SMILES with >> also supplies the product."
+    ),
 )
 @click.option(
     "--output",
@@ -1052,8 +1109,8 @@ def minima(
 @_common_explorer_options()
 def ts(
     strategy: str,
-    input: str,
-    product: str | None,
+    inputs: tuple[str, ...],
+    product: tuple[str, ...],
     embedder: str,
     output: str | None,
     history: bool,
@@ -1103,16 +1160,15 @@ def ts(
         mode_amplitude,
         mode_indices,
     )
-    _raise_or_warn_strategy_requirements(
-        strategy=strategy, target="ts", product=product, structures_count=1
+    atoms_list = _load_two_ended_inputs(
+        inputs,
+        product,
+        strategy=strategy,
+        target="ts",
+        embedder=embedder,
+        default_charge=default_charge,
+        default_spin=default_spin,
     )
-
-    # Load structures (existing files, or SMILES when the path does not exist)
-    if strategy in _PRODUCT_REQUIRED_STRATEGIES and product is not None:
-        atoms_list = load_endpoint_pair(input, product, embedder=embedder)
-        _require_compatible_structures_cli(atoms_list, ["reactant", "product"])
-    else:
-        atoms_list = [load_structure_or_smiles(input, embedder=embedder)]
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))
@@ -1176,7 +1232,7 @@ def ts(
             dhs_switch_thresh=dhs_switch_thresh if strategy == "dhs" else None,
             record_history=history,
         ),
-        input_path=input,
+        input_path=inputs[0],
         strategy=strategy,
         target="ts",
         output=output,
@@ -1203,6 +1259,16 @@ main.add_command(cache)
     help="Path optimization strategy",
 )
 @click.argument("structures", nargs=-1, required=True)
+@click.option(
+    "--product",
+    multiple=True,
+    help=(
+        "Product structure, SMILES, or fragment (repeatable). "
+        "When set, positional arguments are reactant fragments and exactly two "
+        "endpoints are built. Without --product, each positional argument is one "
+        "endpoint (or a multi-frame XYZ). Join fragments in one token with ::."
+    ),
+)
 @_embedder_option
 @click.option(
     "--output",
@@ -1265,6 +1331,7 @@ main.add_command(cache)
 def path(
     strategy: str,
     structures: tuple[str, ...],
+    product: tuple[str, ...],
     output: str | None,
     history: bool,
     fmax: float,
@@ -1305,17 +1372,40 @@ def path(
     Input structures can be provided as:
     - Files, SMILES, ``cid:``, or ``pubchem:`` names, including a mix
     - Multiple endpoints: famex path reactant.xyz "CCO" cid:702
+    - Reactant fragments plus ``--product``: famex path r1.xyz r2.xyz --product p.xyz
+    - Reaction SMILES: famex path "C=C.C=C>>C1CCC1"
     - Single multi-frame XYZ: famex path path_guess.xyz (all frames used)
     - Single single-frame XYZ: famex path ts.xyz (for IRC strategy)
 
-    Endpoints must have the same number of atoms.
+    Endpoints must have the same number of atoms after assembly and mapping.
 
     For interpolate, neb, and cineb: provide at least 2 structures.
     For irc: provide 1 structure (transition state).
     """
-    # Load structures from variadic inputs (files, SMILES, or PubChem)
+    has_reaction_smiles = len(structures) == 1 and split_reaction_smiles(structures[0]) is not None
+    if len(structures) > 1 and any(">>" in text for text in structures):
+        raise click.BadParameter(
+            "Reaction SMILES (R>>P) must be a single string; do not pass '>>' on either "
+            "side when reactant and product are given separately"
+        )
     try:
-        atoms_list = load_path_structures(structures, embedder=embedder)
+        if product or has_reaction_smiles:
+            atoms_list = load_reaction_endpoints(
+                structures,
+                product if product else None,
+                embedder=embedder,
+                charge=default_charge,
+                spin=default_spin,
+            )
+        else:
+            atoms_list = load_path_structures(
+                structures,
+                embedder=embedder,
+                charge=default_charge,
+                spin=default_spin,
+            )
+    except ImportError as exc:
+        raise click.ClickException(str(exc)) from exc
     except (ValueError, RuntimeError) as exc:
         raise click.BadParameter(str(exc)) from exc
 
@@ -1326,11 +1416,13 @@ def path(
     if strategy == "irc" and warnings and len(atoms_list) > 1:
         atoms_list = [atoms_list[0]]
 
-    if len(structures) == len(atoms_list):
+    if len(structures) == len(atoms_list) and not product and not has_reaction_smiles:
         labels = list(structures)
+    elif len(atoms_list) == 2:
+        labels = ["reactant", "product"]
     else:
         labels = [f"{structures[0]} frame {index}" for index in range(len(atoms_list))]
-    _require_compatible_structures_cli(atoms_list, labels)
+    _require_same_atom_count_cli(atoms_list, labels)
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))

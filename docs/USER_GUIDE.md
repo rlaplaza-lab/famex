@@ -65,11 +65,20 @@ Install commands are in the [README](https://github.com/rlaplaza-lab/famex#readm
 
 Python 3.11+. UMA and MACE need separate environments ([Dependency Conflicts](#dependency-conflicts)).
 
-CLI and `Explorer` default to `uma`, checkpoint `uma-s-1p2`, task `omol`. `--backend aimnet2` needs only `torch` and loads `aimnet2_wb97m_0`; optional `aimnet2-2025` / `nse` / `rxn` need `famex[aimnet]` (see [AIMNet2 optional checkpoints](#aimnet2-optional-checkpoints)).
+CLI and `Explorer` default to `uma`, checkpoint `uma-s-1p2`, task `omol`. `--backend aimnet2` needs only `torch` and loads `aimnet2_wb97m_0`.
 
 ## CLI Reference
 
 Structure inputs for `minima`, `ts`, and `path` can be a geometry file, a SMILES string, `pubchem:NAME`, `cid:`, or a bare numeric CID. A bare non-numeric name on those commands is treated as SMILES. Use `--embedder pysmiles` (default, `pip install famex[smiles]`) or `--embedder rdkit` (`pip install famex[rdkit]`) when coordinates are built from SMILES.
+
+Bimolecular (and other multi-fragment) reactions can be given as:
+
+- Dot-separated SMILES on one side, for example `C=C.C=C`
+- Several geometry files as reactant fragments, with repeatable `--product` fragments
+- A reaction SMILES with one `>>`, for example `C=C.C=C>>C1CCC1`
+- On `path` without `--product`, join several files for one endpoint with `::` (`r1.xyz::r2.xyz`)
+
+FAMEX assembles each side into one complex, then finds an atom correspondence (OpenSMILES `[C:1]` maps when present, otherwise a search that maximizes conserved bonds and hydrogen-count agreement) and reorders the product to that order. For SMILES-embedded or `::`-joined fragments, the separated side is rigidly docked onto the intact side: reactant fragments onto the product for associations (2→1), or product fragments onto the reactant for dissociations (1→2). Prepared geometry files are only reordered. Explicit maps are optional for typical bimolecular cases such as Diels–Alder. `--default-charge` and `--default-spin` are the overall charge and multiplicity of each assembled complex; fragment charges and spins are not added.
 
 ### Global Options
 
@@ -102,10 +111,10 @@ Structure inputs for `minima`, `ts`, and `path` can be a geometry file, a SMILES
   - Optional FairChem DFT-D3(BJ) wrap for UMA: `r2scan` or `pbe`
 * - `--default-charge`
   - `0`
-  - Default molecular charge
+  - Overall molecular charge (used for assembled multi-fragment complexes)
 * - `--default-spin`
   - `1`
-  - Default spin multiplicity (use `0` for non-`omol` UMA tasks)
+  - Overall spin multiplicity (use `0` for non-`omol` UMA tasks). Fragment multiplicities are not summed
 * - `--local-optimizer`
   - `default`
   - Local optimizer: `default`, `lbfgs`, `bfgs`, `fire`, `sella`, `sella-analytical`, `trust-krylov`, `trust-ncg`, `trust-exact`, `newton-cg`, `rfo`. `default` selects `lbfgs` for minima and path, and `rfo` for TS. `newton-cg` is minima-only.
@@ -175,15 +184,15 @@ Optimize molecular structures to find energy minima.
 * - Option
   - Default
   - Description
-* - `INPUT`
+* - `INPUT...`
   - required
-  - Geometry file, SMILES, `pubchem:NAME`, `cid:2244`, or a bare numeric CID. A missing path that looks like a file is an error. A bare name is SMILES, not a PubChem lookup. (positional)
+  - One or more reactant fragments: geometry file, SMILES (including `.` disconnected molecules), `pubchem:NAME`, `cid:2244`, or a bare numeric CID. A reaction SMILES with `>>` also supplies the product. (positional)
 * - `--strategy`
   - `local`
   - Optimization strategy: `local`, `interpolate`
 * - `--product`
-  - `None`
-  - Product geometry, SMILES, or PubChem (`pubchem:NAME`, `cid:`, or a bare CID) for interpolate
+  - none
+  - Product geometry, SMILES, or fragment; repeatable. Required for interpolate unless `INPUT` is a reaction SMILES
 * - `--embedder`
   - `pysmiles`
   - SMILES 3D method: `pysmiles` or `rdkit`
@@ -219,6 +228,9 @@ famex minima --strategy local molecule.xyz --backend aimnet2 --fmax 0.01
 # Two-ended minima search via interpolation
 famex minima --strategy interpolate reactant.xyz --product product.xyz --npoints 21
 
+# Bimolecular association from SMILES
+famex minima --strategy interpolate "C.O" --product "CO"
+
 # With constraints
 famex minima --strategy local molecule.xyz --constraints "fix 0,1,2"
 
@@ -253,15 +265,15 @@ Find and optimize transition state structures.
 * - Option
   - Default
   - Description
-* - `INPUT`
+* - `INPUT...`
   - required
-  - Geometry file, SMILES, `pubchem:NAME`, `cid:2244`, or a bare numeric CID. A missing path that looks like a file is an error. A bare name is SMILES, not a PubChem lookup. (positional)
+  - One or more reactant fragments: geometry file, SMILES (including `.` molecules), `pubchem:NAME`, `cid:`, or a bare CID. A reaction SMILES with `>>` also supplies the product. (positional)
 * - `--strategy`
   - `local`
   - Optimization strategy: `local`, `interpolate`, `cineb`, `growing_string`, `dhs`
 * - `--product`
-  - `None`
-  - Product geometry, SMILES, or PubChem (`pubchem:NAME`, `cid:`, or a bare CID) for interpolate/cineb/growing_string/dhs
+  - none
+  - Product geometry, SMILES, or fragment; repeatable. Required for interpolate/cineb/growing_string/dhs unless `INPUT` is a reaction SMILES
 * - `--embedder`
   - `pysmiles`
   - SMILES 3D method: `pysmiles` or `rdkit`
@@ -327,6 +339,10 @@ famex ts --strategy interpolate reactant.xyz --product product.xyz
 # With custom settings
 famex ts --strategy interpolate reactant.xyz --product product.xyz --npoints 15 --interp idpp
 
+# Bimolecular: two ethene files to cyclobutane, or reaction SMILES
+famex ts --strategy interpolate ethene.xyz ethene.xyz --product cyclobutane.xyz
+famex ts --strategy interpolate "C=C.C=C>>C1CCC1"
+
 # CI-NEB TS guess (IDPP + energy-weighted springs, looser band fmax)
 famex ts --strategy cineb reactant.xyz --product product.xyz
 
@@ -376,7 +392,10 @@ Generate and optimize reaction pathways.
   - Description
 * - `STRUCTURES...`
   - required
-  - One or more endpoints. Each may be a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, a bare numeric CID, or one single-argument `R>>P` reaction SMILES. A bare name is SMILES. A single multi-frame XYZ is used as the path guess. Do not pass `R>>P` as one of two endpoints. Endpoints must share atom count and per-index elements. (positional)
+  - One or more endpoints, or reactant fragments when `--product` is set. Each may be a geometry file, SMILES, `pubchem:NAME`, `cid:`, or a bare CID. Join several files for one endpoint with `::`. A reaction SMILES with `>>` builds both sides. A single multi-frame XYZ is the path guess when `--product` is omitted. (positional)
+* - `--product`
+  - none
+  - Product fragment(s); repeatable. When set, positional arguments are reactant fragments
 * - `--strategy`
   - `neb`
   - Path optimization strategy: `interpolate`, `neb`, `cineb`, `irc`
@@ -418,6 +437,9 @@ Generate and optimize reaction pathways.
 # Raw interpolation (two structures)
 famex path --strategy interpolate reactant.xyz product.xyz
 
+# Bimolecular reactant fragments plus product
+famex path --strategy neb r1.xyz r2.xyz --product product.xyz
+
 # NEB path optimization (two structures)
 famex path --strategy neb reactant.xyz product.xyz
 
@@ -456,17 +478,7 @@ famex cache clear --yes       # Skip confirmation prompt
 
 ### Structure Inputs (File, SMILES, PubChem)
 
-`famex minima`, `famex ts`, and `famex path` accept a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID anywhere a structure is expected (including `--product` and path endpoints). A bare non-numeric name is SMILES, not a PubChem lookup. Endpoints of one calculation must have the same number of atoms **and the same element at each shared index** (two-ended methods treat index `i` as one nucleus). Mismatched counts or elements are rejected as soon as both structures are loaded, including under `--dry-run`.
-
-Supported SMILES-pair forms for two-ended methods:
-
-1. `famex path 'R>>P'` — one reaction SMILES as the sole path endpoint.
-2. Two separate SMILES (path endpoints, or `famex minima` / `famex ts` with `--product`).
-3. Python: `smiles_pair_to_atoms("R>>P")` or `smiles_pair_to_atoms(reactant, product)`.
-
-`R>>P` is not valid as `--product`, and not valid as one side of a two-endpoint pair.
-
-When both endpoints are SMILES (or a single `reactant>>product` reaction SMILES is given to `famex path`), FAMEX builds a shared atom index before coordinates are used. Explicit OpenSMILES atom-map numbers (`[C:1]`, `[O:2]`, …) are validated and followed when present. Without maps, both sides must have the same element composition; a maximum common substructure match then pairs heavy atoms by element (preserving induced bonds), leftover heavies by element (with a warning if ambiguous), hydrogens by parent when counts match, and any remaining hydrogens as a pool so migrating H (epoxide opening, etc.) can still be paired. That MCS path is a deterministic heuristic, not a reaction mapper—prefer explicit maps, including `[H:n]` for migrating hydrogens, when the correspondence matters. This graph mapping is independent of `--embedder`.
+`famex minima`, `famex ts`, and `famex path` accept a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID anywhere a structure is expected (including `--product` and path endpoints). A bare non-numeric name is SMILES, not a PubChem lookup. Endpoints of one calculation must have the same number of atoms.
 
 When the input is SMILES (or PubChem has no 3D conformer), coordinates are built internally. `--embedder` selects the method:
 
@@ -492,17 +504,14 @@ famex minima --strategy local "CCO" --backend aimnet2 --embedder pysmiles
 famex minima --strategy local "CCO" --embedder rdkit --backend aimnet2
 famex minima --strategy local pubchem:aspirin --backend aimnet2
 famex minima --strategy local cid:2244 --backend aimnet2
-famex path --strategy interpolate "CC1CO1.O>>CC(O)CO" --backend aimnet2 --dry-run
 ```
 
 ```python
-from famex import Explorer, smiles_pair_to_atoms, smiles_to_atoms
+from famex import Explorer, smiles_to_atoms
 from famex.io.geometry import Geometry
 
 geom = smiles_to_atoms("CCO")
 rdkit_geom = smiles_to_atoms("CCO", embedder="rdkit")
-reactant, product = smiles_pair_to_atoms("[C:1][C:2][O:3]", "[C:1]([O:3])[C:2]")
-rxn_r, rxn_p = smiles_pair_to_atoms("[C:1][C:2][O:3]>>[C:1]([O:3])[C:2]")
 explorer = Explorer.from_smiles(
     "CCO", backend="uma", target="minima", strategy="local", embedder="pysmiles"
 )
@@ -660,7 +669,7 @@ When `--model-name` / `model_name` is omitted, each backend keyword loads this c
   - fairchem UMA-S 1.2 (task head default `omol`)
 * - `aimnet2`
   - `aimnet2`
-  - `aimnet2_wb97m_0` (aliases: `aimnet2_wb97m`; also `aimnet2_b973c`, `aimnet2-qr`; package models below)
+  - `aimnet2_wb97m_0` (aliases: `aimnet2_wb97m`; also `aimnet2_b973c`, `aimnet2-qr`)
 * - `mace`
   - `mace-omol-0`
   - MACE omol pretrained (molecules / TMs)
@@ -685,30 +694,6 @@ When `--model-name` / `model_name` is omitted, each backend keyword loads this c
 ```
 
 OrbMol-v2 is selected with `--model-name orbmol-v2`. That checkpoint ships in `orb-models>=0.7.0`, which requires Python 3.12.
-
-#### AIMNet2 optional checkpoints
-
-Default AIMNet2 stays torch-only (`aimnet2` → TorchScript `aimnet2_wb97m_0`). Newer families need the official aimnet package: `pip install famex[aimnet]`.
-
-```{list-table}
-:class: fit-table nowrap-col2
-:header-rows: 1
-
-* - `--model-name`
-  - Level / scope
-  - Use when
-* - `aimnet2-2025`
-  - B97-3c; supersedes `aimnet2_b973c`
-  - Non-covalent / B97-3c screening (not a barrier-height upgrade over wb97m)
-* - `aimnet2-nse`
-  - wB97M-D3 open-shell (NSE)
-  - Radicals / `mult > 1`; also usable for closed-shell with `mult=1`
-* - `aimnet2-rxn`
-  - wB97M-D3 reactive HCNO
-  - Closed-shell, net-neutral H/C/N/O TS / path / IRC work only
-```
-
-Charge and multiplicity come from FAMEX / `Explorer` (`--default-charge` / `--default-spin`, or resolved atom metadata). For package models, FAMEX writes those values onto `atoms.info` before each evaluation so they stay aligned with the torch path. Use `aimnet2-nse` for open-shell work (`mult > 1`); closed-shell families ignore spin channels. `aimnet2-rxn` is limited to net-neutral H/C/N/O — FAMEX rejects other charges or elements up front.
 
 UMA and related backends also read `atoms.info["charge"]` and `atoms.info["spin"]` when set, overriding `--default-charge` / `--default-spin`. For non-`omol` UMA tasks, prefer `--default-spin 0`.
 
@@ -781,10 +766,10 @@ Install commands below track `famex.backends.constants.format_install_command`
   - Use when
   - Notes
 * - `aimnet2`
-  - `pip install torch`; `famex[aimnet]` for 2025/NSE/rxn
+  - `pip install torch`
   - `aimnet2` → `aimnet2_wb97m_0`
-  - Molecules; torch only for default
-  - No `e3nn` conflict; analytical Hessian; see [AIMNet2 optional checkpoints](#aimnet2-optional-checkpoints)
+  - Molecules; torch only
+  - No `e3nn` conflict with other backends; analytical Hessian
 * - `uma`
   - `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]`
   - `uma-s-1p2`

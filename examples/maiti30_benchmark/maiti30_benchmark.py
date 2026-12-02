@@ -35,6 +35,7 @@ from famex.example_utils import (
     release_cuda_memory,
     setup_example_environment,
 )
+from famex.utils.kabsch import kabsch_rmsd
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -61,33 +62,6 @@ def suppress_verbose_output():
     finally:
         sys.stdout, sys.stderr = old_stdout, old_stderr
         logging.getLogger().setLevel(old_level)
-
-
-def compute_rmsd(reference: np.ndarray, target: np.ndarray) -> float:
-    """Compute RMSD between two coordinate arrays using Kabsch alignment.
-
-    Both arrays must be shape (N,3) and represent the same atoms in the same order.
-    Uses a proper rotation (det = +1) with the row-vector convention
-    ``aligned = tar @ R`` where ``R`` comes from SVD of ``tar.T @ ref``.
-    """
-    # Center both structures
-    ref_cent = reference.mean(axis=0)
-    tar_cent = target.mean(axis=0)
-    ref = reference - ref_cent
-    tar = target - tar_cent
-
-    # Kabsch alignment: minimize ||tar @ R - ref|| over proper rotations R.
-    C = np.dot(tar.T, ref)
-    V, _S, Wt = np.linalg.svd(C)
-    d = np.sign(np.linalg.det(np.dot(V, Wt)))
-    if d == 0.0:
-        d = 1.0
-    D = np.diag([1.0, 1.0, d])
-    rotation = np.dot(np.dot(V, D), Wt)
-
-    aligned = np.dot(tar, rotation)
-    rmsd = np.sqrt(np.mean(np.sum((aligned - ref) ** 2, axis=1)))
-    return float(rmsd)
 
 
 class Maiti30Benchmark:
@@ -539,7 +513,7 @@ class Maiti30Benchmark:
                             if ts_opt_atoms is not None:
                                 ref_coords = ref_ts.get_positions()
                                 opt_coords = ts_opt_atoms.get_positions()
-                                rmsd = compute_rmsd(ref_coords, opt_coords)
+                                rmsd = kabsch_rmsd(ref_coords, opt_coords)
                             else:
                                 rmsd = float("nan")
                         except Exception:

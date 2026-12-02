@@ -1,0 +1,60 @@
+"""Bimolecular reaction assembly, atom mapping, and endpoint alignment."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from ase import Atoms
+
+from famex.io.reaction_align import align_endpoints
+from famex.io.reaction_assemble import (
+    concatenate_fragments,
+    get_atom_map,
+    get_bonds,
+    load_complex,
+    split_fragment_token,
+    split_reaction_smiles,
+)
+
+__all__ = [
+    "align_endpoints",
+    "concatenate_fragments",
+    "get_atom_map",
+    "get_bonds",
+    "load_complex",
+    "load_reaction_endpoints",
+    "split_fragment_token",
+    "split_reaction_smiles",
+]
+
+
+def load_reaction_endpoints(
+    reactants: Sequence[str],
+    products: Sequence[str] | None = None,
+    *,
+    embedder: str = "pysmiles",
+    charge: int = 0,
+    spin: int = 1,
+) -> list[Atoms]:
+    """Load reactant (and optional product) complexes, then align atom indices.
+
+    A single reactant token may be a reaction SMILES with one ``>>``. That form
+    cannot be combined with ``products``.
+    """
+    reactant_tokens = list(reactants)
+    product_tokens = list(products) if products else []
+
+    if len(reactant_tokens) == 1:
+        reaction = split_reaction_smiles(reactant_tokens[0])
+        if reaction is not None:
+            if product_tokens:
+                raise ValueError("Do not combine a reaction SMILES (>>) with --product")
+            left, right = reaction
+            reactant_tokens = [left]
+            product_tokens = [right]
+
+    atoms_list = [load_complex(reactant_tokens, embedder=embedder, charge=charge, spin=spin)]
+    if product_tokens:
+        atoms_list.append(load_complex(product_tokens, embedder=embedder, charge=charge, spin=spin))
+        atoms_list = align_endpoints(atoms_list)
+    return atoms_list

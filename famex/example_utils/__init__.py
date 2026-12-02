@@ -511,6 +511,7 @@ def benchmark_optimization(
     save_optimized_structure: bool = False,
     structure_label: str | None = None,
     structure_output_dir: str | Path | None = None,
+    symmetry: bool = True,
 ) -> dict[str, Any]:
     """Run common benchmark for optimization and frequency analysis.
 
@@ -549,6 +550,8 @@ def benchmark_optimization(
         Optional label used to build the XYZ filename. Falls back to optimizer name.
     structure_output_dir : str | Path | None
         Directory where the XYZ file should be written (default: current working directory).
+    symmetry : bool
+        Enable libmolsymm point-group handling in Explorer (default: True).
 
     Returns
     -------
@@ -611,6 +614,7 @@ def benchmark_optimization(
             ts_kwargs=ts_kwargs if test_ts else None,
             force_finite_diff_hessian=force_finite_diff_hessian if test_ts else False,
             initial_hessian=initial_hessian,
+            symmetry=symmetry,
         )
 
         init_time = time.perf_counter() - init_start

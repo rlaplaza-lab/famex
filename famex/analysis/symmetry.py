@@ -16,6 +16,7 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
+from famex.utils.kabsch import kabsch_transform
 from famex.utils.logging import get_famex_logger
 
 __all__ = [
@@ -150,19 +151,6 @@ def detect_symmetry_from_atoms(
         return 1, "C1"
 
 
-def _kabsch_rotation(
-    source: NDArray[np.floating],
-    target: NDArray[np.floating],
-) -> NDArray[np.float64]:
-    """Return rotation R such that ``target ≈ source @ R`` (row vectors)."""
-    p = np.asarray(source, dtype=np.float64)
-    q = np.asarray(target, dtype=np.float64)
-    u, _, vt = np.linalg.svd(p.T @ q)
-    d = np.linalg.det(vt.T @ u.T)
-    sign = np.array([1.0, 1.0, 1.0 if d >= 0.0 else -1.0], dtype=np.float64)
-    return np.asarray(vt.T @ np.diag(sign) @ u.T, dtype=np.float64)
-
-
 def _principal_axis_lab(atoms: Atoms, analysis: Any) -> NDArray[np.float64] | None:
     """Lab-frame Cotton principal axis (+z in analysis frame)."""
     if str(analysis.point_group) in _NO_PRINCIPAL_AXIS:
@@ -174,7 +162,7 @@ def _principal_axis_lab(atoms: Atoms, analysis: Any) -> NDArray[np.float64] | No
     if frame.shape != centered.shape:
         return None
 
-    rotation = _kabsch_rotation(frame, centered)
+    rotation, _translation, _rmsd = kabsch_transform(centered, frame)
     axis = rotation.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
     norm = float(np.linalg.norm(axis))
     if norm < 1e-12:

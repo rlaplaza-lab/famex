@@ -11,6 +11,7 @@ from famex.embed.mapping import AtomMapSpec, shared_atom_orders, split_reaction_
 from famex.embed.parse import parse_smiles
 from famex.embed.typing import assign_parameters
 from famex.io.geometry import Geometry
+from famex.utils.hessian_ops import bond_key
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -30,6 +31,15 @@ def normalize_embedder(embedder: str) -> EmbedderName:
     raise ValueError(f"Unknown SMILES embedder {embedder!r}. Choose from: {choices}")
 
 
+def _bond_pairs(
+    bond_orders: dict[tuple[int, int], float] | list[tuple[int, int]],
+) -> list[list[int]]:
+    """Store undirected bonds as ``[i, j]`` with ``i < j`` for geometry ``info``."""
+    keys = bond_orders.keys() if isinstance(bond_orders, dict) else bond_orders
+    pairs = {bond_key(int(i), int(j)) for i, j in keys}
+    return [list(pair) for pair in sorted(pairs)]
+
+
 def _to_geometry(
     smiles: str,
     graph_charge: int,
@@ -38,6 +48,7 @@ def _to_geometry(
     coords: np.ndarray,
     embedder: EmbedderName,
     atom_maps: list[int] | None = None,
+    bonds: list[list[int]] | None = None,
 ) -> Geometry:
     geom = Geometry(
         atoms=elements,
@@ -51,6 +62,11 @@ def _to_geometry(
     geom.info["embedder"] = embedder
     if atom_maps is not None:
         geom.info["atom_maps"] = list(atom_maps)
+        atom_map = [m if int(m) > 0 else None for m in atom_maps]
+        if any(value is not None for value in atom_map):
+            geom.info["atom_map"] = atom_map
+    if bonds is not None:
+        geom.info["bonds"] = bonds
     return geom
 
 
@@ -97,6 +113,7 @@ def _embed_pysmiles(
             best_score,
         )
     chosen = ranked[:n_conf]
+    bonds = _bond_pairs(graph.bond_orders)
     return [
         _to_geometry(
             smiles.strip(),
@@ -106,6 +123,7 @@ def _embed_pysmiles(
             coords,
             "pysmiles",
             atom_maps=graph.atom_maps,
+            bonds=bonds,
         )
         for _score, coords in chosen
     ]
@@ -172,8 +190,17 @@ def embed_smiles(
                 n_conf=n_conf,
                 seed=seed,
                 add_h=add_h,
-                to_geometry=lambda text, charge, mult, elements, coords, maps: _to_geometry(
-                    text, charge, mult, elements, coords, "rdkit", atom_maps=maps
+                to_geometry=lambda text, charge, mult, elements, coords, maps, bonds=None: (
+                    _to_geometry(
+                        text,
+                        charge,
+                        mult,
+                        elements,
+                        coords,
+                        "rdkit",
+                        atom_maps=maps,
+                        bonds=bonds,
+                    )
                 ),
             )
 

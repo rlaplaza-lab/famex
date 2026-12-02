@@ -28,6 +28,9 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
 * - {py:class}`~famex.io.path_manager.PathManager`
   - I/O
   - Reaction paths: interpolation, TS guesses, duplicate removal
+* - {py:func}`~famex.io.reaction.load_complex`, {py:func}`~famex.io.reaction.align_endpoints`
+  - I/O
+  - Assemble multi-fragment sides and map reactant/product atom indices
 * - {py:class}`~famex.analysis.frequency.FrequencyAnalysis`
   - Analysis
   - Vibrational frequencies and thermodynamic properties
@@ -124,6 +127,13 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
 ```{eval-rst}
 .. automodule:: famex.io.path_manager
    :members:
+```
+
+### Bimolecular Assembly and Mapping
+
+```{eval-rst}
+.. automodule:: famex.io.reaction
+   :members: load_complex, concatenate_fragments, align_endpoints, split_reaction_smiles
 ```
 
 ### Run Outputs

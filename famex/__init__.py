@@ -63,6 +63,8 @@ def __getattr__(name: str) -> Any:
         "write_geometry": (f"{__name__}.io.geometry", "write_geometry"),
         "read_gaussian_input": (f"{__name__}.io.geometry", "read_gaussian_input"),
         "PathManager": (f"{__name__}.io.path_manager", "PathManager"),
+        "align_endpoints": (f"{__name__}.io.reaction", "align_endpoints"),
+        "load_complex": (f"{__name__}.io.reaction", "load_complex"),
         # frequency analysis
         "FrequencyAnalysis": (f"{__name__}.analysis.frequency", "FrequencyAnalysis"),
         "HessianCalculator": (f"{__name__}.analysis.hessian", "HessianCalculator"),
@@ -146,4 +148,6 @@ __all__ = [
     "embed_smiles",
     "embed_smiles_pair",
     "fetch_pubchem",
+    "align_endpoints",
+    "load_complex",
 ]
