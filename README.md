@@ -21,7 +21,7 @@ Install a machine learning backend separately. When `--model-name` is omitted, e
 
 | Backend | Installation | Default checkpoint | Notes |
 |---------|--------------|--------------------|-------|
-| `aimnet2` | `pip install torch` | `aimnet2` → `aimnet2_wb97m_0` | torch only; no `e3nn` conflict; analytical Hessian |
+| `aimnet2` | `pip install torch`; `famex[aimnet]` for `aimnet2-2025` / `nse` / `rxn` | `aimnet2` → `aimnet2_wb97m_0` | torch only for default; no `e3nn` conflict; analytical Hessian |
 | `uma` | `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian; see [UMA tasks](https://famex.readthedocs.io/en/latest/USER_GUIDE.html#uma-task-heads-and-fine-tunes) |
 | `mace` | `pip install mace-torch` | `mace-omol-0` | Conflicts with UMA; analytical Hessian |
 | `orb` | `pip install "orb-models>=0.7.0"` or `pip install famex[orb]` | `orb-v3-conservative-omol` | Also `orbmol-v2`; Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise |

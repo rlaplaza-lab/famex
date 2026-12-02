@@ -4,7 +4,7 @@
 
 ### Which backend should I choose?
 
-CLI and `Explorer` default to UMA. `--backend aimnet2` needs only `torch`. Checkpoints: [Default models](USER_GUIDE.md#default-models).
+CLI and `Explorer` default to UMA. `--backend aimnet2` needs only `torch` for the default checkpoint; `aimnet2-2025` / `nse` / `rxn` need `pip install famex[aimnet]`. Checkpoints: [Default models](USER_GUIDE.md#default-models) and [AIMNet2 optional checkpoints](USER_GUIDE.md#aimnet2-optional-checkpoints).
 
 ### Can I install multiple backends?
 

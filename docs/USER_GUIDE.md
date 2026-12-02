@@ -65,7 +65,7 @@ Install commands are in the [README](https://github.com/rlaplaza-lab/famex#readm
 
 Python 3.11+. UMA and MACE need separate environments ([Dependency Conflicts](#dependency-conflicts)).
 
-CLI and `Explorer` default to `uma`, checkpoint `uma-s-1p2`, task `omol`. `--backend aimnet2` needs only `torch` and loads `aimnet2_wb97m_0`.
+CLI and `Explorer` default to `uma`, checkpoint `uma-s-1p2`, task `omol`. `--backend aimnet2` needs only `torch` and loads `aimnet2_wb97m_0`; optional `aimnet2-2025` / `nse` / `rxn` need `famex[aimnet]` (see [AIMNet2 optional checkpoints](#aimnet2-optional-checkpoints)).
 
 ## CLI Reference
 
@@ -647,7 +647,7 @@ When `--model-name` / `model_name` is omitted, each backend keyword loads this c
   - fairchem UMA-S 1.2 (task head default `omol`)
 * - `aimnet2`
   - `aimnet2`
-  - `aimnet2_wb97m_0` (aliases: `aimnet2_wb97m`; also `aimnet2_b973c`, `aimnet2-qr`)
+  - `aimnet2_wb97m_0` (aliases: `aimnet2_wb97m`; also `aimnet2_b973c`, `aimnet2-qr`; package models below)
 * - `mace`
   - `mace-omol-0`
   - MACE omol pretrained (molecules / TMs)
@@ -672,6 +672,30 @@ When `--model-name` / `model_name` is omitted, each backend keyword loads this c
 ```
 
 OrbMol-v2 is selected with `--model-name orbmol-v2`. That checkpoint ships in `orb-models>=0.7.0`, which requires Python 3.12.
+
+#### AIMNet2 optional checkpoints
+
+Default AIMNet2 stays torch-only (`aimnet2` → TorchScript `aimnet2_wb97m_0`). Newer families need the official aimnet package: `pip install famex[aimnet]`.
+
+```{list-table}
+:class: fit-table nowrap-col2
+:header-rows: 1
+
+* - `--model-name`
+  - Level / scope
+  - Use when
+* - `aimnet2-2025`
+  - B97-3c; supersedes `aimnet2_b973c`
+  - Non-covalent / B97-3c screening (not a barrier-height upgrade over wb97m)
+* - `aimnet2-nse`
+  - wB97M-D3 open-shell (NSE)
+  - Radicals / `mult > 1`; also usable for closed-shell with `mult=1`
+* - `aimnet2-rxn`
+  - wB97M-D3 reactive HCNO
+  - Closed-shell, net-neutral H/C/N/O TS / path / IRC work only
+```
+
+Charge and multiplicity come from FAMEX / `Explorer` (`--default-charge` / `--default-spin`, or resolved atom metadata). For package models, FAMEX writes those values onto `atoms.info` before each evaluation so they stay aligned with the torch path. Use `aimnet2-nse` for open-shell work (`mult > 1`); closed-shell families ignore spin channels. `aimnet2-rxn` is limited to net-neutral H/C/N/O — FAMEX rejects other charges or elements up front.
 
 UMA and related backends also read `atoms.info["charge"]` and `atoms.info["spin"]` when set, overriding `--default-charge` / `--default-spin`. For non-`omol` UMA tasks, prefer `--default-spin 0`.
 
@@ -744,10 +768,10 @@ Install commands below track `famex.backends.constants.format_install_command`
   - Use when
   - Notes
 * - `aimnet2`
-  - `pip install torch`
+  - `pip install torch`; `famex[aimnet]` for 2025/NSE/rxn
   - `aimnet2` → `aimnet2_wb97m_0`
-  - Molecules; torch only
-  - No `e3nn` conflict with other backends; analytical Hessian
+  - Molecules; torch only for default
+  - No `e3nn` conflict; analytical Hessian; see [AIMNet2 optional checkpoints](#aimnet2-optional-checkpoints)
 * - `uma`
   - `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]`
   - `uma-s-1p2`

@@ -35,6 +35,8 @@ dependencies = [
 # Development dependencies only
 # ML backends must be installed separately - see README for details
 uma = ["fairchem-core>=2.25.0"]
+# Official aimnet package for AIMNet2-2025 / NSE / rxn checkpoints.
+aimnet = ["aimnet[ase]"]
 pet = ["upet"]
 smiles = ["pysmiles>=1.1.0"]
 rdkit = ["rdkit>=2023.9.1"]
@@ -212,6 +214,7 @@ module = [
     "fairchem.*",
     "so3lr.*",
     "mace.*",
+    "aimnet.*",
     "sella.*",
     "tblite.*",
     "pyscf",

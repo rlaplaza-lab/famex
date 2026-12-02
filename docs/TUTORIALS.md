@@ -1,6 +1,6 @@
 # Tutorials
 
-**Defaults:** CLI and `Explorer` use UMA (`uma-s-1p2`, task `omol`). Examples below often pass `--backend aimnet2`, which needs only `torch`. Checkpoints and UMA tasks: [User Guide](USER_GUIDE.md#default-models). Target and strategy names: [Core Concepts](USER_GUIDE.md#core-concepts).
+**Defaults:** CLI and `Explorer` use UMA (`uma-s-1p2`, task `omol`). Examples below often pass `--backend aimnet2`, which needs only `torch` for the default checkpoint (`famex[aimnet]` for `aimnet2-2025` / `nse` / `rxn`). Checkpoints and UMA tasks: [User Guide](USER_GUIDE.md#default-models). Target and strategy names: [Core Concepts](USER_GUIDE.md#core-concepts).
 
 ## Basic Optimization
 

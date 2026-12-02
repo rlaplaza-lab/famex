@@ -27,6 +27,7 @@ PACKAGE_NAME_MAP: dict[str, str] = {
     "torch": "torch",
     "sella": "sella",
     BACKEND_AIMNET2: "torch",
+    "aimnet": "aimnet",
     "fairchem": "fairchem.core",
     BACKEND_UMA: "fairchem.core",
     BACKEND_SO3LR: "so3lr",
