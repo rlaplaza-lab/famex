@@ -12,10 +12,11 @@ from typing import Any
 import numpy as np
 from ase.data import atomic_numbers
 
+from famex.embed.mapping import AtomMapSpec
 from famex.embed.parse import _guess_multiplicity
 from famex.io.geometry import Geometry
 
-ToGeometry = Callable[[str, int, int, list[str], np.ndarray], Geometry]
+ToGeometry = Callable[[str, int, int, list[str], np.ndarray, list[int]], Geometry]
 
 
 def _import_rdkit() -> tuple[Any, Any, Any]:
@@ -52,6 +53,34 @@ def _conformer_coordinates(mol: Any, conf_id: int) -> np.ndarray:
     )
 
 
+def _prepare_rdkit_mol(smiles: str, *, add_h: bool) -> Any:
+    chem, _allchem, rdlogger = _import_rdkit()
+    rdlogger.DisableLog("rdApp.*")
+    text = smiles.strip()
+    if not text:
+        raise ValueError("SMILES string is empty")
+    mol = chem.MolFromSmiles(text)
+    if mol is None:
+        raise ValueError(f"Invalid SMILES {text!r}")
+    if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
+        raise ValueError(f"SMILES {text!r} contains a wildcard atom; every atom needs an element")
+    if add_h:
+        mol = chem.AddHs(mol)
+    return mol
+
+
+def prepare_rdkit_map_spec(smiles: str, *, add_h: bool = True) -> AtomMapSpec:
+    """Parse ``smiles`` with RDKit and return its atom-map specification."""
+    mol = _prepare_rdkit_mol(smiles, add_h=add_h)
+    return AtomMapSpec(
+        elements=tuple(atom.GetSymbol() for atom in mol.GetAtoms()),
+        atom_maps=tuple(int(atom.GetAtomMapNum()) for atom in mol.GetAtoms()),
+        neighbors=tuple(
+            tuple(sorted(int(nb.GetIdx()) for nb in atom.GetNeighbors())) for atom in mol.GetAtoms()
+        ),
+    )
+
+
 def embed_with_rdkit(
     smiles: str,
     *,
@@ -65,25 +94,15 @@ def embed_with_rdkit(
     ``to_geometry`` is the shared constructor from :mod:`famex.embed.api`.
     It is passed in so this module can stay free of a circular import.
     """
-    chem, allchem, rdlogger = _import_rdkit()
-    rdlogger.DisableLog("rdApp.*")
-
-    text = smiles.strip()
-    if not text:
-        raise ValueError("SMILES string is empty")
-    mol = chem.MolFromSmiles(text)
-    if mol is None:
-        raise ValueError(f"Invalid SMILES {text!r}")
-    if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
-        raise ValueError(f"SMILES {text!r} contains a wildcard atom; every atom needs an element")
-    if add_h:
-        mol = chem.AddHs(mol)
+    _chem, allchem, _rdlogger = _import_rdkit()
+    mol = _prepare_rdkit_mol(smiles, add_h=add_h)
 
     params = allchem.ETKDGv3()
     params.randomSeed = int(seed)
     params.numThreads = 1
     params.enableSequentialRandomSeeds = True
     conf_ids = list(allchem.EmbedMultipleConfs(mol, numConfs=int(n_conf), params=params))
+    text = smiles.strip()
     if not conf_ids:
         raise RuntimeError(
             f"RDKit ETKDGv3 failed to embed SMILES {text!r}. "
@@ -96,7 +115,15 @@ def embed_with_rdkit(
 
     charge, multiplicity = _charge_and_multiplicity(mol)
     elements = [atom.GetSymbol() for atom in mol.GetAtoms()]
+    maps = [int(atom.GetAtomMapNum()) for atom in mol.GetAtoms()]
     return [
-        to_geometry(text, charge, multiplicity, elements, _conformer_coordinates(mol, conf_id))
+        to_geometry(
+            text,
+            charge,
+            multiplicity,
+            elements,
+            _conformer_coordinates(mol, conf_id),
+            maps,
+        )
         for conf_id in conf_ids
     ]

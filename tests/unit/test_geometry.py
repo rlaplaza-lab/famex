@@ -216,6 +216,19 @@ class TestGeometryMethods:
         geom_copy.charge = 2
         assert geom.charge == 1
 
+    def test_reorder_atoms(self):
+        geom = Geometry(
+            atoms=["O", "C"],
+            positions=[[0, 0, 0], [1.2, 0, 0]],
+            charge=0,
+            mult=1,
+        )
+        geom.info["atom_maps"] = [2, 1]
+        reordered = geom.reorder_atoms([1, 0])
+        assert reordered.get_chemical_symbols() == ["C", "O"]
+        assert reordered.info["atom_maps"] == [1, 2]
+        assert geom.get_chemical_symbols() == ["O", "C"]
+
 
 class TestGeometryStringRepresentation:
     def test_str_representation(self):

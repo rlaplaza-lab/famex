@@ -475,7 +475,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             # Tests patch ``famex.optimizers.scipy_optimizers.minimize``.
             from famex.optimizers import scipy_optimizers as _scipy_optimizers
 
-            self._scipy_result = _scipy_optimizers.minimize(  # type: ignore[call-overload]
+            self._scipy_result = _scipy_optimizers.minimize(  # type: ignore[call-overload,unused-ignore]
                 fun=self.objective,
                 x0=x0,
                 method=self.method,

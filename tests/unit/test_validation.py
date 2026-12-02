@@ -3,10 +3,12 @@ from __future__ import annotations
 import pytest
 from ase import Atoms
 
+from famex.core.explorer import Explorer
 from famex.utils.validation import (
     BackendError,
     DependencyError,
     FAMEXError,
+    require_compatible_structures,
     validate_atoms_compatibility,
 )
 from tests.test_utils import assert_error_contains
@@ -98,7 +100,9 @@ class TestValidateAtomsCompatibility:
         with pytest.raises(ValueError) as exc_info:
             validate_atoms_compatibility(atoms1, atoms2)
 
-        assert_error_contains(exc_info.value, "different atomic symbols")
+        assert_error_contains(exc_info.value, "Element mismatch at index 0")
+        assert_error_contains(exc_info.value, "H")
+        assert_error_contains(exc_info.value, "He")
 
     def test_custom_context(self):
         atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
@@ -108,3 +112,11 @@ class TestValidateAtomsCompatibility:
             validate_atoms_compatibility(atoms1, atoms2, "path segment 0")
 
         assert_error_contains(exc_info.value, "path segment 0")
+
+    def test_require_compatible_structures_and_explorer_init(self):
+        left = Atoms("CO", positions=[[0, 0, 0], [1.2, 0, 0]])
+        right = Atoms("OC", positions=[[0, 0, 0], [1.2, 0, 0]])
+        with pytest.raises(ValueError, match="Element mismatch at index 0"):
+            require_compatible_structures([left, right], ["reactant", "product"])
+        with pytest.raises(ValueError, match="Element mismatch at index 0"):
+            Explorer([left, right], backend="mock", target="path", strategy="interpolate")

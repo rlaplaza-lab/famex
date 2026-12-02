@@ -29,6 +29,7 @@ from famex.strategies.helpers import (
 )
 from famex.utils.device import resolve_backend_device
 from famex.utils.profiler import PerformanceProfiler
+from famex.utils.validation import require_compatible_structures
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -195,6 +196,10 @@ class Explorer:
             self.atoms_list: list[Atoms] = [atoms]
         else:
             self.atoms_list = list(atoms)
+
+        if len(self.atoms_list) > 1:
+            labels = [f"structure {i}" for i in range(len(self.atoms_list))]
+            require_compatible_structures(self.atoms_list, labels)
 
         self.backend = backend
         self.model_name = model_name

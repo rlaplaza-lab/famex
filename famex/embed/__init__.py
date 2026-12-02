@@ -9,7 +9,9 @@ from famex.embed.api import (
     DEFAULT_EMBEDDER,
     EMBEDDERS,
     embed_smiles,
+    embed_smiles_pair,
     normalize_embedder,
+    smiles_pair_to_atoms,
     smiles_to_atoms,
 )
 
@@ -17,6 +19,8 @@ __all__ = [
     "DEFAULT_EMBEDDER",
     "EMBEDDERS",
     "embed_smiles",
+    "embed_smiles_pair",
     "normalize_embedder",
+    "smiles_pair_to_atoms",
     "smiles_to_atoms",
 ]
