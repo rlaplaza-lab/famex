@@ -261,7 +261,8 @@ def smiles_pair_to_atoms(
 ) -> tuple[Geometry, Geometry]:
     """Embed a reactant/product SMILES pair onto one shared atom index.
 
-    ``reactant`` may be a reaction SMILES ``R>>P``. Otherwise pass both sides.
+    Pass a single reaction SMILES ``R>>P``, or both sides separately. Do not mix
+    ``R>>P`` with a second argument.
     """
     if product is None:
         split = split_reaction_smiles(reactant)
@@ -270,6 +271,11 @@ def smiles_pair_to_atoms(
                 f"Expected reactant and product SMILES, or a single 'R>>P' string; got {reactant!r}"
             )
         reactant, product = split
+    elif ">>" in reactant or ">>" in product:
+        raise ValueError(
+            "Reaction SMILES (R>>P) must be a single string; do not pass '>>' on either "
+            "side when reactant and product are given separately"
+        )
     return embed_smiles_pair(
         reactant,
         product,

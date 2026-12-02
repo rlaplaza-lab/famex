@@ -376,7 +376,7 @@ Generate and optimize reaction pathways.
   - Description
 * - `STRUCTURES...`
   - required
-  - One or more endpoints. Each may be a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, a bare numeric CID, or a single `R>>P` reaction SMILES. A bare name is SMILES. A single multi-frame XYZ is used as the path guess. Endpoints must share atom count and per-index elements. (positional)
+  - One or more endpoints. Each may be a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, a bare numeric CID, or one single-argument `R>>P` reaction SMILES. A bare name is SMILES. A single multi-frame XYZ is used as the path guess. Do not pass `R>>P` as one of two endpoints. Endpoints must share atom count and per-index elements. (positional)
 * - `--strategy`
   - `neb`
   - Path optimization strategy: `interpolate`, `neb`, `cineb`, `irc`
@@ -458,7 +458,15 @@ famex cache clear --yes       # Skip confirmation prompt
 
 `famex minima`, `famex ts`, and `famex path` accept a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID anywhere a structure is expected (including `--product` and path endpoints). A bare non-numeric name is SMILES, not a PubChem lookup. Endpoints of one calculation must have the same number of atoms **and the same element at each shared index** (two-ended methods treat index `i` as one nucleus). Mismatched counts or elements are rejected as soon as both structures are loaded, including under `--dry-run`.
 
-When both endpoints are SMILES (or a single `reactant>>product` reaction SMILES is given to `famex path`), FAMEX builds a shared atom index before coordinates are used. Explicit OpenSMILES atom-map numbers (`[C:1]`, `[O:2]`, …) are validated and followed when present. Without maps, both sides must have the same element composition; a maximum common substructure match then pairs heavy atoms by element (preserving induced bonds), leftover heavies by element (with a warning if ambiguous), hydrogens by parent when counts match, and any remaining hydrogens as a pool so migrating H (epoxide opening, etc.) can still be paired. Prefer explicit maps—including `[H:n]` for migrating hydrogens—when the correspondence matters. This graph mapping is independent of `--embedder`.
+Supported SMILES-pair forms for two-ended methods:
+
+1. `famex path 'R>>P'` — one reaction SMILES as the sole path endpoint.
+2. Two separate SMILES (path endpoints, or `famex minima` / `famex ts` with `--product`).
+3. Python: `smiles_pair_to_atoms("R>>P")` or `smiles_pair_to_atoms(reactant, product)`.
+
+`R>>P` is not valid as `--product`, and not valid as one side of a two-endpoint pair.
+
+When both endpoints are SMILES (or a single `reactant>>product` reaction SMILES is given to `famex path`), FAMEX builds a shared atom index before coordinates are used. Explicit OpenSMILES atom-map numbers (`[C:1]`, `[O:2]`, …) are validated and followed when present. Without maps, both sides must have the same element composition; a maximum common substructure match then pairs heavy atoms by element (preserving induced bonds), leftover heavies by element (with a warning if ambiguous), hydrogens by parent when counts match, and any remaining hydrogens as a pool so migrating H (epoxide opening, etc.) can still be paired. That MCS path is a deterministic heuristic, not a reaction mapper—prefer explicit maps, including `[H:n]` for migrating hydrogens, when the correspondence matters. This graph mapping is independent of `--embedder`.
 
 When the input is SMILES (or PubChem has no 3D conformer), coordinates are built internally. `--embedder` selects the method:
 
@@ -484,6 +492,7 @@ famex minima --strategy local "CCO" --backend aimnet2 --embedder pysmiles
 famex minima --strategy local "CCO" --embedder rdkit --backend aimnet2
 famex minima --strategy local pubchem:aspirin --backend aimnet2
 famex minima --strategy local cid:2244 --backend aimnet2
+famex path --strategy interpolate "CC1CO1.O>>CC(O)CO" --backend aimnet2 --dry-run
 ```
 
 ```python
@@ -493,6 +502,7 @@ from famex.io.geometry import Geometry
 geom = smiles_to_atoms("CCO")
 rdkit_geom = smiles_to_atoms("CCO", embedder="rdkit")
 reactant, product = smiles_pair_to_atoms("[C:1][C:2][O:3]", "[C:1]([O:3])[C:2]")
+rxn_r, rxn_p = smiles_pair_to_atoms("[C:1][C:2][O:3]>>[C:1]([O:3])[C:2]")
 explorer = Explorer.from_smiles(
     "CCO", backend="uma", target="minima", strategy="local", embedder="pysmiles"
 )

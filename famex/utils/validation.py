@@ -47,7 +47,7 @@ def require_compatible_structures(structures: list[Atoms], labels: list[str]) ->
         for index, (elem_0, elem_i) in enumerate(zip(symbols_0, symbols_i, strict=True)):
             if elem_0 != elem_i:
                 raise ValueError(
-                    f"Bad atom mapping at index {index}: {labels[0]} has {elem_0}, "
+                    f"Element mismatch at index {index}: {labels[0]} has {elem_0}, "
                     f"{label} has {elem_i}"
                 )
 

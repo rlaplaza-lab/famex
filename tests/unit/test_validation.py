@@ -100,7 +100,7 @@ class TestValidateAtomsCompatibility:
         with pytest.raises(ValueError) as exc_info:
             validate_atoms_compatibility(atoms1, atoms2)
 
-        assert_error_contains(exc_info.value, "Bad atom mapping at index 0")
+        assert_error_contains(exc_info.value, "Element mismatch at index 0")
         assert_error_contains(exc_info.value, "H")
         assert_error_contains(exc_info.value, "He")
 
@@ -116,7 +116,7 @@ class TestValidateAtomsCompatibility:
     def test_require_compatible_structures_and_explorer_init(self):
         left = Atoms("CO", positions=[[0, 0, 0], [1.2, 0, 0]])
         right = Atoms("OC", positions=[[0, 0, 0], [1.2, 0, 0]])
-        with pytest.raises(ValueError, match="Bad atom mapping at index 0"):
+        with pytest.raises(ValueError, match="Element mismatch at index 0"):
             require_compatible_structures([left, right], ["reactant", "product"])
-        with pytest.raises(ValueError, match="Bad atom mapping at index 0"):
+        with pytest.raises(ValueError, match="Element mismatch at index 0"):
             Explorer([left, right], backend="mock", target="path", strategy="interpolate")

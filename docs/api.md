@@ -22,9 +22,9 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
 * - {py:func}`~famex.io.geometry.read_geometry`, {py:func}`~famex.io.geometry.write_geometry`
   - I/O
   - Read and write structure files
-* - {py:func}`~famex.embed.api.smiles_to_atoms`, {py:func}`~famex.io.pubchem.fetch_pubchem`
+* - {py:func}`~famex.embed.api.smiles_to_atoms`, {py:func}`~famex.embed.api.smiles_pair_to_atoms`, {py:func}`~famex.io.pubchem.fetch_pubchem`
   - I/O
-  - Build 3D structures from SMILES or PubChem
+  - Build 3D structures from SMILES (including mapped pairs) or PubChem
 * - {py:class}`~famex.io.path_manager.PathManager`
   - I/O
   - Reaction paths: interpolation, TS guesses, duplicate removal
@@ -109,7 +109,7 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
 
 ```{eval-rst}
 .. automodule:: famex.embed.api
-   :members: smiles_to_atoms, embed_smiles
+   :members: smiles_to_atoms, smiles_pair_to_atoms, embed_smiles, embed_smiles_pair
 ```
 
 ### PubChem

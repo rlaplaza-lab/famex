@@ -38,6 +38,12 @@ def _orders_match(reactant_smi: str, product_smi: str) -> list[str]:
     return reactant_elements
 
 
+def _parent_map(spec: AtomMapSpec, index: int) -> int:
+    parents = [nb for nb in spec.neighbors[index] if spec.elements[nb] != "H"]
+    assert len(parents) == 1
+    return spec.atom_maps[parents[0]]
+
+
 class TestSharedAtomOrders:
     def test_explicit_maps_and_mcs(self) -> None:
         assert _orders_match("[CH3:1][CH2:2][OH:3]", "[OH:3][CH2:2][CH3:1]")[:3] == [
@@ -79,18 +85,39 @@ class TestSharedAtomOrders:
         else:
             pytest.fail("no methyl carbon found on reactant")
 
+    def test_mapped_migrating_hydrogen_parents(self) -> None:
+        reactant = _spec(_EPOXIDE_R)
+        product = _spec(_EPOXIDE_P_SCRAMBLED)
+        reactant_order, product_order = shared_atom_orders(reactant, product)
+        migrating = None
+        for r_index, p_index in zip(reactant_order, product_order, strict=True):
+            if reactant.atom_maps[r_index] == 6:
+                migrating = (r_index, p_index)
+                break
+        assert migrating is not None
+        r_index, p_index = migrating
+        assert reactant.atom_maps[r_index] == product.atom_maps[p_index] == 6
+        assert _parent_map(reactant, r_index) == 5
+        assert _parent_map(product, p_index) == 4
+
 
 class TestEmbedAndCLI:
     def test_embed_pairs(self) -> None:
         mapped_r, mapped_p = embed_smiles_pair(_EPOXIDE_R, _EPOXIDE_P_SCRAMBLED, seed=0)
         assert list(mapped_r.symbols) == list(mapped_p.symbols)
         assert len(mapped_r) == 13
+        assert mapped_r.info["atom_maps"] == mapped_p.info["atom_maps"]
+        assert sorted(m for m in mapped_r.info["atom_maps"] if m > 0) == list(range(1, 8))
 
         mcs_r, mcs_p = embed_smiles_pair(_EPOXIDE_R_UNMAPPED, _EPOXIDE_P_UNMAPPED_SCRAMBLED, seed=0)
         assert list(mcs_r.symbols) == list(mcs_p.symbols)
 
         rxn_r, rxn_p = smiles_pair_to_atoms("[C:1][O:2]>>[O:2][C:1]")
         assert list(rxn_r.symbols) == list(rxn_p.symbols)
+        assert rxn_r.info["atom_maps"] == rxn_p.info["atom_maps"]
+
+        with pytest.raises(ValueError, match="single string"):
+            smiles_pair_to_atoms("[C:1]O>>[C:1]=O", "CCO")
 
     def test_split_and_path_epoxide(self) -> None:
         assert split_reaction_smiles("[C:1]O>>[C:1]=O") == ("[C:1]O", "[C:1]=O")
@@ -112,3 +139,33 @@ class TestEmbedAndCLI:
             ],
         )
         assert result.exit_code == 0, result.output
+
+        reaction = CliRunner().invoke(
+            main,
+            [
+                "path",
+                "--strategy",
+                "interpolate",
+                f"{_EPOXIDE_R_UNMAPPED}>>{_EPOXIDE_P_UNMAPPED}",
+                "--backend",
+                "mock",
+                "--dry-run",
+            ],
+        )
+        assert reaction.exit_code == 0, reaction.output
+
+        mixed = CliRunner().invoke(
+            main,
+            [
+                "path",
+                "--strategy",
+                "interpolate",
+                f"{_EPOXIDE_R_UNMAPPED}>>{_EPOXIDE_P_UNMAPPED}",
+                _EPOXIDE_P_UNMAPPED_SCRAMBLED,
+                "--backend",
+                "mock",
+                "--dry-run",
+            ],
+        )
+        assert mixed.exit_code != 0
+        assert "single string" in mixed.output
