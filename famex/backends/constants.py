@@ -80,6 +80,7 @@ INSTALL_COMMANDS: dict[str, str] = {
     "torch": "torch",
     "sella": "sella",
     BACKEND_AIMNET2: "torch",
+    "aimnet": "famex[aimnet]",
     "fairchem": _FAIRCHEM_PACKAGE,
     BACKEND_UMA: _FAIRCHEM_PACKAGE,
     BACKEND_MACE: "mace-torch",

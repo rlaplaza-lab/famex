@@ -1,19 +1,22 @@
 """AIMNET2 Machine Learning Potential integration for ASE.
 
-This module implements a native AIMNet2 calculator without external dependencies,
-based on the AIMNet2 repository implementation.
+This module implements a native AIMNet2 calculator without external dependencies
+for legacy TorchScript checkpoints, plus an optional path through the official
+``aimnet`` package for newer families (2025 / NSE / rxn).
 """
 
 from __future__ import annotations
 
 import os
+import warnings
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 import numpy as np
 from ase.calculators.calculator import all_changes
 
 from famex.backends.cache import download_and_cache_model
+from famex.backends.constants import format_install_command
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
@@ -35,6 +38,34 @@ logger = get_famex_logger(__name__)
 # Lazy torch import - will be None until needed
 _torch = None
 
+# One-time warning when closed-shell models are used with mult > 1.
+_CLOSED_SHELL_MULT_WARNED = False
+
+Aimnet2BackendKind = Literal["torchscript", "aimnet"]
+
+# HCNO only for aimnet2-rxn.
+_RXN_ALLOWED_NUMBERS = frozenset({1, 6, 7, 8})
+
+# Package-model aliases and ensemble-member prefixes (official aimnet package).
+_AIMNET_PACKAGE_ALIASES: dict[str, str] = {
+    "aimnet2-2025": "aimnet2-2025",
+    "aimnet2_2025": "aimnet2-2025",
+    "aimnet2-nse": "aimnet2-nse",
+    "aimnet2nse": "aimnet2-nse",
+    "aimnet2-rxn": "aimnet2-rxn",
+    "aimnet2rxn": "aimnet2-rxn",
+    "aimnet2_rxn": "aimnet2-rxn",
+}
+
+_AIMNET_PACKAGE_PREFIXES: tuple[str, ...] = (
+    "aimnet2-nse_",
+    "aimnet2-rxn_",
+    "aimnet2-b973c-2025-",
+    "aimnet2_b973c_2025_d3_",
+    "aimnet2nse_",
+    "aimnet2_rxn_",
+)
+
 
 def _get_torch() -> Any:
     """Get torch module, importing it lazily."""
@@ -55,13 +86,88 @@ class _LazyTorch:
 
 torch = _LazyTorch()
 
-# Model registry - mapping model names to download URLs
+# Model registry - mapping model names to TorchScript zoo download paths
 MODEL_REGISTRY = {
     "aimnet2": "aimnet2/aimnet2_wb97m_0",
     "aimnet2_wb97m": "aimnet2/aimnet2_wb97m_0",
     "aimnet2_b973c": "aimnet2/aimnet2_b973c_0",
     "aimnet2-qr": "aimnet2-qr/aimnet2-qr_b97md4_qzvp_2",
 }
+
+
+def _canonical_package_alias(model_name: str) -> str | None:
+    """Return the canonical aimnet package alias, or None if not a package model."""
+    if model_name in _AIMNET_PACKAGE_ALIASES:
+        return _AIMNET_PACKAGE_ALIASES[model_name]
+    for prefix in _AIMNET_PACKAGE_PREFIXES:
+        if model_name.startswith(prefix):
+            return model_name
+    return None
+
+
+def is_aimnet_package_model(model_name: str) -> bool:
+    """Return True if *model_name* loads through the official aimnet package."""
+    return _canonical_package_alias(model_name) is not None
+
+
+def is_aimnet2_rxn_model(model_name: str) -> bool:
+    """Return True if *model_name* is an AIMNet2-rxn family alias."""
+    canonical = _canonical_package_alias(model_name)
+    if canonical is None:
+        return False
+    lowered = canonical.lower()
+    return lowered == "aimnet2-rxn" or lowered.startswith(("aimnet2-rxn_", "aimnet2_rxn_"))
+
+
+def is_closed_shell_aimnet2_model(model_name: str) -> bool:
+    """Return True for AIMNet2 families that lack open-shell (NSE) channels."""
+    canonical = _canonical_package_alias(model_name)
+    if canonical is None:
+        return True  # TorchScript zoo models are closed-shell.
+    lowered = canonical.lower()
+    return not (lowered == "aimnet2-nse" or lowered.startswith(("aimnet2-nse_", "aimnet2nse")))
+
+
+def resolve_aimnet2_backend(model_name: str) -> tuple[Aimnet2BackendKind, str]:
+    """Resolve to ``("aimnet", alias)`` or ``("torchscript", path)``."""
+    canonical = _canonical_package_alias(model_name)
+    if canonical is not None:
+        return "aimnet", canonical
+    return "torchscript", get_model_path(model_name)
+
+
+def validate_aimnet2_rxn_system(charge: float | int, atomic_numbers: Sequence[int]) -> None:
+    """Raise ``ValueError`` if the system is outside AIMNet2-rxn scope."""
+    if int(charge) != 0:
+        msg = (
+            "aimnet2-rxn only supports net-neutral systems (zwitterions OK). "
+            "For ions, use --model-name aimnet2 or aimnet2-nse."
+        )
+        raise ValueError(msg)
+    bad = sorted({int(z) for z in atomic_numbers if int(z) not in _RXN_ALLOWED_NUMBERS})
+    if bad:
+        msg = (
+            "aimnet2-rxn only supports elements H, C, N, O "
+            f"(atomic numbers {{1, 6, 7, 8}}); found unsupported numbers {bad}. "
+            "For broader elements use --model-name aimnet2 or aimnet2-nse."
+        )
+        raise ValueError(msg)
+
+
+def warn_closed_shell_mult(model_name: str, mult: int) -> None:
+    """Warn once when a closed-shell AIMNet2 model is used with mult > 1."""
+    global _CLOSED_SHELL_MULT_WARNED
+    if mult <= 1 or _CLOSED_SHELL_MULT_WARNED or not is_closed_shell_aimnet2_model(model_name):
+        return
+    _CLOSED_SHELL_MULT_WARNED = True
+    warnings.warn(
+        (
+            f"AIMNet2 model '{model_name}' is closed-shell and ignores spin channels; "
+            "for open-shell systems (mult > 1) use --model-name aimnet2-nse."
+        ),
+        UserWarning,
+        stacklevel=2,
+    )
 
 
 def get_model_path(model_name: str) -> str:
@@ -97,6 +203,15 @@ def get_model_path(model_name: str) -> str:
     if os.path.isfile(model_name):
         logger.info("Found model file: %s", model_name)
         return model_name
+
+    package_alias = _canonical_package_alias(model_name)
+    if package_alias is not None:
+        install = format_install_command("aimnet")
+        msg = (
+            f"Model '{model_name}' requires the official aimnet package "
+            f"(not the TorchScript model zoo). Install with: {install}."
+        )
+        raise ValueError(msg)
 
     # Check aliases
     model_path = MODEL_REGISTRY.get(model_name, model_name)
@@ -403,6 +518,11 @@ class AIMNet2Potential(BasePotential):
     molecular property prediction and geometry optimization, excelling at
     modeling neutral, charged, organic, and elemental-organic systems.
 
+    Legacy aliases (``aimnet2``, ``aimnet2_wb97m``, ``aimnet2_b973c``,
+    ``aimnet2-qr``) load TorchScript checkpoints with torch only. Newer
+    families (``aimnet2-2025``, ``aimnet2-nse``, ``aimnet2-rxn``) require the
+    official ``aimnet`` package (``pip install famex[aimnet]``).
+
     Parameters
     ----------
     model_name : str, default "aimnet2"
@@ -445,6 +565,7 @@ class AIMNet2Potential(BasePotential):
         deps.require("torch", purpose="AIMNet2 potentials")
 
         self._calc: Any | None = None
+        self._uses_aimnet_package = False
         self.charge = charge
         self.mult = mult
 
@@ -458,22 +579,75 @@ class AIMNet2Potential(BasePotential):
     # ASE-compatible properties (class attribute like other potentials)
     implemented_properties = ["energy", "forces", "hessian"]
 
+    def _sync_package_charge_mult(self) -> None:
+        """Push FAMEX charge/mult onto atoms.info and AIMNet2ASE."""
+        calc = self._calc
+        if not self._uses_aimnet_package or calc is None:
+            return
+        if self.atoms is not None:
+            self.atoms.info["charge"] = int(self.charge)
+            self.atoms.info["spin"] = int(self.mult)
+            self.atoms.info["mult"] = int(self.mult)
+        calc.set_charge(self.charge)
+        calc.set_mult(self.mult)
+
+    def _validate_system_for_model(self, atoms: Atoms) -> None:
+        """Reject systems outside the selected model's scope (e.g. aimnet2-rxn)."""
+        name = self.model_name or "aimnet2"
+        if is_aimnet2_rxn_model(name):
+            validate_aimnet2_rxn_system(self.charge, atoms.numbers)
+
+    def _prepare_evaluation(self, atoms: Atoms | None = None) -> Atoms:
+        """Load calculator, validate scope, sync charge/mult; return atoms."""
+        if atoms is not None:
+            self.atoms = atoms
+        self.ensure_loaded()
+        if self.atoms is None:
+            msg = "No atoms provided for AIMNet2 calculation"
+            raise ValueError(msg)
+        self._validate_system_for_model(self.atoms)
+        if self._uses_aimnet_package:
+            self._sync_package_charge_mult()
+        else:
+            warn_closed_shell_mult(self.model_name or "aimnet2", self.mult)
+        return self.atoms
+
     def _load_calculator(self) -> None:
-        """Load the AIMNET2 model directly."""
+        """Load TorchScript or official aimnet package calculator."""
         try:
             if self.model_name is None:
                 self.model_name = "aimnet2"
 
-            model_path = get_model_path(self.model_name)
+            kind, identifier = resolve_aimnet2_backend(self.model_name)
+            if kind == "aimnet":
+                deps.require("aimnet", purpose=f"AIMNet2 model '{self.model_name}'")
+                from aimnet.calculators import AIMNet2ASE, AIMNet2Calculator
 
-            with quiet_backend_loading(
-                "aimnet2",
-                self.model_name,
-                model_path,
-                self.device,
-                show_model_info=False,
-            ):
-                self._calc = NativeAIMNet2Calculator(model_path, device=self.device)
+                with quiet_backend_loading(
+                    "aimnet2",
+                    self.model_name,
+                    identifier,
+                    self.device,
+                    show_model_info=False,
+                ):
+                    base = AIMNet2Calculator(identifier, device=self.device)
+                    self._calc = AIMNet2ASE(base, charge=self.charge, mult=self.mult)
+                self._uses_aimnet_package = True
+                return
+
+            if kind == "torchscript":
+                with quiet_backend_loading(
+                    "aimnet2",
+                    self.model_name,
+                    identifier,
+                    self.device,
+                    show_model_info=False,
+                ):
+                    self._calc = NativeAIMNet2Calculator(identifier, device=self.device)
+                self._uses_aimnet_package = False
+                return
+
+            assert_never(kind)
 
         except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
             raise_backend_load_error("aimnet2", self.model_name, exc)
@@ -488,11 +662,13 @@ class AIMNet2Potential(BasePotential):
         if properties is None:
             properties = ["energy", "forces"]
         super().calculate(atoms, properties, system_changes)
+        atoms = self._prepare_evaluation(self.atoms)
 
-        atoms = atoms if atoms is not None else self.atoms
-        if atoms is None:
-            msg = "No atoms provided for calculation"
-            raise ValueError(msg)
+        if self._uses_aimnet_package:
+            calc = self._require_calc()
+            calc.calculate(atoms, properties, system_changes)
+            self.results = dict(calc.results)
+            return
 
         data = {
             "coord": atoms.positions,
@@ -518,8 +694,18 @@ class AIMNet2Potential(BasePotential):
             hessian = results["hessian"].detach().cpu().numpy()
             self.results["hessian"] = symmetrize_hessian(hessian)
 
+    def get_potential_energy(
+        self,
+        atoms: Atoms | None = None,
+        force_consistent: bool = False,
+    ) -> float:
+        """Get potential energy."""
+        atoms = self._prepare_evaluation(atoms)
+        return float(super().get_potential_energy(atoms, force_consistent))
+
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces."""
+        atoms = self._prepare_evaluation(atoms)
         forces = super().get_forces(atoms)
         if forces is None:
             msg = "Forces calculation returned None"
@@ -527,30 +713,28 @@ class AIMNet2Potential(BasePotential):
         return forces
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get analytical Hessian matrix (3N x 3N) from AIMNet2's autograd."""
-        if atoms is not None:
-            self.atoms = atoms
-
+        """Get analytical Hessian matrix (3N x 3N) in eV/Å²."""
+        atoms = self._prepare_evaluation(atoms)
         calc = self._require_calc()
 
-        if self.atoms is None:
-            msg = "No atoms available for Hessian calculation"
-            raise ValueError(msg)
+        if self._uses_aimnet_package:
+            hessian_arr = np.asarray(calc.get_hessian(atoms), dtype=np.float64)
+            hessian_arr = coerce_square_hessian_shape(hessian_arr, len(atoms))
+            hessian_arr = symmetrize_hessian(hessian_arr)
+            self.results["hessian"] = hessian_arr
+            return hessian_arr
 
         data = {
-            "coord": self.atoms.positions,
-            "numbers": self.atoms.numbers,
+            "coord": atoms.positions,
+            "numbers": atoms.numbers,
             "charge": float(self.charge),
             "mult": float(self.mult),
         }
-
         results = calc(data, forces=True, hessian=True)
-
         hessian: np.ndarray = np.asarray(
             results["hessian"].detach().cpu().numpy(), dtype=np.float64
         )
-        hessian = coerce_square_hessian_shape(hessian, len(self.atoms))
-
+        hessian = coerce_square_hessian_shape(hessian, len(atoms))
         hessian = symmetrize_hessian(hessian)
         self.results["hessian"] = hessian
         return hessian
