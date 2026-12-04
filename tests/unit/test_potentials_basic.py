@@ -259,3 +259,71 @@ class TestHessianPropertyAdvertising:
 
         assert "hessian" not in TBLitePotential.implemented_properties
         assert not hasattr(TBLitePotential, "get_hessian")
+
+
+class TestTBLiteChargeMultiplicity:
+    def test_factory_mult_propagates_to_tblite(self):
+        import sys
+        from unittest.mock import MagicMock
+
+        from famex.backends.registry import create_calculator
+        from famex.potentials.tblite_potential import TBLitePotential
+
+        mock_tblite_cls = MagicMock()
+        mock_ase_module = MagicMock()
+        mock_ase_module.TBLite = mock_tblite_cls
+        mock_tblite_module = MagicMock()
+        mock_tblite_module.ase = mock_ase_module
+
+        with (
+            patch("famex.potentials.tblite_potential.deps") as mock_deps,
+            patch.dict(
+                sys.modules,
+                {"tblite": mock_tblite_module, "tblite.ase": mock_ase_module},
+            ),
+        ):
+            mock_deps.has.return_value = True
+            calc = create_calculator(
+                backend="tblite",
+                model_name="GFN2-xTB",
+                model_path=None,
+                device="cpu",
+                default_charge=0,
+                default_spin=1,
+                charge=-1,
+                mult=2,
+                use_cache=False,
+                verbose=0,
+            )
+            assert isinstance(calc, TBLitePotential)
+            assert calc.charge == -1
+            assert calc.mult == 2
+            calc._load_calculator()
+
+        mock_tblite_cls.assert_called_once()
+        kwargs = mock_tblite_cls.call_args.kwargs
+        assert kwargs["charge"] == -1
+        assert kwargs["multiplicity"] == 2
+
+    def test_multiplicity_alias_and_atoms_info_fallback(self):
+        from famex.potentials.tblite_potential import TBLitePotential
+
+        pot = TBLitePotential(multiplicity=3, default_charge=0, default_spin=1)
+        assert pot.mult == 3
+        charge, mult = pot._resolve_charge_mult(None)
+        assert charge == 0
+        assert mult == 3
+
+        atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        atoms.info["charge"] = 1
+        atoms.info["spin"] = 2
+        pot_defaults = TBLitePotential()
+        charge, mult = pot_defaults._resolve_charge_mult(atoms)
+        assert charge == 1
+        assert mult == 2
+
+    def test_conflicting_mult_and_multiplicity_raises(self):
+        from famex.potentials.tblite_potential import TBLitePotential
+
+        with pytest.raises(ValueError, match="Conflicting spin values"):
+            TBLitePotential(mult=2, multiplicity=3)

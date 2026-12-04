@@ -87,7 +87,10 @@ class TBLitePotential(BasePotential):
         method: str | None = None,
         model_name: str | None = None,
         charge: int | None = None,
+        mult: int | None = None,
         multiplicity: int | None = None,
+        default_charge: int = 0,
+        default_spin: int = 1,
         accuracy: float = 1.0,
         electronic_temperature: float = 300.0,
         max_iterations: int = 250,
@@ -104,11 +107,18 @@ class TBLitePotential(BasePotential):
 
         Level of theory is ``method`` / ``model_name`` (default ``GFN2-xTB``),
         matching how PySCF uses ``model_name="xc/basis"``.
+        ``mult`` is the factory name; ``multiplicity`` is a TBLite-style alias.
         """
+        if mult is not None and multiplicity is not None and mult != multiplicity:
+            msg = f"Conflicting spin values: mult={mult}, multiplicity={multiplicity}"
+            raise ValueError(msg)
+
         resolved = method or model_name or DEFAULT_TBLITE_MODEL
         self.method = resolved
         self.charge = charge
-        self.multiplicity = multiplicity
+        self.mult = mult if mult is not None else multiplicity
+        self.default_charge = int(default_charge)
+        self.default_spin = int(default_spin)
         self.accuracy = accuracy
         self.electronic_temperature = electronic_temperature
         self.max_iterations = max_iterations
@@ -122,6 +132,20 @@ class TBLitePotential(BasePotential):
         self._calc: Any | None = None
 
         super().__init__(backend="tblite", model_name=resolved, **kwargs)
+
+    def _resolve_charge_mult(self, atoms: Atoms | None = None) -> tuple[int, int]:
+        """Resolve total charge and spin multiplicity for TBLite."""
+        info = atoms.info if atoms is not None else {}
+        charge = (
+            int(self.charge)
+            if self.charge is not None
+            else int(info.get("charge", self.default_charge))
+        )
+        mult = int(self.mult) if self.mult is not None else int(info.get("spin", self.default_spin))
+        if mult < 1:
+            msg = f"Spin multiplicity must be >= 1, got {mult}"
+            raise ValueError(msg)
+        return charge, mult
 
     def _load_calculator(self) -> None:
         """Load the TBLite calculator implementation."""
@@ -140,8 +164,11 @@ class TBLitePotential(BasePotential):
 
                 from tblite.ase import TBLite
 
-                calc_kwargs = {
+                charge, mult = self._resolve_charge_mult(self.atoms)
+                calc_kwargs: dict[str, Any] = {
                     "method": self.method,
+                    "charge": charge,
+                    "multiplicity": mult,
                     "accuracy": self.accuracy,
                     "electronic_temperature": self.electronic_temperature,
                     "max_iterations": self.max_iterations,
@@ -151,10 +178,6 @@ class TBLitePotential(BasePotential):
                     "verbosity": 0,
                 }
 
-                if self.charge is not None:
-                    calc_kwargs["charge"] = self.charge
-                if self.multiplicity is not None:
-                    calc_kwargs["multiplicity"] = self.multiplicity
                 if self.electric_field is not None:
                     calc_kwargs["electric_field"] = self.electric_field
                 if self.spin_polarization is not None:
@@ -182,12 +205,9 @@ class TBLitePotential(BasePotential):
         # After _load_calculator() returns without exception, _calc is guaranteed to be set
         assert self._calc is not None
 
-        # Delegate to the underlying TBLite calculator
-        # Suppress verbose output unless FAMEX verbosity is 3 or higher
-        # Note: verbosity is set once during calculator initialization, not here
-        # External library call can raise exceptions even with valid object:
-        # - RuntimeError: Calculation failures (convergence, numerical issues, etc.)
-        # - AttributeError: Method might not exist (though unlikely after initialization)
+        charge, mult = self._resolve_charge_mult(self.atoms)
+        self._calc.set(charge=charge, multiplicity=mult)
+
         try:
             with suppress_tblite_output():
                 self._calc.calculate(self.atoms, properties, system_changes)
