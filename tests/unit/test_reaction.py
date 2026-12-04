@@ -20,6 +20,14 @@ from famex.io.reaction import (
     load_complex,
     split_reaction_smiles,
 )
+from famex.io.reaction_mapping import (
+    connected_components,
+    conserved_components,
+    permute_atoms,
+    solve_mapping,
+    subfragment_rmsd,
+)
+from famex.utils.kabsch import kabsch_rmsd
 
 pytest.importorskip("pysmiles")
 
@@ -42,10 +50,83 @@ def _heavy_bonds(atoms: Atoms, pairs) -> set[tuple[int, int]]:
     return {tuple(pair) for pair in pairs if symbols[pair[0]] != "H" and symbols[pair[1]] != "H"}
 
 
-def _assert_no_ch_changes(atoms: Atoms, formed, broken) -> None:
-    symbols = atoms.get_chemical_symbols()
-    for i, j in list(formed) + list(broken):
-        assert {symbols[i], symbols[j]} != {"C", "H"}
+def _dist(atoms: Atoms, i: int, j: int) -> float:
+    return float(np.linalg.norm(atoms.positions[i] - atoms.positions[j]))
+
+
+def _pairwise(positions: np.ndarray, idxs: list[int]) -> np.ndarray:
+    pos = positions[np.asarray(idxs, dtype=int)]
+    return np.linalg.norm(pos[:, None, :] - pos[None, :, :], axis=2)
+
+
+def _proper_rotation(seed: int) -> np.ndarray:
+    rotation, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(3, 3)))
+    if np.linalg.det(rotation) < 0:
+        rotation[:, 0] *= -1.0
+    return rotation
+
+
+def _assert_docked(
+    reactant_smi: str,
+    product_smi: str,
+    *,
+    mobile: int,
+    n_formed: int,
+    n_broken: int,
+    formed_elems: set[frozenset[str]] | None = None,
+    broken_elems: set[frozenset[str]] | None = None,
+    forbid_ch: bool = False,
+    min_pieces: int | None = None,
+    contact_atol: float = 0.2,
+) -> list[Atoms]:
+    """Align endpoints and check bond changes, contact matching, and piece rigidity."""
+    reactant = Geometry.from_smiles(reactant_smi)
+    product = Geometry.from_smiles(product_smi)
+    mapping = solve_mapping(reactant, product)
+    reordered = permute_atoms(product, mapping)
+    undocked = reactant.copy() if mobile == 0 else reordered
+    fixed_span = _max_span((product if mobile == 0 else reactant).positions)
+    n = len(reactant)
+    pieces = conserved_components(n, list(range(n)), get_bonds(reactant), get_bonds(reordered))
+    if min_pieces is not None:
+        assert len(pieces) >= min_pieces
+        assert len(pieces) > len(connected_components(n, get_bonds(reactant)))
+
+    aligned = align_endpoints([reactant, product])
+    formed = _heavy_bonds(aligned[0], aligned[0].info.get("formed_bonds", []))
+    broken = _heavy_bonds(aligned[0], aligned[0].info.get("broken_bonds", []))
+    assert len(formed) == n_formed and len(broken) == n_broken
+    symbols = aligned[0].get_chemical_symbols()
+    if forbid_ch:
+        for i, j in formed | broken:
+            assert {symbols[i], symbols[j]} != {"C", "H"}
+    if formed_elems is not None:
+        assert {frozenset({symbols[i], symbols[j]}) for i, j in formed} == formed_elems
+    if broken_elems is not None:
+        assert {frozenset({symbols[i], symbols[j]}) for i, j in broken} == broken_elems
+
+    docked, reference = aligned[mobile], aligned[1 - mobile]
+    for i, j in formed | broken:
+        undocked_d = _dist(undocked, i, j)
+        docked_d = _dist(docked, i, j)
+        ref_d = _dist(reference, i, j)
+        assert abs(docked_d - ref_d) < contact_atol
+        # Undocked contact still disagrees with the intact side; docking closes the gap.
+        if ref_d < 2.0:
+            assert undocked_d > 2.5
+        else:
+            assert undocked_d < 2.0
+
+    for piece in pieces:
+        if len(piece) < 2:
+            continue
+        assert np.allclose(
+            _pairwise(docked.positions, piece),
+            _pairwise(undocked.positions, piece),
+            atol=1e-6,
+        )
+    assert abs(_max_span(reference.positions) - fixed_span) < 1e-6
+    return aligned
 
 
 def test_split_reaction_smiles() -> None:
@@ -63,52 +144,41 @@ def test_formula_mismatch_raises() -> None:
 def test_explicit_atom_map_preserves_hydroxyl_after_rotation() -> None:
     reactant = Geometry.from_smiles("[CH3:1][OH:2]")
     product = Geometry.from_smiles("[OH:2][CH3:1]")
-    rng = np.random.default_rng(2)
-    rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
-    if np.linalg.det(rotation) < 0:
-        rotation[:, 0] *= -1.0
-    product.set_positions(product.get_positions() @ rotation.T + np.array([5.0, -3.0, 2.0]))
+    product.set_positions(
+        product.get_positions() @ _proper_rotation(2).T + np.array([5.0, -3.0, 2.0])
+    )
     aligned = align_endpoints([reactant, product])
     assert aligned[0].info.get("atom_map") == aligned[1].info.get("atom_map")
     symbols = list(aligned[0].get_chemical_symbols())
-    o_idx = symbols.index("O")
-    c_idx = symbols.index("C")
-    r_bonds = set(get_bonds(aligned[0]))
-    p_bonds = set(get_bonds(aligned[1]))
-    r_h_on_o = [
-        j if i == o_idx else i
-        for i, j in r_bonds
-        if o_idx in (i, j) and (i if j == o_idx else j) != c_idx
-    ]
-    assert r_h_on_o == [
-        j if i == o_idx else i
-        for i, j in p_bonds
-        if o_idx in (i, j) and (i if j == o_idx else j) != c_idx
-    ]
-    assert len(r_h_on_o) == 1 and symbols[r_h_on_o[0]] == "H"
+    o_idx, c_idx = symbols.index("O"), symbols.index("C")
+
+    def h_on_o(bonds: set[tuple[int, int]]) -> list[int]:
+        return [
+            j if i == o_idx else i
+            for i, j in bonds
+            if o_idx in (i, j) and (i if j == o_idx else j) != c_idx
+        ]
+
+    r_h = h_on_o(set(get_bonds(aligned[0])))
+    assert r_h == h_on_o(set(get_bonds(aligned[1])))
+    assert len(r_h) == 1 and symbols[r_h[0]] == "H"
     assert aligned[0].info.get("formed_bonds") == []
     assert aligned[0].info.get("broken_bonds") == []
 
 
 def test_unmapped_diels_alder_docks_forming_bonds() -> None:
-    reactant = Geometry.from_smiles("C=CC=C.C=C")
-    product = Geometry.from_smiles("C1CCC=CC1")
-    product_span = _max_span(product.positions)
-    aligned = align_endpoints([reactant, product])
-    assert list(aligned[0].get_chemical_symbols()) == list(aligned[1].get_chemical_symbols())
-    formed = _heavy_bonds(aligned[0], aligned[0].info.get("formed_bonds", []))
-    assert len(formed) == 2
-    assert _heavy_bonds(aligned[0], aligned[0].info.get("broken_bonds", [])) == set()
-    symbols = aligned[0].get_chemical_symbols()
-    for i, j in formed:
-        assert {symbols[i], symbols[j]} == {"C"}
-        dist = float(np.linalg.norm(aligned[0].positions[i] - aligned[0].positions[j]))
-        assert 0.9 < dist < 2.5
-    assert abs(_max_span(aligned[1].positions) - product_span) < 1e-6
+    _assert_docked(
+        "C=CC=C.C=C",
+        "C1CCC=CC1",
+        mobile=0,
+        n_formed=2,
+        n_broken=0,
+        formed_elems={frozenset({"C"})},
+    )
 
 
 @pytest.mark.parametrize(
-    ("reactant_smi", "product_smi", "n_formed", "n_broken", "short_side"),
+    ("reactant_smi", "product_smi", "n_formed", "n_broken", "mobile"),
     [
         ("C=O.O", "OC(O)", 1, 0, 0),
         ("OC(O)", "C=O.O", 0, 1, 1),
@@ -119,42 +189,118 @@ def test_formaldehyde_hydration_both_directions(
     product_smi: str,
     n_formed: int,
     n_broken: int,
-    short_side: int,
+    mobile: int,
 ) -> None:
-    reactant = Geometry.from_smiles(reactant_smi)
-    product = Geometry.from_smiles(product_smi)
-    r_span = _max_span(reactant.positions)
-    aligned = align_endpoints([reactant, product])
-    formed = aligned[0].info.get("formed_bonds", [])
-    broken = aligned[0].info.get("broken_bonds", [])
-    heavy_formed = _heavy_bonds(aligned[0], formed)
-    heavy_broken = _heavy_bonds(aligned[0], broken)
-    assert len(heavy_formed) == n_formed
-    assert len(heavy_broken) == n_broken
-    _assert_no_ch_changes(aligned[0], formed, broken)
-    changed = next(iter(heavy_formed or heavy_broken))
-    symbols = aligned[0].get_chemical_symbols()
-    assert {symbols[changed[0]], symbols[changed[1]]} == {"C", "O"}
-    i, j = changed
-    dist = float(
-        np.linalg.norm(aligned[short_side].positions[i] - aligned[short_side].positions[j])
+    _assert_docked(
+        reactant_smi,
+        product_smi,
+        mobile=mobile,
+        n_formed=n_formed,
+        n_broken=n_broken,
+        formed_elems={frozenset({"C", "O"})} if n_formed else set(),
+        broken_elems={frozenset({"C", "O"})} if n_broken else set(),
+        forbid_ch=True,
     )
-    assert 0.9 < dist < 2.0
-    if short_side == 1:
-        assert abs(_max_span(aligned[0].positions) - r_span) < 1e-6
 
 
 def test_cyclobutane_dissociation_docks_product_fragments() -> None:
-    reactant = Geometry.from_smiles("C1CCC1")
-    product = Geometry.from_smiles("C=C.C=C")
-    r_span = _max_span(reactant.positions)
+    _assert_docked(
+        "C1CCC1",
+        "C=C.C=C",
+        mobile=1,
+        n_formed=0,
+        n_broken=2,
+        broken_elems={frozenset({"C"})},
+        contact_atol=0.05,
+    )
+
+
+def test_substitution_docks_conserved_subfragments() -> None:
+    _assert_docked(
+        "CCl.O",
+        "CO.Cl",
+        mobile=0,
+        n_formed=1,
+        n_broken=1,
+        formed_elems={frozenset({"C", "O"})},
+        broken_elems={frozenset({"C", "Cl"})},
+        min_pieces=2,
+        contact_atol=0.05,
+    )
+
+
+def test_claisen_rearrangement_docks_conserved_subfragments() -> None:
+    _assert_docked(
+        "C=COCC=C",
+        "C=CCCC=O",
+        mobile=0,
+        n_formed=1,
+        n_broken=1,
+        formed_elems={frozenset({"C"})},
+        broken_elems={frozenset({"C", "O"})},
+        min_pieces=2,
+    )
+
+
+def test_rigid_copy_preserves_pairwise_distances() -> None:
+    reactant = Geometry.from_smiles("CCO")
+    product = reactant.copy()
+    product.set_positions(
+        product.get_positions() @ _proper_rotation(7).T + np.array([4.0, -1.0, 2.5])
+    )
+    before_r, before_p = reactant.get_positions().copy(), product.get_positions().copy()
+    n = len(reactant)
+    assert (
+        len(conserved_components(n, list(range(n)), get_bonds(reactant), get_bonds(product))) == 1
+    )
     aligned = align_endpoints([reactant, product])
-    broken = _heavy_bonds(aligned[0], aligned[0].info.get("broken_bonds", []))
-    assert len(broken) == 2
-    for i, j in broken:
-        dist = float(np.linalg.norm(aligned[1].positions[i] - aligned[1].positions[j]))
-        assert 0.9 < dist < 2.5
-    assert abs(_max_span(aligned[0].positions) - r_span) < 1e-6
+    assert np.allclose(
+        _pairwise(aligned[0].positions, list(range(n))), _pairwise(before_r, list(range(n)))
+    )
+    assert np.allclose(
+        _pairwise(aligned[1].positions, list(range(n))), _pairwise(before_p, list(range(n)))
+    )
+    assert aligned[0].info.get("formed_bonds") == []
+    assert aligned[0].info.get("broken_bonds") == []
+
+
+def test_conserved_components_and_subfragment_rmsd() -> None:
+    reactant = Atoms(
+        "CCHHHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [-0.3, 0.9, 0.0],
+            [-0.3, -0.5, 0.8],
+            [1.8, 0.9, 0.0],
+            [1.8, -0.5, 0.8],
+        ],
+    )
+    reactant.info["bonds"] = [[0, 1], [0, 2], [0, 3], [1, 4], [1, 5]]
+    product = reactant.copy()
+    product.info["bonds"] = [[0, 2], [0, 3], [1, 4], [1, 5]]
+    pieces = conserved_components(6, list(range(6)), get_bonds(reactant), get_bonds(product))
+    assert {frozenset(p) for p in pieces} == {frozenset({0, 2, 3}), frozenset({1, 4, 5})}
+
+    same = Geometry.from_smiles("CCO")
+    other = same.copy()
+    other.set_positions(other.get_positions() @ _proper_rotation(3).T + np.array([1.0, 2.0, -0.5]))
+    identity = list(range(len(same)))
+    heavy = [i for i, s in enumerate(same.get_chemical_symbols()) if s != "H"]
+    assert (
+        abs(
+            subfragment_rmsd(
+                identity,
+                get_bonds(same),
+                get_bonds(other),
+                same.get_positions(),
+                other.get_positions(),
+                atom_indices=heavy,
+            )
+            - kabsch_rmsd(same.get_positions()[heavy], other.get_positions()[heavy])
+        )
+        < 1e-9
+    )
 
 
 def test_file_geometries_are_not_docked() -> None:
@@ -163,8 +309,7 @@ def test_file_geometries_are_not_docked() -> None:
     product = reactant.copy()
     product.set_positions(product.get_positions() + np.array([1.0, 0.0, 0.0]))
     product.info["bonds"] = [[0, 1], [0, 2]]
-    before_r = reactant.get_positions().copy()
-    before_p = product.get_positions().copy()
+    before_r, before_p = reactant.get_positions().copy(), product.get_positions().copy()
     aligned = align_endpoints([reactant, product])
     assert list(aligned[1].info["endpoint_map"]) == list(range(len(reactant)))
     assert np.allclose(aligned[0].get_positions(), before_r)
@@ -237,8 +382,7 @@ def test_charge_spin_conflict_raises() -> None:
 
 
 def test_assembled_complex_uses_overall_charge_spin() -> None:
-    a = _water()
-    b = _water()
+    a, b = _water(), _water()
     ensure_atoms_charge_spin(a, 0, 1, overwrite=True)
     ensure_atoms_charge_spin(b, 0, 1, overwrite=True)
     complex_atoms = concatenate_fragments([a, b], charge=-1, spin=2)

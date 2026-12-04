@@ -11,7 +11,7 @@ from ase import Atoms
 from famex.io.geometry import Geometry
 from famex.io.reaction_assemble import formula, get_atom_map, get_bonds
 from famex.utils.hessian_ops import bond_key
-from famex.utils.kabsch import kabsch_rmsd, kabsch_transform
+from famex.utils.kabsch import kabsch_transform
 
 _MAP_NODE_BUDGET = 250_000
 
@@ -55,6 +55,83 @@ def bond_changes(
         bond_key(i, j) for i, j in reactant_bonds if bond_key(mapping[i], mapping[j]) not in p_set
     )
     return formed, broken
+
+
+def connected_components(n: int, bonds: Sequence[tuple[int, int]]) -> list[list[int]]:
+    """Return connected components of an undirected bond graph on ``n`` atoms."""
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, j in bonds:
+        ra, rb = find(i), find(j)
+        if ra != rb:
+            parent[rb] = ra
+    groups: dict[int, list[int]] = defaultdict(list)
+    for idx in range(n):
+        groups[find(idx)].append(idx)
+    return [sorted(vals) for vals in groups.values()]
+
+
+def conserved_components(
+    n: int,
+    mapping: Sequence[int],
+    reactant_bonds: Sequence[tuple[int, int]],
+    product_bonds: Sequence[tuple[int, int]],
+    *,
+    atom_indices: Sequence[int] | None = None,
+) -> list[list[int]]:
+    """Components of bonds present on both sides after ``mapping`` (reactant indices)."""
+    if n == 0:
+        return []
+    allowed = set(range(n) if atom_indices is None else atom_indices)
+    if not allowed:
+        return []
+    p_set = {bond_key(i, j) for i, j in product_bonds}
+    conserved = [
+        bond_key(i, j)
+        for i, j in reactant_bonds
+        if i in allowed
+        and j in allowed
+        and mapping[i] >= 0
+        and mapping[j] >= 0
+        and bond_key(mapping[i], mapping[j]) in p_set
+    ]
+    if atom_indices is None:
+        return connected_components(n, conserved)
+    ordered = sorted(allowed)
+    local_of = {idx: local for local, idx in enumerate(ordered)}
+    local_bonds = [(local_of[i], local_of[j]) for i, j in conserved]
+    return [[ordered[i] for i in comp] for comp in connected_components(len(ordered), local_bonds)]
+
+
+def subfragment_rmsd(
+    mapping: Sequence[int],
+    reactant_bonds: Sequence[tuple[int, int]],
+    product_bonds: Sequence[tuple[int, int]],
+    r_pos: np.ndarray,
+    p_pos: np.ndarray,
+    *,
+    atom_indices: Sequence[int] | None = None,
+) -> float:
+    """Atom-weighted RMSD after Kabsch of each conserved subfragment."""
+    components = conserved_components(
+        len(mapping), mapping, reactant_bonds, product_bonds, atom_indices=atom_indices
+    )
+    sq_sum = 0.0
+    count = 0
+    for comp in components:
+        _, _, rmsd = kabsch_transform(
+            r_pos[np.asarray(comp, dtype=int)],
+            p_pos[np.asarray([mapping[i] for i in comp], dtype=int)],
+        )
+        sq_sum += float(rmsd) * float(rmsd) * len(comp)
+        count += len(comp)
+    return float(np.sqrt(sq_sum / count)) if count else 0.0
 
 
 def _aligned_product_positions(
@@ -258,7 +335,7 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     """Return product indices for each reactant atom.
 
     Without OpenSMILES maps, maximize conserved bonds, then hydrogen-count
-    agreement, then Kabsch RMSD of the stacked geometries.
+    agreement, then per-subfragment Kabsch RMSD.
     """
     r_symbols = list(reactant.get_chemical_symbols())
     p_symbols = list(product.get_chemical_symbols())
@@ -289,19 +366,22 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     p_hcounts = hydrogen_counts(p_symbols, p_bonds)
     r_pos = np.asarray(reactant.get_positions(), dtype=float)
     p_pos = np.asarray(product.get_positions(), dtype=float)
+    heavy_r = [i for i, sym in enumerate(r_symbols) if sym != "H"]
+    heavy_p = [i for i, sym in enumerate(p_symbols) if sym != "H"]
+    heavy_fit = heavy_r or None
+
+    def frag_rmsd(perm: Sequence[int]) -> float:
+        return subfragment_rmsd(perm, r_bonds, p_bonds, r_pos, p_pos, atom_indices=heavy_fit)
+
     if r_symbols == p_symbols:
         identity_score = conserved_bonds(identity, r_bonds, p_bond_set)
         identity_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[i])
-        identity_rmsd = kabsch_rmsd(r_pos, p_pos)
+        identity_rmsd = frag_rmsd(identity)
     else:
         identity_score = -1
         identity_hmatch = -1
         identity_rmsd = float("inf")
 
-    heavy_r = [i for i, sym in enumerate(r_symbols) if sym != "H"]
-    heavy_p = [i for i, sym in enumerate(p_symbols) if sym != "H"]
-
-    # Prefer element + H-count classes when partitions match.
     classes: dict[tuple[str, int], list[int]] = defaultdict(list)
     p_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
     for i in heavy_r:
@@ -343,7 +423,7 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
             1 for i, j in heavy_bonds if bond_key(mapping[i], mapping[j]) in heavy_p_bond_set
         )
         hmatch = sum(1 for r_idx in heavy_r if r_hcounts[r_idx] == p_hcounts[mapping[r_idx]])
-        rmsd = kabsch_rmsd(r_pos[heavy_r], p_pos[[mapping[i] for i in heavy_r]])
+        rmsd = frag_rmsd(mapping)
         better = (
             score > best_score
             or (score == best_score and hmatch > best_hmatch)
@@ -390,28 +470,18 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
         mapping[r_idx] = p_idx
     used_p = set(best_heavy)
     aligned_p = _aligned_product_positions(mapping, r_symbols, r_pos, p_pos)
-    assign_hydrogens(
-        mapping,
-        used_p,
-        r_symbols,
-        p_symbols,
-        r_bonds,
-        p_bonds,
-        r_pos,
-        aligned_p,
-    )
+    assign_hydrogens(mapping, used_p, r_symbols, p_symbols, r_bonds, p_bonds, r_pos, aligned_p)
     complete = list(mapping)
     if any(m < 0 for m in complete):
         raise ValueError("Could not finish hydrogen assignment in the atom map")
 
     complete_score = conserved_bonds(complete, r_bonds, p_bond_set)
     complete_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[complete[i]])
-    complete_rmsd = kabsch_rmsd(r_pos, p_pos[complete])
     if (
         identity_score >= 0
         and identity_score == complete_score
         and identity_hmatch == complete_hmatch
-        and abs(identity_rmsd - complete_rmsd) <= 1e-9
+        and abs(identity_rmsd - frag_rmsd(complete)) <= 1e-9
     ):
         return identity
     return complete
