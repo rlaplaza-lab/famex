@@ -1,8 +1,8 @@
-"""Index-match endpoints and dock the fragmented side onto the intact pose."""
+"""Index-match endpoints and dock conserved subfragments onto the intact pose."""
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Sequence
 from typing import cast
 
@@ -11,30 +11,14 @@ from ase import Atoms
 
 from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
 from famex.io.reaction_assemble import formula, get_bonds
-from famex.io.reaction_mapping import bond_changes, permute_atoms, solve_mapping
+from famex.io.reaction_mapping import (
+    bond_changes,
+    connected_components,
+    conserved_components,
+    permute_atoms,
+    solve_mapping,
+)
 from famex.utils.kabsch import kabsch_transform
-
-
-def connected_components(n: int, bonds: Sequence[tuple[int, int]]) -> list[list[int]]:
-    parent = list(range(n))
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    for i, j in bonds:
-        union(i, j)
-    groups: dict[int, list[int]] = defaultdict(list)
-    for idx in range(n):
-        groups[find(idx)].append(idx)
-    return [sorted(vals) for vals in groups.values()]
 
 
 def _is_dockable(atoms: Atoms) -> bool:
@@ -43,11 +27,7 @@ def _is_dockable(atoms: Atoms) -> bool:
 
 
 def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
-    """Rigidly dock each connected fragment of ``mobile`` onto ``reference``.
-
-    Fits use heavy atoms when present so ambiguous hydrogen maps cannot
-    collapse fragments onto each other.
-    """
+    """Rigidly dock each conserved subfragment of ``mobile`` onto ``reference``."""
     out = cast(Atoms, mobile.copy())
     n = len(out)
     if n == 0:
@@ -58,7 +38,8 @@ def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
     mov_pos = np.asarray(out.get_positions(), dtype=float)
     ref_pos = np.asarray(reference.get_positions(), dtype=float)
     new_pos = mov_pos.copy()
-    for comp in connected_components(n, get_bonds(out)):
+    pieces = conserved_components(n, list(range(n)), get_bonds(out), get_bonds(reference))
+    for comp in pieces:
         idx = np.asarray(comp, dtype=int)
         heavy = np.asarray([i for i in comp if symbols[i] != "H"], dtype=int)
         fit_idx = heavy if len(heavy) >= 1 else idx
@@ -91,20 +72,12 @@ def _reconcile_charge_spin(reactant: Atoms, product: Atoms) -> tuple[int, int]:
 
 
 def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
-    """Index-match endpoints and dock the fragmented side onto the intact side.
+    """Index-match endpoints and dock conserved subfragments onto the other side.
 
-    Later structures are reordered to the first structure's atom order
-    (OpenSMILES maps when present, otherwise a bond-conserving search that
-    prefers hydrogen-count agreement). When the mobile side was SMILES-embedded
-    or assembled from multiple fragments, that side is rigidly docked
-    fragment-wise onto the other so forming (2→1) or breaking (1→2) contacts
-    are short. Prepared geometry files are only reordered.
-
-    Raises
-    ------
-    ValueError
-        On formula mismatch, inconsistent explicit maps, charge/spin conflict,
-        or an ambiguous map.
+    Later structures are reordered to the first structure's atom order. When the
+    mobile side was SMILES-embedded or assembled from fragments, each conserved
+    subfragment is rigidly docked so forming and breaking contacts are short.
+    Prepared geometry files are only reordered.
     """
     if len(structures) < 2:
         return [atoms.copy() for atoms in structures]
