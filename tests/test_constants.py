@@ -42,12 +42,6 @@ VERY_LOOSE_FMAX = 0.5
 # Tight tolerances for analytical comparisons
 TIGHT_TOL = (1e-6, 1e-6)
 
-# Moderate tolerances for most comparisons
-MODERATE_TOL = (0.001, 0.01)
-
-# Loose tolerances for noisy systems or quick tests
-LOOSE_TOL = (0.05, 2.0)
-
 # Extra tight tolerances for Richardson extrapolation comparisons
 EXTRA_TIGHT_TOL = (1e-8, 1e-8)
 

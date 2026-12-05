@@ -133,12 +133,6 @@ class BackendTestMixin:
 
 class TestResultHandler:
     @staticmethod
-    def normalize_result(result):
-        """Normalize optimization result to standard dictionary format."""
-        # Handle list return format from run() method
-        return result[0] if isinstance(result, list) and len(result) > 0 else result
-
-    @staticmethod
     def process_result(result, backend):
         """Process optimization result and return standardized dictionary with atoms and metadata.
 
