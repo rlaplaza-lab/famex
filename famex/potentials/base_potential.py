@@ -205,12 +205,6 @@ class BasePotential:
             return None
         return np.asarray(forces)
 
-    def _require_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        forces = self.get_forces(atoms)
-        if forces is None:
-            raise RuntimeError(f"{self.backend.upper()} calculator did not return forces")
-        return forces
-
     def _resolve_charge_mult(self, atoms: Atoms | None = None) -> tuple[int, int]:
         info = atoms.info if atoms is not None else {}
         charge = getattr(self, "charge", None)

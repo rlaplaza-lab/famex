@@ -257,7 +257,10 @@ class UMAPotential(BasePotential):
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces as a numpy array (required by HessianCalculator protocol)."""
-        return self._require_forces(atoms)
+        forces = super().get_forces(atoms)
+        if forces is None:
+            raise RuntimeError("UMA calculator did not return forces")
+        return forces
 
     def get_hessian(
         self,

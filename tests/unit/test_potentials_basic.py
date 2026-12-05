@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from ase import Atoms
 
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.pet_potential import PETPotential
 from famex.potentials.so3lr_potential import SO3LRPotential
+from famex.potentials.uma_potential import UMAPotential
 
 
 class TestBasePotential:
@@ -247,6 +249,25 @@ class TestOrbPotentialLoaders:
         loader, name = _resolve_orb_loader(pretrained, "not-a-real-model")
         assert loader is sentinel
         assert name == "orb-v3-conservative-omol"
+
+
+class TestGetForcesNoRecursion:
+    @pytest.mark.parametrize("potential_cls", [PETPotential, UMAPotential])
+    def test_get_forces_delegates_to_backend_once(self, potential_cls):
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        expected = np.zeros((2, 3))
+        backend = MagicMock()
+        backend.get_forces.return_value = expected
+
+        potential = potential_cls(device="cpu")
+        potential._calc = backend
+
+        np.testing.assert_array_equal(potential.get_forces(atoms), expected)
+        backend.get_forces.assert_called_once()
+
+        backend.get_forces.return_value = None
+        with pytest.raises(RuntimeError, match="did not return forces"):
+            potential.get_forces(atoms)
 
 
 class TestHessianPropertyAdvertising:
