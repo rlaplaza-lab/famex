@@ -9,7 +9,6 @@ from ase import Atoms
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.pet_potential import PETPotential
 from famex.potentials.so3lr_potential import SO3LRPotential
-from famex.potentials.uma_potential import UMAPotential
 
 
 class TestBasePotential:
@@ -252,8 +251,17 @@ class TestOrbPotentialLoaders:
 
 
 class TestGetForcesNoRecursion:
-    @pytest.mark.parametrize("potential_cls", [PETPotential, UMAPotential])
-    def test_get_forces_delegates_to_backend_once(self, potential_cls):
+    @pytest.mark.parametrize("backend_name", ["pet", "uma"])
+    def test_get_forces_delegates_to_backend_once(self, backend_name):
+        if backend_name == "pet":
+            potential_cls = PETPotential
+        else:
+            # uma_potential imports torch at module scope; keep collection torch-free.
+            pytest.importorskip("torch")
+            from famex.potentials.uma_potential import UMAPotential
+
+            potential_cls = UMAPotential
+
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
         expected = np.zeros((2, 3))
         backend = MagicMock()
