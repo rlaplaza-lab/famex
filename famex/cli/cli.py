@@ -17,6 +17,7 @@ from ase import Atoms
 from famex.backends.constants import UMA_TASKS
 from famex.cli.cache_commands import cache
 from famex.cli.cli_helpers import (
+    _echo_frequency_warnings,
     input_stem,
     load_path_structures,
     load_reaction_endpoints,
@@ -28,6 +29,7 @@ from famex.cli.cli_helpers import (
 )
 from famex.core.exceptions import StrategyNotFoundError
 from famex.core.explorer import Explorer
+from famex.interpolation.strategies import INTERPOLATION_REGISTRY
 from famex.io.modes import modes_output_dir, write_vibrational_modes
 from famex.io.reaction import split_reaction_smiles
 from famex.io.run_output import write_run_outputs
@@ -41,7 +43,7 @@ CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = {
     "ts": ("local", "interpolate", "cineb", "growing_string", "dhs"),
     "path": ("interpolate", "neb", "cineb", "irc"),
 }
-CLI_INTERP_METHODS: tuple[str, ...] = ("linear", "geodesic", "idpp")
+CLI_INTERP_METHODS: tuple[str, ...] = tuple(INTERPOLATION_REGISTRY.keys())
 
 _PRODUCT_REQUIRED_STRATEGIES = frozenset({"interpolate", "growing_string", "cineb", "dhs"})
 _PATH_MULTI_STRUCTURE_STRATEGIES = frozenset({"interpolate", "neb", "cineb"})
@@ -94,11 +96,7 @@ def _handle_frequency_results(
     freq_analysis = results["frequency_analysis"]
     if isinstance(freq_analysis, dict):
         try:
-            warnings = validate_frequency_analysis(freq_analysis)
-            if warnings:
-                click.echo("Warning: Frequency analysis validation issues:", err=True)
-                for warning in warnings:
-                    click.echo(f"  - {warning}", err=True)
+            _echo_frequency_warnings(validate_frequency_analysis(freq_analysis))
             print_frequency_summary(freq_analysis, target=target, validate=False)
         except KeyError as e:
             click.echo(

@@ -10,19 +10,17 @@ from __future__ import annotations
 
 from famex.backends.constants import (
     ALL_BACKENDS,
-    BACKEND_AIMNET2,
     BACKEND_MACE,
     BACKEND_MOCK,
     BACKEND_PACKAGE_NAMES,
     BACKEND_REQUIREMENTS,
-    BACKEND_SO3LR,
-    BACKEND_UMA,
     format_install_command,
 )
 from famex.backends.dependencies import deps
 from famex.backends.mace_compat import (
     E3NN_FAIRCHEM_CONFLICT_PREFIXES,
     MACE_BUILT_E3NN_VERSION,
+    get_e3nn_version,
 )
 from famex.utils.logging import get_famex_logger
 
@@ -46,18 +44,15 @@ def _check_e3nn_conflict() -> str | None:
     if not (deps.has(BACKEND_MACE) and deps.has("fairchem")):
         return None
 
-    try:
-        import e3nn
+    e3nn_version = get_e3nn_version()
+    if e3nn_version == "unknown":
+        return None
 
-        e3nn_version = e3nn.__version__
-
-        if e3nn_version.startswith(E3NN_FAIRCHEM_CONFLICT_PREFIXES):
-            return (
-                f"e3nn version conflict: MACE requires e3nn=={MACE_BUILT_E3NN_VERSION} but "
-                f"e3nn {e3nn_version} is installed (required by FairChem)"
-            )
-    except ImportError:
-        pass
+    if e3nn_version.startswith(E3NN_FAIRCHEM_CONFLICT_PREFIXES):
+        return (
+            f"e3nn version conflict: MACE requires e3nn=={MACE_BUILT_E3NN_VERSION} but "
+            f"e3nn {e3nn_version} is installed (required by FairChem)"
+        )
 
     return None
 
@@ -77,22 +72,14 @@ class BackendAvailabilityChecker:
 
     def _check_import_compatibility(self, backend: str) -> str | None:
         """Check if backend modules can be imported without errors."""
-        # For most backends, if basic dependencies are available and no conflicts
-        # are detected, we can assume they'll import successfully.
-        # Only do actual imports for backends with complex import chains.
-
-        if backend in [BACKEND_AIMNET2, BACKEND_UMA, BACKEND_SO3LR]:
-            # These have simple import chains, skip expensive imports
+        # Only MACE has a complex import chain worth probing here.
+        if backend != BACKEND_MACE:
             return None
 
-        # Only do actual imports for complex backends
         try:
-            if backend == BACKEND_MACE:
-                # Just check if the main module imports, don't instantiate
-                import mace.calculators  # noqa: F401
+            import mace.calculators  # noqa: F401
 
-                return None
-            return None  # No import error
+            return None
         except ImportError as e:
             return f"Import error: {e}"
 
@@ -109,43 +96,10 @@ class BackendAvailabilityChecker:
         self._conflict_cache[backend] = conflict
         return conflict
 
-    def is_backend_available(self, backend: str) -> bool:
-        """Check if a backend is available using fast dependency and import checks.
-
-        This avoids expensive calculator instantiation while catching most
-        compatibility issues through dependency analysis.
-        """
-        if backend in self._cache:
-            return self._cache[backend]
-
-        # Always available
+    def _unavailable_reason(self, backend: str) -> str | None:
+        """Return an unavailability reason, or ``None`` when the backend is usable."""
         if backend == BACKEND_MOCK:
-            self._cache[backend] = True
-            return True
-
-        # Check basic dependencies first (fastest)
-        if not self._check_basic_dependencies(backend):
-            self._cache[backend] = False
-            return False
-
-        # Check for known conflicts (fast)
-        if self._check_known_conflicts(backend):
-            self._cache[backend] = False
-            return False
-
-        # Check import compatibility (medium speed)
-        if self._check_import_compatibility(backend):
-            self._cache[backend] = False
-            return False
-
-        # If all checks pass, consider it available
-        self._cache[backend] = True
-        return True
-
-    def get_availability_reason(self, backend: str) -> str:
-        """Get detailed reason why a backend is or isn't available."""
-        if backend == BACKEND_MOCK:
-            return "Always available"
+            return None
 
         if not self._check_basic_dependencies(backend):
             required = BACKEND_PACKAGE_NAMES.get(backend, ())
@@ -159,7 +113,28 @@ class BackendAvailabilityChecker:
         if import_error:
             return f"Import issue: {import_error}"
 
-        return "Available"
+        return None
+
+    def is_backend_available(self, backend: str) -> bool:
+        """Check if a backend is available using fast dependency and import checks.
+
+        This avoids expensive calculator instantiation while catching most
+        compatibility issues through dependency analysis.
+        """
+        if backend in self._cache:
+            return self._cache[backend]
+
+        available = self._unavailable_reason(backend) is None
+        self._cache[backend] = available
+        return available
+
+    def get_availability_reason(self, backend: str) -> str:
+        """Get detailed reason why a backend is or isn't available."""
+        if backend == BACKEND_MOCK:
+            return "Always available"
+
+        reason = self._unavailable_reason(backend)
+        return "Available" if reason is None else reason
 
     def get_available_backends(self, include_mock: bool = True) -> list[str]:
         """Get list of all available backends."""
@@ -264,7 +239,7 @@ def get_available_backends_with_logging(
     include_mock : bool, default True
         Whether to include the mock backend.
     verbose : bool, default False
-        Whether to print availability status for each backend.
+        Whether to log availability status for each backend.
 
     Returns
     -------

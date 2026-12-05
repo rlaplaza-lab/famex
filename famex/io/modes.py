@@ -59,7 +59,7 @@ def write_vibrational_modes(
         Directory that receives ``mode_III_FREQ.xyz`` files.
     which : {"all", "imaginary"}
         Modes to write when ``mode_indices`` is omitted. ``imaginary`` keeps
-        frequencies below -50 cm⁻¹.
+        frequencies below ``-IMAGINARY_MODE_THRESHOLD_CM`` cm⁻¹.
     mode_indices : list of int, optional
         Explicit vibrational-mode columns. Overrides ``which``.
     amplitude : float

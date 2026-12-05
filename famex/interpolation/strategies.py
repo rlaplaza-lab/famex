@@ -17,6 +17,12 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 
+def _require_npoints(npoints: int, method_name: str) -> None:
+    if npoints < 2:
+        msg = f"{method_name} interpolation requires at least 2 points"
+        raise ValueError(msg)
+
+
 class InterpolationStrategy(ABC):
     """Base class for interpolation strategies."""
 
@@ -56,6 +62,7 @@ class LinearInterpolation(InterpolationStrategy):
         npoints: int,
     ) -> list[np.ndarray]:
         """Perform linear interpolation between start and end coordinates."""
+        _require_npoints(npoints, "Linear")
         n_atoms, n_dims = start_coords.shape
         path_coords_array = np.empty((npoints, n_atoms, n_dims))
 
@@ -63,7 +70,6 @@ class LinearInterpolation(InterpolationStrategy):
             alpha = i / (npoints - 1)
             path_coords_array[i] = (1 - alpha) * start_coords + alpha * end_coords
 
-        # Convert to list of arrays for API compatibility
         return [path_coords_array[i] for i in range(npoints)]
 
 
@@ -81,6 +87,7 @@ class GeodesicInterpolation(InterpolationStrategy):
         npoints: int,
     ) -> list[np.ndarray]:
         """Perform geodesic interpolation with bond length preservation."""
+        _require_npoints(npoints, "Geodesic")
         n_atoms, n_dims = start_coords.shape
         path_coords_array = np.empty((npoints, n_atoms, n_dims))
 
@@ -101,12 +108,11 @@ class GeodesicInterpolation(InterpolationStrategy):
             refined_coords = self._refine_coordinates(linear_coords, target_dists)
             path_coords_array[i] = refined_coords
 
-        # Convert to list of arrays for API compatibility
         return [path_coords_array[i] for i in range(npoints)]
 
     def _get_distance_matrix(self, coords: np.ndarray) -> np.ndarray:
         """Get pairwise distance matrix using vectorized operations."""
-        return np.asarray(cdist(coords, coords, metric="euclidean"))
+        return cdist(coords, coords, metric="euclidean")
 
     def _refine_coordinates(
         self,
@@ -201,9 +207,7 @@ class IDPPInterpolation(InterpolationStrategy):
         end_coords: np.ndarray,
         npoints: int,
     ) -> list[np.ndarray]:
-        if npoints < 2:
-            msg = "IDPP interpolation requires at least 2 points"
-            raise ValueError(msg)
+        _require_npoints(npoints, "IDPP")
 
         path = [
             np.asarray(c, dtype=float).copy()
@@ -300,6 +304,5 @@ def get_interpolation_strategy(method: str) -> InterpolationStrategy:
         msg = f"Unknown interpolation method: '{method}'. Available methods: {available}"
         raise ValueError(msg)
 
-    # All classes in registry are concrete implementations
     strategy_class = INTERPOLATION_REGISTRY[method_lower]
     return strategy_class()

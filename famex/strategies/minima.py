@@ -10,7 +10,11 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
-from famex.strategies.helpers import _run_local_optimization_common, build_optimizer_kwargs
+from famex.strategies.helpers import (
+    _run_local_optimization_common,
+    build_optimizer_kwargs,
+    force_fd_frequency_kwargs,
+)
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 
 
@@ -42,11 +46,6 @@ class LocalMinimaStrategy(BaseStrategy):
         if cleanup_frequencies is False:
             cleanup_frequencies = bool(getattr(self.explorer, "cleanup_frequencies", False))
 
-        force_fd = bool(getattr(self.explorer, "force_finite_diff_hessian", False))
-
-        def prepare_frequency_kwargs(_atoms: Atoms) -> dict[str, Any]:
-            return {"method": "finite_differences"} if force_fd else {}
-
         return _run_local_optimization_common(
             strategy=self,
             atoms_list=atoms_list,
@@ -61,7 +60,7 @@ class LocalMinimaStrategy(BaseStrategy):
             ),
             post_optimization_hook=None,
             validation_hook=None,
-            prepare_frequency_kwargs=prepare_frequency_kwargs,
+            prepare_frequency_kwargs=force_fd_frequency_kwargs(self.explorer),
             result_key_name="is_minimum",
             log_prefix="Minima",
             cleanup_frequencies=cleanup_frequencies,

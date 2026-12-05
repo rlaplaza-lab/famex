@@ -97,7 +97,7 @@ class ProjectedHessianOptimizerMixin:
                 )
             self.freq_analysis.atoms = self.atoms
             self.freq_analysis.atoms.calc = self.atoms.calc
-            hessian = self.freq_analysis.calculate_hessian(method=self.hessian_method)
+            hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
             basis = build_translation_rotation_basis(
                 self.atoms.get_positions(),
                 self.atoms.get_masses(),
@@ -110,6 +110,15 @@ class ProjectedHessianOptimizerMixin:
         if self.hessian is None:
             raise RuntimeError("Hessian is None after update logic")
         return self.hessian
+
+    def get_number_of_steps(self) -> int:
+        return self.nsteps
+
+    def dump(self, data: Any) -> None:
+        return None
+
+    def load(self) -> None:
+        return None
 
 
 class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
@@ -303,7 +312,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             self.freq_analysis.atoms = self.atoms
             self.freq_analysis.atoms.calc = self.atoms.calc
 
-            hessian = self.freq_analysis.calculate_hessian(method=self.hessian_method)
+            hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
 
             self.hessian = hessian
 
@@ -514,12 +523,3 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             )
 
         return converged
-
-    def get_number_of_steps(self) -> int:
-        return self.nsteps
-
-    def dump(self, data: Any) -> None:
-        return None
-
-    def load(self) -> None:
-        return None

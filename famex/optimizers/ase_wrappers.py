@@ -11,7 +11,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.optimize.optimize import Optimizer
 
-from famex.optimizers.constants import DEFAULT_FMAX
+from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_OPTIMIZER_VERBOSITY,
@@ -19,6 +19,8 @@ from famex.optimizers.messages import (
     MSG_OPTIMIZATION_CONVERGED,
     MSG_OPTIMIZATION_STOPPED,
     MSG_STARTING_NAMED_OPTIMIZATION,
+    is_max_iteration_message,
+    log_final_max_force,
 )
 from famex.optimizers.sella_utils import SELLA_ANALYTICAL_ALIASES
 from famex.utils.logging import get_famex_logger
@@ -274,7 +276,7 @@ class VerboseOptimizerWrapper(Optimizer):
 
         logger.debug(MSG_INITIALIZED_OPTIMIZER_VERBOSITY, wrapped_optimizer_class.__name__)
 
-    def run(self, fmax: float = DEFAULT_FMAX, steps: int = 1000) -> bool:
+    def run(self, fmax: float = DEFAULT_FMAX, steps: int = DEFAULT_OPT_STEPS) -> bool:
         logger.debug(MSG_STARTING_NAMED_OPTIMIZATION, self.wrapped_optimizer.__class__.__name__)
         logger.debug(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
         logger.debug(MSG_MAXIMUM_STEPS, steps)
@@ -297,11 +299,11 @@ class VerboseOptimizerWrapper(Optimizer):
                 scipy_reason = str(getattr(self.wrapped_optimizer._scipy_result, "message", ""))
 
             logger.warning(MSG_OPTIMIZATION_STOPPED, actual_steps)
-            if scipy_reason and "Maximum number of iterations" not in scipy_reason:
+            if scipy_reason and not is_max_iteration_message(scipy_reason):
                 logger.warning("  SciPy reason: %s", scipy_reason)
             logger.warning("  (Max outer iterations limit: %s)", steps)
             forces = self.atoms.get_forces()
-            logger.warning("Final max force: %.6f eV/Å", np.max(np.abs(forces)))
+            log_final_max_force(float(np.max(np.abs(forces))))
 
         return result  # type: ignore[no-any-return]
 

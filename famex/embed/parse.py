@@ -100,6 +100,17 @@ class MolGraph:
         return components
 
 
+_PYSMILES_LOG_CONFIGURED = False
+
+
+def _configure_pysmiles_logging() -> None:
+    global _PYSMILES_LOG_CONFIGURED
+    if _PYSMILES_LOG_CONFIGURED:
+        return
+    logging.getLogger("pysmiles").setLevel(logging.ERROR)
+    _PYSMILES_LOG_CONFIGURED = True
+
+
 def _read_smiles(smiles: str, *, explicit_hydrogen: bool, strict: bool) -> Any:
     """Parse SMILES with pysmiles.
 
@@ -114,7 +125,7 @@ def _read_smiles(smiles: str, *, explicit_hydrogen: bool, strict: bool) -> Any:
             "Install it with: pip install 'famex[smiles]'"
         ) from exc
     # Nonstandard valence (radicals, carbonyl ligands) is accepted on purpose.
-    logging.getLogger("pysmiles").setLevel(logging.ERROR)
+    _configure_pysmiles_logging()
     return read_smiles(
         smiles,
         explicit_hydrogen=explicit_hydrogen,

@@ -43,6 +43,10 @@ def log_final_max_force(fmax: float) -> None:
     logger.warning("Final max force: %.6f eV/Å", fmax)
 
 
+def is_max_iteration_message(message: str) -> bool:
+    return "Maximum number of iterations" in message or "max iterations" in message.lower()
+
+
 def log_scipy_trust_region_not_converged(
     *,
     method: str,
@@ -54,9 +58,7 @@ def log_scipy_trust_region_not_converged(
     if not logger.isEnabledFor(logging.WARNING):
         return
 
-    scipy_stopped_due_to_maxiter = (
-        "Maximum number of iterations" in scipy_message or "max iterations" in scipy_message.lower()
-    )
+    scipy_stopped_due_to_maxiter = is_max_iteration_message(scipy_message)
 
     if scipy_stopped_due_to_maxiter:
         logger.warning(

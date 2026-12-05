@@ -64,9 +64,7 @@ class LocalIRCStrategy(BaseStrategy):
                 "IRC runner expects a single structure (transition state), "
                 f"got {len(atoms_list)} structures"
             )
-            raise ValueError(
-                msg,
-            )
+            raise ValueError(msg)
         atoms_input = atoms_list[0]
 
         ts_atoms = atoms_input.copy()
@@ -222,7 +220,7 @@ class LocalIRCStrategy(BaseStrategy):
         hessian_used = (
             freq.set_hessian(hessian)
             if hessian is not None
-            else np.asarray(freq.calculate_hessian(method="auto"), dtype=np.float64)
+            else np.asarray(freq.require_hessian(method="auto"), dtype=np.float64)
         )
 
         freq.diagonalize_hessian()

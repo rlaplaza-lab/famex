@@ -92,14 +92,10 @@ class PerformanceProfiler:
         self._start_time = time.perf_counter()
 
         # GPU detection (must be done before memory info)
-        self._gpu_available = self._detect_gpu()
+        self._gpu_available = is_cuda_available()
 
         self._initial_memory = self._get_memory_info()
         self._memory_snapshots.append((self._start_time, self._initial_memory))
-
-    def _detect_gpu(self) -> bool:
-        """Detect if GPU is available."""
-        return is_cuda_available()
 
     def _get_memory_info(self) -> MemoryInfo:
         """Get current memory usage information."""

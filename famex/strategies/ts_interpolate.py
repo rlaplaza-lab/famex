@@ -9,6 +9,7 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import preflight_band_path, refine_ts_guess_workflow
 from famex.strategies.kwargs_policy import TS_GUESS_RUN_KEYS, pick_pass_through_kwargs
 
@@ -30,8 +31,8 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
         atoms_list: list[Atoms],
         npoints: int = 11,
         method: str = "idpp",
-        fmax: float = 0.05,
-        steps: int = 1000,
+        fmax: float = DEFAULT_FMAX,
+        steps: int = DEFAULT_OPT_STEPS,
         validate_ts: bool = False,
         calculate_frequencies: bool = False,
         **kwargs: Any,
@@ -75,7 +76,9 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
 
         ts_guess, _ts_index = PathManager.find_ts_guess(path)
         ts_run_kwargs = {
-            k: v for k, v in run_extra.items() if k not in {"local_optimizer_name", "path_fmax"}
+            k: v
+            for k, v in run_extra.items()
+            if k not in {"local_optimizer_name", "path_fmax", "record_history"}
         }
         return refine_ts_guess_workflow(
             self,

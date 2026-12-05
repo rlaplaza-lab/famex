@@ -15,7 +15,7 @@ from typing import cast
 import numpy as np
 from ase import Atoms
 
-from famex.analysis.hessian import CalculatorProtocol
+from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, CalculatorProtocol
 from famex.analysis.symmetry import project_assembled_hessian
 from famex.analysis.utils import validate_indices
 from famex.utils.hessian_ops import symmetrize_hessian
@@ -61,7 +61,7 @@ class EnergyBasedHessianCalculator:
         self,
         atoms: Atoms,
         calculator: CalculatorProtocol,
-        delta: float = 0.01,
+        delta: float = DEFAULT_FD_HESSIAN_DELTA,
         indices: list[int] | None = None,
         verbose: int = 1,
     ) -> None:

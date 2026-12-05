@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from ase import Atoms
+
+COORD_NAMES = ("x", "y", "z")
+
+
+def displaced_atoms(atoms: Atoms, atom_index: int, direction: int, displacement: float) -> Atoms:
+    out = cast(Atoms, atoms.copy())
+    out.positions[atom_index, direction] += displacement
+    return out
+
+
+def hessian_column_failure_message(
+    column_index: int,
+    indices: list[int],
+    n_coords: int,
+    error: BaseException,
+) -> str:
+    atom_index = indices[column_index // 3]
+    coord_name = COORD_NAMES[column_index % 3]
+    return (
+        f"Failed to compute Hessian column for atom {atom_index}, "
+        f"coordinate {coord_name} (index {column_index}/{n_coords - 1}): {error}"
+    )
 
 
 def validate_indices(atoms: Atoms, indices: list[int] | None) -> list[int]:

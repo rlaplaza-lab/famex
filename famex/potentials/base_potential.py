@@ -205,6 +205,27 @@ class BasePotential:
             return None
         return np.asarray(forces)
 
+    def _require_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+        forces = self.get_forces(atoms)
+        if forces is None:
+            raise RuntimeError(f"{self.backend.upper()} calculator did not return forces")
+        return forces
+
+    def _resolve_charge_mult(self, atoms: Atoms | None = None) -> tuple[int, int]:
+        info = atoms.info if atoms is not None else {}
+        charge = getattr(self, "charge", None)
+        mult = getattr(self, "mult", None)
+        default_charge = int(getattr(self, "default_charge", 0))
+        default_spin = int(getattr(self, "default_spin", 1))
+        resolved_charge = (
+            int(charge) if charge is not None else int(info.get("charge", default_charge))
+        )
+        resolved_mult = int(mult) if mult is not None else int(info.get("spin", default_spin))
+        if resolved_mult < 1:
+            msg = f"Spin multiplicity must be >= 1, got {resolved_mult}"
+            raise ValueError(msg)
+        return resolved_charge, resolved_mult
+
     def get_property(
         self, prop: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:

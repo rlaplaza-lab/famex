@@ -24,6 +24,7 @@ from famex.backends.availability import (
     filter_available_backends as filter_available_backends_global,
 )
 from famex.backends.availability import (
+    get_available_ml_backends,
     is_backend_available,
 )
 from famex.backends.cache import get_unified_cache
@@ -97,8 +98,6 @@ class FAMEXExampleInterface:
 
     def get_available_ml_backends(self) -> list[str]:
         """Get list of available ML backends (excluding mock)."""
-        from famex.backends.availability import get_available_ml_backends
-
         return get_available_ml_backends()
 
     def filter_available_backends(
@@ -274,7 +273,7 @@ def _benchmark_prepare_ts_initial_hessian(
 
         freq_analysis = FrequencyAnalysis(atoms=structure, calculator=temp_calc, verbose=0)
         hessian_method = "finite_differences" if force_finite_diff_hessian else "auto"
-        initial_hessian = freq_analysis.calculate_hessian(method=hessian_method)
+        initial_hessian = freq_analysis.require_hessian(method=hessian_method)
         structure.calc = None
         return initial_hessian
     except Exception as e:
@@ -646,7 +645,7 @@ def benchmark_optimization(
             if "not suitable for transition state optimization" in str(e):
                 results["error"] = str(e)
                 return results
-            raise e from e
+            raise
 
         opt_time = time.perf_counter() - opt_start
         (
@@ -692,9 +691,7 @@ def benchmark_optimization(
 
         if calculate_frequencies:
             atoms_for_freq = (
-                optimized_atoms
-                if isinstance(optimized_atoms, type(None) | type(explorer.atoms_list[0]))
-                else None
+                optimized_atoms if isinstance(optimized_atoms, (type(None), Atoms)) else None
             )
             try:
                 freq_results = explorer.calculate_frequencies(

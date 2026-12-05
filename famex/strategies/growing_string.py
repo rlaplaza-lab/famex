@@ -285,7 +285,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         try:
             distance = -(new_img.positions - tangent_img.positions)
         except Exception as e:
-            logger.warning("get_new_image: Error calculating distance: %s", e)
+            logger.warning("get_new_image: Error calculating distance: %s", e, exc_info=True)
             return new_img
 
         # Calculate step based on desired spacing
@@ -358,8 +358,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
                 step = step_length * distance
                 reparam_image.positions = reparam_image.positions + step
-
-                # Recalculate after shift
 
         logger.debug("Reparametrization complete. Param density: %s", self.get_cur_param_density())
 
@@ -441,7 +439,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     is_converged = is_converged_strict or is_converged_relaxed
                     conv_str = ", converged" if is_converged else ""
                     logger.debug(
-                        "	node %02d: %s(perp_forces)=%.6f%s",
+                        "node %02d: %s(perp_forces)=%.6f%s",
                         i,
                         self.reparam_check,
                         cur_val,
@@ -686,7 +684,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                         if step_size < min_step_size:
                             break
                 except Exception as exc:
-                    logger.debug("GSM node step failed; reverting: %s", exc)
+                    logger.debug("GSM node step failed; reverting: %s", exc, exc_info=True)
                     atoms.positions = old_positions
                     step_size = max(min_step_size, step_size * 0.5)
                     if step_size < min_step_size:

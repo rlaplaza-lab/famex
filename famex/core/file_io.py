@@ -76,13 +76,18 @@ def _write_xyz_safely(
     return True
 
 
+def _prepare_output_file(output_file: str | Path) -> Path:
+    prepared = validate_output_path(output_file)
+    prepared.parent.mkdir(parents=True, exist_ok=True)
+    return prepared
+
+
 def write_atoms_safely(
     atoms: Atoms,
     output_file: str | Path,
     format: str | None = None,
 ) -> None:
-    output_file = validate_output_path(output_file)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file = _prepare_output_file(output_file)
 
     if _write_xyz_safely(atoms, output_file, entity_label="structure"):
         return
@@ -101,8 +106,7 @@ def write_trajectory_safely(
     output_file: str | Path,
     format: str | None = None,
 ) -> None:
-    output_file = validate_output_path(output_file)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file = _prepare_output_file(output_file)
 
     if _write_xyz_safely(atoms_list, output_file, entity_label="trajectory"):
         return

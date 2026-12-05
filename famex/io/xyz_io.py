@@ -221,8 +221,27 @@ def read_xyz_with_metadata(
         logger.error("XYZ file not found: %s", filename)
         raise FileNotFoundError(f"XYZ file not found: {filename}")
 
+    if frame == "all":
+        ase_index: int | str = ":"
+    elif frame == "first":
+        ase_index = 0
+    elif frame == "last":
+        ase_index = -1
+    elif isinstance(frame, int):
+        if frame < 0:
+            logger.error("Frame index %d out of range for file %s", frame, filename)
+            raise ValueError(f"Frame index {frame} out of range")
+        ase_index = frame
+    else:
+        logger.error("Invalid frame selection '%s' for file %s", frame, filename)
+        raise ValueError(f"Invalid frame selection: {frame}")
+
     try:
-        atoms_list = ase_read(str(filename), ":", **kwargs)
+        # Single-frame ASE indices avoid parsing later frames; ":" still reads all.
+        atoms_list = ase_read(str(filename), ase_index, **kwargs)
+    except StopIteration as e:
+        logger.exception("Failed to read XYZ file %s", filename)
+        raise ValueError(f"Frame index {ase_index} out of range for file {filename}") from e
     except (OSError, ValueError, IndexError) as e:
         logger.exception("Failed to read XYZ file %s", filename)
         raise ValueError(f"Failed to read XYZ file {filename}: {e}") from e
@@ -234,25 +253,7 @@ def read_xyz_with_metadata(
         logger.error("XYZ file %s contains no structures", filename)
         raise ValueError(f"XYZ file {filename} contains no structures")
 
-    if frame == "all":
-        selected_frames = atoms_list
-    elif frame == "first":
-        selected_frames = [atoms_list[0]]
-    elif frame == "last":
-        selected_frames = [atoms_list[-1]]
-    elif isinstance(frame, int):
-        if frame < 0 or frame >= len(atoms_list):
-            logger.error(
-                "Frame index %d out of range (0-%d) for file %s",
-                frame,
-                len(atoms_list) - 1,
-                filename,
-            )
-            raise ValueError(f"Frame index {frame} out of range (0-{len(atoms_list) - 1})")
-        selected_frames = [atoms_list[frame]]
-    else:
-        logger.error("Invalid frame selection '%s' for file %s", frame, filename)
-        raise ValueError(f"Invalid frame selection: {frame}")
+    selected_frames = atoms_list
 
     from famex.io.geometry import Geometry
 

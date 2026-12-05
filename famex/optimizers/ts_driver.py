@@ -58,6 +58,7 @@ def run_ts_optimization_loop(
     """Run the TS trust-region loop; returns (converged, x, trust_radius, previous_energy)."""
     prev_energy = previous_energy
     current_trust = trust_radius
+    forces: np.ndarray | None = None
 
     try:
         while optimizer.nsteps < max_steps:
@@ -107,7 +108,8 @@ def run_ts_optimization_loop(
         log_converged_error_caught(options.converged_error_message)
         return True, x, current_trust, prev_energy
 
-    forces = atoms.get_forces()
+    if forces is None:
+        forces = atoms.get_forces()
     converged = bool(optimizer.converged(forces.ravel()))
 
     if converged:

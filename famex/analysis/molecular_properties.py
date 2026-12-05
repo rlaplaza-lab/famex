@@ -72,7 +72,7 @@ def _check_linearity_inertia(atoms: Atoms, indices: list[int]) -> bool:
 
     # Moment of inertia tensor
     inertia_tensor = np.zeros((3, 3))
-    for _i, (pos, mass) in enumerate(zip(positions_centered, masses, strict=True)):
+    for pos, mass in zip(positions_centered, masses, strict=True):
         inertia_tensor += mass * (np.dot(pos, pos) * np.eye(3) - np.outer(pos, pos))
 
     # Eigenvalues of moment of inertia tensor

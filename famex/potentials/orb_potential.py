@@ -14,9 +14,9 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import all_changes
 
-from famex.backends.constants import BACKEND_ORB, format_install_command
+from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 from famex.utils.ml_warnings import quiet_backend_loading
@@ -90,7 +90,7 @@ class OrbPotential(BasePotential):
 
     def __init__(
         self,
-        model_name: str = "orb-v3-conservative-omol",
+        model_name: str = DEFAULT_ORB_MODEL,
         device: str | None = None,
         charge: int = 0,
         spin: int = 1,
@@ -155,7 +155,7 @@ class OrbPotential(BasePotential):
                 if hasattr(torch._dynamo, "config"):
                     torch._dynamo.config.disable = True
 
-        except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+        except BACKEND_LOAD_EXCEPTIONS as exc:
             raise_backend_load_error("orb", self.model_name, exc)
 
     def _apply_charge_spin(self) -> None:

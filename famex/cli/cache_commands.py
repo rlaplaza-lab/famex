@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import click
 
-from famex.backends.cache import get_model_cache
+from famex.backends.cache import BYTES_PER_MB, get_model_cache
 from famex.utils.logging import MARK_FAIL, MARK_OK
 
 
@@ -17,19 +17,19 @@ def cache() -> None:
 def info() -> None:
     """Show information about cached models."""
     model_cache = get_model_cache()
-    info = model_cache.get_cache_info()
+    cache_info = model_cache.get_cache_info()
 
     click.echo("FAMEX Model Cache Information")
     click.echo("=" * 40)
-    click.echo(f"Cache directory: {info['cache_dir']}")
-    click.echo(f"Number of models: {info['model_count']}")
-    click.echo(f"Total size: {info['total_size_mb']:.2f} MB")
+    click.echo(f"Cache directory: {cache_info['cache_dir']}")
+    click.echo(f"Number of models: {cache_info['model_count']}")
+    click.echo(f"Total size: {cache_info['total_size_mb']:.2f} MB")
     click.echo()
 
-    if info["models"]:
+    if cache_info["models"]:
         click.echo("Cached models:")
-        for model in info["models"]:
-            click.echo(f"  - {model['model_name']} ({model['size'] / (1024 * 1024):.2f} MB)")
+        for model in cache_info["models"]:
+            click.echo(f"  - {model['model_name']} ({model['size'] / BYTES_PER_MB:.2f} MB)")
     else:
         click.echo("No models cached.")
 
@@ -59,14 +59,14 @@ def clear(model: str | None, yes: bool) -> None:
 def verify() -> None:
     """Verify integrity of cached models."""
     model_cache = get_model_cache()
-    info = model_cache.get_cache_info()
+    cache_info = model_cache.get_cache_info()
 
     click.echo("Verifying cache integrity...")
 
     verified = 0
     corrupted = 0
 
-    for model in info["models"]:
+    for model in cache_info["models"]:
         model_path = model_cache.cache_dir / model["filename"]
         if model_path.exists():
             if model_cache._verify_checksum(model_path, model["checksum"]):

@@ -36,10 +36,10 @@ class ConstraintManager:
             return []
 
         can_cache = self._can_cache_constraints()
-        atoms_hash = hash((len(atoms), tuple(atoms.get_chemical_symbols())))
-
-        if can_cache and self._cached_constraints is not None:
-            if atoms_hash == self._cached_atoms_hash:
+        atoms_hash = None
+        if can_cache:
+            atoms_hash = hash((len(atoms), tuple(atoms.get_chemical_symbols())))
+            if self._cached_constraints is not None and atoms_hash == self._cached_atoms_hash:
                 constraints = self._cached_constraints.copy()
                 atoms.set_constraint(constraints)
                 return constraints

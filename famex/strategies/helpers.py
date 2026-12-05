@@ -257,6 +257,15 @@ def refine_ts_guess_workflow(
     return cast(dict[str, Any], result)
 
 
+def force_fd_frequency_kwargs(explorer: Any) -> Callable[[Atoms], dict[str, Any]]:
+    force_fd = bool(getattr(explorer, "force_finite_diff_hessian", False))
+
+    def prepare_frequency_kwargs(_atoms: Atoms) -> dict[str, Any]:
+        return {"method": "finite_differences"} if force_fd else {}
+
+    return prepare_frequency_kwargs
+
+
 def resolve_require_ts(require_ts: bool | None, explorer: Any) -> bool:
     """Resolve ``require_ts`` from the argument or ``explorer.ts_kwargs``."""
     if require_ts is not None:
@@ -388,9 +397,7 @@ def _validate_ts_optimization_setup(backend: str, optimizer_name: str) -> None:
             f"Backend '{backend}' is not suitable for transition state optimization. "
             f"Use a real ML potential backend (uma, aimnet2, mace, so3lr) instead."
         )
-        raise ValueError(
-            msg,
-        )
+        raise ValueError(msg)
 
     normalized_name = optimizer_name.lower()
     if normalized_name in FORBIDDEN_OPTIMIZERS_FOR_TS:
@@ -400,9 +407,7 @@ def _validate_ts_optimization_setup(backend: str, optimizer_name: str) -> None:
             "TS optimizer "
             "('trust-krylov', 'trust-ncg', 'trust-exact') for TS searches."
         )
-        raise ValueError(
-            msg,
-        )
+        raise ValueError(msg)
 
 
 def _get_local_optimizer_class(name: str) -> type[Any]:

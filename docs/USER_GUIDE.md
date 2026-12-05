@@ -210,10 +210,10 @@ Optimize molecular structures to find energy minima.
   - Max optimization steps
 * - `--npoints`
   - `11`
-  - Number of interpolation points (interpolate strategy only)
+  - Number of interpolation points (interpolate strategy only). Must be at least 2
 * - `--interp`
   - `geodesic`
-  - Interpolation method: `linear`, `geodesic`, `idpp`
+  - Interpolation method: `linear`, `geodesic`, `idpp` (same names as `INTERPOLATION_REGISTRY`)
 ```
 
 #### Examples
@@ -291,10 +291,10 @@ Find and optimize transition state structures.
   - Max optimization steps. `1000` for local, interpolate, and cineb; `200` for growing_string and dhs
 * - `--npoints`
   - strategy default
-  - Images: `11` for interpolate and cineb; `15` for growing_string
+  - Images: `11` for interpolate and cineb; `15` for growing_string. Must be at least 2 when interpolating
 * - `--interp`
   - `idpp`
-  - Interpolation method (interpolate/cineb; default IDPP)
+  - Interpolation method (interpolate/cineb; default IDPP; same names as `INTERPOLATION_REGISTRY`)
 * - `--spring-constant`
   - `5.0`
   - Upper spring constant for energy-weighted CI-NEB (`cineb`)
@@ -416,10 +416,10 @@ Generate and optimize reaction pathways.
   - Max optimization steps. `1000` for neb and cineb; `100` for irc. interpolate does not optimize
 * - `--npoints`
   - `11`
-  - Number of images in path
+  - Number of images in path. Must be at least 2 when interpolating
 * - `--interp`
   - `geodesic`
-  - Initial interpolation method
+  - Initial interpolation method (same names as `INTERPOLATION_REGISTRY`)
 * - `--spring-constant`
   - `5.0`
   - Spring constant for NEB/CI-NEB (same default as the Python strategies)
@@ -610,6 +610,8 @@ Strategy results always include `optimized_atoms` and `strategy`. Common optiona
 ### Frequencies and Thermochemistry
 
 `--freq` and `calculate_frequencies=True` attach `frequency_analysis`. Frequencies are in cm⁻¹, with imaginary modes negative. `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums.
+
+`FrequencyAnalysis.calculate_hessian(method=...)` returns a Cartesian Hessian, or `None` when `method="direct_frequencies"` (frequencies only). Use `require_hessian` when a matrix is required. `Explorer.calculate_frequencies(save_hessian=True)` raises if no Hessian was produced.
 
 ```python
 from famex.analysis import ThermodynamicProperties

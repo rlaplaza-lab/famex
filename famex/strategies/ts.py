@@ -15,6 +15,7 @@ from famex.strategies.helpers import (
     _validate_ts_optimization_setup,
     build_optimizer_kwargs,
     enforce_require_ts,
+    force_fd_frequency_kwargs,
     resolve_require_ts,
     validate_ts_structure,
 )
@@ -77,11 +78,6 @@ class LocalTSStrategy(BaseStrategy):
                     validation_results.append(validation_result)
             return validation_results
 
-        force_fd = bool(getattr(self.explorer, "force_finite_diff_hessian", False))
-
-        def prepare_frequency_kwargs(_atoms: Atoms) -> dict[str, Any]:
-            return {"method": "finite_differences"} if force_fd else {}
-
         result = _run_local_optimization_common(
             strategy=self,
             atoms_list=atoms_list,
@@ -98,7 +94,7 @@ class LocalTSStrategy(BaseStrategy):
             validation_hook=(
                 ts_validation_hook if validate_ts and not calculate_frequencies else None
             ),
-            prepare_frequency_kwargs=prepare_frequency_kwargs,
+            prepare_frequency_kwargs=force_fd_frequency_kwargs(self.explorer),
             result_key_name="is_ts",
             log_prefix="Transition state",
             cleanup_frequencies=cleanup_frequencies,

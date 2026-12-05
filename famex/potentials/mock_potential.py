@@ -220,7 +220,7 @@ class MockCalculator(Calculator):
 
         """
         if atoms is None:
-            return
+            raise ValueError("atoms cannot be None")
 
         # Pairwise harmonic bond mock: find bonded pairs using covalent radii
         # and apply harmonic potential around equilibrium bond lengths.

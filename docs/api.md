@@ -33,7 +33,7 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
   - Assemble multi-fragment sides and map reactant/product atom indices
 * - {py:class}`~famex.analysis.frequency.FrequencyAnalysis`
   - Analysis
-  - Vibrational frequencies and thermodynamic properties
+  - Vibrational frequencies and thermodynamic properties (`calculate_hessian` / `require_hessian`)
 * - {py:class}`~famex.analysis.hessian.HessianCalculator`
   - Analysis
   - Numerical Hessian construction

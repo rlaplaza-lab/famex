@@ -11,6 +11,7 @@ from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.minima import LocalMinimaStrategy
 
 
@@ -31,8 +32,8 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         atoms_list: list[Atoms],
         npoints: int = 11,
         method: str = "geodesic",
-        fmax: float = 0.05,
-        steps: int = 1000,
+        fmax: float = DEFAULT_FMAX,
+        steps: int = DEFAULT_OPT_STEPS,
         calculate_frequencies: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -135,7 +136,6 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
             trajectory=optimized_structures,
             converged=converged_flags,
             steps_taken=steps_taken,
-            strategy="minima:interpolate",
         )
         if optimization_trajectory:
             result["optimization_trajectory"] = optimization_trajectory

@@ -339,11 +339,7 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     """
     r_symbols = list(reactant.get_chemical_symbols())
     p_symbols = list(product.get_chemical_symbols())
-    if Counter(r_symbols) != Counter(p_symbols):
-        raise ValueError(
-            f"Atom formulas do not match: reactant {formula(r_symbols)} vs "
-            f"product {formula(p_symbols)}"
-        )
+    check_same_formula(r_symbols, p_symbols)
     n = len(r_symbols)
     if n == 0:
         return []
@@ -487,10 +483,26 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     return complete
 
 
+def check_same_formula(
+    left_symbols: Sequence[str],
+    right_symbols: Sequence[str],
+    *,
+    left_label: str = "reactant",
+    right_label: str = "product",
+) -> None:
+    """Raise ``ValueError`` when the two symbol multisets differ."""
+    if Counter(left_symbols) != Counter(right_symbols):
+        raise ValueError(
+            f"Atom formulas do not match: {left_label} {formula(list(left_symbols))} vs "
+            f"{right_label} {formula(list(right_symbols))}"
+        )
+
+
 def permute_atoms(atoms: Atoms, product_indices_for_reactant: Sequence[int]) -> Atoms:
     """Reorder ``atoms`` so index ``i`` comes from ``product_indices_for_reactant[i]``."""
     order = list(product_indices_for_reactant)
-    symbols = [atoms.get_chemical_symbols()[j] for j in order]
+    chemical_symbols = atoms.get_chemical_symbols()
+    symbols = [chemical_symbols[j] for j in order]
     positions = np.asarray(atoms.get_positions(), dtype=float)[order]
     inv = [0] * len(order)
     for new_i, old_i in enumerate(order):

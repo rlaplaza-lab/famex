@@ -27,12 +27,16 @@ from famex.analysis.finite_differences import (
     SevenPointCentralDifferenceScheme,
 )
 from famex.analysis.symmetry import project_assembled_hessian
-from famex.analysis.utils import validate_indices
+from famex.analysis.utils import (
+    COORD_NAMES,
+    displaced_atoms,
+    hessian_column_failure_message,
+    validate_indices,
+)
 from famex.utils.hessian_ops import symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 
 DEFAULT_FD_HESSIAN_DELTA = 0.01
-COORD_NAMES = ("x", "y", "z")
 
 # Optional progress bar support
 HAS_TQDM: bool
@@ -214,7 +218,7 @@ class HessianCalculator:
         self,
         atoms: Atoms,
         calculator: CalculatorProtocol,
-        delta: float = 0.01,
+        delta: float = DEFAULT_FD_HESSIAN_DELTA,
         method: str = "central",
         richardson: bool = False,
         delta2: float | None = None,
@@ -625,9 +629,7 @@ class HessianCalculator:
         """
         coord_name = COORD_NAMES[direction]
 
-        atoms_displaced = self.atoms.copy()
-        atoms_displaced.positions[atom_index, direction] += displacement
-
+        atoms_displaced = displaced_atoms(self.atoms, atom_index, direction, displacement)
         atoms_displaced.calc = self._calculator_for_displacement()
 
         try:
@@ -940,13 +942,7 @@ class HessianCalculator:
                                 eta,
                             )
                     except RuntimeError as e:
-                        coord_j = j % 3
-                        coord_name = COORD_NAMES[coord_j]
-                        atom_j = self.indices[j // 3]
-                        msg = (
-                            f"Failed to compute Hessian column for atom {atom_j}, "
-                            f"coordinate {coord_name} (index {j}/{n_coords - 1}): {e}"
-                        )
+                        msg = hessian_column_failure_message(j, self.indices, n_coords, e)
                         raise RuntimeError(msg) from e
         else:
             # Sequential computation (original approach)
@@ -958,12 +954,7 @@ class HessianCalculator:
                     _, column = self._compute_hessian_column(j, forces_ref)
                     hessian[:, j] = column
                 except RuntimeError as e:
-                    atom_j = self.indices[j // 3]
-                    coord_name = COORD_NAMES[j % 3]
-                    msg = (
-                        f"Failed to compute Hessian column for atom {atom_j}, "
-                        f"coordinate {coord_name} (index {j}/{n_coords - 1}): {e}"
-                    )
+                    msg = hessian_column_failure_message(j, self.indices, n_coords, e)
                     raise RuntimeError(msg) from e
 
                 if self.verbose >= 2 and not use_progress_bar:

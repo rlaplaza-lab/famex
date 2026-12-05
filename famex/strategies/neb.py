@@ -10,6 +10,7 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import neb_method_name, preflight_band_path
 from famex.strategies.kwargs_policy import NEB_OPTIMIZER_KEYS, pick_pass_through_kwargs
 from famex.strategies.neb_optimizer import NEBOptimizer
@@ -36,8 +37,8 @@ class MultiStructureNEBStrategy(BaseStrategy):
         atoms_list: list[Atoms],
         npoints: int = 11,
         method: str = "geodesic",
-        fmax: float = 0.05,
-        steps: int = 1000,
+        fmax: float = DEFAULT_FMAX,
+        steps: int = DEFAULT_OPT_STEPS,
         spring_constant: float = 5.0,
         climb: bool | None = None,
         **kwargs: Any,

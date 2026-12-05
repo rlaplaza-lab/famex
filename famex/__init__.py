@@ -19,6 +19,7 @@ main entry point is :class:`~famex.core.explorer.Explorer`.
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 from famex.utils.ml_warnings import install_runtime_ml_filters as _install_ml_filters
@@ -38,61 +39,59 @@ _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Quiet FairChem/torch/triton noise as soon as famex is imported (verbosity < 2).
 _install_ml_filters(verbosity=0)
 
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    # core
+    "Explorer": (f"{__name__}.core.explorer", "Explorer"),
+    "PerformanceProfiler": (f"{__name__}.utils.profiler", "PerformanceProfiler"),
+    # backends
+    "deps": (f"{__name__}.backends", "deps"),
+    "is_backend_available": (f"{__name__}.backends", "is_backend_available"),
+    "get_available_backends": (f"{__name__}.backends", "get_available_backends"),
+    "calculator_registry": (f"{__name__}.backends", "calculator_registry"),
+    "create_calculator": (f"{__name__}.backends", "create_calculator"),
+    # core types / IO
+    "Geometry": (f"{__name__}.io.geometry", "Geometry"),
+    "read_geometry": (f"{__name__}.io.geometry", "read_geometry"),
+    "smiles_to_atoms": (f"{__name__}.embed.api", "smiles_to_atoms"),
+    "smiles_pair_to_atoms": (f"{__name__}.embed.api", "smiles_pair_to_atoms"),
+    "embed_smiles": (f"{__name__}.embed.api", "embed_smiles"),
+    "embed_smiles_pair": (f"{__name__}.embed.api", "embed_smiles_pair"),
+    "fetch_pubchem": (f"{__name__}.io.pubchem", "fetch_pubchem"),
+    "write_geometry": (f"{__name__}.io.geometry", "write_geometry"),
+    "read_gaussian_input": (f"{__name__}.io.geometry", "read_gaussian_input"),
+    "PathManager": (f"{__name__}.io.path_manager", "PathManager"),
+    "align_endpoints": (f"{__name__}.io.reaction", "align_endpoints"),
+    "load_complex": (f"{__name__}.io.reaction", "load_complex"),
+    # frequency analysis
+    "FrequencyAnalysis": (f"{__name__}.analysis.frequency", "FrequencyAnalysis"),
+    "HessianCalculator": (f"{__name__}.analysis.hessian", "HessianCalculator"),
+    "ThermodynamicProperties": (
+        f"{__name__}.analysis.frequency",
+        "ThermodynamicProperties",
+    ),
+    # potentials / calculators
+    "BasePotential": (f"{__name__}.potentials", "BasePotential"),
+    "MockCalculator": (f"{__name__}.potentials", "MockCalculator"),
+    "UMAPotential": (f"{__name__}.potentials.uma_potential", "UMAPotential"),
+    "get_uma_calculator": (f"{__name__}.potentials", "get_uma_calculator"),
+    "SO3LRPotential": (f"{__name__}.potentials.so3lr_potential", "SO3LRPotential"),
+    "get_so3lr_calculator": (f"{__name__}.potentials", "get_so3lr_calculator"),
+    "AIMNet2Potential": (f"{__name__}.potentials.aimnet2_potential", "AIMNet2Potential"),
+    "get_aimnet2_calculator": (f"{__name__}.potentials", "get_aimnet2_calculator"),
+    "MACEPotential": (f"{__name__}.potentials.mace_potential", "MACEPotential"),
+    "get_mace_calculator": (f"{__name__}.potentials", "get_mace_calculator"),
+    "PETPotential": (f"{__name__}.potentials.pet_potential", "PETPotential"),
+    "get_pet_calculator": (f"{__name__}.potentials", "get_pet_calculator"),
+    # errors
+    "FAMEXError": (f"{__name__}.core.exceptions", "FAMEXError"),
+    "DependencyError": (f"{__name__}.core.exceptions", "DependencyError"),
+    "BackendError": (f"{__name__}.core.exceptions", "BackendError"),
+    # expose the cli package as a module object
+    "cli": (f"{__name__}.cli", None),
+}
+
 
 def __getattr__(name: str) -> Any:
-    import importlib
-
-    _LAZY_IMPORTS = {
-        # core
-        "Explorer": (f"{__name__}.core.explorer", "Explorer"),
-        "PerformanceProfiler": (f"{__name__}.utils.profiler", "PerformanceProfiler"),
-        # backends
-        "deps": (f"{__name__}.backends", "deps"),
-        "is_backend_available": (f"{__name__}.backends", "is_backend_available"),
-        "get_available_backends": (f"{__name__}.backends", "get_available_backends"),
-        "calculator_registry": (f"{__name__}.backends", "calculator_registry"),
-        "create_calculator": (f"{__name__}.backends", "create_calculator"),
-        # core types / IO
-        "Geometry": (f"{__name__}.io.geometry", "Geometry"),
-        "read_geometry": (f"{__name__}.io.geometry", "read_geometry"),
-        "smiles_to_atoms": (f"{__name__}.embed.api", "smiles_to_atoms"),
-        "smiles_pair_to_atoms": (f"{__name__}.embed.api", "smiles_pair_to_atoms"),
-        "embed_smiles": (f"{__name__}.embed.api", "embed_smiles"),
-        "embed_smiles_pair": (f"{__name__}.embed.api", "embed_smiles_pair"),
-        "fetch_pubchem": (f"{__name__}.io.pubchem", "fetch_pubchem"),
-        "write_geometry": (f"{__name__}.io.geometry", "write_geometry"),
-        "read_gaussian_input": (f"{__name__}.io.geometry", "read_gaussian_input"),
-        "PathManager": (f"{__name__}.io.path_manager", "PathManager"),
-        "align_endpoints": (f"{__name__}.io.reaction", "align_endpoints"),
-        "load_complex": (f"{__name__}.io.reaction", "load_complex"),
-        # frequency analysis
-        "FrequencyAnalysis": (f"{__name__}.analysis.frequency", "FrequencyAnalysis"),
-        "HessianCalculator": (f"{__name__}.analysis.hessian", "HessianCalculator"),
-        "ThermodynamicProperties": (
-            f"{__name__}.analysis.frequency",
-            "ThermodynamicProperties",
-        ),
-        # potentials / calculators
-        "BasePotential": (f"{__name__}.potentials", "BasePotential"),
-        "MockCalculator": (f"{__name__}.potentials", "MockCalculator"),
-        "UMAPotential": (f"{__name__}.potentials.uma_potential", "UMAPotential"),
-        "get_uma_calculator": (f"{__name__}.potentials", "get_uma_calculator"),
-        "SO3LRPotential": (f"{__name__}.potentials.so3lr_potential", "SO3LRPotential"),
-        "get_so3lr_calculator": (f"{__name__}.potentials", "get_so3lr_calculator"),
-        "AIMNet2Potential": (f"{__name__}.potentials.aimnet2_potential", "AIMNet2Potential"),
-        "get_aimnet2_calculator": (f"{__name__}.potentials", "get_aimnet2_calculator"),
-        "MACEPotential": (f"{__name__}.potentials.mace_potential", "MACEPotential"),
-        "get_mace_calculator": (f"{__name__}.potentials", "get_mace_calculator"),
-        "PETPotential": (f"{__name__}.potentials.pet_potential", "PETPotential"),
-        "get_pet_calculator": (f"{__name__}.potentials", "get_pet_calculator"),
-        # errors
-        "FAMEXError": (f"{__name__}.core.exceptions", "FAMEXError"),
-        "DependencyError": (f"{__name__}.core.exceptions", "DependencyError"),
-        "BackendError": (f"{__name__}.core.exceptions", "BackendError"),
-        # expose the cli package as a module object
-        "cli": (f"{__name__}.cli", None),
-    }
-
     try:
         mod_name, attr = _LAZY_IMPORTS[name]
     except KeyError:

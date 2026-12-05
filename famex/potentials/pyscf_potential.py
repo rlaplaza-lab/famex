@@ -14,7 +14,7 @@ from ase.units import Bohr, Hartree
 
 from famex.backends.constants import BACKEND_PYSCF, DEFAULT_PYSCF_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import symmetrize_hessian
 
@@ -104,24 +104,8 @@ class PySCFPotential(BasePotential):
             self._pyscf_gto = gto
             self._pyscf_dft = dft
             self._calc = dft
-        except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+        except BACKEND_LOAD_EXCEPTIONS as exc:
             raise_backend_load_error(BACKEND_PYSCF, self.model_name, exc)
-
-    def _resolve_charge_mult(self, atoms: Atoms) -> tuple[int, int]:
-        charge = (
-            int(self.charge)
-            if self.charge is not None
-            else int(atoms.info.get("charge", self.default_charge))
-        )
-        mult = (
-            int(self.mult)
-            if self.mult is not None
-            else int(atoms.info.get("spin", self.default_spin))
-        )
-        if mult < 1:
-            msg = f"Spin multiplicity must be >= 1, got {mult}"
-            raise ValueError(msg)
-        return charge, mult
 
     def _run_scf(self, atoms: Atoms, charge: int, mult: int) -> tuple[Any, float, np.ndarray]:
         """Run SCF; return ``(mf, energy_eV, forces_eV_per_A)``."""

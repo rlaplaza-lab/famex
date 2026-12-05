@@ -8,11 +8,12 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
-from famex.analysis.hessian import HessianCalculator
+from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, HessianCalculator
 from famex.analysis.molecular_properties import determine_degrees_of_freedom
 from famex.analysis.normal_modes import convert_frequency_unit
 from famex.analysis.physics_constants import (
     IMAGINARY_MODE_THRESHOLD_CM,
+    STANDARD_TEMPERATURE_K,
     filter_positive_frequencies,
     normalize_frequencies_cm1,
 )
@@ -20,6 +21,7 @@ from famex.analysis.quasiharmonic import harmonic_zero_point_energy_ev
 from famex.analysis.symmetry import project_assembled_hessian
 from famex.analysis.thermodynamics import ThermodynamicProperties
 from famex.analysis.utils import (
+    displaced_atoms,
     get_calculator_property,
     has_calculator_property,
     validate_indices,
@@ -96,7 +98,7 @@ class FrequencyAnalysis:
         self,
         atoms: Atoms,
         calculator: Any,
-        delta: float = 0.01,
+        delta: float = DEFAULT_FD_HESSIAN_DELTA,
         richardson: bool = False,
         delta2: float | None = None,
         nfree: int | None = None,
@@ -157,7 +159,17 @@ class FrequencyAnalysis:
         self._keep_indices = None
         return h
 
-    def calculate_hessian(self, method: str = "auto") -> np.ndarray:
+    def require_hessian(self, method: str = "auto") -> np.ndarray:
+        """Like ``calculate_hessian``, but raise if no matrix is produced."""
+        hessian = self.calculate_hessian(method=method)
+        if hessian is None:
+            raise RuntimeError(
+                "No Hessian matrix available (method resolved to direct_frequencies). "
+                "Use a method that computes a Hessian."
+            )
+        return hessian
+
+    def calculate_hessian(self, method: str = "auto") -> np.ndarray | None:
         """Calculate the Cartesian Hessian.
 
         Parameters
@@ -172,13 +184,15 @@ class FrequencyAnalysis:
               estimated force noise
             - ``direct``: analytical Hessian from the calculator
             - ``direct_frequencies``: frequencies taken directly from the calculator
+              (returns ``None``; frequencies are stored on the instance)
             - ``batch``: finite differences evaluated as one batch
             - ``finite_differences``: central finite differences of the forces
 
         Returns
         -------
-        np.ndarray
-            Hessian in eV/Å², shaped (3N, 3N) for the selected atoms.
+        np.ndarray or None
+            Hessian in eV/Å², shaped (3N, 3N) for the selected atoms, or
+            ``None`` when ``method`` is ``direct_frequencies``.
 
         Raises
         ------
@@ -205,7 +219,7 @@ class FrequencyAnalysis:
         if method == "direct_frequencies":
             self._hessian = None
             self._direct_frequencies = self._calculate_direct_frequencies()
-            return None  # type: ignore[return-value]
+            return None
 
         if method == "direct":
             self._hessian = self._calculate_direct_hessian()
@@ -275,13 +289,8 @@ class FrequencyAnalysis:
 
         for i in self.indices:
             for j in range(3):
-                atoms_pos = self.atoms.copy()
-                atoms_pos.positions[i, j] += self.delta
-                displaced_structures.append(atoms_pos)
-
-                atoms_neg = self.atoms.copy()
-                atoms_neg.positions[i, j] -= self.delta
-                displaced_structures.append(atoms_neg)
+                displaced_structures.append(displaced_atoms(self.atoms, i, j, self.delta))
+                displaced_structures.append(displaced_atoms(self.atoms, i, j, -self.delta))
 
         if self.verbose >= 2:
             logger.debug("Generated %s structures for batch calculation", len(displaced_structures))
@@ -681,7 +690,7 @@ class FrequencyAnalysis:
 
     def get_thermodynamic_properties(
         self,
-        temperature: float = 298.15,
+        temperature: float = STANDARD_TEMPERATURE_K,
         *,
         # Quasi-harmonic parameters
         method: str = "rrho",
@@ -702,7 +711,7 @@ class FrequencyAnalysis:
 
         Parameters
         ----------
-        temperature : float, default 298.15
+        temperature : float, default STANDARD_TEMPERATURE_K
             Temperature in K
         method : {"rrho", "grimme", "truhlar"}, default "rrho"
             Method for vibrational corrections

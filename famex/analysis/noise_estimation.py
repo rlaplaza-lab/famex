@@ -11,7 +11,7 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
-from famex.analysis.hessian import CalculatorProtocol
+from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, CalculatorProtocol
 from famex.analysis.utils import validate_indices
 from famex.utils.logging import get_famex_logger
 
@@ -184,12 +184,6 @@ def estimate_optimal_delta(
     >>> hessian_calc = HessianCalculator(atoms, calc, delta=opt_delta)
     >>> hessian = hessian_calc.calculate_numerical_hessian()
     """
-    # Import locally to avoid circular imports
-    from famex.analysis.finite_differences import (
-        CentralDifferenceScheme,
-        FivePointCentralDifferenceScheme,
-    )
-
     min_delta, max_delta = delta_range
 
     # Validate range
@@ -197,18 +191,13 @@ def estimate_optimal_delta(
         msg = f"Invalid delta_range: min_delta ({min_delta}) >= max_delta ({max_delta})"
         raise ValueError(msg)
 
-    # Select finite difference scheme class
-    if method == "central":
-        scheme_class: type = CentralDifferenceScheme
-    elif method == "5point":
-        scheme_class = FivePointCentralDifferenceScheme
-    else:
+    if method not in ("central", "5point"):
         msg = f"Unknown method '{method}', use 'central' or '5point'"
         raise ValueError(msg)
 
     indices = validate_indices(atoms, indices)
 
-    best_delta = 0.01  # Reasonable default
+    best_delta = DEFAULT_FD_HESSIAN_DELTA
     best_noise = float("inf")
 
     # Binary search for optimal delta
@@ -231,11 +220,9 @@ def estimate_optimal_delta(
         # Compute Hessians at both deltas
         try:
             hessian_current = _compute_hessian_at_delta(
-                atoms, calculator, current_delta, scheme_class, method, indices
+                atoms, calculator, current_delta, method, indices
             )
-            hessian_half = _compute_hessian_at_delta(
-                atoms, calculator, half_delta, scheme_class, method, indices
-            )
+            hessian_half = _compute_hessian_at_delta(atoms, calculator, half_delta, method, indices)
 
             # Estimate noise
             noise_estimate = estimate_richardson_noise(hessian_current, hessian_half)
@@ -266,7 +253,9 @@ def estimate_optimal_delta(
 
         except Exception as e:
             if verbose >= 1:
-                logger.warning("Failed to compute at delta=%.4f: %s", current_delta, e)
+                logger.warning(
+                    "Failed to compute at delta=%.4f: %s", current_delta, e, exc_info=True
+                )
             # If calculation fails, try smaller delta
             current_high = current_delta
 
@@ -280,7 +269,6 @@ def _compute_hessian_at_delta(
     atoms: Atoms,
     calculator: CalculatorProtocol,
     delta: float,
-    scheme: type,
     method: str,
     indices: list[int],
 ) -> NDArray[np.float64]:
@@ -294,8 +282,8 @@ def _compute_hessian_at_delta(
         Calculator
     delta : float
         Step size
-    scheme : type
-        Finite difference scheme class
+    method : str
+        Finite difference method name
     indices : list[int]
         Atom indices to include
 

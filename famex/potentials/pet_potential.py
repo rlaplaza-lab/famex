@@ -14,7 +14,7 @@ import numpy as np
 
 from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
@@ -153,7 +153,7 @@ class PETPotential(BasePotential):
                         version=self.pet_version,
                         device=device,
                     )
-        except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+        except BACKEND_LOAD_EXCEPTIONS as exc:
             raise_backend_load_error("pet", self.model_name, exc)
 
     def _ensure_hessian_calculator(self) -> Any:
@@ -207,10 +207,7 @@ class PETPotential(BasePotential):
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces as a numpy array (required by HessianCalculator protocol)."""
-        forces = super().get_forces(atoms)
-        if forces is None:
-            raise RuntimeError("PET calculator did not return forces")
-        return forces
+        return self._require_forces(atoms)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return the analytical Hessian (3N x 3N) in eV/Å².

@@ -13,7 +13,7 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_SO3LR, DEFAULT_SO3LR_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import symmetrize_hessian
 from famex.utils.ml_warnings import quiet_backend_loading
@@ -112,7 +112,7 @@ class SO3LRPotential(BasePotential):
                     calculate_hessian=False,
                     dtype=np.float32,
                 )
-        except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+        except BACKEND_LOAD_EXCEPTIONS as exc:
             raise_backend_load_error(BACKEND_SO3LR, self.model_name, exc)
 
     def _ensure_hessian_calculator(self) -> Any:
@@ -131,23 +131,16 @@ class SO3LRPotential(BasePotential):
     ) -> None:
         """Calculate properties using SO3LR potential."""
         if atoms is None:
-            return
+            raise ValueError("atoms cannot be None")
 
         super().calculate(atoms, properties, system_changes)
 
         self._ensure_default_charge(atoms)
-
-        # Ensure calculator is loaded
-        if self._calc is None:
-            self._load_calculator()
-        # After _load_calculator() returns without exception, _calc is guaranteed to be set
-        assert self._calc is not None
-        # External library call can raise exceptions even with valid object:
-        # RuntimeError may occur due to calculation failures (convergence, numerical issues, etc.)
-        self._calc.calculate(atoms, properties, system_changes)
+        calc = self._require_calc()
+        calc.calculate(atoms, properties, system_changes)
 
         if properties is not None:
-            results = self._calc.results
+            results = calc.results
             if "energy" in properties:
                 self.results["energy"] = results["energy"]
             if "forces" in properties:

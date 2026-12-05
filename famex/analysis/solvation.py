@@ -6,7 +6,12 @@ based on the accessible free space in solution.
 
 from __future__ import annotations
 
-from famex.analysis.physics_constants import ATMOS_PA, AVOGADRO_CONSTANT, ideal_gas_concentration
+from famex.analysis.physics_constants import (
+    ATMOS_PA,
+    AVOGADRO_CONSTANT,
+    STANDARD_TEMPERATURE_K,
+    ideal_gas_concentration,
+)
 
 __all__ = ["SolvationHandler", "get_free_space", "SUPPORTED_SOLVENTS"]
 
@@ -80,7 +85,7 @@ class SolvationHandler:
         self,
         solvent: str = "none",
         concentration: float | None = None,
-        temperature: float = 298.15,
+        temperature: float = STANDARD_TEMPERATURE_K,
         pressure: float = ATMOS_PA,
     ):
         """Initialize solvation handler.

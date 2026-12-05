@@ -37,7 +37,7 @@ def format_mace_e3nn_conflict_message(exc: BaseException, *, hessian: bool = Fal
         f"{get_e3nn_version()} is installed. "
         f"This causes serialization format incompatibilities. "
         f"\n\nWorkaround options:"
-        f"\n1. Use a separate environment with e3nn==0.4.4 for MACE"
+        f"\n1. Use a separate environment with e3nn=={MACE_BUILT_E3NN_VERSION} for MACE"
         f"{option2}"
         f"\n3. Wait for MACE update compatible with e3nn 0.5+"
         f"\n\nOriginal error: {exc}"

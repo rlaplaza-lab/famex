@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Sequence
 from typing import cast
 
@@ -10,9 +9,10 @@ import numpy as np
 from ase import Atoms
 
 from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
-from famex.io.reaction_assemble import formula, get_bonds
+from famex.io.reaction_assemble import get_bonds
 from famex.io.reaction_mapping import (
     bond_changes,
+    check_same_formula,
     connected_components,
     conserved_components,
     permute_atoms,
@@ -93,11 +93,12 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
     broken_lists: list[list[int]] | None = None
     for idx, endpoint in enumerate(structures[1:], start=1):
         p_symbols = list(endpoint.get_chemical_symbols())
-        if Counter(r_symbols) != Counter(p_symbols):
-            raise ValueError(
-                f"Atom formulas do not match: structure 0 {formula(r_symbols)} vs "
-                f"structure {idx} {formula(p_symbols)}"
-            )
+        check_same_formula(
+            r_symbols,
+            p_symbols,
+            left_label="structure 0",
+            right_label=f"structure {idx}",
+        )
         mapping = solve_mapping(reactant, endpoint)
         reordered = permute_atoms(endpoint, mapping)
         charge, spin = _reconcile_charge_spin(reactant, reordered)

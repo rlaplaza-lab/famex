@@ -192,7 +192,7 @@ class TestStrategyUtils:
             {"energy": 1.1, "forces": np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])},
         ]
 
-        energies, forces_list = StrategyUtils.calculate_batch_energies_forces(
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
             path, calculator, True
         )
 
@@ -200,6 +200,7 @@ class TestStrategyUtils:
         assert len(forces_list) == 2
         assert energies[0] == 1.0
         assert energies[1] == 1.1
+        assert batch_ok is True
 
     def test_calculate_batch_energies_forces_batch_fallback(self, mock_backend):
         """Test calculate_batch_energies_forces falls back to individual calculations."""
@@ -212,12 +213,13 @@ class TestStrategyUtils:
         calculator = MagicMock()
         calculator.calculate_batch.side_effect = RuntimeError("Batch failed")
 
-        energies, forces_list = StrategyUtils.calculate_batch_energies_forces(
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
             path, calculator, True
         )
 
         assert len(energies) == 2
         assert len(forces_list) == 2
+        assert batch_ok is False
 
     def test_calculate_batch_energies_forces_clears_partial_batch(self, mock_backend):
         """Partial batch appends must be cleared before individual fallback."""
@@ -236,12 +238,13 @@ class TestStrategyUtils:
 
         calculator.calculate_batch.return_value = _PartialResults()
 
-        energies, forces_list = StrategyUtils.calculate_batch_energies_forces(
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
             path, calculator, True
         )
 
         assert len(energies) == 2
         assert len(forces_list) == 2
+        assert batch_ok is False
 
     def test_calculate_batch_energies_forces_no_batch(self, mock_backend):
         """Test calculate_batch_energies_forces without batch support."""
@@ -253,9 +256,10 @@ class TestStrategyUtils:
         path = [atoms1, atoms2]
         calculator = MagicMock()
 
-        energies, forces_list = StrategyUtils.calculate_batch_energies_forces(
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
             path, calculator, False
         )
 
         assert len(energies) == 2
         assert len(forces_list) == 2
+        assert batch_ok is False

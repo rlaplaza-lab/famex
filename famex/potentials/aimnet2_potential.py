@@ -18,7 +18,7 @@ from ase.calculators.calculator import all_changes
 from famex.backends.cache import download_and_cache_model
 from famex.backends.constants import format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
@@ -28,7 +28,6 @@ from famex.utils.path_security import (
     has_unsafe_components,
     is_safe_relative_path,
 )
-from famex.utils.path_security import validate_safe_path as validate_safe_path
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -649,7 +648,7 @@ class AIMNet2Potential(BasePotential):
 
             assert_never(kind)
 
-        except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+        except BACKEND_LOAD_EXCEPTIONS as exc:
             raise_backend_load_error("aimnet2", self.model_name, exc)
 
     def calculate(

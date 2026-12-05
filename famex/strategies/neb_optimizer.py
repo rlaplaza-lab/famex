@@ -384,8 +384,10 @@ class NEBOptimizer:
         return self.images, converged
 
     def _calculate_energies_forces(self) -> tuple[list[float], list[np.ndarray]]:
-        return StrategyUtils.calculate_batch_energies_forces(
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
             self.images,
             self.calculator,
             self.supports_batch,
         )
+        self.supports_batch = batch_ok
+        return energies, forces_list

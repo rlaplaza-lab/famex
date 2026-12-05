@@ -29,6 +29,7 @@ from famex.utils.path_security import PathSecurityError, sanitize_filename, vali
 logger = get_famex_logger(__name__)
 
 _cache_init_lock = threading.Lock()
+BYTES_PER_MB = 1024 * 1024
 
 
 class CalculatorCache:
@@ -342,9 +343,14 @@ class ModelCache:
     def _verify_checksum(self, file_path: Path, expected_checksum: str) -> bool:
         """Verify file checksum."""
         try:
+            digest = hashlib.sha256()
             with open(file_path, "rb") as f:
-                actual_checksum = hashlib.sha256(f.read()).hexdigest()
-            return actual_checksum == expected_checksum
+                while True:
+                    chunk = f.read(BYTES_PER_MB)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            return digest.hexdigest() == expected_checksum
         except OSError:
             return False
 
@@ -392,7 +398,7 @@ class ModelCache:
         return {
             "cache_dir": str(self.cache_dir),
             "model_count": model_count,
-            "total_size_mb": total_size / (1024 * 1024),
+            "total_size_mb": total_size / BYTES_PER_MB,
             "models": list(self.metadata.values()),
         }
 

@@ -111,7 +111,7 @@ def compare_hessian_methods(
 
         except Exception as e:
             if verbose >= 1:
-                logger.warning("  Failed: %s", e)
+                logger.warning("  Failed: %s", e, exc_info=True)
             continue
 
     # Generate recommendations
@@ -144,7 +144,7 @@ def _compute_hessian_method(
         freq_analysis = FrequencyAnalysis(
             atoms, calculator, delta=delta, indices=indices, verbose=0
         )
-        return freq_analysis.calculate_hessian(method="direct")
+        return freq_analysis.require_hessian(method="direct")
 
     elif method == "force_fd":
         # Standard force-based FD
@@ -282,14 +282,13 @@ def _generate_recommendations(
         if metric["condition_number"] < 1e10:
             score += 5
 
-        # Reward speed
-        if method in timings:
-            # Normalize by fastest method
-            min_time = min(timings.values())
-            if timings[method] < min_time * 2:
-                score += 5
-
         scores[method] = score
+
+    if timings:
+        min_time = min(timings.values())
+        for method, score in scores.items():
+            if score >= 0 and method in timings and timings[method] < min_time * 2:
+                scores[method] = score + 5
 
     # Sort by score
     sorted_methods = sorted(scores.items(), key=lambda x: x[1], reverse=True)
@@ -377,7 +376,7 @@ class HessianComparisonReport:
                 frequencies, _ = diagonalize_mass_weighted_hessian(hessian, atoms, self.indices)
                 frequencies_dict[method] = frequencies
             except Exception as e:
-                logger.warning("Failed to compute frequencies for %s: %s", method, e)
+                logger.warning("Failed to compute frequencies for %s: %s", method, e, exc_info=True)
                 continue
 
         if len(frequencies_dict) < 2:

@@ -6,6 +6,8 @@ from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
 
+BACKEND_LOAD_EXCEPTIONS = (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError)
+
 
 def raise_backend_load_error(
     backend: str,

@@ -17,7 +17,7 @@ from famex.backends.constants import (
     format_install_command,
 )
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
@@ -117,11 +117,16 @@ class UMAPotential(BasePotential):
         if not InferenceSettings:
             return "default"
         if hessian_capable:
+            # hessian_vmap=True peaks far above 16 GB for ~80-atom omol systems;
+            # the loop path is slower but fits consumer GPUs.
             return InferenceSettings(
                 compile=False,
                 merge_mole=False,
                 execution_mode="general",
                 predict_untrained_hessian={self.task_name},
+                hessian_vmap=False,
+                activation_checkpointing=True,
+                tf32=False,
             )
         return "default"
 
@@ -176,7 +181,7 @@ class UMAPotential(BasePotential):
                 self._fairchem_calc = fairchem_calculator(self.predictor, task_name=self.task_name)
                 self._calc = self._wrap_dftd3(self._fairchem_calc)
                 self._hessian_capable = self.needs_hessian
-            except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+            except BACKEND_LOAD_EXCEPTIONS as exc:
                 raise_backend_load_error("UMA", self.model_name, exc)
 
     def _ensure_uma_calc(self) -> Any:
@@ -223,9 +228,9 @@ class UMAPotential(BasePotential):
         properties: Sequence[str] | None = None,
         system_changes: Any = all_changes,
     ) -> None:
-        super().calculate(atoms, properties, system_changes)
         if atoms is None:
             raise ValueError("atoms cannot be None")
+        super().calculate(atoms, properties, system_changes)
 
         self._prepare_atoms_charge_spin(atoms)
         calc = self._ensure_uma_calc()
@@ -242,7 +247,7 @@ class UMAPotential(BasePotential):
                 calc.calculate(atoms, properties, system_changes)
             else:
                 logger.exception("Unexpected error during UMA calculation")
-                raise exc from exc
+                raise
 
         if properties is not None:
             if "energy" in properties:
@@ -252,10 +257,7 @@ class UMAPotential(BasePotential):
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces as a numpy array (required by HessianCalculator protocol)."""
-        forces = super().get_forces(atoms)
-        if forces is None:
-            raise RuntimeError("UMA calculator did not return forces")
-        return forces
+        return self._require_forces(atoms)
 
     def get_hessian(
         self,
@@ -271,7 +273,8 @@ class UMAPotential(BasePotential):
         if atoms is not None:
             self.atoms = atoms
 
-        assert self.atoms is not None
+        if self.atoms is None:
+            raise ValueError("atoms cannot be None")
         self._prepare_atoms_charge_spin(self.atoms)
 
         try:
@@ -287,7 +290,8 @@ class UMAPotential(BasePotential):
             ) from exc
 
     def _finalize_hessian(self, hessian_np: np.ndarray, *, symmetrize: bool) -> np.ndarray:
-        assert self.atoms is not None
+        if self.atoms is None:
+            raise ValueError("atoms cannot be None")
         n_atoms = len(self.atoms)
         hessian_np = coerce_square_hessian_shape(hessian_np, n_atoms)
 
@@ -310,7 +314,8 @@ class UMAPotential(BasePotential):
     def _hessian_via_fairchem_task(self) -> np.ndarray:
         # Unwrapped FairChem calc: DFTD3Calculator does not expose hessian.
         calc = self._ensure_fairchem_calc()
-        assert self.atoms is not None
+        if self.atoms is None:
+            raise ValueError("atoms cannot be None")
         calc.calculate(self.atoms, ["energy", "forces", "hessian"], all_changes)
         if "hessian" not in calc.results:
             raise RuntimeError("FairChem calculator did not return a Hessian")
@@ -329,7 +334,8 @@ class UMAPotential(BasePotential):
 
         if self.predictor is None:
             raise RuntimeError("UMA predictor not loaded. Cannot calculate analytical Hessian.")
-        assert self.atoms is not None
+        if self.atoms is None:
+            raise ValueError("atoms cannot be None")
 
         device = next(self.predictor.model.parameters()).device
         atoms_copy = self.atoms.copy()

@@ -8,6 +8,7 @@ from ase import Atoms
 
 from famex.backends.constants import (
     DEFAULT_MACE_MODEL,
+    DEFAULT_ORB_MODEL,
     DEFAULT_PET_MODEL,
     DEFAULT_PYSCF_MODEL,
     DEFAULT_SO3LR_MODEL,
@@ -63,6 +64,8 @@ class CalculatorManager:
             return "aimnet2"
         if backend_lower == "mace":
             return DEFAULT_MACE_MODEL
+        if backend_lower == "orb":
+            return DEFAULT_ORB_MODEL
         if backend_lower == "so3lr":
             return self.model_path or DEFAULT_SO3LR_MODEL
         if backend_lower == "pet":

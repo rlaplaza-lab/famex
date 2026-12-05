@@ -13,9 +13,9 @@ import numpy as np
 from famex.backends.constants import DEFAULT_MACE_MODEL
 from famex.backends.dependencies import deps
 from famex.backends.mace_compat import format_mace_e3nn_conflict_message, is_mace_e3nn_error
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
-from famex.utils.hessian_ops import symmetrize_hessian
+from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
 
@@ -95,11 +95,7 @@ class MACEPotential(BasePotential):
                 self.device,
                 show_model_info=False,
             ):
-                if self.model_name == DEFAULT_MACE_MODEL:
-                    from mace.calculators import mace_omol
-
-                    self._calc = mace_omol(device=self.device)
-                elif self.model_name and self.model_name.startswith("mace-mp"):
+                if self.model_name and self.model_name.startswith("mace-mp"):
                     from mace.calculators import mace_mp
 
                     model_size = self.model_name.replace("mace-mp-", "") or "medium"
@@ -113,7 +109,7 @@ class MACEPotential(BasePotential):
                     from mace.calculators import mace_omol
 
                     self._calc = mace_omol(device=self.device)
-        except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+        except BACKEND_LOAD_EXCEPTIONS as exc:
             if is_mace_e3nn_error(exc):
                 self._raise_e3nn_conflict(exc, context="compatibility issue")
             raise_backend_load_error("mace", self.model_name, exc)
@@ -135,7 +131,7 @@ class MACEPotential(BasePotential):
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, context="calculation")
             logger.exception("Unexpected error during MACE calculation")
-            raise e from e
+            raise
 
         self.results = calc.results.copy()
 
@@ -149,7 +145,7 @@ class MACEPotential(BasePotential):
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, context="energy calculation")
             logger.exception("Unexpected error during MACE energy calculation")
-            raise e from e
+            raise
 
     def get_hessian(self, atoms: Atoms | None = None) -> Any:
         """Get analytical Hessian matrix.
@@ -182,15 +178,15 @@ class MACEPotential(BasePotential):
             raise NotImplementedError(msg)
 
         try:
+            if self.atoms is None:
+                raise ValueError("atoms cannot be None")
             hessian = calc.get_hessian(atoms=self.atoms)
-            if hasattr(hessian, "shape") and len(hessian.shape) == 3:
-                if self.atoms is not None:
-                    n_atoms = len(self.atoms)
-                    if hessian.shape == (3 * n_atoms, n_atoms, 3):
-                        hessian = hessian.reshape(3 * n_atoms, 3 * n_atoms)
-            hessian = np.asarray(hessian, dtype=np.float64)
+            n_atoms = len(self.atoms)
+            if hasattr(hessian, "shape") and hessian.shape == (3 * n_atoms, n_atoms, 3):
+                hessian = hessian.reshape(3 * n_atoms, 3 * n_atoms)
+            hessian = coerce_square_hessian_shape(np.asarray(hessian, dtype=np.float64), n_atoms)
             return symmetrize_hessian(hessian)
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, hessian=True, context="Hessian calculation")
-            raise e from e
+            raise

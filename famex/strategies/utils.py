@@ -59,11 +59,12 @@ class StrategyUtils:
         path: list[Atoms],
         calculator: Any,
         supports_batch: bool,
-    ) -> tuple[list[float], list[np.ndarray]]:
+    ) -> tuple[list[float], list[np.ndarray], bool]:
         energies = []
         forces_list = []
+        batch_ok = supports_batch
 
-        if supports_batch:
+        if batch_ok:
             try:
                 batch_results = calculator.calculate_batch(path, properties=["energy", "forces"])
 
@@ -80,11 +81,11 @@ class StrategyUtils:
                 )
                 energies.clear()
                 forces_list.clear()
-                supports_batch = False
+                batch_ok = False
 
-        if not supports_batch:
+        if not batch_ok:
             for atoms in path:
                 energies.append(atoms.get_potential_energy())
                 forces_list.append(atoms.get_forces())
 
-        return energies, forces_list
+        return energies, forces_list, batch_ok

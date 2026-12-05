@@ -20,6 +20,7 @@ DEFAULT_UMA_TASK = "omol"
 # oc22/oc25 need UMA-1.2+ checkpoints; fine-tunes use model_name (not allowlisted).
 UMA_TASKS = ("omol", "omat", "omc", "oc20", "oc25", "odac", "oc22")
 DEFAULT_MACE_MODEL = "mace-omol-0"
+DEFAULT_ORB_MODEL = "orb-v3-conservative-omol"
 DEFAULT_SO3LR_MODEL = "so3lr-small"
 DEFAULT_PET_MODEL = "pet-mad-s"
 DEFAULT_TBLITE_MODEL = "GFN2-xTB"
@@ -106,8 +107,6 @@ BACKEND_FULL_INSTALL_COMMANDS: dict[str, str] = {
 
 def install_package_spec(name: str) -> str:
     """Return pip package spec for ``name``."""
-    if name in INSTALL_COMMANDS:
-        return INSTALL_COMMANDS[name]
     return INSTALL_COMMANDS.get(name.lower(), name.lower())
 
 

@@ -18,7 +18,7 @@ from ase import Atoms
 
 from famex.backends.constants import BACKEND_TBLITE, DEFAULT_TBLITE_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
@@ -28,15 +28,12 @@ logger = get_famex_logger(__name__)
 
 @contextlib.contextmanager
 def suppress_tblite_output() -> Any:
-    """Context manager to suppress TBLite verbose output when FAMEX verbosity < 3.
+    """Context manager to suppress TBLite stdout/stderr.
 
-    This redirects stdout and stderr at the file descriptor level using os.dup2()
+    Redirects stdout and stderr at the file descriptor level using os.dup2()
     to catch output from TBLite's Fortran/C backend that bypasses Python's
-    stdout/stderr redirection. This silences verbose SCF cycle tables, timings,
-    and dictionary dumps.
-
-    TBLite output is suppressed at verbosity levels 0, 1, and 2, and only
-    appears at verbosity 3 or higher (if supported in the future).
+    stdout/stderr redirection. FAMEX currently always constructs TBLite with
+    ``verbosity=0`` and wraps calculations in this context manager.
     """
     try:
         stdout_fd = sys.stdout.fileno()
@@ -133,20 +130,6 @@ class TBLitePotential(BasePotential):
 
         super().__init__(backend="tblite", model_name=resolved, **kwargs)
 
-    def _resolve_charge_mult(self, atoms: Atoms | None = None) -> tuple[int, int]:
-        """Resolve total charge and spin multiplicity for TBLite."""
-        info = atoms.info if atoms is not None else {}
-        charge = (
-            int(self.charge)
-            if self.charge is not None
-            else int(info.get("charge", self.default_charge))
-        )
-        mult = int(self.mult) if self.mult is not None else int(info.get("spin", self.default_spin))
-        if mult < 1:
-            msg = f"Spin multiplicity must be >= 1, got {mult}"
-            raise ValueError(msg)
-        return charge, mult
-
     def _load_calculator(self) -> None:
         """Load the TBLite calculator implementation."""
         # Skip if already loaded
@@ -186,7 +169,7 @@ class TBLitePotential(BasePotential):
                     calc_kwargs["solvation"] = self.solvation
 
                 self._calc = TBLite(**calc_kwargs)
-        except (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+        except BACKEND_LOAD_EXCEPTIONS as exc:
             raise_backend_load_error("tblite", self.model_name, exc)
 
     def calculate(
@@ -199,32 +182,24 @@ class TBLitePotential(BasePotential):
         # Common setup
         super().calculate(atoms, properties, system_changes)
 
-        # Ensure calculator is loaded
-        if self._calc is None:
-            self._load_calculator()
-        # After _load_calculator() returns without exception, _calc is guaranteed to be set
-        assert self._calc is not None
-
+        calc = self._require_calc()
         charge, mult = self._resolve_charge_mult(self.atoms)
-        self._calc.set(charge=charge, multiplicity=mult)
+        calc.set(charge=charge, multiplicity=mult)
 
         try:
             with suppress_tblite_output():
-                self._calc.calculate(self.atoms, properties, system_changes)
+                calc.calculate(self.atoms, properties, system_changes)
         except (AttributeError, RuntimeError) as e:
             logger.exception("TBLite calculation failed")
             msg = f"TBLite calculation failed: {e}"
             raise RuntimeError(msg) from e
 
-        # Extract results from underlying calculator
-        # Match UMA pattern: directly access results for requested properties
         if properties is None:
             properties = self.implemented_properties
 
-        # Extract all requested properties explicitly to ensure they're populated
         for prop in properties:
-            if prop in self.implemented_properties and hasattr(self._calc, "results"):
-                self.results[prop] = self._calc.results[prop]
+            if prop in self.implemented_properties and hasattr(calc, "results"):
+                self.results[prop] = calc.results[prop]
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces on atoms."""
@@ -244,43 +219,33 @@ class TBLitePotential(BasePotential):
             forces = np.asarray(forces)
         return forces
 
-    def _ensure_loaded_calc(self, atoms: Atoms | None = None) -> Any:
+    def _get_backend_property(self, name: str, atoms: Atoms | None = None) -> np.ndarray:
         if atoms is not None:
             self.atoms = atoms
-        if self._calc is None:
-            self._load_calculator()
-        assert self._calc is not None
-        return self._calc
+        calc = self._require_calc()
+        getter = getattr(calc, name, None)
+        if getter is not None:
+            return getter(atoms)  # type: ignore[no-any-return]
+        labels = {
+            "get_charges": "Charge",
+            "get_dipole_moment": "Dipole moment",
+            "get_stress": "Stress",
+        }
+        label = labels.get(name, name.removeprefix("get_").replace("_", " ").capitalize())
+        msg = f"{label} calculation not supported by this TBLite method"
+        raise NotImplementedError(msg)
 
     def get_charges(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get Mulliken charges (if supported)."""
-        calc = self._ensure_loaded_calc(atoms)
-        get_charges = getattr(calc, "get_charges", None)
-        if get_charges is not None:
-            # TBLite calculator methods return Any (untyped), but we know it's np.ndarray
-            return get_charges(atoms)  # type: ignore[no-any-return]
-        msg = "Charge calculation not supported by this TBLite method"
-        raise NotImplementedError(msg)
+        return self._get_backend_property("get_charges", atoms)
 
     def get_dipole_moment(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get dipole moment (if supported)."""
-        calc = self._ensure_loaded_calc(atoms)
-        get_dipole_moment = getattr(calc, "get_dipole_moment", None)
-        if get_dipole_moment is not None:
-            # TBLite calculator methods return Any (untyped), but we know it's np.ndarray
-            return get_dipole_moment(atoms)  # type: ignore[no-any-return]
-        msg = "Dipole moment calculation not supported by this TBLite method"
-        raise NotImplementedError(msg)
+        return self._get_backend_property("get_dipole_moment", atoms)
 
     def get_stress(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get stress tensor (if supported)."""
-        calc = self._ensure_loaded_calc(atoms)
-        get_stress = getattr(calc, "get_stress", None)
-        if get_stress is not None:
-            # TBLite calculator methods return Any (untyped), but we know it's np.ndarray
-            return get_stress(atoms)  # type: ignore[no-any-return]
-        msg = "Stress calculation not supported by this TBLite method"
-        raise NotImplementedError(msg)
+        return self._get_backend_property("get_stress", atoms)
 
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True

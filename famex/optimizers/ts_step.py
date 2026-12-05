@@ -229,9 +229,14 @@ def compute_restricted_prfo_step(
     )
 
 
-def _predict_energy_change(step: np.ndarray, gradient: np.ndarray, hessian: np.ndarray) -> float:
+def _predict_energy_change(
+    step: np.ndarray,
+    gradient: np.ndarray,
+    hessian: np.ndarray | Callable[[np.ndarray], np.ndarray],
+) -> float:
     """Quadratic model energy change: g^T s + 0.5 s^T H s."""
-    return float(np.dot(step, gradient) + 0.5 * np.dot(step, hessian @ step))
+    h_step = hessian(step) if callable(hessian) else hessian @ step
+    return float(np.dot(step, gradient) + 0.5 * np.dot(step, h_step))
 
 
 def compute_step_quality(actual_energy_change: float, predicted_energy_change: float) -> float:
@@ -275,8 +280,10 @@ def lowest_eigenpair(
     """
     op = LinearOperator((n, n), matvec=hessp, dtype=float)
 
+    previous = None
     if previous_mode is not None and np.linalg.norm(previous_mode) > 1e-12:
-        v0 = previous_mode / np.linalg.norm(previous_mode)
+        previous = previous_mode / np.linalg.norm(previous_mode)
+        v0 = previous
     else:
         v0 = np.random.default_rng(0).standard_normal(n)
         v0 /= np.linalg.norm(v0)
@@ -297,8 +304,7 @@ def lowest_eigenpair(
         raise RuntimeError(msg)
 
     candidates = np.flatnonzero(vibrational)
-    if previous_mode is not None and np.linalg.norm(previous_mode) > 1e-12:
-        previous = previous_mode / np.linalg.norm(previous_mode)
+    if previous is not None:
         overlaps = np.abs(eigenvectors[:, candidates].T @ previous)
         chosen = int(candidates[int(np.argmax(overlaps))])
     else:
@@ -383,8 +389,7 @@ def compute_matrix_free_ts_step(
     )
 
     # Predicted change uses the real (projected) quadratic model, not the image model.
-    h_step = hessp(step)
-    predicted = float(np.dot(step, gradient) + 0.5 * np.dot(step, h_step))
+    predicted = _predict_energy_change(step, gradient, hessp)
 
     return TSStepResult(
         step=step,

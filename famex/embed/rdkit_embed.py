@@ -15,6 +15,7 @@ from ase.data import atomic_numbers
 from famex.embed.mapping import AtomMapSpec
 from famex.embed.parse import _guess_multiplicity
 from famex.io.geometry import Geometry
+from famex.utils.hessian_ops import bond_key
 
 ToGeometry = Callable[..., Geometry]
 
@@ -116,11 +117,10 @@ def embed_with_rdkit(
     charge, multiplicity = _charge_and_multiplicity(mol)
     elements = [atom.GetSymbol() for atom in mol.GetAtoms()]
     maps = [int(atom.GetAtomMapNum()) for atom in mol.GetAtoms()]
-    bonds: list[list[int]] = []
-    for bond in mol.GetBonds():
-        i = int(bond.GetBeginAtomIdx())
-        j = int(bond.GetEndAtomIdx())
-        bonds.append([i, j] if i < j else [j, i])
+    bonds = [
+        list(bond_key(int(bond.GetBeginAtomIdx()), int(bond.GetEndAtomIdx())))
+        for bond in mol.GetBonds()
+    ]
     bonds.sort()
     return [
         to_geometry(

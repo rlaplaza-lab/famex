@@ -124,6 +124,6 @@ def print_model_info(
                     logger.info("GPU: %s", device_info["gpu_name"])
             except Exception as exc:
                 # Don't let GPU info fail the whole process
-                logger.debug("Failed to get GPU info: %s", exc)
+                logger.debug("Failed to get GPU info: %s", exc, exc_info=True)
 
     logger.info("%s", SEPARATOR_LINE)

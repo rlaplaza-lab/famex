@@ -106,10 +106,9 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         self.fmax = float(fmax)
         self.max_steps = int(steps + self.nsteps)
         x = self._positions_to_x()
-        initial_energy = self.atoms.get_potential_energy()
 
         if self.nsteps == 0:
-            self._previous_energy = initial_energy
+            self._previous_energy = self.atoms.get_potential_energy()
             forces = self.atoms.get_forces()
             self.log(forces)
             self.call_observers()
@@ -152,12 +151,3 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         )
         self.atoms.set_positions(self._x_to_positions(x))
         return converged
-
-    def get_number_of_steps(self) -> int:
-        return self.nsteps
-
-    def dump(self, data: Any) -> None:
-        return None
-
-    def load(self) -> None:
-        return None

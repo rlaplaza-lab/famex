@@ -26,10 +26,8 @@ from famex.io.reaction import (
 from famex.io.structure_load import load_atoms_from_path
 from famex.io.structure_load import load_structure_or_smiles as _load_structure_or_smiles
 from famex.io.xyz_io import read_xyz_with_metadata
-from famex.utils.logging import MARK_FAIL, MARK_OK, get_famex_logger
+from famex.utils.logging import MARK_FAIL, MARK_OK
 from famex.utils.validation import format_atom_count_mismatch
-
-logger = get_famex_logger(__name__)
 
 
 def parse_kv_pairs(pairs: list[str]) -> dict[str, object]:
@@ -367,6 +365,18 @@ def _print_thermochemistry_summary(
     _echo_aligned("G − E", _format_signed_ev(g_corr))
 
 
+def _echo_frequency_warnings(
+    warnings: list[str],
+    *,
+    header: str = "Warning: Frequency analysis validation issues:",
+) -> None:
+    if not warnings:
+        return
+    click.echo(header, err=True)
+    for warning in warnings:
+        click.echo(f"  - {warning}", err=True)
+
+
 def print_frequency_summary(
     frequency_analysis: dict[str, Any],
     target: str = "minima",
@@ -379,11 +389,7 @@ def print_frequency_summary(
         return
 
     if validate:
-        warnings = validate_frequency_analysis(frequency_analysis)
-        if warnings:
-            click.echo("Warning: Frequency analysis validation issues:", err=True)
-            for warning in warnings:
-                click.echo(f"  - {warning}", err=True)
+        _echo_frequency_warnings(validate_frequency_analysis(frequency_analysis))
 
     frequencies = frequency_analysis.get("frequencies", [])
     n_modes = len(frequencies) if isinstance(frequencies, list | tuple) else 0
@@ -487,14 +493,10 @@ def _serialize_frequency_analysis(freq_analysis: Any) -> dict[str, Any] | None:
         )
         return None
 
-    warnings = validate_frequency_analysis(freq_analysis)
-    if warnings:
-        click.echo(
-            "Warning: Frequency analysis validation issues before saving JSON:",
-            err=True,
-        )
-        for warning in warnings:
-            click.echo(f"  - {warning}", err=True)
+    _echo_frequency_warnings(
+        validate_frequency_analysis(freq_analysis),
+        header="Warning: Frequency analysis validation issues before saving JSON:",
+    )
 
     freq_data: dict[str, Any] = {}
     for k, v in freq_analysis.items():

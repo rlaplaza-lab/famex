@@ -111,9 +111,9 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         left = atoms_list[0].copy()
         right = atoms_list[1].copy()
         if self.explorer is not None:
+            PathManager.attach_calculators(self.explorer, [left, right])
             StrategyUtils.ensure_charge_spin_info(left)
             StrategyUtils.ensure_charge_spin_info(right)
-            PathManager.attach_calculators(self.explorer, [left, right])
 
         run_extra = take_allowed_kwargs(kwargs, DHS_RUN_KEYS, context="ts:dhs")
 

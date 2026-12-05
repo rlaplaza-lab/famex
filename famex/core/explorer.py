@@ -1024,6 +1024,8 @@ class Explorer:
             "indices": indices if indices is not None else list(range(len(atoms))),
         }
         if save_hessian:
+            if hessian is None:
+                raise RuntimeError("Cannot save Hessian: method did not produce a Hessian matrix")
             results["hessian"] = hessian.tolist()
 
         return results

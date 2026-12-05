@@ -192,13 +192,7 @@ def frequencies_via_ase(
     # We need to convert to (3N, 3N) where each column is a mode (coordinate, mode)
     modes_3d = vib_data.get_modes(all_atoms=False)  # Shape: (3N, N, 3)
 
-    # Reshape to (3N, 3N): flatten atom coordinates for each mode
-    # modes_3d[i, j, k] is mode i, atom j, direction k
-    # We want modes[:, i] to be mode i as flattened (x1, y1, z1, x2, y2, z2, ...)
-    n_modes = modes_3d.shape[0]  # 3N
-    n_atoms = modes_3d.shape[1]  # N
-    modes = modes_3d.reshape(
-        n_modes, 3 * n_atoms
-    ).T  # Transpose to get (3N, 3N) with columns as modes
+    # Reshape to (3N, 3N) with columns as modes
+    modes = modes_3d.reshape(modes_3d.shape[0], -1).T
 
     return frequencies, modes

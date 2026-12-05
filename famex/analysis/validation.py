@@ -122,15 +122,15 @@ def validate_hessian(
         condition_number, vibrational, n_null = condition_number_and_vibrational_eigenvalues(
             hessian, positions=positions, masses=masses
         )
-        eigenvalues_abs = np.abs(vibrational[vibrational != 0]) if len(vibrational) else vibrational
+        n_nonzero = int(np.count_nonzero(vibrational)) if len(vibrational) else 0
 
-        if hessian.shape[0] > n_null and len(eigenvalues_abs) == 0:
+        if hessian.shape[0] > n_null and n_nonzero == 0:
             if warn_on_issues:
                 logger.warning(
                     "Hessian has no finite eigenvalues. This indicates a severe problem."
                 )
             results["is_valid"] = False
-        elif len(eigenvalues_abs) > 0:
+        elif n_nonzero > 0:
             results["condition_number"] = condition_number
             if condition_number > max_condition_number and warn_on_issues:
                 logger.warning(
