@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from famex.utils import path_security
 from famex.utils.path_security import PathSecurityError
 from tests.security.test_utils import EVIL_PATHS
 
@@ -18,13 +19,13 @@ class TestAIMNet2PathTraversal:
         with pytest.raises((ValueError, PathSecurityError, RuntimeError, ModuleNotFoundError)):
             get_model_path(evil_name)
 
-    def test_aimnet2_fallback_path_validation(self):
+    def test_aimnet2_uses_path_security_helpers(self):
         # Import here to avoid test failures if aimnet2 isn't available
         try:
             from famex.potentials import aimnet2_potential
         except ImportError:
             pytest.skip("AIMNet2 not available")
 
-        # The fallback code is only used if caching fails, so we can't easily test it
-        # in isolation without mocking. But the import and structure should be present.
-        assert hasattr(aimnet2_potential, "validate_safe_path")
+        # Path checks live on get_model_path via shared helpers, not a module re-export.
+        assert aimnet2_potential.has_unsafe_components is path_security.has_unsafe_components
+        assert aimnet2_potential.is_safe_relative_path is path_security.is_safe_relative_path
