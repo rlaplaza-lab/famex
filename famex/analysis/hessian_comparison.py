@@ -109,7 +109,13 @@ def compare_hessian_methods(
                 logger.info("  RMS value: %.6e eV/Å²", metric["rms_value"])
                 logger.info("  Max asymmetry: %.6e eV/Å²", metric["max_asymmetry"])
 
-        except Exception as e:
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            np.linalg.LinAlgError,
+            FloatingPointError,
+        ) as e:
             if verbose >= 1:
                 logger.warning("  Failed: %s", e, exc_info=True)
             continue
@@ -375,7 +381,14 @@ class HessianComparisonReport:
             try:
                 frequencies, _ = diagonalize_mass_weighted_hessian(hessian, atoms, self.indices)
                 frequencies_dict[method] = frequencies
-            except Exception as e:
+            except (
+                RuntimeError,
+                ValueError,
+                OSError,
+                TypeError,
+                np.linalg.LinAlgError,
+                FloatingPointError,
+            ) as e:
                 logger.warning("Failed to compute frequencies for %s: %s", method, e, exc_info=True)
                 continue
 

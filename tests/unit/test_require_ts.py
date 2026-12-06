@@ -237,8 +237,11 @@ class TestInterpolateInheritsRequireTs:
         }
 
         with (
+            patch(
+                "famex.strategies.ts_interpolate.interpolate_and_preflight",
+                return_value=[reactant, product],
+            ),
             patch("famex.strategies.ts_interpolate.PathManager") as mock_pm,
-            patch("famex.strategies.ts_interpolate.preflight_band_path"),
             patch("famex.strategies.ts._validate_ts_optimization_setup"),
             patch(
                 "famex.strategies.ts._run_local_optimization_common",
@@ -246,7 +249,6 @@ class TestInterpolateInheritsRequireTs:
             ),
             pytest.raises(RuntimeError, match="require_ts=True"),
         ):
-            mock_pm.return_value.interpolate.return_value = [reactant, product]
             mock_pm.find_ts_guess.return_value = (reactant, 0)
             strategy.run([reactant, product], npoints=3, steps=1)
 

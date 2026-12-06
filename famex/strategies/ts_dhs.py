@@ -162,11 +162,16 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 trust_radius=min(step_size, trust_radius),
             )
             _record_bracket(macro + 1)
+            dist_after = _euclidean_distance(left, right)
             logger.info(
                 "DHS macro %d: dist=%.4f Å",
                 macro + 1,
-                _euclidean_distance(left, right),
+                dist_after,
             )
+            if dist_after <= dist_tol:
+                converged_bracket = True
+                logger.info("DHS converged at distance %.4f Å", dist_after)
+                break
 
         left_energy = float(left.get_potential_energy())
         right_energy = float(right.get_potential_energy())

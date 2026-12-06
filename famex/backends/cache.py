@@ -23,6 +23,7 @@ from weakref import WeakValueDictionary
 
 import requests
 
+from famex.core.exceptions import DownloadError
 from famex.utils.logging import get_famex_logger
 from famex.utils.path_security import PathSecurityError, sanitize_filename, validate_safe_path
 
@@ -404,12 +405,11 @@ class ModelCache:
 
 
 class UnifiedCache:
-    """Unified cache manager for both calculators and models."""
+    """Facade over the shared module-level calculator and model caches."""
 
     def __init__(self) -> None:
-        """Initialize the unified cache manager."""
-        self.calculator_cache = CalculatorCache()
-        self.model_cache = ModelCache()
+        self.calculator_cache = _get_calculator_cache()
+        self.model_cache = _get_model_cache()
 
     def clear_all(self) -> None:
         """Clear both calculator and model caches."""
@@ -560,10 +560,10 @@ def download_and_cache_model(model_name: str, model_url: str) -> Path:
         response = get_with_retries(model_url)
         response.raise_for_status()
         model_data = response.content
-    except requests.RequestException as e:
+    except (DownloadError, requests.RequestException) as e:
         logger.error("Failed to download model %s from %s: %s", model_name, model_url, e)
         msg = f"Failed to download model {model_name}: {e}"
-        raise RuntimeError(msg) from e
+        raise DownloadError(msg) from e
 
     # Cache the downloaded model
     return cache.cache_model(model_name, model_url, model_data)
@@ -576,7 +576,7 @@ def get_unified_cache() -> UnifiedCache:
 
 
 def clear_all_caches() -> None:
-    """Clear calculator and model caches, including the registry singleton."""
+    """Clear the module-level calculator/model caches and the unified-cache pair."""
     _get_calculator_cache().clear()
     _get_model_cache().clear_cache()
     _get_unified_cache().clear_all()

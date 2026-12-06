@@ -104,6 +104,10 @@ def _fixed_frequency_thermo_report(
     *,
     method: str,
 ) -> dict:
+    class _EnergyCalc:
+        def get_potential_energy(self, *_args: object, **_kwargs: object) -> float:
+            return -1.0
+
     class _FixedFrequencies(FrequencyAnalysis):
         def get_frequencies(
             self,
@@ -112,7 +116,9 @@ def _fixed_frequency_thermo_report(
         ) -> np.ndarray:
             return frequencies
 
-    return _FixedFrequencies(atoms, calculator=object(), nfree=0).get_thermodynamic_properties(
+    atoms = atoms.copy()
+    atoms.calc = _EnergyCalc()
+    return _FixedFrequencies(atoms, calculator=atoms.calc, nfree=0).get_thermodynamic_properties(
         temperature=_TEMPERATURE,
         method=method,
         symmetry_number=2,
@@ -152,9 +158,9 @@ class TestQuasiHarmonic:
 
     def test_qrrho_energy_is_harmonic_energy(self):
         frequencies = np.array([50.0, 1000.0, 10000.0])
-        assert calculate_rrho_energy(frequencies, _TEMPERATURE) == pytest.approx(
-            calculate_rrho_energy(frequencies, _TEMPERATURE)
-        )
+        energy = calculate_rrho_energy(frequencies, _TEMPERATURE)
+        expected = np.array([_rrho_energy(freq) for freq in frequencies])
+        assert energy == pytest.approx(expected, rel=1e-12)
 
     def test_high_frequency_entropy_is_finite_and_vanishes(self):
         entropy = calculate_rrho_entropy(np.array([1.0e6]), _TEMPERATURE)
@@ -269,7 +275,7 @@ class TestStatisticalThermodynamics:
 class TestSolvation:
     def test_get_free_space(self):
         assert get_free_space("none") == pytest.approx(1000.0)
-        assert 0.0 < get_free_space("H2O") < 1000.0
+        assert get_free_space("H2O") == pytest.approx(0.084334, rel=1e-3)
         for solvent in ("toluene", "DMF", "AcOH", "chloroform"):
             assert get_free_space(solvent) > 0.0
         with pytest.raises(ValueError, match="Unknown solvent"):

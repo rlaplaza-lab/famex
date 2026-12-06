@@ -89,8 +89,7 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
     r_bonds = get_bonds(reactant)
 
     reordered_endpoints: list[Atoms] = []
-    formed_lists: list[list[int]] | None = None
-    broken_lists: list[list[int]] | None = None
+    endpoint_bond_lists: list[tuple[list[list[int]], list[list[int]]]] = []
     for idx, endpoint in enumerate(structures[1:], start=1):
         p_symbols = list(endpoint.get_chemical_symbols())
         check_same_formula(
@@ -107,26 +106,31 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
         reordered.info["endpoint_map"] = list(mapping)
         if list(reordered.get_chemical_symbols()) != r_symbols:
             raise ValueError(f"Mapping failed to produce matching symbol order for structure {idx}")
-        if formed_lists is None:
-            formed, broken = bond_changes(mapping, r_bonds, get_bonds(endpoint))
-            formed_lists = _as_bond_lists(formed)
-            broken_lists = _as_bond_lists(broken)
-        assert formed_lists is not None and broken_lists is not None
+        formed, broken = bond_changes(mapping, r_bonds, get_bonds(endpoint))
+        formed_lists = _as_bond_lists(formed)
+        broken_lists = _as_bond_lists(broken)
         _stamp_bond_changes(reordered, formed_lists, broken_lists)
+        endpoint_bond_lists.append((formed_lists, broken_lists))
         reordered_endpoints.append(reordered)
 
-    assert formed_lists is not None and broken_lists is not None
     product = reordered_endpoints[0]
+    product_bonds = endpoint_bond_lists[0]
     r_comps = len(connected_components(len(reactant), get_bonds(reactant)))
     p_comps = len(connected_components(len(product), get_bonds(product)))
 
     if p_comps > r_comps and _is_dockable(product):
         endpoints = [reactant, dock_fragments(product, reactant), *reordered_endpoints[1:]]
-    elif _is_dockable(reactant):
-        endpoints = [dock_fragments(reactant, product), *reordered_endpoints]
+        bond_lists_for_endpoints = [product_bonds, product_bonds, *endpoint_bond_lists[1:]]
     else:
-        endpoints = [reactant, *reordered_endpoints]
+        endpoints = (
+            [dock_fragments(reactant, product), *reordered_endpoints]
+            if _is_dockable(reactant)
+            else [reactant, *reordered_endpoints]
+        )
+        bond_lists_for_endpoints = [product_bonds, *endpoint_bond_lists]
 
-    for atoms in endpoints:
+    for atoms, (formed_lists, broken_lists) in zip(
+        endpoints, bond_lists_for_endpoints, strict=True
+    ):
         _stamp_bond_changes(atoms, formed_lists, broken_lists)
     return endpoints

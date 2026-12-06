@@ -162,6 +162,28 @@ def _bare_string() -> MultiStructureGrowingStringStrategy:
 
 
 class TestGrowingStringGeometry:
+    def test_rf_refreshed_after_left_insert_before_right_growth(self):
+        """After left growth, right growth must use the updated rf index."""
+        left = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        mid = Atoms("H", positions=[[5.0, 0.0, 0.0]])
+        right = Atoms("H", positions=[[10.0, 0.0, 0.0]])
+        gsm = _bare_string()
+        gsm.left_string = [left]
+        gsm.right_string = [right, mid]
+        gsm._set_images_from_strings()
+        # images: [left(0), mid(1), right(2)]; lf=0, rf=1
+
+        stale_rf = gsm.rf_ind
+        gsm.left_string.append(gsm.get_new_image(gsm.lf_ind))
+        gsm._set_images_from_strings()
+        refreshed_rf = gsm.rf_ind
+        assert refreshed_rf == stale_rf + 1
+
+        # Growing from stale rf would step from the new left frontier (wrong side).
+        wrong = gsm.get_new_image(stale_rf)
+        correct = gsm.get_new_image(refreshed_rf)
+        assert float(wrong.positions[0, 0]) < float(correct.positions[0, 0])
+
     def test_right_frontier_advances_away_from_the_product(self):
         reactant = Atoms("H3", positions=[[0.0, 0.0, 0.0], [0.9, 0.2, 0.0], [1.6, 0.8, 0.1]])
         product = Atoms("H3", positions=[[0.2, 1.5, 0.0], [1.1, 1.6, 0.2], [2.0, 1.2, 0.4]])

@@ -13,7 +13,7 @@ import numpy as np
 from ase import Atoms
 from ase.io import read as ase_read
 
-from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV
+from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV, STANDARD_TEMPERATURE_K
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.io.reaction import (
@@ -27,7 +27,6 @@ from famex.io.structure_load import load_atoms_from_path
 from famex.io.structure_load import load_structure_or_smiles as _load_structure_or_smiles
 from famex.io.xyz_io import read_xyz_with_metadata
 from famex.utils.logging import MARK_FAIL, MARK_OK
-from famex.utils.validation import format_atom_count_mismatch
 
 
 def parse_kv_pairs(pairs: list[str]) -> dict[str, object]:
@@ -69,16 +68,6 @@ def input_stem(text: str) -> str:
         return os.path.splitext(text)[0]
     slug = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
     return (slug or "smiles")[:48]
-
-
-def require_same_atom_count(structures: list[Atoms], labels: list[str]) -> None:
-    """Reject a reactant/product set whose structures have different sizes."""
-    if len(structures) < 2:
-        return
-    counts = [len(atoms) for atoms in structures]
-    if len(set(counts)) == 1:
-        return
-    raise ValueError(format_atom_count_mismatch(list(zip(labels, counts, strict=True))))
 
 
 def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
@@ -162,16 +151,6 @@ def load_reaction_endpoints(
         raise click.BadParameter(str(exc)) from exc
 
 
-def load_endpoint_pair(
-    reactant: str,
-    product: str,
-    *,
-    embedder: str = "pysmiles",
-) -> list[Atoms]:
-    """Load a reactant/product pair (files, PubChem, or SMILES) and align them."""
-    return load_reaction_endpoints([reactant], [product], embedder=embedder)
-
-
 def _coerce_to_atoms(obj: Any) -> Atoms:
     """Best-effort conversion of various result shapes into an ASE Atoms."""
     if isinstance(obj, Atoms):
@@ -221,13 +200,13 @@ def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
             warnings.append(f"Missing required key: {key}")
 
     frequencies = frequency_analysis.get("frequencies", [])
-    if not isinstance(frequencies, list | tuple):
-        warnings.append(f"Frequencies should be a list/tuple, got {type(frequencies)}")
+    if not isinstance(frequencies, (list, tuple, np.ndarray)):
+        warnings.append(f"Frequencies should be a list/tuple/ndarray, got {type(frequencies)}")
     elif len(frequencies) == 0:
         warnings.append("Frequencies list is empty")
     else:
         try:
-            freq_array = np.array(frequencies)
+            freq_array = np.asarray(frequencies)
             if np.any(np.isnan(freq_array)):
                 warnings.append("Frequencies contain NaN values")
             if np.all(np.abs(freq_array) < 1e-6):
@@ -297,7 +276,7 @@ def _print_thermochemistry_summary(
     free_energy_correction: float | None,
 ) -> None:
     """Print correction ladder and optional G−E component breakdown."""
-    temperature = float(thermo.get("temperature", 298.15))
+    temperature = float(thermo.get("temperature", STANDARD_TEMPERATURE_K))
     method = str(thermo.get("method", "rrho") or "rrho")
     method_label = _format_thermo_method_label(method, thermo.get("freq_cutoff"))
     click.echo(f"  Thermochemistry ({temperature:.2f} K, {method_label}):")
@@ -392,7 +371,7 @@ def print_frequency_summary(
         _echo_frequency_warnings(validate_frequency_analysis(frequency_analysis))
 
     frequencies = frequency_analysis.get("frequencies", [])
-    n_modes = len(frequencies) if isinstance(frequencies, list | tuple) else 0
+    n_modes = len(frequencies) if isinstance(frequencies, (list, tuple, np.ndarray)) else 0
     zpe = frequency_analysis.get("zero_point_energy", 0.0)
 
     thermo = frequency_analysis.get("thermodynamic_properties", {})
@@ -447,7 +426,7 @@ def print_frequency_summary(
                 f"  Status: {MARK_FAIL} Invalid minimum ({n_imaginary} significant imaginary frequencies)",
             )
 
-    if frequencies and isinstance(frequencies, list | tuple):
+    if isinstance(frequencies, (list, tuple, np.ndarray)) and len(frequencies) > 0:
         try:
             real_freqs = [f for f in frequencies if np.real(f) > 0]
             imaginary_freqs = [f for f in frequencies if np.real(f) < 0]
@@ -553,13 +532,11 @@ def save_results_json(results: Any, output_path: str | Path) -> None:
 __all__ = [
     "input_stem",
     "load_atoms_from_xyz",
-    "load_endpoint_pair",
     "load_path_structures",
     "load_reaction_endpoints",
     "load_structure_or_smiles",
     "parse_kv_pairs",
     "print_frequency_summary",
-    "require_same_atom_count",
     "save_results_json",
     "validate_frequency_analysis",
     "write_atoms",

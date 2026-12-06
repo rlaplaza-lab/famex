@@ -81,9 +81,11 @@ class TestNormalizeFrequenciesCm1:
 @requires_backend("uma")
 class TestImaginaryFrequencyDetection:
     def test_bh28_ts_detects_imaginary_mode_with_uma(self):
-        ts_path = Path("examples/bh28_benchmark/bh28_dataset/BHDIV_3_ts.xyz")
-        if not ts_path.exists():
-            pytest.skip("BH28 dataset missing")
+        ts_path = (
+            Path(__file__).resolve().parents[2]
+            / "examples/bh28_benchmark/bh28_dataset/BHDIV_3_ts.xyz"
+        )
+        assert ts_path.exists(), "BH28 dataset missing from checkout"
 
         atoms = read(str(ts_path))
         atoms.calc = get_uma_calculator(model_name=DEFAULT_UMA_MODEL)

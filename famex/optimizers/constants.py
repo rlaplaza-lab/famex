@@ -4,6 +4,7 @@ from __future__ import annotations
 
 DEFAULT_FMAX: float = 0.05
 DEFAULT_OPT_STEPS: int = 1000
+DEFAULT_DHS_SMALL_STEP: float = 0.05
 
 TRUST_RADIUS_BY_MODE: dict[str, tuple[float, float]] = {
     "rfo": (0.02, 0.06),

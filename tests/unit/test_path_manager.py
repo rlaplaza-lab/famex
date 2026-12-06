@@ -126,6 +126,28 @@ class TestPathManager:
         assert len(filtered) == 2
         assert len(removed) == 1
 
+    def test_filter_redundant_keeps_structures_without_energy(self):
+        struct1 = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]])
+        struct2 = Atoms("H2", positions=[[0, 0, 0], [0.701, 0, 0]])
+        # No calculators → energies are None; low RMSD must not crash or drop.
+        filtered, removed, _warnings = famex.PathManager.filter_redundant_structures(
+            [struct1, struct2],
+            rmsd_threshold=0.05,
+            energy_threshold=0.01,
+        )
+        assert len(filtered) == 2
+        assert removed == []
+
+    def test_multi_segment_interpolate_requires_enough_points(self, mock_backend):
+        struct1 = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]])
+        struct2 = Atoms("H2", positions=[[0, 0, 0], [1.0, 0, 0]])
+        struct3 = Atoms("H2", positions=[[0, 0, 0], [1.5, 0, 0]])
+        path_mgr = famex.PathManager([struct1, struct2, struct3], calculator=mock_backend)
+        with pytest.raises(ValueError, match="npoints .* must be >="):
+            path_mgr.interpolate(npoints=2, method="linear")
+        path = path_mgr.interpolate(npoints=3, method="linear")
+        assert len(path) == 3
+
     def test_initialization_requires_multiple_structures(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
         with pytest.raises(ValueError, match="requires at least 2 structures"):

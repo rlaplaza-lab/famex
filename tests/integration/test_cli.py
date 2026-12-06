@@ -2,15 +2,23 @@ from __future__ import annotations
 
 import logging
 
+import numpy as np
 import pytest
 from ase.io import read
 from click.testing import CliRunner
 
 import famex
 from famex.cli import main
+from famex.optimizers.ase_wrappers import VerboseSella
+from famex.potentials.mock_potential import MockCalculator
 from famex.utils.logging import get_famex_log_level
 from tests.test_constants import COMPREHENSIVE_STEPS, DEFAULT_FMAX, LOOSE_FMAX, QUICK_STEPS
-from tests.test_utils import BackendTestRunner, StandardTestAssertions, TestResultHandler
+from tests.test_utils import (
+    BackendTestRunner,
+    StandardTestAssertions,
+    TestResultHandler,
+    requires_backend,
+)
 
 CLI_RUNNER = CliRunner()
 
@@ -478,35 +486,37 @@ class TestBackendMinimaIntegration:
 
 
 class TestBackendTransitionStateIntegration:
+    def test_ts_explorer_rejects_mock(self, water_dissociation_ts_guess):
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = famex.Explorer(atoms=atoms, backend="mock", target="ts", strategy="local")
+        with pytest.raises(ValueError, match="not suitable"):
+            explorer.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
+
+    def test_sella_ts_optimizer_smoke(self, water_dissociation_ts_guess):
+        atoms = water_dissociation_ts_guess.copy()
+        atoms.calc = MockCalculator()
+        opt = VerboseSella(atoms, logfile=None, verbose=0)
+        opt.run(fmax=1e-6, steps=QUICK_STEPS)
+
+        assert np.isfinite(atoms.get_potential_energy())
+        assert np.all(np.isfinite(atoms.get_forces()))
+        assert opt.get_number_of_steps() >= 1
+
     @pytest.mark.slow
     @pytest.mark.integration
-    @pytest.mark.skipif(not famex.deps.has("sella"), reason="Sella is required for TS optimization")
+    @requires_backend("uma")
     def test_water_ts_smoke(self, water_dissociation_ts_guess):
-        def _run_ts(backend):
-            atoms = water_dissociation_ts_guess.copy()
-            explorer = famex.Explorer(atoms=atoms, backend=backend, target="ts", strategy="local")
-            result = explorer.run(fmax=LOOSE_FMAX, steps=COMPREHENSIVE_STEPS)
-            processed = TestResultHandler.process_result(result, backend)
-            StandardTestAssertions.assert_optimization_result(processed)
-            StandardTestAssertions.assert_reasonable_geometry(processed["optimized_atoms"], backend)
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = famex.Explorer(atoms=atoms, backend="uma", target="ts", strategy="local")
+        result = explorer.run(fmax=LOOSE_FMAX, steps=COMPREHENSIVE_STEPS)
+        processed = TestResultHandler.process_result(result, "uma")
+        StandardTestAssertions.assert_optimization_result(processed)
+        StandardTestAssertions.assert_reasonable_geometry(processed["optimized_atoms"], "uma")
 
-            oh1 = processed["optimized_atoms"].get_distance(0, 1)
-            oh2 = processed["optimized_atoms"].get_distance(0, 2)
-            return {"oh1": oh1, "oh2": oh2}
-
-        results = BackendTestRunner.run_with_warnings(_run_ts, include_mock=False)
-        successful = [backend for backend, outcome in results.items() if outcome["success"]]
-
-        if not successful:
-            reasons = "; ".join(
-                f"{backend}: {outcome['error']}" for backend, outcome in results.items()
-            )
-            pytest.skip(f"No TS backends succeeded: {reasons}")
-
-        for backend in successful:
-            processed = results[backend]["result"]
-            assert "oh1" in processed
-            assert "oh2" in processed
+        oh1 = processed["optimized_atoms"].get_distance(0, 1)
+        oh2 = processed["optimized_atoms"].get_distance(0, 2)
+        assert oh1 > 0.5
+        assert oh2 > 0.5
 
 
 class TestBackendPathIntegration:

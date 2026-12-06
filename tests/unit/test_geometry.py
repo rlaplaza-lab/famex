@@ -197,6 +197,8 @@ class TestGeometryProperties:
 
 class TestGeometryMethods:
     def test_copy(self):
+        from ase.constraints import FixAtoms
+
         geom = Geometry(
             atoms=["H", "H"],
             positions=[[0, 0, 0], [0.74, 0, 0]],
@@ -204,17 +206,28 @@ class TestGeometryMethods:
             mult=2,
         )
         geom.energy = -1.0
+        geom.set_constraint(FixAtoms(indices=[0]))
+        geom._forces = np.array([[0.1, 0.0, 0.0], [-0.1, 0.0, 0.0]])
 
+        geom.set_tags([1, 2])
+        geom.set_momenta([[0.1, 0.0, 0.0], [-0.1, 0.0, 0.0]])
         geom_copy = geom.copy()
 
         assert geom_copy.charge == geom.charge
         assert geom_copy.mult == geom.mult
         assert geom_copy.energy == geom.energy
         assert np.allclose(geom_copy.get_positions(), geom.get_positions())
+        assert len(geom_copy.constraints) == 1
+        assert geom_copy._forces is not None
+        assert geom_copy._forces is not geom._forces
+        assert np.array_equal(geom_copy.get_tags(), geom.get_tags())
+        assert np.allclose(geom_copy.get_momenta(), geom.get_momenta())
 
         # Modify copy and verify original unchanged
         geom_copy.charge = 2
+        geom_copy._forces[0, 0] = 9.0
         assert geom.charge == 1
+        assert geom._forces[0, 0] == pytest.approx(0.1)
 
     def test_reorder_atoms(self):
         geom = Geometry(
@@ -403,6 +416,27 @@ H 1.0 0.0 0.0
             assert len(geom) == 2
         finally:
             Path(temp_path).unlink(missing_ok=True)
+
+    def test_read_gaussian_input_without_blank_after_title(self):
+        content = """# opt
+
+title line is not charge
+0 1
+H 0.0 0.0 0.0
+H 0.0 0.0 0.74
+"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".gjf", delete=False) as f:
+            f.write(content)
+            temp_path = f.name
+
+        try:
+            geom, job_type = read_gaussian_input(temp_path)
+            assert job_type == "minimize"
+            assert geom.charge == 0
+            assert geom.mult == 1
+            assert len(geom) == 2
+        finally:
+            Path(temp_path).unlink()
 
     def test_read_gaussian_input_with_charge_mult(self):
         content = """# opt

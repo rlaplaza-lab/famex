@@ -500,77 +500,6 @@ def requires_backend(backend_name):
     )
 
 
-def assert_backend_calculator(calculator, backend="mock"):
-    """Assert that a calculator has the expected interface.
-
-    Args:
-        calculator: Calculator instance to check
-        backend: Backend name for context
-    """
-    assert calculator is not None, f"Calculator should not be None for backend {backend}"
-
-    # Check that calculator has basic methods
-    # Note: We don't enforce these strictly as different backends may have different APIs
-    if hasattr(calculator, "calculate"):
-        assert callable(calculator.calculate)
-    elif hasattr(calculator, "get_potential_energy"):
-        assert callable(calculator.get_potential_energy)
-
-
-def handle_backend_errors(
-    skip_on_not_suitable=True,
-    skip_on_not_available=True,
-    catch_exceptions=(ValueError, ImportError, RuntimeError, OSError),
-):
-    """Standardize backend error handling in tests.
-
-    This decorator wraps test functions to handle common backend-related errors
-    by skipping tests when backends are not suitable or not available, while
-    re-raising unexpected errors.
-
-    Args:
-        skip_on_not_suitable: If True, skip test when error message contains "not suitable"
-        skip_on_not_available: If True, skip test when error message contains "not available"
-        catch_exceptions: Tuple of exception types to catch
-            (default: ValueError, ImportError, RuntimeError, OSError)
-
-    Returns
-    -------
-        Decorated test function that handles backend errors gracefully.
-
-    Example:
-        @handle_backend_errors()
-        def test_something(water_molecule):
-            result = strategy.run(water_molecule)
-            assert result is not None
-    """
-    import functools
-
-    def decorator(test_func):
-        @functools.wraps(test_func)
-        def wrapper(*args, **kwargs):
-            try:
-                return test_func(*args, **kwargs)
-            except catch_exceptions as e:
-                error_msg = str(e).lower()
-                if skip_on_not_suitable and "not suitable" in error_msg:
-                    pytest.skip("Backend doesn't support TS optimization")
-                if skip_on_not_available and (
-                    "not available" in error_msg
-                    or "missing required dependencies" in error_msg
-                    or "is required for" in error_msg
-                    or "cannot access gated repo" in error_msg
-                    or "401 client error" in error_msg
-                ):
-                    pytest.skip("Backend not available")
-                # Re-raise unexpected errors
-                raise
-
-        return wrapper
-
-    return decorator
-
-
 # ============================================================================
 # Shared Test Calculator Classes
 # ============================================================================
@@ -612,25 +541,10 @@ class NoisyCalculator:
         return forces
 
     def get_potential_energy(self, atoms=None, force_consistent=False):
-        """Compute potential energy.
-
-        Args:
-            atoms: Atoms object (optional, uses self.atoms if None)
-            force_consistent: Whether to use force-consistent energy (ignored)
-
-        Returns
-        -------
-        float
-            Potential energy.
-
-        """
+        _ = force_consistent  # ASE Calculator API
         if atoms is None:
             atoms = self.atoms
-
-        # Simple harmonic energy
-        positions = atoms.positions
-        energy = 0.5 * np.sum(positions**2)
-        return float(energy)
+        return float(0.5 * np.sum(atoms.positions**2))
 
 
 class HarmonicCalculator:
@@ -677,24 +591,10 @@ class HarmonicCalculator:
         return hessian
 
     def get_potential_energy(self, atoms=None, force_consistent=False):
-        """Compute harmonic potential energy.
-
-        Args:
-            atoms: Atoms object (optional, uses self.atoms if None)
-            force_consistent: Whether to use force-consistent energy (ignored)
-
-        Returns
-        -------
-        float
-            Potential energy.
-
-        """
+        _ = force_consistent  # ASE Calculator API
         if atoms is None:
             atoms = self.atoms
-
-        positions = atoms.positions
-        energy = 0.5 * self.k * np.sum(positions**2)
-        return float(energy)
+        return float(0.5 * self.k * np.sum(atoms.positions**2))
 
 
 def min_geometry_distance(atoms) -> float:

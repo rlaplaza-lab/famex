@@ -13,10 +13,9 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_SO3LR, DEFAULT_SO3LR_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
+from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import symmetrize_hessian
-from famex.utils.ml_warnings import quiet_backend_loading
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -70,7 +69,7 @@ class SO3LRPotential(BasePotential):
     @staticmethod
     def _ensure_default_charge(atoms: Atoms) -> None:
         if "charge" not in atoms.info:
-            atoms.info["charge"] = 0.0
+            atoms.info["charge"] = 0
 
     def _create_so3lr_calculator(self, *, calculate_hessian: bool, dtype: Any) -> Any:
         if not deps.has("so3lr"):
@@ -100,20 +99,17 @@ class SO3LRPotential(BasePotential):
             return
         # After this point, we know _calc is None, so we need to load it
 
-        try:
-            with quiet_backend_loading(
-                "so3lr",
-                self.model_name,
-                self.model_path,
-                self.device,
-                show_model_info=False,
-            ):
-                self._calc = self._create_so3lr_calculator(
-                    calculate_hessian=False,
-                    dtype=np.float32,
-                )
-        except BACKEND_LOAD_EXCEPTIONS as exc:
-            raise_backend_load_error(BACKEND_SO3LR, self.model_name, exc)
+        with load_backend_calculator(
+            BACKEND_SO3LR,
+            self.model_name,
+            self.model_path,
+            self.device,
+            show_model_info=False,
+        ):
+            self._calc = self._create_so3lr_calculator(
+                calculate_hessian=False,
+                dtype=np.float32,
+            )
 
     def _ensure_hessian_calculator(self) -> Any:
         if self._hessian_calc is None:

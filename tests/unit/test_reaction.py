@@ -375,6 +375,8 @@ def test_partial_atom_map_raises() -> None:
 def test_charge_spin_conflict_raises() -> None:
     reactant = Geometry.from_smiles("CCO")
     product = reactant.copy()
+    reactant.charge = 0
+    product.charge = 1
     reactant.info["charge"] = 0
     product.info["charge"] = 1
     with pytest.raises(ValueError, match="Charge mismatch"):

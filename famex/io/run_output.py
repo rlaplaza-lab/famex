@@ -91,7 +91,6 @@ def write_run_outputs(
             path = _place_history(default_path, stem, target, strategy, tag)
             _write_frames(branch, path)
             written.append(path)
-        return RunOutputResult(written, frame_count)
 
     trajectory = _frame_list(result.get("optimization_trajectory"))
     if trajectory is not None:

@@ -25,6 +25,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   API failure so sequential fallback stays sticky.
 - Skip a redundant energy evaluation when restarting an RFO TS loop mid-run,
   and reuse cached forces for the final TS convergence check when available.
+- Use the true Richardson δ-ratio when assembling finite-difference Hessians,
+  restore `delta2` after alternate-δ runs, and centralize post-assembly
+  symmetrize/project via `finalize_assembled_hessian`.
+- Set IRC `converged` from per-branch local minimization instead of always
+  reporting success.
+- Stop DHS when the bracket distance is already within tolerance.
+- Honor CLI `--dhs-small-step` default (`DEFAULT_DHS_SMALL_STEP`, 0.05) instead
+  of accidentally using `DEFAULT_FMAX`.
+- Reject reactant/product endpoints that match in atom count but differ in
+  per-index element symbols (`require_compatible_structures`).
+- Raise typed `DownloadError` for failed model downloads instead of an
+  unreachable `AssertionError`.
+- Allow e3nn/FairChem checkpoint unpickling under PyTorch >=2.6
+  (`weights_only`) during quiet backend loads.
+- Copy Explorer `optimizer_kwargs` / `ts_kwargs` so callers are not mutated,
+  and reject incomplete `target`/`strategy` pairs with `ValueError`.
+- Honor explicit `cleanup_frequencies=False` on TS local runs (do not fall back
+  to the Explorer default).
+- Use default harmonic restraint `k=5.0` for angles (bonds/positions stay 10.0).
+- Drop the silent thermochemistry fallback that retried with `energy=0.0`.
 
 ### Changed
 
@@ -34,13 +54,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raises if no Hessian was produced.
 - CLI `--interp` choices are taken from `INTERPOLATION_REGISTRY` so CLI and
   Python interpolation methods stay aligned.
+- Wire Explorer `initial_hessian` into TS, minima, and frequency-cleanup
+  Hessian optimizers.
+- CI test jobs install `famex[dev,rdkit]` so RDKit-backed SMILES paths run
+  under pytest.
 
 ### Improved
 
-- Shared backend load-exception handling, charge/multiplicity resolution, and
-  availability reason logic across potentials and checkers.
+- Shared backend load-exception handling via `load_backend_calculator`, plus
+  charge/multiplicity resolution and availability reason logic across
+  potentials and checkers.
 - Chunked SHA-256 hashing for model-cache checksum verification (lower peak
   memory on large checkpoints).
+- Energy-based finite-difference Hessians reuse equilibrium energy on the
+  diagonal stencil (fewer evaluations).
 - Mechanical cleanup across analysis, backends, CLI helpers, I/O, optimizers,
   and strategies (dead imports, duplicated helpers, logging on silent
   fallbacks).

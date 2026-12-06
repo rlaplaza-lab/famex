@@ -96,7 +96,6 @@ class ProjectedHessianOptimizerMixin:
                     self.hessian_calls,
                 )
             self.freq_analysis.atoms = self.atoms
-            self.freq_analysis.atoms.calc = self.atoms.calc
             hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
             basis = build_translation_rotation_basis(
                 self.atoms.get_positions(),
@@ -310,8 +309,6 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
                 )
 
             self.freq_analysis.atoms = self.atoms
-            self.freq_analysis.atoms.calc = self.atoms.calc
-
             hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
 
             self.hessian = hessian
@@ -340,15 +337,18 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
                 Hs = np.dot(self.hessian, s)
                 sHs = np.dot(s, Hs)
 
-                self.hessian = self.hessian + np.outer(y, y) / sy - np.outer(Hs, Hs) / sHs
+                if sHs > 1e-10:
+                    self.hessian = self.hessian + np.outer(y, y) / sy - np.outer(Hs, Hs) / sHs
 
-                self.bfgs_updates += 1
-                logger.debug(
-                    "BFGS Hessian update at step %s (#%s since last full, %s steps since full Hessian)",
-                    self.nsteps,
-                    self.bfgs_updates,
-                    steps_since_full,
-                )
+                    self.bfgs_updates += 1
+                    logger.debug(
+                        "BFGS Hessian update at step %s (#%s since last full, %s steps since full Hessian)",
+                        self.nsteps,
+                        self.bfgs_updates,
+                        steps_since_full,
+                    )
+                else:
+                    logger.debug("Skipping BFGS update (sHs = %.2e too small)", sHs)
             else:
                 logger.debug("Skipping BFGS update (sy = %.2e too small)", sy)
 
@@ -439,7 +439,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             options=TSDriverOptions(
                 converged_error_message=MSG_TS_OPTIMIZATION_CONVERGED,
                 log_converged_after_loop=False,
-                log_stopped_without_converging=False,
+                log_stopped_without_converging=True,
             ),
             max_steps=self.max_steps,
             verbose=self.verbose,

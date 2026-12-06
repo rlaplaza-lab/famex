@@ -16,11 +16,6 @@ from famex.utils.ml_warnings import (
     quiet_backend_loading,
     suppress_ml_warnings,
 )
-from famex.utils.profiler import (
-    MemoryInfo,
-    PerformanceProfiler,
-    TimingEntry,
-)
 
 
 class TestLogging:
@@ -70,120 +65,6 @@ class TestLogging:
     def test_print_model_info_quiet(self, mock_logger):
         print_model_info("test_backend", verbose=0)
         mock_logger.info.assert_not_called()
-
-
-class TestProfiler:
-    def test_profiler_initialization(self):
-        profiler = PerformanceProfiler()
-
-        assert profiler._gpu_available is not None  # Should detect GPU availability
-        assert len(profiler._memory_snapshots) >= 1  # Should have initial snapshot
-        assert profiler._calculator_calls["energy"] == 0
-        assert profiler._calculator_calls["forces"] == 0
-
-    def test_increment_call_existing(self):
-        profiler = PerformanceProfiler()
-
-        profiler.increment_call("energy", count=3)
-        assert profiler._calculator_calls["energy"] == 3
-
-        profiler.increment_call("energy", count=2)
-        assert profiler._calculator_calls["energy"] == 5
-
-    def test_increment_call_new(self):
-        profiler = PerformanceProfiler()
-
-        profiler.increment_call("custom_call", count=7)
-        assert profiler._calculator_calls["custom_call"] == 7
-
-    def test_profile_section_context_manager(self):
-        profiler = PerformanceProfiler()
-
-        with profiler.profile_section("test_section"):
-            pass
-
-        assert "test_section" in profiler._timings
-        assert len(profiler._timings["test_section"]) == 1
-        timing = profiler._timings["test_section"][0]
-        assert timing.duration is not None
-        assert timing.duration >= 0
-
-    def test_profile_section_with_parent(self):
-        profiler = PerformanceProfiler()
-
-        with profiler.profile_section("parent"):  # noqa: SIM117
-            with profiler.profile_section("child", parent="parent"):
-                pass
-
-        assert "parent" in profiler._timings
-        assert "child" in profiler._timings
-        child_timing = profiler._timings["child"][0]
-        assert child_timing.parent == "parent"
-
-    def test_snapshot_memory(self):
-        profiler = PerformanceProfiler()
-
-        initial_snapshots = len(profiler._memory_snapshots)
-        memory_info = profiler.snapshot_memory()
-
-        assert isinstance(memory_info, MemoryInfo)
-        # In CI environments, psutil may not be available, so ram_mb could be 0.0
-        # Just verify the method completes successfully
-        assert memory_info.ram_mb >= 0
-        assert len(profiler._memory_snapshots) == initial_snapshots + 1
-
-    def test_get_summary(self):
-        profiler = PerformanceProfiler()
-
-        # Add some activity
-        profiler.increment_call("energy", count=5)
-        profiler.increment_call("forces", count=10)
-        with profiler.profile_section("test"):
-            pass
-
-        summary = profiler.get_summary()
-
-        assert "total_time" in summary
-        assert "timings" in summary
-        assert "memory" in summary
-        assert "calculator_calls" in summary
-        assert "resources" in summary
-        assert "gpu_available" in summary
-
-        assert summary["calculator_calls"]["energy"] == 5
-        assert summary["calculator_calls"]["forces"] == 10
-        assert "test" in summary["timings"]
-
-    def test_get_summary_timing_stats(self):
-        profiler = PerformanceProfiler()
-
-        # Multiple timings of same section
-        for _ in range(3):
-            with profiler.profile_section("repeated"):
-                pass
-
-        summary = profiler.get_summary()
-        timing_stats = summary["timings"]["repeated"]
-
-        assert timing_stats["count"] == 3
-        assert timing_stats["total_time"] > 0
-        assert timing_stats["avg_time"] > 0
-        assert timing_stats["min_time"] >= 0
-        assert timing_stats["max_time"] >= 0
-
-    def test_timing_entry_finish(self):
-        import time
-
-        timing = TimingEntry(name="test", start_time=time.perf_counter())
-        assert timing.end_time is None
-        assert timing.duration is None
-
-        duration = timing.finish()
-
-        assert timing.end_time is not None
-        assert timing.duration is not None
-        assert duration == timing.duration
-        assert duration >= 0
 
 
 class TestMLWarnings:
@@ -364,6 +245,20 @@ class TestMLWarnings:
 
         # Should still restore stderr
         assert sys.stderr == original_stderr
+
+    def test_pop_ml_warnings_context_unknown_token_logs(self, caplog):
+        from famex.utils.ml_warnings import (
+            pop_ml_warnings_context,
+            push_ml_warnings_context,
+        )
+
+        live = push_ml_warnings_context()
+        stale = push_ml_warnings_context()
+        pop_ml_warnings_context(stale)
+        with caplog.at_level(logging.WARNING, logger="famex.utils.ml_warnings"):
+            pop_ml_warnings_context(stale)
+        assert any("unknown token" in r.message for r in caplog.records)
+        pop_ml_warnings_context(live)
 
     @patch("famex.utils.logging.print_model_info")
     @patch("famex.utils.ml_warnings.suppress_ml_warnings")

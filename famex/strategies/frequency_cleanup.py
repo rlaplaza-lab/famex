@@ -71,7 +71,8 @@ def prepare_minima_hessian_optimizer_kwargs(optimizer_name: str, explorer: Any) 
         opt_kwargs.setdefault("hessian_update_freq", 1)
         opt_kwargs.setdefault("use_bfgs_update", False)
         if normalized_name in TRUST_OPTIMIZER_ALIASES:
-            trust, max_trust = TRUST_RADIUS_BY_MODE["trust-ncg-exact"]
+            mode = "trust-krylov-minima" if "krylov" in normalized_name else "trust-ncg-exact"
+            trust, max_trust = TRUST_RADIUS_BY_MODE[mode]
             opt_kwargs.setdefault("trust_radius", trust)
             opt_kwargs.setdefault("max_trust_radius", max_trust)
 
@@ -79,6 +80,9 @@ def prepare_minima_hessian_optimizer_kwargs(optimizer_name: str, explorer: Any) 
         if normalized_name in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES:
             opt_kwargs["hessian_method"] = "finite_differences"
 
+    from famex.strategies.helpers import _inject_initial_hessian  # circular
+
+    _inject_initial_hessian(opt_kwargs, explorer)
     return opt_kwargs
 
 
@@ -86,19 +90,22 @@ def _resolve_cleanup_settings(
     explorer: Any,
     target: StationaryPointTarget,
 ) -> tuple[str, int, int]:
-    kwargs_source = getattr(explorer, "ts_kwargs", {}) or {}
-    if target == "minima":
-        kwargs_source = {
-            **kwargs_source,
-            **(getattr(explorer, "optimizer_kwargs", {}) or {}),
-        }
+    ts_kwargs = getattr(explorer, "ts_kwargs", {}) or {}
+    optimizer_kwargs = getattr(explorer, "optimizer_kwargs", {}) or {}
+    sources = (optimizer_kwargs, ts_kwargs) if target == "minima" else (ts_kwargs,)
 
-    cleanup_optimizer = kwargs_source.get("cleanup_frequency_optimizer")
+    def _cleanup_value(key: str, default: Any = None) -> Any:
+        for src in sources:
+            if key in src:
+                return src[key]
+        return default
+
+    cleanup_optimizer = _cleanup_value("cleanup_frequency_optimizer")
     if cleanup_optimizer is None:
         cleanup_optimizer = default_cleanup_optimizer_name(target)
 
-    max_attempts = int(kwargs_source.get("cleanup_frequency_max_attempts", 3))
-    cleanup_steps = int(kwargs_source.get("cleanup_frequency_steps", 200))
+    max_attempts = int(_cleanup_value("cleanup_frequency_max_attempts", 3))
+    cleanup_steps = int(_cleanup_value("cleanup_frequency_steps", 200))
     return str(cleanup_optimizer), max(1, max_attempts), max(1, cleanup_steps)
 
 

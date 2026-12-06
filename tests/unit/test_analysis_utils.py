@@ -155,21 +155,28 @@ class TestGetCalculatorProperty:
         result = get_calculator_property(calculator, "hessian", default="default_value")
         assert result == "default_value"
 
+    def test_not_found_with_none_default_returns_none(self):
+        calculator = MagicMock(spec=[])
+        assert get_calculator_property(calculator, "hessian", default=None) is None
+
 
 class TestHasCalculatorProperty:
     """Tests for has_calculator_property function."""
 
-    def test_implemented_properties_interface(self):
-        """Test detection via implemented_properties."""
-        calculator = MagicMock(spec=[])
+    def test_implemented_properties_requires_get_property(self):
+        calculator = MagicMock(spec=["implemented_properties", "get_property"])
         calculator.implemented_properties = ["hessian", "energy"]
 
         assert has_calculator_property(calculator, "hessian") is True
         assert has_calculator_property(calculator, "energy") is True
         assert has_calculator_property(calculator, "forces") is False
 
+    def test_implemented_properties_alone_is_false(self):
+        calculator = MagicMock(spec=["implemented_properties"])
+        calculator.implemented_properties = ["hessian"]
+        assert has_calculator_property(calculator, "hessian") is False
+
     def test_get_property_name_pattern(self):
-        """Test detection via get_{property_name} method."""
         calculator = MagicMock(spec=[])
         calculator.get_hessian = MagicMock()
 
@@ -177,39 +184,26 @@ class TestHasCalculatorProperty:
         assert has_calculator_property(calculator, "energy") is False
 
     def test_calculate_property_name_pattern(self):
-        """Test detection via calculate_{property_name} method."""
         calculator = MagicMock(spec=[])
         calculator.calculate_hessian = MagicMock()
 
         assert has_calculator_property(calculator, "hessian") is True
         assert has_calculator_property(calculator, "energy") is False
 
-    def test_priority_order(self):
-        """Test that implemented_properties is checked first."""
-        calculator = MagicMock()
-        calculator.implemented_properties = ["hessian"]
-        calculator.get_hessian = MagicMock()
-
-        # Should return True from implemented_properties, not from get_hessian
-        assert has_calculator_property(calculator, "hessian") is True
-
     def test_no_property_support(self):
-        """Test calculator with no property support."""
         calculator = MagicMock(spec=[])
 
         assert has_calculator_property(calculator, "hessian") is False
         assert has_calculator_property(calculator, "energy") is False
 
     def test_calculator_without_implemented_properties(self):
-        """Test calculator without implemented_properties attribute."""
         calculator = MagicMock(spec=[])
         calculator.get_hessian = MagicMock()
 
         assert has_calculator_property(calculator, "hessian") is True
 
     def test_multiple_interfaces(self):
-        """Test calculator that supports multiple interfaces."""
-        calculator = MagicMock(spec=[])
+        calculator = MagicMock(spec=["implemented_properties", "get_property"])
         calculator.implemented_properties = ["hessian"]
         calculator.get_energy = MagicMock()
         calculator.calculate_forces = MagicMock()

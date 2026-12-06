@@ -143,7 +143,13 @@ class PathManager:
             msg = "Need at least 2 points for interpolation"
             raise ValueError(msg)
 
-        if len(self.structures) == 2:
+        n_structures = len(self.structures)
+        if npoints < n_structures:
+            raise ValueError(
+                f"npoints ({npoints}) must be >= number of structures ({n_structures})"
+            )
+
+        if n_structures == 2:
             return self._interpolate_segment(
                 self.reactant,
                 self.product,
@@ -219,7 +225,7 @@ class PathManager:
         for index, atoms in enumerate(path):
             try:
                 energies.append(float(atoms.get_potential_energy()))
-            except Exception as exc:
+            except (RuntimeError, ValueError, OSError, TypeError) as exc:
                 msg = f"Failed to evaluate energy for {image_label} image {index}"
                 raise RuntimeError(msg) from exc
         if not energies:
@@ -450,6 +456,9 @@ class PathManager:
 
                 energy_i = energies[i]
                 energy_j = energies[filtered_idx]
+
+                if energy_i is None or energy_j is None:
+                    continue
 
                 similarity = PathManager.calculate_structure_similarity(
                     atoms,

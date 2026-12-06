@@ -84,7 +84,7 @@ def test_imaginary_selection_index_override_and_comment(tmp_path: Path) -> None:
     result = {"frequencies": [-80.0, 100.0, -50.0], "normal_modes": modes}
 
     imaginary = write_vibrational_modes(
-        atoms, result, tmp_path / "imag", which="imaginary", nframes=2
+        atoms, result, tmp_path / "imag", which="imaginary", nframes=3
     )
     assert [Path(path).name for path in imaginary] == ["mode_000_-80.0cm-1.xyz"]
 
@@ -94,7 +94,7 @@ def test_imaginary_selection_index_override_and_comment(tmp_path: Path) -> None:
         tmp_path / "index",
         which="imaginary",
         mode_indices=[2],
-        nframes=2,
+        nframes=3,
     )
     assert Path(overridden[0]).name == "mode_002_-50.0cm-1.xyz"
 
@@ -111,7 +111,7 @@ def test_imaginary_selection_index_override_and_comment(tmp_path: Path) -> None:
         {"frequencies": [-450.2], "normal_modes": _modes([0.0, 0.0, 1.0, 0.0, 0.0, 0.0])},
         tmp_path / "comment",
         filename_prefix="image1_",
-        nframes=2,
+        nframes=3,
     )
     path = Path(written[0])
     assert path.name == "image1_mode_000_-450.2cm-1.xyz"

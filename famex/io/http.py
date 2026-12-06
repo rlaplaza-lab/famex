@@ -7,6 +7,8 @@ from collections.abc import Collection, Sequence
 
 import requests
 
+from famex.core.exceptions import DownloadError
+
 USER_AGENT = "famex (https://github.com/rlaplaza-lab/famex)"
 DEFAULT_TIMEOUT_S = 60.0
 RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 4.0)
@@ -33,21 +35,27 @@ def get_with_retries(
     active = session if session is not None else create_session()
     retry_codes = frozenset(retry_status_codes)
     delays: tuple[float | None, ...] = (*retry_delays, None)
+    last_error: requests.RequestException | None = None
 
     try:
         for delay in delays:
             try:
                 response = active.get(url, timeout=timeout)
-            except requests.RequestException:
+            except requests.RequestException as exc:
+                last_error = exc
                 if delay is None:
-                    raise
+                    break
                 time.sleep(delay)
                 continue
             if response.status_code not in retry_codes or delay is None:
                 return response
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
             time.sleep(delay)
     finally:
         if owns_session:
             active.close()
 
-    raise AssertionError(f"unreachable: failed to GET {url}")  # pragma: no cover
+    detail = f": {last_error}" if last_error is not None else ""
+    raise DownloadError(f"Failed to GET {url}{detail}") from last_error

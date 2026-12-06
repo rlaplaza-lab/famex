@@ -391,12 +391,21 @@ class TestGlobalCacheFunctions:
         assert retrieved is None
         assert model_cache.get_cached_model("clear_test", "http://example.com/m") is None
 
-    def test_clear_all_caches_clears_registry_singleton(self):
+    def test_clear_all_caches_clears_module_calculator_cache(self):
         mock_calc = MagicMock()
         cache_calculator(mock_calc, "registry_backend", "model", "cpu")
         assert get_cached_calculator("registry_backend", "model", "cpu") == mock_calc
         clear_all_caches()
         assert get_cached_calculator("registry_backend", "model", "cpu") is None
+
+    def test_unified_and_module_caches_share_state(self):
+        clear_all_caches()
+        mock_calc = MagicMock()
+        cache_calculator(mock_calc, "shared_backend", "model", "cpu")
+        unified = get_unified_cache()
+        assert unified.calculator_cache.get("shared_backend", "model", "cpu") is mock_calc
+        unified.clear_all()
+        assert get_cached_calculator("shared_backend", "model", "cpu") is None
 
     def test_download_and_cache_model_with_existing_cache(self, tmp_path):
         cache = ModelCache(cache_dir=str(tmp_path))
@@ -441,5 +450,7 @@ class TestGlobalCacheFunctions:
 
             mock_get.side_effect = requests.RequestException("Download failed")
 
-            with pytest.raises(RuntimeError, match="Failed to download model"):
+            from famex.core.exceptions import DownloadError
+
+            with pytest.raises(DownloadError, match="Failed to download model"):
                 download_and_cache_model("test_model", "http://example.com/model")

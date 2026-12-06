@@ -18,10 +18,9 @@ from ase import Atoms
 
 from famex.backends.constants import BACKEND_TBLITE, DEFAULT_TBLITE_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
+from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.logging import get_famex_logger
-from famex.utils.ml_warnings import quiet_backend_loading
 
 logger = get_famex_logger(__name__)
 
@@ -32,8 +31,8 @@ def suppress_tblite_output() -> Any:
 
     Redirects stdout and stderr at the file descriptor level using os.dup2()
     to catch output from TBLite's Fortran/C backend that bypasses Python's
-    stdout/stderr redirection. FAMEX currently always constructs TBLite with
-    ``verbosity=0`` and wraps calculations in this context manager.
+    stdout/stderr redirection. Calculations are wrapped in this context manager
+    regardless of the TBLite ``verbosity`` constructor argument.
     """
     try:
         stdout_fd = sys.stdout.fileno()
@@ -72,7 +71,6 @@ class TBLitePotential(BasePotential):
 
     implemented_properties = [
         "energy",
-        "energies",
         "forces",
         "charges",
         "dipole",
@@ -136,41 +134,38 @@ class TBLitePotential(BasePotential):
         if self._calc is not None:
             return
 
-        try:
-            with quiet_backend_loading("tblite", self.method, None, None, show_model_info=False):
-                if not deps.has("tblite"):
-                    msg = (
-                        "TBLite is required for TBLite backend. "
-                        f"Install with: {format_install_command(BACKEND_TBLITE)}"
-                    )
-                    raise ImportError(msg)
+        with load_backend_calculator("tblite", self.method, None, None, show_model_info=False):
+            if not deps.has("tblite"):
+                msg = (
+                    "TBLite is required for TBLite backend. "
+                    f"Install with: {format_install_command(BACKEND_TBLITE)}"
+                )
+                raise ImportError(msg)
 
-                from tblite.ase import TBLite
+            from tblite.ase import TBLite
 
-                charge, mult = self._resolve_charge_mult(self.atoms)
-                calc_kwargs: dict[str, Any] = {
-                    "method": self.method,
-                    "charge": charge,
-                    "multiplicity": mult,
-                    "accuracy": self.accuracy,
-                    "electronic_temperature": self.electronic_temperature,
-                    "max_iterations": self.max_iterations,
-                    "initial_guess": self.initial_guess,
-                    "mixer_damping": self.mixer_damping,
-                    "cache_api": self.cache_api,
-                    "verbosity": 0,
-                }
+            charge, mult = self._resolve_charge_mult(self.atoms)
+            calc_kwargs: dict[str, Any] = {
+                "method": self.method,
+                "charge": charge,
+                "multiplicity": mult,
+                "accuracy": self.accuracy,
+                "electronic_temperature": self.electronic_temperature,
+                "max_iterations": self.max_iterations,
+                "initial_guess": self.initial_guess,
+                "mixer_damping": self.mixer_damping,
+                "cache_api": self.cache_api,
+                "verbosity": self.verbosity,
+            }
 
-                if self.electric_field is not None:
-                    calc_kwargs["electric_field"] = self.electric_field
-                if self.spin_polarization is not None:
-                    calc_kwargs["spin_polarization"] = self.spin_polarization
-                if self.solvation is not None:
-                    calc_kwargs["solvation"] = self.solvation
+            if self.electric_field is not None:
+                calc_kwargs["electric_field"] = self.electric_field
+            if self.spin_polarization is not None:
+                calc_kwargs["spin_polarization"] = self.spin_polarization
+            if self.solvation is not None:
+                calc_kwargs["solvation"] = self.solvation
 
-                self._calc = TBLite(**calc_kwargs)
-        except BACKEND_LOAD_EXCEPTIONS as exc:
-            raise_backend_load_error("tblite", self.model_name, exc)
+            self._calc = TBLite(**calc_kwargs)
 
     def calculate(
         self,
@@ -198,7 +193,11 @@ class TBLitePotential(BasePotential):
             properties = self.implemented_properties
 
         for prop in properties:
-            if prop in self.implemented_properties and hasattr(calc, "results"):
+            if (
+                prop in self.implemented_properties
+                and hasattr(calc, "results")
+                and prop in calc.results
+            ):
                 self.results[prop] = calc.results[prop]
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
@@ -223,6 +222,8 @@ class TBLitePotential(BasePotential):
         if atoms is not None:
             self.atoms = atoms
         calc = self._require_calc()
+        charge, mult = self._resolve_charge_mult(self.atoms)
+        calc.set(charge=charge, multiplicity=mult)
         getter = getattr(calc, name, None)
         if getter is not None:
             return getter(atoms)  # type: ignore[no-any-return]

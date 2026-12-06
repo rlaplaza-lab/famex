@@ -26,14 +26,13 @@ from famex.analysis.finite_differences import (
     ForwardDifferenceScheme,
     SevenPointCentralDifferenceScheme,
 )
-from famex.analysis.symmetry import project_assembled_hessian
+from famex.analysis.symmetry import finalize_assembled_hessian
 from famex.analysis.utils import (
     COORD_NAMES,
     displaced_atoms,
     hessian_column_failure_message,
     validate_indices,
 )
-from famex.utils.hessian_ops import symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 
 DEFAULT_FD_HESSIAN_DELTA = 0.01
@@ -270,31 +269,26 @@ class HessianCalculator:
         # Error recovery settings
         self.max_retries = 3
 
-        if len(self.indices) > 0:
+        if len(self.indices) > 1:
             positions = atoms.positions[self.indices]
-            max_distance = np.max(np.linalg.norm(positions, axis=1))
-            min_distance = np.min(
-                (
-                    [
-                        np.linalg.norm(pos - positions[j])
-                        for i, pos in enumerate(positions)
-                        for j in range(i + 1, len(positions))
-                    ]
-                    if len(positions) > 1
-                    else [max_distance]
-                ),
+            pair_distances = [
+                np.linalg.norm(pos - positions[j])
+                for i, pos in enumerate(positions)
+                for j in range(i + 1, len(positions))
+            ]
+            if pair_distances:
+                min_distance = float(np.min(pair_distances))
+                if delta > 0.1 * min_distance:
+                    logger.warning(
+                        "delta (%.4f Å) is large compared to minimum interatomic distance (%.4f Å). Consider using delta < %.4f Å",
+                        delta,
+                        min_distance,
+                        0.1 * min_distance,
+                    )
+        if self.indices and delta < 1e-5:
+            logger.warning(
+                "delta (%.4f Å) is very small. Numerical precision may be limited.", delta
             )
-            if delta > 0.1 * min_distance:
-                logger.warning(
-                    "delta (%.4f Å) is large compared to minimum interatomic distance (%.4f Å). Consider using delta < %.4f Å",
-                    delta,
-                    min_distance,
-                    0.1 * min_distance,
-                )
-            if delta < 1e-5:
-                logger.warning(
-                    "delta (%.4f Å) is very small. Numerical precision may be limited.", delta
-                )
 
         if method == "central":
             self.scheme: FiniteDifferenceScheme = cast(
@@ -400,27 +394,31 @@ class HessianCalculator:
             # 5-point, 7-point, etc. - not supported by ASE
             method_str = "unknown"
 
-        if can_use_ase(
-            method=method_str,
-            richardson=self.richardson,
-            adaptive_delta=self.adaptive_delta,
+        # ASE central path is serial; skip it when parallel workers are requested.
+        want_parallel = self.n_workers is not None and self.n_workers > 1
+        if (
+            not want_parallel
+            and method_str == "central"
+            and can_use_ase(
+                method=method_str,
+                richardson=self.richardson,
+                adaptive_delta=self.adaptive_delta,
+            )
         ):
-            # Only use ASE for central differences (ASE doesn't support forward well)
-            if method_str == "central":
-                if self.verbose >= 1:
-                    logger.info("Using ASE Vibrations for Hessian calculation")
-                ase_hessian = hessian_via_ase(
-                    atoms=self.atoms,
-                    calculator=self.calculator,
-                    delta=self.delta,
-                    indices=self.indices,
-                    verbose=self.verbose,
-                )
-                return project_assembled_hessian(
-                    self.atoms,
-                    ase_hessian,
-                    calculator=self.calculator,
-                )
+            if self.verbose >= 1:
+                logger.info("Using ASE Vibrations for Hessian calculation")
+            ase_hessian = hessian_via_ase(
+                atoms=self.atoms,
+                calculator=self.calculator,
+                delta=self.delta,
+                indices=self.indices,
+                verbose=self.verbose,
+            )
+            return finalize_assembled_hessian(
+                self.atoms,
+                ase_hessian,
+                calculator=self.calculator,
+            )
 
         # Reset cache at start of calculation
         self._reference_forces = None
@@ -479,8 +477,8 @@ class HessianCalculator:
         Richardson extrapolation combines derivatives computed at two different
         step sizes to cancel leading error terms, resulting in higher accuracy.
 
-        Formula: D_extrapolated ≈ (2^p * D(delta2) - D(delta)) / (2^p - 1)
-        where p is the order of the underlying finite difference scheme.
+        Formula: D_extrapolated ≈ (r^p * D(delta2) - D(delta)) / (r^p - 1)
+        with r = delta / delta2 and p the order of the FD scheme.
 
         Parameters
         ----------
@@ -504,11 +502,14 @@ class HessianCalculator:
             atom_index, direction, self.delta, forces_ref=None
         )
         d2 = float(self.delta2)  # type: ignore[arg-type]
+        if not (0.0 < d2 < self.delta):
+            raise ValueError(
+                f"Richardson requires 0 < delta2 < delta; got delta={self.delta}, delta2={d2}"
+            )
         derivative_at_delta2 = self._compute_derivative_at_delta(
             atom_index, direction, d2, forces_ref=None
         )
-        RICHARDSON_EXTRAPOLATION_BASE = 2.0
-        extrapolation_factor = RICHARDSON_EXTRAPOLATION_BASE**richardson_order
+        extrapolation_factor = (self.delta / d2) ** richardson_order
         extrapolated_derivative = (
             extrapolation_factor * derivative_at_delta2 - derivative_at_delta
         ) / (extrapolation_factor - 1.0)
@@ -840,14 +841,15 @@ class HessianCalculator:
         np.ndarray
             Hessian matrix computed at specified delta
         """
-        # Save original delta
-        original_delta = self.delta
+        original_delta, original_delta2 = self.delta, self.delta2
         try:
             self.delta = delta
-            # Use the original non-adaptive calculation
+            if self.richardson:
+                self.delta2 = delta / 2.0
             return self._calculate_hessian_fixed()
         finally:
             self.delta = original_delta
+            self.delta2 = original_delta2
 
     def _compute_hessian_column(
         self, j: int, forces_ref: np.ndarray | None
@@ -969,10 +971,9 @@ class HessianCalculator:
                         eta,
                     )
 
-        symmetrized = symmetrize_hessian(hessian)
-        symmetrized = project_assembled_hessian(
+        symmetrized = finalize_assembled_hessian(
             self.atoms,
-            symmetrized,
+            hessian,
             calculator=self.calculator,
         )
 

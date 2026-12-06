@@ -50,10 +50,8 @@ class TestRFOTSOptimizer:
     @requires_backend("uma")
     def test_basic_functionality_with_uma(self):
         """Smoke-test RFO on BH28 CRBH_1, a clear first-order UMA saddle."""
-        if not BH28_DATASET.exists():
-            pytest.skip("BH28 dataset missing")
-        if not (BH28_DATASET / "CRBH_1_ts.xyz").exists():
-            pytest.skip("BH28 CRBH_1_ts.xyz missing")
+        assert BH28_DATASET.exists(), "BH28 dataset missing from checkout"
+        assert (BH28_DATASET / "CRBH_1_ts.xyz").exists(), "BH28 CRBH_1_ts.xyz missing from checkout"
 
         baseline_atoms = _load_bh28_ts("CRBH_1")
         initial_force = _max_force(baseline_atoms)
@@ -96,15 +94,12 @@ class TestRFOTSOptimizer:
         RFO is used instead of TrustKrylovTS because it handles these challenging
         systems more robustly, avoiding "bad approximation" errors.
         """
-        if not BH28_DATASET.exists():
-            pytest.skip("BH28 dataset missing")
+        assert BH28_DATASET.exists(), "BH28 dataset missing from checkout"
 
-        # Check if actual XYZ files exist
         missing_files = [
             rxn for rxn in BH28_TS_SUBSET if not (BH28_DATASET / f"{rxn}_ts.xyz").exists()
         ]
-        if missing_files:
-            pytest.skip(f"BH28 dataset files missing: {missing_files}")
+        assert not missing_files, f"BH28 dataset files missing from checkout: {missing_files}"
 
         successes = 0
         results = {}

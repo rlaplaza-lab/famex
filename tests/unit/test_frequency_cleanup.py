@@ -5,7 +5,6 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-import pytest
 from ase import Atoms
 from ase.constraints import FixAtoms, Hookean
 
@@ -13,6 +12,7 @@ from famex.strategies.frequency_cleanup import (
     _apply_perturbation,
     _perturb_along_modes,
     _perturb_random,
+    _resolve_cleanup_settings,
     _select_modes_to_follow,
     default_cleanup_optimizer_name,
     prepare_minima_hessian_optimizer_kwargs,
@@ -29,6 +29,23 @@ class TestFrequencyCleanupHelpers:
         assert default_cleanup_optimizer_name("minima") == "trust-krylov"
         assert default_cleanup_optimizer_name("ts") == "rfo"
 
+    def test_minima_cleanup_settings_prefer_optimizer_kwargs(self):
+        explorer = MagicMock()
+        explorer.optimizer_kwargs = {
+            "cleanup_frequency_max_attempts": 5,
+            "cleanup_frequency_steps": 50,
+        }
+        explorer.ts_kwargs = {
+            "cleanup_frequency_max_attempts": 1,
+            "cleanup_frequency_steps": 2,
+            "cleanup_frequency_optimizer": "bfgs",
+        }
+        optimizer, attempts, steps = _resolve_cleanup_settings(explorer, "minima")
+        assert attempts == 5
+        assert steps == 50
+        # optimizer key only in ts_kwargs → fall back
+        assert optimizer == "bfgs"
+
     def test_prepare_minima_hessian_optimizer_kwargs_for_trust_krylov(self):
         explorer = MagicMock()
         explorer.optimizer_kwargs = {}
@@ -39,8 +56,8 @@ class TestFrequencyCleanupHelpers:
         assert kwargs["hessian_method"] == "auto"
         assert kwargs["hessian_update_freq"] == 1
         assert kwargs["use_bfgs_update"] is False
-        assert kwargs["trust_radius"] == 0.1
-        assert kwargs["max_trust_radius"] == 0.3
+        assert kwargs["trust_radius"] == 1.0
+        assert kwargs["max_trust_radius"] == 10.0
 
     def test_target_imaginary_count(self):
         assert target_imaginary_count("minima") == 0
@@ -235,10 +252,6 @@ class TestRunFrequencyCleanup:
         assert summary["skipped"] is True
         explorer.calculate_frequencies.assert_called_once()
 
-    @pytest.mark.skipif(
-        not __import__("famex").deps.has("sella"),
-        reason="Hessian optimizers required for cleanup loop",
-    )
     def test_runs_cleanup_from_current_geometry(self, h2_equilibrium_molecule):
         atoms = h2_equilibrium_molecule.copy()
         atoms.calc = HarmonicCalculator()

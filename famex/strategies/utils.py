@@ -20,13 +20,13 @@ class StrategyUtils:
 
     @staticmethod
     def get_step_count(optimizer: Any) -> int | None:
-        if hasattr(optimizer, "step_count") and optimizer.step_count is not None:
-            step_count = optimizer.step_count
-            return int(step_count) if isinstance(step_count, int | float) else None
-
         if hasattr(optimizer, "get_number_of_steps"):
             steps = optimizer.get_number_of_steps()
             return int(steps) if isinstance(steps, int | float) else None
+
+        nsteps = getattr(optimizer, "nsteps", None)
+        if isinstance(nsteps, int | float):
+            return int(nsteps)
 
         return None
 

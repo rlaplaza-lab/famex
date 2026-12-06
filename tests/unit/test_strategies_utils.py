@@ -44,10 +44,10 @@ class TestStrategyUtils:
         # Should not raise error
         StrategyUtils.ensure_charge_spin_info(atoms, charge=0, spin=1)
 
-    def test_get_step_count_from_step_count_attr(self):
-        """Test get_step_count when optimizer has step_count attribute."""
-        optimizer = MagicMock()
-        optimizer.step_count = 5
+    def test_get_step_count_from_nsteps_attr(self):
+        """Test get_step_count when optimizer has nsteps attribute."""
+        optimizer = MagicMock(spec=["nsteps"])
+        optimizer.nsteps = 5
 
         result = StrategyUtils.get_step_count(optimizer)
 
@@ -56,7 +56,6 @@ class TestStrategyUtils:
     def test_get_step_count_from_get_number_of_steps(self):
         """Test get_step_count when optimizer has get_number_of_steps method."""
         optimizer = MagicMock()
-        optimizer.step_count = None
         optimizer.get_number_of_steps.return_value = 10
 
         result = StrategyUtils.get_step_count(optimizer)
@@ -65,9 +64,9 @@ class TestStrategyUtils:
         optimizer.get_number_of_steps.assert_called_once()
 
     def test_get_step_count_float_conversion(self):
-        """Test get_step_count converts float to int."""
-        optimizer = MagicMock()
-        optimizer.step_count = 5.0
+        """Test get_step_count converts float nsteps to int."""
+        optimizer = MagicMock(spec=["nsteps"])
+        optimizer.nsteps = 5.0
 
         result = StrategyUtils.get_step_count(optimizer)
 
@@ -76,9 +75,7 @@ class TestStrategyUtils:
 
     def test_get_step_count_none(self):
         """Test get_step_count returns None when not available."""
-        optimizer = MagicMock()
-        del optimizer.step_count
-        del optimizer.get_number_of_steps
+        optimizer = MagicMock(spec=[])
 
         result = StrategyUtils.get_step_count(optimizer)
 

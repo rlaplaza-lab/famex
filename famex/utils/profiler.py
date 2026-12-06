@@ -121,8 +121,6 @@ class PerformanceProfiler:
                     max_mem = torch.cuda.max_memory_allocated()
                     if max_mem > 0:
                         gpu_percent = (torch.cuda.memory_allocated() / max_mem) * 100
-                        if gpu_percent > 100:  # Handle case where current > max
-                            gpu_percent = None
             except (ImportError, RuntimeError, AttributeError):
                 pass
 

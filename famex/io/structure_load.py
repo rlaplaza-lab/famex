@@ -62,7 +62,8 @@ def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
         raise ValueError(f"File not found: {text}")
 
     stripped = text.strip()
-    if _is_pubchem_query(stripped):
+    # Digit-only: always treat as PubChem CID (raises on invalid CID length).
+    if stripped.isdigit() or _is_pubchem_query(stripped):
         return pubchem.fetch_pubchem(stripped, embedder=embedder)
 
     if split_reaction_smiles(stripped) is not None:

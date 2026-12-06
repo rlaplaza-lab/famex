@@ -478,7 +478,7 @@ famex cache clear --yes       # Skip confirmation prompt
 
 ### Structure Inputs (File, SMILES, PubChem)
 
-`famex minima`, `famex ts`, and `famex path` accept a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID anywhere a structure is expected (including `--product` and path endpoints). A bare non-numeric name is SMILES, not a PubChem lookup. Endpoints of one calculation must have the same number of atoms.
+`famex minima`, `famex ts`, and `famex path` accept a geometry file, a SMILES string, `pubchem:NAME`, `cid:2244`, or a bare numeric CID anywhere a structure is expected (including `--product` and path endpoints). A bare non-numeric name is SMILES, not a PubChem lookup. Endpoints of one calculation must have the same number of atoms and matching element symbols at each index (after any atom-mapping reorder).
 
 When the input is SMILES (or PubChem has no 3D conformer), coordinates are built internally. `--embedder` selects the method:
 

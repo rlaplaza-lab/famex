@@ -54,7 +54,7 @@ def get_free_space(solvent: str) -> float:
     Examples
     --------
     >>> get_free_space("H2O")
-    890.123...  # approximately
+    0.084...  # approximately, mL/L
     >>> get_free_space("none")
     1000.0
     """

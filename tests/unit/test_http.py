@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 
+from famex.core.exceptions import DownloadError
 from famex.io.http import USER_AGENT, create_session, get_with_retries
 
 
@@ -37,5 +38,5 @@ def test_get_with_retries_raises_after_transport_failures(monkeypatch: pytest.Mo
     session = MagicMock()
     session.get.side_effect = requests.ConnectionError("down")
 
-    with pytest.raises(requests.ConnectionError):
+    with pytest.raises(DownloadError, match="Failed to GET"):
         get_with_retries("http://example.com/x", session=session, retry_delays=(0.0, 0.0))

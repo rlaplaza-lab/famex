@@ -61,8 +61,7 @@ def can_use_ase(
     bool
         True if ASE can handle this case, False otherwise
     """
-    # ASE only supports central difference (3-point)
-    if method not in ("central", "forward"):
+    if method != "central":
         return False
 
     # ASE doesn't support Richardson extrapolation

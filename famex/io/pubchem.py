@@ -14,6 +14,7 @@ from urllib.parse import quote
 import requests
 from ase.io import read as ase_read
 
+from famex.core.exceptions import DownloadError
 from famex.embed.api import smiles_to_atoms
 from famex.io.geometry import Geometry
 from famex.io.http import TRANSIENT_STATUS_CODES, create_session, get_with_retries
@@ -72,8 +73,8 @@ def fetch_pubchem(query: str, *, embedder: str = "pysmiles") -> Geometry:
         cid = _resolve_cid(session, kind, value)
         props = _properties(session, cid)
         sdf = _conformer_sdf(session, cid)
-    except requests.RequestException as exc:
-        raise ValueError(f"PubChem request failed for {query!r}: {exc}") from exc
+    except (DownloadError, requests.RequestException) as exc:
+        raise DownloadError(f"PubChem request failed for {query!r}: {exc}") from exc
     finally:
         session.close()
 
@@ -146,7 +147,7 @@ def _conformer_sdf(session: requests.Session, cid: int) -> str | None:
 
 
 def _smiles_from_properties(props: dict[str, Any]) -> str:
-    for key in ("IsomericSMILES", "SMILES", "CanonicalSMILES", "ConnectivitySMILES"):
+    for key in ("IsomericSMILES", "CanonicalSMILES"):
         value = props.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()

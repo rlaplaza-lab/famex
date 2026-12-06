@@ -147,7 +147,7 @@ class CalculatorRegistry:
         factory_kwargs["device"] = resolve_backend_device(backend, device)
 
         if backend == BACKEND_MOCK:
-            factory_kwargs["backend"] = kwargs.get("backend", "generic")
+            factory_kwargs.setdefault("backend", "generic")
 
         return calculator_cls(**factory_kwargs)
 
@@ -249,13 +249,16 @@ def create_calculator(
             backend,
         )
 
+    resolved_device = resolve_backend_device(backend, device)
+    cache_kwargs = {**factory_kwargs, "verbose": verbose}
+
     if use_cache and backend_lower != BACKEND_SO3LR:
         cached_calc = cache.get_cached_calculator(
             backend=backend,
             model_name=model_name,
             model_path=model_path,
-            device=device,
-            **factory_kwargs,
+            device=resolved_device,
+            **cache_kwargs,
         )
         if cached_calc is not None:
             return cached_calc
@@ -264,7 +267,7 @@ def create_calculator(
         backend=backend,
         model_name=model_name,
         model_path=model_path,
-        device=device,
+        device=resolved_device,
         verbose=verbose,
         **factory_kwargs,
     )
@@ -275,8 +278,8 @@ def create_calculator(
             backend=backend,
             model_name=model_name,
             model_path=model_path,
-            device=device,
-            **factory_kwargs,
+            device=resolved_device,
+            **cache_kwargs,
         )
 
     return calculator

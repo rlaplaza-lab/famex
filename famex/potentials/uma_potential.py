@@ -17,11 +17,10 @@ from famex.backends.constants import (
     format_install_command,
 )
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
+from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
-from famex.utils.ml_warnings import quiet_backend_loading
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -149,40 +148,37 @@ class UMAPotential(BasePotential):
         if getattr(self, "_calc", None) is not None:
             return
 
-        with quiet_backend_loading(
-            "uma",
+        with load_backend_calculator(
+            "UMA",
             self.model_name,
             None,
             self.device,
             show_model_info=False,
         ):
-            try:
-                if not deps.has("fairchem"):
-                    msg = (
-                        f"fairchem-core is required for UMA potentials. "
-                        f"Install with: {format_install_command(BACKEND_UMA)}"
-                    )
-                    raise ImportError(msg)
-
-                pretrained_mlip = deps.get("fairchem_pretrained_mlip")
-                fairchem_calculator = deps.get("fairchem_calculator")
-                if not pretrained_mlip or not fairchem_calculator:
-                    raise RuntimeError("FairChem v2 components not available")
-
-                model_name = self.model_name or DEFAULT_UMA_MODEL
-                device_param = "cuda" if self.device == "cuda" else "cpu"
-                settings = self._inference_settings_for_load(
-                    hessian_capable=self.needs_hessian,
+            if not deps.has("fairchem"):
+                msg = (
+                    f"fairchem-core is required for UMA potentials. "
+                    f"Install with: {format_install_command(BACKEND_UMA)}"
                 )
-                self.predictor = pretrained_mlip.get_predict_unit(
-                    model_name, inference_settings=settings, device=device_param
-                )
-                self._set_model_precision("float32")
-                self._fairchem_calc = fairchem_calculator(self.predictor, task_name=self.task_name)
-                self._calc = self._wrap_dftd3(self._fairchem_calc)
-                self._hessian_capable = self.needs_hessian
-            except BACKEND_LOAD_EXCEPTIONS as exc:
-                raise_backend_load_error("UMA", self.model_name, exc)
+                raise ImportError(msg)
+
+            pretrained_mlip = deps.get("fairchem_pretrained_mlip")
+            fairchem_calculator = deps.get("fairchem_calculator")
+            if not pretrained_mlip or not fairchem_calculator:
+                raise RuntimeError("FairChem v2 components not available")
+
+            model_name = self.model_name or DEFAULT_UMA_MODEL
+            device_param = "cuda" if self.device == "cuda" else "cpu"
+            settings = self._inference_settings_for_load(
+                hessian_capable=self.needs_hessian,
+            )
+            self.predictor = pretrained_mlip.get_predict_unit(
+                model_name, inference_settings=settings, device=device_param
+            )
+            self._set_model_precision("float32")
+            self._fairchem_calc = fairchem_calculator(self.predictor, task_name=self.task_name)
+            self._calc = self._wrap_dftd3(self._fairchem_calc)
+            self._hessian_capable = self.needs_hessian
 
     def _ensure_uma_calc(self) -> Any:
         if self._calc is None:
@@ -312,7 +308,9 @@ class UMAPotential(BasePotential):
                 )
             hessian_np = symmetrize_hessian(hessian_np)
 
-        return np.asarray(hessian_np, dtype=np.float64)
+        hessian_np = np.asarray(hessian_np, dtype=np.float64)
+        self.results["hessian"] = hessian_np
+        return hessian_np
 
     def _hessian_via_fairchem_task(self) -> np.ndarray:
         # Unwrapped FairChem calc: DFTD3Calculator does not expose hessian.
@@ -323,7 +321,6 @@ class UMAPotential(BasePotential):
         if "hessian" not in calc.results:
             raise RuntimeError("FairChem calculator did not return a Hessian")
         hessian = np.asarray(calc.results["hessian"], dtype=np.float64)
-        self.results["hessian"] = hessian
         if "energy" in calc.results:
             self.results["energy"] = calc.results["energy"]
         if "forces" in calc.results:

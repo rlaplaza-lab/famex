@@ -65,6 +65,22 @@ class _MLRuntimeSnapshot:
 
 _runtime_restore_stack: list[_MLRuntimeSnapshot] = []
 _pre_quiet_snapshot: _MLRuntimeSnapshot | None = None
+_logger = logging.getLogger(__name__)
+_torch_safe_globals_ready = False
+
+
+def _allow_torch_legacy_checkpoint_globals() -> None:
+    """Allow e3nn/FairChem checkpoints under PyTorch >=2.6 weights_only loads."""
+    global _torch_safe_globals_ready
+    if _torch_safe_globals_ready:
+        return
+    try:
+        import torch
+
+        torch.serialization.add_safe_globals([slice])
+    except Exception:
+        return
+    _torch_safe_globals_ready = True
 
 
 class VerboseFilter(logging.Filter):
@@ -122,12 +138,13 @@ def push_ml_warnings_context() -> _MLRuntimeSnapshot:
 def pop_ml_warnings_context(token: _MLRuntimeSnapshot | None = None) -> None:
     """Restore ML warning/logging state from a context token."""
     if not _runtime_restore_stack:
+        _logger.warning("pop_ml_warnings_context called with empty restore stack")
         return
     if token is None:
         token = _runtime_restore_stack[-1]
-    try:
-        index = _runtime_restore_stack.index(token)
-    except ValueError:
+    index = next((i for i, item in enumerate(_runtime_restore_stack) if item is token), None)
+    if index is None:
+        _logger.warning("pop_ml_warnings_context called with unknown token")
         return
     restored = _runtime_restore_stack.pop(index)
     if _runtime_restore_stack:
@@ -298,6 +315,7 @@ def quiet_backend_loading(
 
     was_already_in_context = is_in_quiet_context()
     enter_quiet_context()
+    _allow_torch_legacy_checkpoint_globals()
 
     try:
         if show_model_info and not was_already_in_context:

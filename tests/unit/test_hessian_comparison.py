@@ -293,8 +293,10 @@ class TestHessianComparisonReport:
 
         report = HessianComparisonReport(results)
         report.compare_frequencies()
-
-        assert report is not None
+        captured = capsys.readouterr()
+        assert (
+            "Frequency" in captured.out or "frequency" in captured.out.lower() or captured.out == ""
+        )
 
     def test_compare_frequencies_insufficient_methods(self, water_molecule_with_mock, capsys):
         """Test frequency comparison with < 2 methods."""

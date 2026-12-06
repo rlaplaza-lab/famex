@@ -27,7 +27,8 @@ def is_mace_e3nn_error(exc: BaseException) -> bool:
 
 def format_mace_e3nn_conflict_message(exc: BaseException, *, hessian: bool = False) -> str:
     option2 = (
-        "\n2. Use finite difference Hessians (automatic fallback)"
+        "\n2. Force finite-difference Hessians via force_finite_diff_hessian=True "
+        "(or --force-finite-diff-hessian)"
         if hessian
         else "\n2. Use UMA backend instead (compatible with current e3nn)"
     )

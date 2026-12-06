@@ -5,7 +5,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.calculator import Calculator
 
+from famex.potentials import MockCalculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.pet_potential import PETPotential
 from famex.potentials.so3lr_potential import SO3LRPotential
@@ -67,14 +69,16 @@ class TestBasePotential:
 
 
 class TestPotentialsInitBasic:
-    @pytest.mark.parametrize(
-        "class_name",
-        ["BasePotential", "MockCalculator"],
-    )
-    def test_basic_imports(self, class_name):
-        module = __import__("famex.potentials", fromlist=[class_name])
-        cls = getattr(module, class_name)
-        assert cls is not None
+    def test_base_potential_export(self):
+        from famex.potentials import BasePotential as ExportedBase
+
+        assert ExportedBase is BasePotential
+
+    def test_mock_calculator_export(self):
+        from famex.potentials import MockCalculator as ExportedMock
+
+        assert ExportedMock is MockCalculator
+        assert issubclass(MockCalculator, Calculator)
 
     @pytest.mark.parametrize(
         "factory_name",
@@ -287,6 +291,7 @@ class TestHessianPropertyAdvertising:
         from famex.potentials.tblite_potential import TBLitePotential
 
         assert "hessian" not in TBLitePotential.implemented_properties
+        assert "energies" not in TBLitePotential.implemented_properties
         assert not hasattr(TBLitePotential, "get_hessian")
 
 

@@ -18,7 +18,7 @@ from famex.analysis.physics_constants import (
     normalize_frequencies_cm1,
 )
 from famex.analysis.quasiharmonic import harmonic_zero_point_energy_ev
-from famex.analysis.symmetry import project_assembled_hessian
+from famex.analysis.symmetry import finalize_assembled_hessian
 from famex.analysis.thermodynamics import ThermodynamicProperties
 from famex.analysis.utils import (
     displaced_atoms,
@@ -30,7 +30,6 @@ from famex.analysis.validation import validate_hessian
 from famex.utils.hessian_ops import (
     MAX_CONDITION_NUMBER,
     frequencies_from_hessian,
-    symmetrize_hessian,
 )
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import FAMEXError
@@ -334,10 +333,9 @@ class FrequencyAnalysis:
                             neg_forces[atom_k, coord] - pos_forces[atom_k, coord]
                         ) / (2 * self.delta)
 
-        symmetrized = symmetrize_hessian(hessian)
-        symmetrized = project_assembled_hessian(
+        symmetrized = finalize_assembled_hessian(
             self.atoms,
-            symmetrized,
+            hessian,
             calculator=self.calculator,
         )
 
@@ -353,10 +351,33 @@ class FrequencyAnalysis:
         )
 
     def _calculate_direct_hessian(self) -> np.ndarray:
-        return cast(
-            NDArray[np.float64],
+        hessian = np.asarray(
             get_calculator_property(self.calculator, "hessian", self.atoms),
+            dtype=np.float64,
         )
+        n_atoms = len(self.atoms)
+        expected_full = (3 * n_atoms, 3 * n_atoms)
+        expected_subset = (3 * len(self.indices), 3 * len(self.indices))
+
+        if hessian.shape == expected_subset:
+            return hessian
+        if hessian.size == expected_full[0] * expected_full[1]:
+            hessian = hessian.reshape(expected_full)
+        elif hessian.shape != expected_full:
+            msg = (
+                f"Analytical Hessian shape {hessian.shape} does not match "
+                f"full {expected_full} or subset {expected_subset}"
+            )
+            raise ValueError(msg)
+
+        if list(self.indices) == list(range(n_atoms)):
+            return hessian
+
+        coords = np.asarray(
+            [3 * int(i) + c for i in self.indices for c in range(3)],
+            dtype=int,
+        )
+        return np.asarray(hessian[np.ix_(coords, coords)], dtype=np.float64)
 
     def _calculate_hessian_autoselect(self) -> np.ndarray:
         if has_calculator_property(self.calculator, "hessian"):
@@ -778,10 +799,7 @@ class FrequencyAnalysis:
             solvent=solvent,
             concentration=concentration,
         )
-        try:
-            complete = thermo_props.calculate_complete_thermodynamics()
-        except ValueError:
-            complete = thermo_props.calculate_complete_thermodynamics(energy=0.0)
+        complete = thermo_props.calculate_complete_thermodynamics()
         # contributions["zero_point"] is 0 for Grimme (ZPE folded into enthalpy_vib).
         internal_energy = complete["enthalpy_vib"] + complete["contributions"]["zero_point"]
 

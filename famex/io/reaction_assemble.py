@@ -119,7 +119,10 @@ def _component_gap_radii(symbols_a: Sequence[str], symbols_b: Sequence[str]) -> 
         values = []
         for sym in symbols:
             z = int(atomic_numbers.get(sym, 0))
-            values.append(float(covalent_radii[z]) if 0 <= z < len(covalent_radii) else 1.5)
+            if z <= 0 or z >= len(covalent_radii):
+                values.append(1.5)
+            else:
+                values.append(float(covalent_radii[z]))
         return max(values) if values else 1.5
 
     x_a = max_x(symbols_a)
@@ -136,8 +139,14 @@ def _min_distance(pos_a: np.ndarray, pos_b: np.ndarray) -> float:
 
 
 def _overlap_cutoff(symbols_a: Sequence[str], symbols_b: Sequence[str]) -> float:
-    radii_a = [float(covalent_radii[int(atomic_numbers.get(sym, 0))]) for sym in symbols_a]
-    radii_b = [float(covalent_radii[int(atomic_numbers.get(sym, 0))]) for sym in symbols_b]
+    def radius(sym: str) -> float:
+        z = int(atomic_numbers.get(sym, 0))
+        if z <= 0 or z >= len(covalent_radii):
+            return 0.7
+        return float(covalent_radii[z])
+
+    radii_a = [radius(sym) for sym in symbols_a]
+    radii_b = [radius(sym) for sym in symbols_b]
     return _COVALENT_SCALE * (max(radii_a, default=0.7) + max(radii_b, default=0.7))
 
 

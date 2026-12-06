@@ -88,9 +88,13 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
    :show-inheritance:
 ```
 
-`FAMEXError`, `BackendError`, and `DependencyError` are also re-exported from
-`famex.utils.validation` and the top-level `famex` package. `BackendError` and
-`DependencyError` subclass `ImportError`.
+`FAMEXError`, `BackendError`, `DependencyError`, and `DownloadError` are also
+re-exported from `famex.utils.validation` (and the first three from the
+top-level `famex` package). `BackendError` and `DependencyError` subclass
+`ImportError`. `DownloadError` covers failed model downloads.
+
+`Explorer` accepts `constraints` as a string or ASE constraint list; dict form
+raises `NotImplementedError`.
 
 ## Structures and I/O
 

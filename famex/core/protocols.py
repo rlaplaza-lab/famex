@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Protocol
 
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
+
 if TYPE_CHECKING:
     from ase import Atoms
 
@@ -31,7 +33,7 @@ class ExplorerProtocol(Protocol):
         atoms: Atoms | None = None,
         delta: float = 0.01,
         method: str = "auto",
-        temperature: float = 298.15,
+        temperature: float = STANDARD_TEMPERATURE_K,
         save_hessian: bool = True,
         indices: list[int] | None = None,
         **kwargs: Any,

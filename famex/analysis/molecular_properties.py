@@ -14,6 +14,7 @@ from famex.analysis.physics_constants import (
     AMU_ANGSTROM2_TO_KG_M2,
     BOLTZMANN_CONSTANT,
     HBAR,
+    LINEARITY_MOMENT_THRESHOLD_AMU_ANG2,
     MOMENT_OF_INERTIA_FLOOR_KG_M2,
 )
 
@@ -79,8 +80,7 @@ def _check_linearity_inertia(atoms: Atoms, indices: list[int]) -> bool:
     eigenvalues = np.linalg.eigvals(inertia_tensor)
     eigenvalues = np.sort(eigenvalues)
 
-    # Linear if smallest eigenvalue is essentially zero
-    return bool(eigenvalues[0] < 1e-6)
+    return bool(eigenvalues[0] < LINEARITY_MOMENT_THRESHOLD_AMU_ANG2)
 
 
 def determine_degrees_of_freedom(atoms: Atoms, indices: list[int]) -> int:

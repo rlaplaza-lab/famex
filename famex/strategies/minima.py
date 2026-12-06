@@ -7,10 +7,12 @@ from typing import Any
 
 from ase import Atoms
 
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import (
+    OptimizerKwargsTarget,
     _run_local_optimization_common,
     build_optimizer_kwargs,
     force_fd_frequency_kwargs,
@@ -36,15 +38,21 @@ class LocalMinimaStrategy(BaseStrategy):
         fmax: float = DEFAULT_FMAX,
         steps: int = DEFAULT_OPT_STEPS,
         calculate_frequencies: bool = False,
-        cleanup_frequencies: bool = False,
+        cleanup_frequencies: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
         run_extra = take_allowed_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:local")
         local_optimizer_name = run_extra.get("local_optimizer_name", "lbfgs")
         verbose = run_extra.get("verbose", 1)
-        temperature = run_extra.get("temperature", 298.15)
-        if cleanup_frequencies is False:
+        temperature = run_extra.get("temperature", STANDARD_TEMPERATURE_K)
+        if cleanup_frequencies is None:
             cleanup_frequencies = bool(getattr(self.explorer, "cleanup_frequencies", False))
+
+        def _prepare(name: str, explorer: Any, *, target: OptimizerKwargsTarget) -> dict[str, Any]:
+            opt_kwargs = build_optimizer_kwargs(name, explorer, target=target)
+            if "initial_hessian" in run_extra:
+                opt_kwargs["initial_hessian"] = run_extra["initial_hessian"]
+            return opt_kwargs
 
         return _run_local_optimization_common(
             strategy=self,
@@ -55,7 +63,7 @@ class LocalMinimaStrategy(BaseStrategy):
             verbose=verbose,
             calculate_frequencies=calculate_frequencies,
             temperature=temperature,
-            prepare_optimizer_kwargs=lambda name, explorer: build_optimizer_kwargs(
+            prepare_optimizer_kwargs=lambda name, explorer: _prepare(
                 name, explorer, target="minima_local"
             ),
             post_optimization_hook=None,
@@ -65,7 +73,7 @@ class LocalMinimaStrategy(BaseStrategy):
             log_prefix="Minima",
             cleanup_frequencies=cleanup_frequencies,
             stationary_point_target="minima",
-            prepare_cleanup_optimizer_kwargs=lambda name, explorer: build_optimizer_kwargs(
+            prepare_cleanup_optimizer_kwargs=lambda name, explorer: _prepare(
                 name, explorer, target="minima_hessian"
             ),
             record_history=bool(run_extra.get("record_history", False)),

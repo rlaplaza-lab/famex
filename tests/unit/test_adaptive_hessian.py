@@ -188,6 +188,17 @@ class TestAutoMethodPrefersAnalytical:
         np.testing.assert_allclose(hessian, np.eye(6))
         assert not calc.batch_called
 
+    def test_direct_hessian_respects_indices(self, harmonic_atoms):
+        calc = HarmonicCalculator()
+        atoms = harmonic_atoms.copy()
+        atoms.calc = calc
+        calc.atoms = atoms
+
+        freq = FrequencyAnalysis(atoms, calc, indices=[0], verbose=0)
+        hessian = freq.calculate_hessian(method="direct")
+        assert hessian.shape == (3, 3)
+        np.testing.assert_allclose(hessian, np.eye(3))
+
 
 class TestAutoselectMethod:
     def test_autoselect_analytical(self, harmonic_atoms):

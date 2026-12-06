@@ -304,7 +304,7 @@ class TestEstimateOptimalDelta:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise Exception("Calculation failed")
+                raise RuntimeError("Calculation failed")
             return np.eye(6)
 
         mock_compute_hessian.side_effect = compute_side_effect

@@ -86,7 +86,7 @@ def _torch_cuda_info() -> tuple[bool, str | None, int | None]:
 
 
 def print_device_info(device: str) -> None:
-    """Log which device is being used."""
+    """Log the requested device; does not resolve or switch devices."""
     device = normalize_device(device)
     if device != "cuda":
         logger.info("Using CPU device")
@@ -95,7 +95,7 @@ def print_device_info(device: str) -> None:
     if available:
         logger.info("Using CUDA device: %s", gpu_name)
     else:
-        logger.warning("CUDA requested but not available, falling back to CPU")
+        logger.warning("CUDA requested but not available")
 
 
 def get_device_info(device: str) -> dict:

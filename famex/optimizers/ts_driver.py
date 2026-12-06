@@ -88,7 +88,7 @@ def run_ts_optimization_loop(
                 max_trust_radius,
             )
 
-            reject = quality < -1.0 and abs(energy_change) > 10.0
+            reject = quality < -1.0
             if not reject:
                 x = x_new
                 prev_energy = new_energy

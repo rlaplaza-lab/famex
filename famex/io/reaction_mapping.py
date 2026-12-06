@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import numpy as np
 from ase import Atoms
 
+from famex.core.charge_spin import extract_charge_spin_from_atoms
 from famex.io.geometry import Geometry
 from famex.io.reaction_assemble import formula, get_atom_map, get_bonds
 from famex.utils.hessian_ops import bond_key
@@ -508,14 +509,18 @@ def permute_atoms(atoms: Atoms, product_indices_for_reactant: Sequence[int]) -> 
     for new_i, old_i in enumerate(order):
         inv[old_i] = new_i
     new_bonds = sorted({bond_key(inv[i], inv[j]) for i, j in get_bonds(atoms)})
-    charge = int(atoms.info.get("charge", getattr(atoms, "charge", 0) or 0))
-    spin = int(atoms.info.get("spin", getattr(atoms, "mult", 1) or 1))
+    charge, spin = extract_charge_spin_from_atoms(atoms)
     geom = Geometry(atoms=symbols, positions=positions, charge=charge, mult=spin)
-    geom.info.update({k: v for k, v in atoms.info.items() if k not in {"bonds", "atom_map"}})
+    geom.info.update(
+        {k: v for k, v in atoms.info.items() if k not in {"bonds", "atom_map", "atom_maps"}}
+    )
     geom.info["charge"] = charge
     geom.info["spin"] = spin
     geom.info["bonds"] = [list(pair) for pair in new_bonds]
     old_map = get_atom_map(atoms)
     if old_map is not None:
         geom.info["atom_map"] = [old_map[j] for j in order]
+    old_maps = atoms.info.get("atom_maps")
+    if old_maps is not None:
+        geom.info["atom_maps"] = [old_maps[j] for j in order]
     return geom

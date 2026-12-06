@@ -192,6 +192,40 @@ class TestBFGSUpdates:
         assert opt.bfgs_updates == _initial_bfgs
         assert opt.hessian_calls == 1
 
+    def test_bfgs_update_skips_nonpositive_shs(self, h2o_molecule_with_mock):
+        import numpy as np
+
+        atoms = h2o_molecule_with_mock
+
+        opt = TrustKrylov(
+            atoms,
+            logfile=None,
+            hessian_update_freq=None,
+            use_bfgs_update=True,
+        )
+
+        x = opt._positions_to_x()
+        opt.hessian_func(x)
+
+        opt.nsteps = 1
+        opt._last_full_hessian_step = 0
+        opt._last_positions = x.copy()
+        opt._last_gradient = opt.gradient(x)
+
+        # Singular / indefinite curvature: s·H·s = 0 for any displacement.
+        n = len(x)
+        opt.hessian = np.zeros((n, n))
+        hessian_before = opt.hessian.copy()
+
+        x2 = x + 0.01 * np.ones_like(x)
+        atoms.set_positions(opt._x_to_positions(x2))
+
+        initial_bfgs = opt.bfgs_updates
+        opt.hessian_func(x2)
+
+        assert opt.bfgs_updates == initial_bfgs
+        assert np.allclose(opt.hessian, hessian_before)
+
 
 class TestSciPyOptimizerVerboseMode:
     @pytest.mark.parametrize(

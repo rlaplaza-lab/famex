@@ -12,6 +12,7 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
+from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, pick_pass_through_kwargs
 from famex.strategies.minima import LocalMinimaStrategy
 
 
@@ -77,6 +78,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         frequency_results: list[dict[str, Any] | None] = []
         record_history = bool(kwargs.get("record_history", False))
         optimization_trajectory: list[Atoms] = []
+        run_extra = pick_pass_through_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS)
 
         for image_index, atoms in enumerate(initial_path):
             run_result = local_minima_strategy.run(
@@ -84,7 +86,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
                 fmax=fmax,
                 steps=steps,
                 calculate_frequencies=calculate_frequencies,
-                **kwargs,
+                **run_extra,
             )
             optimized_atoms = run_result["optimized_atoms"]
             if isinstance(optimized_atoms, Atoms | list):

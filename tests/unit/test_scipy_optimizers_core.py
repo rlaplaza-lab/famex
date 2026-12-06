@@ -266,14 +266,16 @@ class TestSciPyOptimizersBasic:
         if hasattr(opt, "converged"):
             forces_flat = forces.flatten()
             assert isinstance(opt.converged(forces_flat), bool | np.bool_)
-            # If optimizer claims convergence, forces should be low
             max_force = np.max(np.abs(forces))
-            converged = opt.converged(forces_flat)
+            converged = bool(opt.converged(forces_flat))
             if converged:
                 assert max_force < DEFAULT_FMAX, (
                     f"{optimizer_class.__name__} claims convergence "
                     f"but max force is {max_force:.6f} eV/Å"
                 )
+            else:
+                # Non-converged runs under mock should still leave finite forces.
+                assert np.isfinite(max_force)
 
 
 class TestConvergedErrorHandling:
@@ -385,28 +387,14 @@ class TestOptimizerErrors:
 
 
 class TestHessianErrorPaths:
-    def test_hessian_none_raises_error(self, h2o_molecule_with_mock):
+    def test_hessian_none_raises_error(self, h2o_molecule_with_mock, monkeypatch):
         atoms = h2o_molecule_with_mock
 
         opt = TrustKrylov(atoms, logfile=None, hessian_update_freq=None, use_bfgs_update=False)
-
         x = opt._positions_to_x()
-
-        # Get initial hessian to set up state
-        opt.hessian_func(x)
-
-        # Manually set hessian to None and bypass update logic
-        # This tests the error path at line 405
-        opt.hessian = None
-        opt.nsteps = 1
-        opt._last_full_hessian_step = 1  # Prevent update
-
-        # This should compute new hessian, but if we force it to None after,
-        # the check at line 405 should catch it
-        # Actually, the logic will recompute if None, so we need to test differently
-        # Just verify the code path exists
-        hessian = opt.hessian_func(x)
-        assert hessian is not None
+        monkeypatch.setattr(opt.freq_analysis, "require_hessian", lambda method=None: None)
+        with pytest.raises(RuntimeError, match="Hessian is None"):
+            opt.hessian_func(x)
 
 
 class TestSciPyTSOptimizers:

@@ -14,7 +14,7 @@ from ase.units import Bohr, Hartree
 
 from famex.backends.constants import BACKEND_PYSCF, DEFAULT_PYSCF_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
+from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import symmetrize_hessian
 
@@ -86,7 +86,11 @@ class PySCFPotential(BasePotential):
     def _load_calculator(self) -> None:
         if self._calc is not None:
             return
-        try:
+        with load_backend_calculator(
+            BACKEND_PYSCF,
+            self.model_name,
+            quiet=False,
+        ):
             if not deps.has("pyscf"):
                 msg = (
                     f"PySCF is required for the pyscf backend. "
@@ -104,8 +108,6 @@ class PySCFPotential(BasePotential):
             self._pyscf_gto = gto
             self._pyscf_dft = dft
             self._calc = dft
-        except BACKEND_LOAD_EXCEPTIONS as exc:
-            raise_backend_load_error(BACKEND_PYSCF, self.model_name, exc)
 
     def _run_scf(self, atoms: Atoms, charge: int, mult: int) -> tuple[Any, float, np.ndarray]:
         """Run SCF; return ``(mf, energy_eV, forces_eV_per_A)``."""

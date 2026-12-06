@@ -8,7 +8,7 @@ from typing import Any, Literal, cast
 
 from ase import Atoms
 
-from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
+from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM, STANDARD_TEMPERATURE_K
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
@@ -118,8 +118,9 @@ def build_optimizer_kwargs(
     if target == "ts":
         return prepare_ts_optimizer_kwargs(optimizer_name, explorer)
     if target == "minima_hessian":
-        # Circular: frequency_cleanup imports this module.
-        from famex.strategies.frequency_cleanup import prepare_minima_hessian_optimizer_kwargs
+        from famex.strategies.frequency_cleanup import (  # circular
+            prepare_minima_hessian_optimizer_kwargs,
+        )
 
         return prepare_minima_hessian_optimizer_kwargs(optimizer_name, explorer)
     opt_kwargs = dict(getattr(explorer, "optimizer_kwargs", {}) or {})
@@ -127,7 +128,14 @@ def build_optimizer_kwargs(
     if is_sella_optimizer(normalized_name):
         opt_kwargs.setdefault("internal", True)
         opt_kwargs.setdefault("order", 0)
+    _inject_initial_hessian(opt_kwargs, explorer)
     return opt_kwargs
+
+
+def _inject_initial_hessian(opt_kwargs: dict[str, Any], explorer: Any) -> None:
+    initial_hessian = getattr(explorer, "initial_hessian", None)
+    if initial_hessian is not None:
+        opt_kwargs.setdefault("initial_hessian", initial_hessian)
 
 
 def prepare_ts_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str, Any]:
@@ -168,6 +176,7 @@ def prepare_ts_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str,
         if normalized_name in TRUST_REGION_TS_OPTIMIZER_ALIASES:
             opt_kwargs["hessian_method"] = "finite_differences"
 
+    _inject_initial_hessian(opt_kwargs, explorer)
     return opt_kwargs
 
 
@@ -198,6 +207,21 @@ def preflight_band_path(
                 f"Failed to attach calculators to {method_name} images. "
                 "Check backend/model availability.",
             )
+
+
+def interpolate_and_preflight(
+    atoms_list: Sequence[Atoms],
+    explorer: Any,
+    *,
+    npoints: int,
+    method: str,
+    method_name: str,
+) -> list[Atoms]:
+    """Interpolate endpoints then run band preflight (shared by TS guess strategies)."""
+    path_mgr = PathManager(atoms_list)
+    path = path_mgr.interpolate(npoints=npoints, method=method)
+    preflight_band_path(path, explorer, method_name=method_name)
+    return list(path)
 
 
 def refine_ts_guess_workflow(
@@ -303,7 +327,7 @@ def enforce_require_ts(
     explorer: Any,
     freq_analysis: dict[str, Any] | None = None,
     check_converged: bool | None = None,
-    temperature: float = 298.15,
+    temperature: float = STANDARD_TEMPERATURE_K,
 ) -> dict[str, Any] | None:
     """Raise if ``require_ts`` and the structure is not a first-order saddle.
 

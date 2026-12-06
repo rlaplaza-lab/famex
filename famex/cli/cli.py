@@ -14,6 +14,7 @@ from typing import Any
 import click
 from ase import Atoms
 
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.backends.constants import UMA_TASKS
 from famex.cli.cache_commands import cache
 from famex.cli.cli_helpers import (
@@ -23,7 +24,6 @@ from famex.cli.cli_helpers import (
     load_reaction_endpoints,
     parse_kv_pairs,
     print_frequency_summary,
-    require_same_atom_count,
     save_results_json,
     validate_frequency_analysis,
 )
@@ -33,8 +33,9 @@ from famex.interpolation.strategies import INTERPOLATION_REGISTRY
 from famex.io.modes import modes_output_dir, write_vibrational_modes
 from famex.io.reaction import split_reaction_smiles
 from famex.io.run_output import write_run_outputs
-from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
+from famex.optimizers.constants import DEFAULT_DHS_SMALL_STEP, DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.utils.ml_warnings import quiet_backend_loading
+from famex.utils.validation import require_compatible_structures
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -60,9 +61,9 @@ def _validate_temperature(ctx: Any, _param: Any, value: float) -> float:
     return value
 
 
-def _require_same_atom_count_cli(atoms_list: list[Atoms], labels: list[str]) -> None:
+def _require_compatible_structures_cli(atoms_list: list[Atoms], labels: list[str]) -> None:
     try:
-        require_same_atom_count(atoms_list, labels)
+        require_compatible_structures(atoms_list, labels)
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from exc
 
@@ -283,14 +284,15 @@ def _load_two_ended_inputs(
     default_spin: int,
 ) -> list[Atoms]:
     """Shared minima/ts loading for reaction SMILES and ``--product`` fragments."""
+    product_paths = tuple(p for p in product if p) or None
     reaction = split_reaction_smiles(inputs[0]) if len(inputs) == 1 else None
     has_reaction_smiles = reaction is not None
     _raise_or_warn_strategy_requirements(
         strategy=strategy,
         target=target,
-        product=product or None,
+        product=product_paths,
         structures_count=1,
-        has_product=bool(product) or has_reaction_smiles,
+        has_product=bool(product_paths) or has_reaction_smiles,
     )
 
     reactant_inputs: tuple[str, ...] = inputs
@@ -305,16 +307,16 @@ def _load_two_ended_inputs(
     needs_product = (target == "minima" and strategy == "interpolate") or (
         target == "ts" and strategy in _PRODUCT_REQUIRED_STRATEGIES
     )
-    use_product = needs_product and (bool(product) or has_reaction_smiles)
+    use_product = needs_product and (bool(product_paths) or has_reaction_smiles)
     atoms_list = load_reaction_endpoints(
         reactant_inputs,
-        product if use_product else None,
+        product_paths if use_product else None,
         embedder=embedder,
         charge=default_charge,
         spin=default_spin,
     )
     if len(atoms_list) > 1:
-        _require_same_atom_count_cli(atoms_list, ["reactant", "product"])
+        _require_compatible_structures_cli(atoms_list, ["reactant", "product"])
     return atoms_list
 
 
@@ -731,7 +733,7 @@ def _common_explorer_options(*, include_freq: bool = True) -> Callable[[Any], An
                     click.option(
                         "--temperature",
                         type=float,
-                        default=298.15,
+                        default=STANDARD_TEMPERATURE_K,
                         show_default=True,
                         callback=_validate_temperature,
                         help="Temperature in Kelvin for thermodynamic calculations (must be > 0)",
@@ -1085,7 +1087,7 @@ def minima(
 @click.option(
     "--dhs-small-step",
     type=float,
-    default=DEFAULT_FMAX,
+    default=DEFAULT_DHS_SMALL_STEP,
     show_default=True,
     help="DHS small step size when images are close (dhs strategy only)",
 )
@@ -1420,7 +1422,7 @@ def path(
         labels = ["reactant", "product"]
     else:
         labels = [f"{structures[0]} frame {index}" for index in range(len(atoms_list))]
-    _require_same_atom_count_cli(atoms_list, labels)
+    _require_compatible_structures_cli(atoms_list, labels)
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))
@@ -1461,7 +1463,7 @@ def path(
             fmax=fmax,
             steps=steps,
             calculate_frequencies=False,
-            temperature=298.15,
+            temperature=STANDARD_TEMPERATURE_K,
             npoints=npoints if strategy in _PATH_MULTI_STRUCTURE_STRATEGIES else None,
             interp=interp if strategy in _PATH_MULTI_STRUCTURE_STRATEGIES else None,
             spring_constant=spring_constant if strategy in ("neb", "cineb") else None,

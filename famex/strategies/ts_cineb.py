@@ -10,7 +10,11 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
-from famex.strategies.helpers import neb_method_name, preflight_band_path, refine_ts_guess_workflow
+from famex.strategies.helpers import (
+    interpolate_and_preflight,
+    neb_method_name,
+    refine_ts_guess_workflow,
+)
 from famex.strategies.kwargs_policy import (
     NEB_OPTIMIZER_KEYS,
     TS_GUESS_RUN_KEYS,
@@ -53,12 +57,15 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
         run_extra = pick_pass_through_kwargs(kwargs, TS_GUESS_RUN_KEYS)
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
         record_history = bool(run_extra.get("record_history", False))
-        effective_path_fmax = path_fmax if path_fmax is not None else run_extra.get("path_fmax")
-        band_fmax = 0.10 if effective_path_fmax is None else float(effective_path_fmax)
+        band_fmax = 0.10 if path_fmax is None else float(path_fmax)
 
-        path_mgr = PathManager(atoms_list)
-        path = path_mgr.interpolate(npoints=npoints, method=method)
-        preflight_band_path(path, self.explorer, method_name=neb_method_name(climb=True))
+        path = interpolate_and_preflight(
+            atoms_list,
+            self.explorer,
+            npoints=npoints,
+            method=method,
+            method_name=neb_method_name(climb=True),
+        )
 
         neb_kwargs = pick_pass_through_kwargs(kwargs, NEB_OPTIMIZER_KEYS)
         neb_opt = NEBOptimizer(
@@ -82,7 +89,7 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
         ts_run_kwargs = {
             k: v
             for k, v in run_extra.items()
-            if k not in {"local_optimizer_name", "path_fmax", "record_history"}
+            if k not in {"local_optimizer_name", "record_history"}
         }
         search_path = optimized_path if record_history and optimized_path else None
         return refine_ts_guess_workflow(

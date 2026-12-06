@@ -96,6 +96,16 @@ def format_xyz_comment(atoms: Atoms, energy: float | None = None) -> str:
     if spin is not None:
         parts.append(f"spin={spin}")
 
+    if energy is None and info and "energy" in info:
+        try:
+            energy = float(info["energy"])
+        except (TypeError, ValueError):
+            energy = None
+    if energy is None and getattr(atoms, "calc", None) is not None:
+        try:
+            energy = float(atoms.get_potential_energy())
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            energy = None
     if energy is not None:
         parts.append(f"energy={energy:.6f}")
 
@@ -253,13 +263,20 @@ def read_xyz_with_metadata(
         logger.error("XYZ file %s contains no structures", filename)
         raise ValueError(f"XYZ file {filename} contains no structures")
 
-    selected_frames = atoms_list
-
     from famex.io.geometry import Geometry
 
     geometries = []
-    for atoms in selected_frames:
+    for atoms in atoms_list:
         geom = Geometry(ase_atoms=atoms)
+        comment = str((getattr(atoms, "info", None) or {}).get("comment", "") or "")
+        metadata = parse_xyz_comment(comment)
+        if "energy" in metadata:
+            energy_val = float(metadata["energy"])
+            geom.energy = energy_val
+            geom.info["energy"] = energy_val
+        for key in ("charge", "spin", "iteration", "image", "step", "mode", "frequency"):
+            if key in metadata and key not in geom.info:
+                geom.info[key] = metadata[key]
 
         if validate:
             issues = validate_xyz_structure(geom)

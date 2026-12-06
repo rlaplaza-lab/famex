@@ -80,7 +80,7 @@ class BackendAvailabilityChecker:
             import mace.calculators  # noqa: F401
 
             return None
-        except ImportError as e:
+        except Exception as e:
             return f"Import error: {e}"
 
     def _check_known_conflicts(self, backend: str) -> str | None:
@@ -100,6 +100,9 @@ class BackendAvailabilityChecker:
         """Return an unavailability reason, or ``None`` when the backend is usable."""
         if backend == BACKEND_MOCK:
             return None
+
+        if backend not in ALL_BACKENDS:
+            return f"Unknown backend: {backend}"
 
         if not self._check_basic_dependencies(backend):
             required = BACKEND_PACKAGE_NAMES.get(backend, ())
@@ -205,6 +208,7 @@ def get_available_backends(include_mock: bool = True) -> list[str]:
 def clear_availability_cache() -> None:
     """Clear the availability cache."""
     _checker.clear_cache()
+    deps._availability_cache.clear()
 
 
 def get_backend_error_message(backend: str) -> str:
@@ -222,6 +226,9 @@ def get_backend_error_message(backend: str) -> str:
 
     """
     reason = get_availability_reason(backend)
+
+    if backend == BACKEND_MOCK:
+        return f"Backend '{backend}': {reason}"
 
     cmd = format_install_command(backend)
 

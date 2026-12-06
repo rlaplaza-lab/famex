@@ -51,6 +51,10 @@ class DependencyError(FAMEXError, ImportError):
         self.install_command = install_command
 
 
+class DownloadError(FAMEXError):
+    """Raised when an HTTP download fails after retries."""
+
+
 class StrategyError(Exception):
     """Base exception for strategy-related errors."""
 

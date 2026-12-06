@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 from ase import Atoms
 
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
@@ -45,15 +46,15 @@ class LocalTSStrategy(BaseStrategy):
         steps: int = DEFAULT_OPT_STEPS,
         validate_ts: bool = False,
         calculate_frequencies: bool = False,
-        cleanup_frequencies: bool = False,
+        cleanup_frequencies: bool | None = None,
         require_ts: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
         run_extra = take_allowed_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="ts:local")
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
         verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))
-        temperature = run_extra.get("temperature", 298.15)
-        if cleanup_frequencies is False:
+        temperature = run_extra.get("temperature", STANDARD_TEMPERATURE_K)
+        if cleanup_frequencies is None:
             cleanup_frequencies = bool(getattr(self.explorer, "cleanup_frequencies", False))
 
         require_ts = resolve_require_ts(require_ts, self.explorer)
@@ -69,14 +70,16 @@ class LocalTSStrategy(BaseStrategy):
                 )
 
         def ts_validation_hook(results: list[Atoms]) -> list[dict[str, Any] | None]:
-            validation_results: list[dict[str, Any] | None] = []
-            for atoms_copy in results:
-                validation_result = validate_ts_structure(atoms_copy, self.explorer)
-                if isinstance(validation_result, tuple):
-                    validation_results.append(validation_result[0])
-                else:
-                    validation_results.append(validation_result)
-            return validation_results
+            return [
+                cast(dict[str, Any], validate_ts_structure(atoms_copy, self.explorer))
+                for atoms_copy in results
+            ]
+
+        def _prepare(name: str, explorer: Any) -> dict[str, Any]:
+            opt_kwargs = build_optimizer_kwargs(name, explorer, target="ts")
+            if "initial_hessian" in run_extra:
+                opt_kwargs["initial_hessian"] = run_extra["initial_hessian"]
+            return opt_kwargs
 
         result = _run_local_optimization_common(
             strategy=self,
@@ -87,9 +90,7 @@ class LocalTSStrategy(BaseStrategy):
             verbose=verbose,
             calculate_frequencies=calculate_frequencies,
             temperature=temperature,
-            prepare_optimizer_kwargs=lambda name, explorer: build_optimizer_kwargs(
-                name, explorer, target="ts"
-            ),
+            prepare_optimizer_kwargs=_prepare,
             post_optimization_hook=post_ts_optimization_hook if verbose >= 1 else None,
             validation_hook=(
                 ts_validation_hook if validate_ts and not calculate_frequencies else None
@@ -99,9 +100,7 @@ class LocalTSStrategy(BaseStrategy):
             log_prefix="Transition state",
             cleanup_frequencies=cleanup_frequencies,
             stationary_point_target="ts",
-            prepare_cleanup_optimizer_kwargs=lambda name, explorer: build_optimizer_kwargs(
-                name, explorer, target="ts"
-            ),
+            prepare_cleanup_optimizer_kwargs=_prepare,
             record_history=bool(run_extra.get("record_history", False)),
         )
 

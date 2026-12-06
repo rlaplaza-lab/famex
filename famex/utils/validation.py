@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from famex.core.exceptions import BackendError, DependencyError, FAMEXError
+from famex.core.exceptions import BackendError, DependencyError, DownloadError, FAMEXError
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BackendError",
     "DependencyError",
+    "DownloadError",
     "FAMEXError",
     "format_atom_count_mismatch",
     "require_compatible_structures",

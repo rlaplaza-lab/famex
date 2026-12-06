@@ -12,6 +12,7 @@ from typing import Any, cast
 import numpy as np
 from ase import Atoms
 
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
@@ -280,25 +281,13 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
         tangent_img = self.images[tangent_ind]
 
-        # Calculate distance vector (negative because we step from new_img towards tangent_img)
-        # This ensures the distance is computed in the coordinate space of new_img
-        try:
-            distance = -(new_img.positions - tangent_img.positions)
-        except Exception as e:
-            logger.warning("get_new_image: Error calculating distance: %s", e, exc_info=True)
-            return new_img
-
-        # Calculate step based on desired spacing
-        # The desired step length is determined from the parametrization density
-        # Δparam_density / distance = self.sk / step
-        # step = self.sk / Δparam_density * distance
+        distance = -(new_img.positions - tangent_img.positions)
         cpd = self.get_cur_param_density()
         if len(cpd) > max(ref_index, tangent_ind):
             param_dens_diff = abs(cpd[ref_index] - cpd[tangent_ind])
             if param_dens_diff > 1e-10:
                 step_length = self.sk / param_dens_diff
             else:
-                # Fallback: use a reasonable step size
                 step_length = self.sk * 10.0
                 logger.debug(
                     "get_new_image: Small param_dens_diff (%.2e), using fallback step_length",
@@ -447,24 +436,27 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     )
                     return bool(is_converged)
 
+                lf, rf = self.lf_ind, self.rf_ind
+
                 # New images are added with the same coordinates as the frontier image.
                 # We force reparametrization by setting self.reparam_in to 0 to get sane
                 # coordinates for the new image(s).
-                if converged(self.lf_ind):
+                if converged(lf):
                     # Insert at the end of the left string, just before the right frontier node
-                    new_left_frontier = self.get_new_image(self.lf_ind)
+                    new_left_frontier = self.get_new_image(lf)
                     self.new_image_inds.append(self.left_size)
                     self.left_string.append(new_left_frontier)
                     self._set_images_from_strings()
                     logger.info("Added new left frontier node.")
                     self.reparam_in = 0
+                    rf = self.rf_ind
 
                 # If an image was just grown in the left substring the string may now
                 # be fully grown, so we re-evaluate 'self.fully_grown' here
-                if (not self.fully_grown) and converged(self.rf_ind):
+                if (not self.fully_grown) and converged(rf):
                     # Insert at the end of the right string, just before the current right frontier node
                     # Match pysisyphus: append to right_string (grows forward from product)
-                    new_right_frontier = self.get_new_image(self.rf_ind)
+                    new_right_frontier = self.get_new_image(rf)
                     self.new_image_inds.append(self.left_size)
                     self.right_string.append(new_right_frontier)
                     self._set_images_from_strings()
@@ -683,7 +675,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                         step_size = max(min_step_size, step_size * 0.5)
                         if step_size < min_step_size:
                             break
-                except Exception as exc:
+                except (RuntimeError, ValueError, OSError, FloatingPointError) as exc:
                     logger.debug("GSM node step failed; reverting: %s", exc, exc_info=True)
                     atoms.positions = old_positions
                     step_size = max(min_step_size, step_size * 0.5)
@@ -798,6 +790,26 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         distance_threshold = float(growth_settings["distance_threshold"])
 
         strings_met = False
+
+        def _check_strings_met() -> bool:
+            if len(self.left_string) == 0 or len(self.right_string) == 0:
+                return False
+            forward_tip = self.left_string[-1].positions
+            backward_tip = self.right_string[-1].positions
+            distance = float(np.linalg.norm(forward_tip - backward_tip))
+            min_images_for_convergence = min(6, self.max_nodes // 2)
+            if distance < distance_threshold and (
+                self.string_size >= min_images_for_convergence or self.fully_grown
+            ):
+                logger.info(
+                    "Strings met: distance=%.6f Å < threshold=%.6f Å, string_size=%s",
+                    distance,
+                    distance_threshold,
+                    self.string_size,
+                )
+                return True
+            return False
+
         for iteration in range(max_steps):
             if self.fully_grown:
                 logger.info(
@@ -807,6 +819,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     self.right_size,
                     self.string_size,
                 )
+                if _check_strings_met():
+                    strings_met = True
                 break
 
             energies, forces_list = self._evaluate_band()
@@ -818,22 +832,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             self.all_energies[-1] = energies
             self.all_forces[-1] = forces_list
 
-            if len(self.left_string) > 0 and len(self.right_string) > 0:
-                forward_tip = self.left_string[-1].positions
-                backward_tip = self.right_string[-1].positions
-                distance = np.linalg.norm(forward_tip - backward_tip)
-
-                min_images_for_convergence = min(6, self.max_nodes // 2)
-                if distance < distance_threshold and (
-                    self.string_size >= min_images_for_convergence or self.fully_grown
-                ):
-                    strings_met = True
-                    logger.info(
-                        "Strings met: distance=%.6f Å < threshold=%.6f Å, string_size=%s",
-                        distance,
-                        distance_threshold,
-                        self.string_size,
-                    )
+            if _check_strings_met():
+                strings_met = True
 
             self.reparametrize(perp_thresh, reparam_every, reparam_every_full)
 
@@ -927,7 +927,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 freq_analysis = freq_analysis_val
             take_optimization_trajectory(result, ts_result)
 
-        temperature = float(growth_settings.get("temperature", 298.15))
+        temperature = float(growth_settings.get("temperature", STANDARD_TEMPERATURE_K))
         if require_ts:
             freq_analysis = enforce_require_ts(
                 require_ts=True,

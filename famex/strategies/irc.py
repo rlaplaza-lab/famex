@@ -98,8 +98,8 @@ class LocalIRCStrategy(BaseStrategy):
             logger.info("Direction: %s, Max steps: %s, Step size: %s", direction, steps, step_size)
             logger.info("Force threshold: %s eV/Å", fmax)
 
-        forward_path = []
-        backward_path = []
+        forward_path: list[Atoms] = []
+        backward_path: list[Atoms] = []
 
         def snapshot(atoms: Atoms) -> Atoms:
             """Copy a frame and keep its potential energy after the calculator is dropped."""
@@ -118,7 +118,7 @@ class LocalIRCStrategy(BaseStrategy):
             self.explorer._apply_constraints(displaced)
             return displaced
 
-        def follow_irc_downhill(initial_atoms: Atoms, max_steps: int) -> list[Atoms]:
+        def follow_irc_downhill(initial_atoms: Atoms, max_steps: int) -> tuple[list[Atoms], bool]:
             path: list[Atoms] = []
             current = initial_atoms.copy()
             if current.calc is None:
@@ -126,6 +126,7 @@ class LocalIRCStrategy(BaseStrategy):
                 self.explorer._apply_constraints(current)
 
             current_masses = current.get_masses()
+            branch_converged = False
             for _step in range(max_steps):
                 current_forces = current.get_forces()
                 max_force = float(np.max(np.abs(current_forces)))
@@ -142,6 +143,7 @@ class LocalIRCStrategy(BaseStrategy):
                     opt = opt_class(opt_copy)
                     opt.run(fmax=fmax, steps=100)
                     path.append(snapshot(opt_copy))
+                    branch_converged = True
                     break
 
                 mw_forces = current_forces / np.sqrt(current_masses[:, np.newaxis])
@@ -159,18 +161,24 @@ class LocalIRCStrategy(BaseStrategy):
                 path.append(snapshot(next_atoms))
                 current = next_atoms
 
-            return path
+            return path, branch_converged
 
+        forward_converged = True
+        backward_converged = True
         with self.profiler.profile_section("irc_calculation") if self.profiler else nullcontext():
             if direction_key in ("forward", "both"):
                 if verbose >= 2:
                     logger.debug("Following IRC in forward direction")
-                forward_path = follow_irc_downhill(displace_along_mode(1.0), steps)
+                forward_path, forward_converged = follow_irc_downhill(
+                    displace_along_mode(1.0), steps
+                )
 
             if direction_key in ("backward", "both"):
                 if verbose >= 2:
                     logger.debug("Following IRC in backward direction")
-                backward_path = follow_irc_downhill(displace_along_mode(-1.0), steps)
+                backward_path, backward_converged = follow_irc_downhill(
+                    displace_along_mode(-1.0), steps
+                )
 
         ts_snapshot = snapshot(ts_atoms)
         if direction_key == "both":
@@ -179,10 +187,13 @@ class LocalIRCStrategy(BaseStrategy):
                 ts_snapshot,
                 *forward_path,
             ]
+            irc_converged = forward_converged and backward_converged
         elif direction_key == "forward":
             trajectory = [ts_snapshot, *forward_path]
+            irc_converged = forward_converged
         else:
             trajectory = [*list(reversed(backward_path)), ts_snapshot]
+            irc_converged = backward_converged
 
         if verbose >= 1:
             logger.info("IRC calculation completed: %s images generated", len(trajectory))
@@ -194,7 +205,7 @@ class LocalIRCStrategy(BaseStrategy):
 
         result = self.prepare_result(
             trajectory,
-            converged=True,
+            converged=irc_converged,
             trajectory=trajectory,
             forward_path=forward_path,
             backward_path=backward_path,

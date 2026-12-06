@@ -317,10 +317,6 @@ class TestSellaAnalytical:
         with pytest.raises(ValueError, match="does not provide an analytical Hessian"):
             validate_calculator_supports_hessian(mock_backend)
 
-    @pytest.mark.skipif(
-        not __import__("famex").deps.has("sella"),
-        reason="Sella is required for TS optimization",
-    )
     def test_verbose_sella_analytical_sets_hessian_function(self, h2_equilibrium_molecule):
         atoms = h2_equilibrium_molecule.copy()
         atoms.calc = HarmonicCalculator()

@@ -219,6 +219,48 @@ class TestCreateCalculatorFunction:
             assert calc == mock_cached_calc
             mock_create.assert_not_called()
 
+    def test_create_calculator_cache_key_uses_resolved_device(self):
+        from famex.backends.cache import clear_all_caches
+        from famex.utils.device import resolve_backend_device
+
+        clear_all_caches()
+        resolved = resolve_backend_device(BACKEND_MOCK, None)
+        factory_calls = {"n": 0}
+        real_create = create_calculator.__globals__["calculator_registry"].create_calculator
+
+        def counting_create(*args, **kwargs):
+            factory_calls["n"] += 1
+            return real_create(*args, **kwargs)
+
+        with patch(
+            "famex.backends.registry.calculator_registry.create_calculator",
+            side_effect=counting_create,
+        ):
+            calc1 = create_calculator(
+                backend=BACKEND_MOCK,
+                model_name=None,
+                model_path=None,
+                device=None,
+                default_charge=0,
+                default_spin=1,
+                use_cache=True,
+                verbose=1,
+            )
+            calc2 = create_calculator(
+                backend=BACKEND_MOCK,
+                model_name=None,
+                model_path=None,
+                device=resolved,
+                default_charge=0,
+                default_spin=1,
+                use_cache=True,
+                verbose=1,
+            )
+
+        assert factory_calls["n"] == 1
+        assert calc1 is calc2
+        clear_all_caches()
+
     def test_create_calculator_propagates_cache_errors(self):
         with patch("famex.backends.registry.calculator_registry.create_calculator") as mock_create:
             mock_create.return_value = MagicMock()
@@ -325,7 +367,7 @@ class TestBackendAvailability:
     def test_get_availability_reason_unavailable(self):
         checker = BackendAvailabilityChecker()
         with patch.object(checker, "_check_basic_dependencies", return_value=False):
-            reason = checker.get_availability_reason("test_backend")
+            reason = checker.get_availability_reason("uma")
             assert "dependencies" in reason.lower() or "missing" in reason.lower()
 
 

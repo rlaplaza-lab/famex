@@ -60,7 +60,6 @@ GSM_RUN_KEYS: frozenset[str] = frozenset(
         "local_optimizer_name",
         "reparam_check",
         "distance_threshold",
-        "step_size",
         "temperature",
         "record_history",
         "require_ts",
@@ -79,7 +78,6 @@ TS_GUESS_RUN_KEYS: frozenset[str] = frozenset(
         "verbose",
         "temperature",
         "cleanup_frequencies",
-        "path_fmax",
         "require_ts",
         "initial_hessian",
     }
@@ -90,7 +88,6 @@ IRC_RUN_KEYS: frozenset[str] = frozenset(
         "local_optimizer_name",
         "verbose",
         "imag_threshold",
-        "record_history",
     }
 )
 

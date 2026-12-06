@@ -31,9 +31,7 @@ from tests.test_utils import (  # noqa: E402
     NoisyCalculator,
     StandardTestAssertions,
     TestMoleculeFactory,
-    assert_backend_calculator,
     assert_error_contains,
-    handle_backend_errors,
     parametrize_backends,
     requires_backend,
 )
@@ -46,9 +44,7 @@ __all__ = [
     "NoisyCalculator",
     "StandardTestAssertions",
     "TestMoleculeFactory",
-    "assert_backend_calculator",
     "assert_error_contains",
-    "handle_backend_errors",
     "parametrize_backends",
     "requires_backend",
 ]

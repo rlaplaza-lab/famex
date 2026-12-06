@@ -59,7 +59,7 @@ def parse_constraints(
         constraint_manager = parse_constraint_string(constraint_specs, atoms)
     elif isinstance(constraint_specs, list):
         # Handle list of pre-made ASE constraints
-        if all(callable(c) or hasattr(c, "adjust_positions") for c in constraint_specs):
+        if all(hasattr(c, "adjust_positions") for c in constraint_specs):
             # Already ASE constraints - cast to ensure type safety
             constraints = cast(list[FixConstraint], constraint_specs)
             atoms.set_constraint(constraints)

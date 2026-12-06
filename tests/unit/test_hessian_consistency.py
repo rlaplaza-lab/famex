@@ -687,3 +687,22 @@ class TestMockCalculatorCopy:
         f_orig = atoms_disp.get_forces()
         atoms_disp.calc = displaced
         np.testing.assert_allclose(f_orig, atoms_disp.get_forces())
+
+    def test_n_workers_skips_ase_central_shortcut(self, water_molecule, monkeypatch):
+        from famex.analysis import hessian as hessian_mod
+
+        calc = MockCalculator()
+        atoms = water_molecule.copy()
+        atoms.calc = calc
+        called = {"ase": False}
+
+        def _fake_ase(**_kwargs):
+            called["ase"] = True
+            n = 3 * len(atoms)
+            return np.eye(n)
+
+        monkeypatch.setattr(hessian_mod, "hessian_via_ase", _fake_ase)
+        hc = HessianCalculator(atoms, calc, delta=0.01, method="central", n_workers=2, verbose=0)
+        hessian = hc.calculate_numerical_hessian()
+        assert not called["ase"]
+        assert hessian.shape == (9, 9)

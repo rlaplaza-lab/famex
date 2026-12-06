@@ -62,8 +62,13 @@ class Geometry(Atoms):
                 pbc=ase_atoms.get_pbc(),
                 **kwargs,
             )
+            for key, value in ase_atoms.arrays.items():
+                if key not in ("numbers", "positions"):
+                    self.arrays[key] = np.array(value, copy=True)
             if ase_atoms.calc is not None:
                 self.calc = ase_atoms.calc
+            if ase_atoms.constraints:
+                self.set_constraint(ase_atoms.constraints)
             if hasattr(ase_atoms, "info") and ase_atoms.info:
                 self.info = dict(ase_atoms.info)
                 if "charge" in ase_atoms.info:
@@ -154,7 +159,7 @@ class Geometry(Atoms):
         atoms_copy = super().copy()
         new_geom = Geometry(ase_atoms=atoms_copy, charge=self.charge, mult=self.mult)
         new_geom._energy = self._energy
-        new_geom._forces = self._forces
+        new_geom._forces = None if self._forces is None else np.array(self._forces, copy=True)
         return new_geom
 
     def reorder_atoms(self, order: Sequence[int]) -> Geometry:
@@ -320,11 +325,27 @@ def write_geometry(geometry: Geometry | Atoms, filename: str | Path, **kwargs: A
     write_atoms_safely(geometry, path, format=kwargs.get("format"))
 
 
+def _is_charge_mult_line(line: str) -> bool:
+    parts = line.strip().split()
+    if len(parts) != 2:
+        return False
+    try:
+        int(parts[0])
+        int(parts[1])
+    except ValueError:
+        return False
+    return True
+
+
 def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
     """Read a Gaussian input file and determine calculation type."""
     path = Path(filename)
-    with open(path, encoding="utf-8") as f:
-        lines = f.readlines()
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except UnicodeDecodeError:
+        with open(path, encoding="latin-1") as f:
+            lines = f.readlines()
 
     route_line = ""
     job_type = None
@@ -349,11 +370,10 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
         msg = "Could not determine job type. Route line must contain 'opt' or 'opt=ts'."
         raise ValueError(msg)
 
-    if charge_mult_line_index >= len(lines) or not lines[charge_mult_line_index].strip():
-        for i in range(charge_mult_line_index - 2, len(lines)):
-            if len(lines[i].strip().split()) == 2 and all(
-                c.isdigit() or c == "-" for c in lines[i].strip().split()[0]
-            ):
+    guessed = lines[charge_mult_line_index] if 0 <= charge_mult_line_index < len(lines) else ""
+    if not _is_charge_mult_line(guessed):
+        for i in range(max(0, charge_mult_line_index - 2), len(lines)):
+            if _is_charge_mult_line(lines[i]):
                 charge_mult_line_index = i
                 break
         else:

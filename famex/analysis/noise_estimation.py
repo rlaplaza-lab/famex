@@ -47,8 +47,7 @@ def estimate_richardson_noise(
     >>> noise = estimate_richardson_noise(H_01, H_005)
     >>> print(f"Estimated noise: {noise:.2e} eV/Å²")
     """
-    # Compute Richardson extrapolated estimate (4th order)
-    # For 2nd order scheme: extrap = (4*H(delta/2) - H(delta)) / 3
+    # 2nd-order Richardson for H(δ) vs H(δ/2).
     extrapolated = (4.0 * hessian2 - hessian1) / 3.0
 
     # Estimate truncation error from Richardson
@@ -200,7 +199,6 @@ def estimate_optimal_delta(
     best_delta = DEFAULT_FD_HESSIAN_DELTA
     best_noise = float("inf")
 
-    # Binary search for optimal delta
     current_low = min_delta
     current_high = max_delta
 
@@ -235,23 +233,21 @@ def estimate_optimal_delta(
                 best_noise = noise_estimate
                 best_delta = current_delta
 
-            # Check convergence
-            if noise_estimate < target_noise:
-                if verbose >= 1:
-                    logger.info("Converged! Noise below target %.2e", target_noise)
-                return current_delta, noise_estimate
-
-            # Binary search: if too noisy, try smaller delta
-            # If noise is acceptable, we can stop here
-            if noise_estimate > target_noise * 100:  # Way too noisy
-                current_high = current_delta
-            elif noise_estimate > target_noise * 10:  # Somewhat noisy
-                current_high = (current_low + current_delta) / 2.0
+            if noise_estimate <= target_noise:
+                current_low = current_delta
             else:
-                # Acceptable noise, stop searching
+                current_high = current_delta
+
+            if current_high - current_low < min_delta * 0.1:
                 break
 
-        except Exception as e:
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            np.linalg.LinAlgError,
+            FloatingPointError,
+        ) as e:
             if verbose >= 1:
                 logger.warning(
                     "Failed to compute at delta=%.4f: %s", current_delta, e, exc_info=True

@@ -16,10 +16,9 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
+from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
-from famex.utils.ml_warnings import quiet_backend_loading
 
 _ORB_HESSIAN_PATCH_LOCK = threading.Lock()
 
@@ -119,7 +118,13 @@ class OrbPotential(BasePotential):
 
     def _load_calculator(self) -> None:
         """Load the Orb model and create calculator."""
-        try:
+        with load_backend_calculator(
+            "orb",
+            self.model_name,
+            "pretrained",
+            self.device,
+            show_model_info=False,
+        ):
             from orb_models.forcefield import pretrained
 
             orb_calculator = _import_orb_calculator()
@@ -127,36 +132,26 @@ class OrbPotential(BasePotential):
                 self.model_name = "orb-v3-conservative-omol"
             model_loader, self.model_name = _resolve_orb_loader(pretrained, self.model_name)
 
-            with quiet_backend_loading(
-                "orb",
-                self.model_name,
-                "pretrained",
-                self.device,
-                show_model_info=False,
-            ):
-                try:
-                    # Eager mode keeps the force graph differentiable. torch.compile
-                    # on this model rejects the second backward used for the Hessian.
-                    loaded = model_loader(device=self.device, compile=False)
-                except TypeError:
-                    loaded = model_loader(device=self.device)
-                atoms_adapter = None
-                if isinstance(loaded, tuple):
-                    orbff, atoms_adapter = loaded[0], loaded[1]
-                else:
-                    orbff = loaded
-                calc_kwargs: dict[str, Any] = {"device": self.device}
-                if atoms_adapter is not None:
-                    calc_kwargs["atoms_adapter"] = atoms_adapter
-                self._calc = orb_calculator(orbff, **calc_kwargs)
+            try:
+                # Eager mode keeps the force graph differentiable. torch.compile
+                # on this model rejects the second backward used for the Hessian.
+                loaded = model_loader(device=self.device, compile=False)
+            except TypeError:
+                loaded = model_loader(device=self.device)
+            atoms_adapter = None
+            if isinstance(loaded, tuple):
+                orbff, atoms_adapter = loaded[0], loaded[1]
+            else:
+                orbff = loaded
+            calc_kwargs: dict[str, Any] = {"device": self.device}
+            if atoms_adapter is not None:
+                calc_kwargs["atoms_adapter"] = atoms_adapter
+            self._calc = orb_calculator(orbff, **calc_kwargs)
 
-                import torch
+            import torch
 
-                if hasattr(torch._dynamo, "config"):
-                    torch._dynamo.config.disable = True
-
-        except BACKEND_LOAD_EXCEPTIONS as exc:
-            raise_backend_load_error("orb", self.model_name, exc)
+            if hasattr(torch._dynamo, "config"):
+                torch._dynamo.config.disable = True
 
     def _apply_charge_spin(self) -> None:
         if self.atoms is not None:

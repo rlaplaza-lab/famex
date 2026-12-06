@@ -14,7 +14,7 @@ import numpy as np
 
 from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
+from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
@@ -126,7 +126,13 @@ class PETPotential(BasePotential):
         if self._calc is not None:
             return
 
-        try:
+        with load_backend_calculator(
+            "pet",
+            self.pet_model,
+            self.model_path,
+            self.device,
+            show_model_info=False,
+        ):
             deps.require("torch", purpose="PET backend")
             if not deps.has("upet"):
                 msg = (
@@ -135,26 +141,17 @@ class PETPotential(BasePotential):
                 )
                 raise ImportError(msg)
 
-            with quiet_backend_loading(
-                "pet",
-                self.pet_model,
-                self.model_path,
-                self.device,
-                show_model_info=False,
-            ):
-                from upet.calculator import UPETCalculator
+            from upet.calculator import UPETCalculator
 
-                device = self.device
-                if self.model_path is not None:
-                    self._calc = UPETCalculator(checkpoint_path=self.model_path, device=device)
-                else:
-                    self._calc = UPETCalculator(
-                        model=self.pet_model,
-                        version=self.pet_version,
-                        device=device,
-                    )
-        except BACKEND_LOAD_EXCEPTIONS as exc:
-            raise_backend_load_error("pet", self.model_name, exc)
+            device = self.device
+            if self.model_path is not None:
+                self._calc = UPETCalculator(checkpoint_path=self.model_path, device=device)
+            else:
+                self._calc = UPETCalculator(
+                    model=self.pet_model,
+                    version=self.pet_version,
+                    device=device,
+                )
 
     def _ensure_hessian_calculator(self) -> Any:
         """Load an unscripted model; TorchScripted ASE path cannot second-differentiate."""

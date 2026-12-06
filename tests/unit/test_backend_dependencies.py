@@ -102,11 +102,23 @@ class TestDependencyManager:
         from famex.core.exceptions import DependencyError
 
         with (
-            patch.object(manager, "has", return_value=True),
+            patch.object(manager, "_check_availability_lazy", return_value=True),
             patch.object(manager, "get", return_value=None),
             pytest.raises(DependencyError, match="Missing dependency"),
         ):
             manager.require("broken_dep", purpose="testing")
+
+    def test_require_uses_package_name_map(self, manager):
+        """require() must load via PACKAGE_NAME_MAP, not the alias name."""
+        from famex.backends.constants import BACKEND_AIMNET2
+
+        mapped = PACKAGE_NAME_MAP[BACKEND_AIMNET2]
+        if not manager.has(BACKEND_AIMNET2):
+            pytest.skip(f"{mapped} not installed")
+
+        value = manager.require(BACKEND_AIMNET2, purpose="testing")
+        assert value is not None
+        assert manager.get(BACKEND_AIMNET2) is value
 
     def test_require_so3lr_uses_full_install_command(self, manager):
         from famex.backends.constants import BACKEND_FULL_INSTALL_COMMANDS, BACKEND_SO3LR
@@ -179,20 +191,15 @@ class TestDependencyManagerErrorHandling:
         assert install_package_spec("upet") == "upet"
 
     def test_get_with_lowercase(self, manager):
-        """Test that get() behavior - note that get() doesn't normalize case."""
-        # get() uses the name directly without normalization
+        """get() resolves package names case-insensitively via PACKAGE_NAME_MAP."""
         sella1 = manager.get("sella")
         assert sella1 is not None
 
-        # Clear cache to test fresh lookup
         manager._cache.clear()
-        # "SELLA" (uppercase) would try to import "SELLA" which doesn't exist
-        # So it would return None (or default)
         sella2 = manager.get("SELLA", default=None)
-        # Uppercase won't work because the package name is "sella" (lowercase)
-        assert sella2 is None
+        assert sella2 is not None
+        assert sella1 is sella2
 
-        # But lowercase works
         manager._cache.clear()
         sella3 = manager.get("sella")
         assert sella3 is not None

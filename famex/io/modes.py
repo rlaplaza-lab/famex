@@ -65,7 +65,7 @@ def write_vibrational_modes(
     amplitude : float
         Largest atomic displacement along the mode, in Å.
     nframes : int
-        Frames in one oscillation. Must be at least 2.
+        Frames in one oscillation. Must be at least 3.
     filename_prefix : str
         Prefix for each filename, such as ``image0_`` for a multi-image run.
 
@@ -78,8 +78,8 @@ def write_vibrational_modes(
     if amplitude <= 0:
         msg = "amplitude must be positive"
         raise ValueError(msg)
-    if nframes < 2:
-        msg = "nframes must be at least 2"
+    if nframes < 3:
+        msg = "nframes must be at least 3"
         raise ValueError(msg)
     if which not in ("all", "imaginary"):
         msg = f"which must be 'all' or 'imaginary', got {which!r}"

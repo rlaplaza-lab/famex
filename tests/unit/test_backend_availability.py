@@ -83,6 +83,13 @@ class TestBackendAvailabilityChecker:
         assert BACKEND_MOCK in checker._cache
         assert checker._cache[BACKEND_MOCK] is True
 
+    def test_unknown_backend_is_unavailable(self, checker):
+        assert checker.is_backend_available("does-not-exist") is False
+        reason = checker.get_availability_reason("does-not-exist")
+        assert "unknown" in reason.lower()
+        assert is_backend_available("does-not-exist") is False
+        assert "unknown" in get_backend_error_message("does-not-exist").lower()
+
     def test_is_backend_available_cached(self, checker):
         # Check mock (always available)
         result1 = checker.is_backend_available(BACKEND_MOCK)

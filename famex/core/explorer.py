@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from ase import Atoms
 
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
@@ -53,7 +54,7 @@ def compute_needs_hessian(
     target_norm = (target or "minima").strip().lower()
     opt = (local_optimizer or "").strip().lower()
 
-    if target_norm in {"ts", "saddle"} and opt in SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES:
+    if target_norm == "ts" and opt in SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES:
         return True
     return target_norm == "minima" and opt in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
 
@@ -125,12 +126,13 @@ class Explorer:
         - ``path``: Find reaction pathway
     ts_kwargs : dict[str, Any], optional
         Keyword arguments forwarded to transition state optimizers.
-    constraints : str or list or dict, optional
-        Constraint specification. Can be:
+    constraints : str or list, optional
+        Constraint specification:
 
-        - String: ``"fix 0,1,2"`` (fix atoms 0, 1, 2)
+        - String: ``"fix 0,1,2"``
         - List: ``[FixAtoms(indices=[0, 1, 2])]``
-        - Dict: ``{"fix": [0, 1, 2]}``
+
+        Dict form is not supported (``NotImplementedError``).
     initial_hessian : np.ndarray, optional
         Initial Hessian matrix for optimization (3N x 3N).
     verbose : int, default 1
@@ -181,7 +183,7 @@ class Explorer:
         strategy: str | None = "local",
         target: str | None = "minima",
         ts_kwargs: dict[str, Any] | None = None,
-        constraints: str | list | dict | None = None,
+        constraints: str | list | None = None,
         initial_hessian: np.ndarray | None = None,
         verbose: int = 1,
         profile: bool = False,
@@ -221,10 +223,10 @@ class Explorer:
         setup_famex_logging(verbosity=verbose)
 
         self.local_optimizer_name = local_optimizer
-        self.optimizer_kwargs = optimizer_kwargs or {}
+        self.optimizer_kwargs = dict(optimizer_kwargs or {})
         self.strategy = (strategy or "").strip().lower()
         self.target = (target or "").strip().lower()
-        self.ts_kwargs = ts_kwargs or {}
+        self.ts_kwargs = dict(ts_kwargs or {})
         self.force_finite_diff_hessian = force_finite_diff_hessian
         self.cleanup_frequencies = cleanup_frequencies
         if self.force_finite_diff_hessian and self.target == "ts":
@@ -337,6 +339,11 @@ class Explorer:
     def _resolve_strategy_name(self) -> str:
         if self.target and self.strategy:
             return f"{self.target}:{self.strategy}"
+        if self.target or self.strategy:
+            msg = (
+                f"Incomplete strategy selection: target={self.target!r}, strategy={self.strategy!r}"
+            )
+            raise ValueError(msg)
         return "minima:local"
 
     def explain_run(self) -> dict[str, str | bool | int | None]:
@@ -798,7 +805,7 @@ class Explorer:
                 raise FileNotFoundError(f"File not found: {file_path}")
             try:
                 geom: Atoms | list[Atoms] = read_geometry(str(filename_or_geom))  # type: ignore[assignment]
-            except Exception as e:
+            except (OSError, ValueError, RuntimeError, UnicodeDecodeError, IndexError) as e:
                 raise ValueError(f"Failed to load geometry from {file_path}: {e}") from e
         elif isinstance(filename_or_geom, Atoms):
             geom = filename_or_geom
@@ -904,6 +911,9 @@ class Explorer:
 
         """
         if atoms is None:
+            if not self.atoms_list:
+                msg = "No structure available for vibrational mode export"
+                raise RuntimeError(msg)
             atoms = self.atoms_list[0]
         return write_vibrational_modes(
             atoms,
@@ -922,7 +932,7 @@ class Explorer:
         atoms: Atoms | None = None,
         delta: float = 0.01,
         method: str = "auto",
-        temperature: float = 298.15,
+        temperature: float = STANDARD_TEMPERATURE_K,
         save_hessian: bool = True,
         indices: list[int] | None = None,
         **kwargs: Any,
@@ -976,6 +986,7 @@ class Explorer:
 
         """
         from famex.analysis.frequency import FrequencyAnalysis
+        from famex.core.charge_spin import extract_charge_spin_from_atoms
 
         if atoms is None:
             if not self.atoms_list:
@@ -999,10 +1010,16 @@ class Explorer:
         vib_frequencies = freq_analysis.get_frequencies()
         vib_normal_modes = freq_analysis.get_normal_modes()
         sym = self.molecular_symmetry
+        _charge, multiplicity = extract_charge_spin_from_atoms(
+            atoms,
+            default_charge=self.default_charge,
+            default_spin=self.default_spin,
+        )
         thermo = freq_analysis.get_thermodynamic_properties(
             temperature,
             symmetry_number=sym.symmetry_number,
             point_group=sym.resolved_point_group,
+            multiplicity=multiplicity,
         )
         ts_analysis = freq_analysis.is_transition_state()
         minima_analysis = freq_analysis.is_minima()

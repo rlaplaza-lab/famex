@@ -18,11 +18,10 @@ from ase.calculators.calculator import all_changes
 from famex.backends.cache import download_and_cache_model
 from famex.backends.constants import format_install_command
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
+from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
-from famex.utils.ml_warnings import quiet_backend_loading
 from famex.utils.path_security import (
     PathSecurityError,
     has_unsafe_components,
@@ -613,43 +612,32 @@ class AIMNet2Potential(BasePotential):
 
     def _load_calculator(self) -> None:
         """Load TorchScript or official aimnet package calculator."""
-        try:
-            if self.model_name is None:
-                self.model_name = "aimnet2"
+        if self.model_name is None:
+            self.model_name = "aimnet2"
 
-            kind, identifier = resolve_aimnet2_backend(self.model_name)
+        kind, identifier = resolve_aimnet2_backend(self.model_name)
+        with load_backend_calculator(
+            "aimnet2",
+            self.model_name,
+            identifier,
+            self.device,
+            show_model_info=False,
+        ):
             if kind == "aimnet":
                 deps.require("aimnet", purpose=f"AIMNet2 model '{self.model_name}'")
                 from aimnet.calculators import AIMNet2ASE, AIMNet2Calculator
 
-                with quiet_backend_loading(
-                    "aimnet2",
-                    self.model_name,
-                    identifier,
-                    self.device,
-                    show_model_info=False,
-                ):
-                    base = AIMNet2Calculator(identifier, device=self.device)
-                    self._calc = AIMNet2ASE(base, charge=self.charge, mult=self.mult)
+                base = AIMNet2Calculator(identifier, device=self.device)
+                self._calc = AIMNet2ASE(base, charge=self.charge, mult=self.mult)
                 self._uses_aimnet_package = True
                 return
 
             if kind == "torchscript":
-                with quiet_backend_loading(
-                    "aimnet2",
-                    self.model_name,
-                    identifier,
-                    self.device,
-                    show_model_info=False,
-                ):
-                    self._calc = NativeAIMNet2Calculator(identifier, device=self.device)
+                self._calc = NativeAIMNet2Calculator(identifier, device=self.device)
                 self._uses_aimnet_package = False
                 return
 
             assert_never(kind)
-
-        except BACKEND_LOAD_EXCEPTIONS as exc:
-            raise_backend_load_error("aimnet2", self.model_name, exc)
 
     def calculate(
         self,

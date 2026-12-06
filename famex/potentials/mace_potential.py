@@ -185,7 +185,9 @@ class MACEPotential(BasePotential):
             if hasattr(hessian, "shape") and hessian.shape == (3 * n_atoms, n_atoms, 3):
                 hessian = hessian.reshape(3 * n_atoms, 3 * n_atoms)
             hessian = coerce_square_hessian_shape(np.asarray(hessian, dtype=np.float64), n_atoms)
-            return symmetrize_hessian(hessian)
+            hessian = symmetrize_hessian(hessian)
+            self.results["hessian"] = hessian
+            return hessian
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, hessian=True, context="Hessian calculation")

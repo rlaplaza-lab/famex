@@ -42,18 +42,35 @@ def validate_indices(atoms: Atoms, indices: list[int] | None) -> list[int]:
     return indices
 
 
+_GET_PROPERTY_RAISE = object()
+
+
+def _supports_calculator_property(calculator: Any, property_name: str) -> bool:
+    if (
+        hasattr(calculator, "implemented_properties")
+        and property_name in calculator.implemented_properties
+        and hasattr(calculator, "get_property")
+    ):
+        return True
+    if hasattr(calculator, f"get_{property_name}"):
+        return True
+    return bool(hasattr(calculator, f"calculate_{property_name}"))
+
+
 def get_calculator_property(
     calculator: Any,
     property_name: str,
     atoms: Atoms | None = None,
-    default: Any = None,
+    default: Any = _GET_PROPERTY_RAISE,
 ) -> Any:
-    if hasattr(calculator, "implemented_properties"):
-        if property_name in calculator.implemented_properties:
-            if hasattr(calculator, "get_property"):
-                if atoms is not None:
-                    return calculator.get_property(property_name, atoms)
-                return calculator.get_property(property_name)
+    if (
+        hasattr(calculator, "implemented_properties")
+        and property_name in calculator.implemented_properties
+        and hasattr(calculator, "get_property")
+    ):
+        if atoms is not None:
+            return calculator.get_property(property_name, atoms)
+        return calculator.get_property(property_name)
 
     method_name = f"get_{property_name}"
     if hasattr(calculator, method_name):
@@ -69,18 +86,11 @@ def get_calculator_property(
             return method(atoms)
         return method()
 
-    if default is not None:
+    if default is not _GET_PROPERTY_RAISE:
         return default
 
     raise AttributeError(f"Calculator does not support property '{property_name}'")
 
 
 def has_calculator_property(calculator: Any, property_name: str) -> bool:
-    if hasattr(calculator, "implemented_properties"):
-        if property_name in calculator.implemented_properties:
-            return True
-    method_name = f"get_{property_name}"
-    if hasattr(calculator, method_name):
-        return True
-    alt_method_name = f"calculate_{property_name}"
-    return bool(hasattr(calculator, alt_method_name))
+    return _supports_calculator_property(calculator, property_name)

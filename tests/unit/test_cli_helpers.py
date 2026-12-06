@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from ase import Atoms
 from click.testing import CliRunner
@@ -278,6 +279,19 @@ class TestPrintFrequencySummary:
     def test_print_empty_summary(self, capsys):
         print_frequency_summary({}, target="minima")
         assert capsys.readouterr().out == ""
+
+    def test_print_ndarray_frequencies_does_not_raise(self, capsys):
+        print_frequency_summary(
+            _freq_analysis(
+                frequencies=np.array([50.0, 100.0, 150.0]),
+                is_minimum=True,
+                minima_analysis={"n_significant_imaginary_frequencies": 0},
+            ),
+            target="minima",
+        )
+        out = capsys.readouterr().out
+        assert "Valid minimum" in out
+        assert "Lowest frequencies" in out
 
 
 class TestSaveResultsJSON:

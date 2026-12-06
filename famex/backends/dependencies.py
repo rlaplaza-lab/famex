@@ -137,10 +137,6 @@ class DependencyManager:
                     )
 
                     self._cache["fairchem_inference_settings"] = InferenceSettings
-                elif name == "fairchem_load_predict_unit":
-                    from fairchem.core.units.mlip_unit import load_predict_unit
-
-                    self._cache["fairchem_load_predict_unit"] = load_predict_unit
                 else:
                     # Generic import
                     module = importlib.import_module(name)
@@ -149,20 +145,24 @@ class DependencyManager:
                 self._cache[name] = fallback_value
         return self._cache[name]
 
+    @staticmethod
+    def _resolve_package_name(name: str) -> str:
+        return PACKAGE_NAME_MAP.get(name.lower(), name.lower())
+
     def get(self, name: str, default: Any = None) -> Any:
         """Get a dependency, loading it lazily if needed."""
-        return self._load_dependency(name, default)
+        return self._load_dependency(self._resolve_package_name(name), default)
 
     def has(self, name: str) -> bool:
         """Check if a dependency is available without importing it."""
-        package_name = PACKAGE_NAME_MAP.get(name.lower(), name.lower())
-        return self._check_availability_lazy(package_name)
+        return self._check_availability_lazy(self._resolve_package_name(name))
 
     def require(self, name: str, purpose: str = "this functionality") -> Any:
         """Require a dependency, raising DependencyError if not available."""
-        if not self.has(name):
+        pkg = self._resolve_package_name(name)
+        if not self._check_availability_lazy(pkg):
             raise DependencyError(name, purpose, format_install_command(name))
-        value = self.get(name.lower())
+        value = self.get(pkg)
         if value is None:
             raise DependencyError(name, purpose, format_install_command(name))
         return value

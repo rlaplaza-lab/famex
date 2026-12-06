@@ -16,6 +16,7 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
+from famex.utils.hessian_ops import symmetrize_hessian
 from famex.utils.kabsch import kabsch_transform
 from famex.utils.logging import get_famex_logger
 
@@ -23,6 +24,7 @@ __all__ = [
     "SymmetryHandler",
     "MolecularSymmetryPolicy",
     "MolecularSymmetry",
+    "finalize_assembled_hessian",
     "get_point_group_symmetry_number",
     "detect_symmetry_from_atoms",
     "endpoints_share_point_group_axis",
@@ -382,6 +384,21 @@ def project_assembled_hessian(
     if symmetry is None or not symmetry.should_project:
         return hessian_arr
     return symmetry.project_hessian(atoms, hessian_arr)
+
+
+def finalize_assembled_hessian(
+    atoms: Atoms,
+    hessian: NDArray[np.floating],
+    calculator: Any | None = None,
+    molecular_symmetry: MolecularSymmetry | None = None,
+) -> NDArray[np.float64]:
+    """Symmetrize then project an assembled Hessian."""
+    return project_assembled_hessian(
+        atoms,
+        symmetrize_hessian(hessian),
+        calculator=calculator,
+        molecular_symmetry=molecular_symmetry,
+    )
 
 
 class SymmetryHandler:

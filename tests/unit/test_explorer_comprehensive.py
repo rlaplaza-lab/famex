@@ -120,13 +120,13 @@ class TestExplorerListStrategies:
         atoms = water_molecule.copy()
         explorer = Explorer(atoms, backend="mock")
 
-        # Test filtering (if implemented)
         strategies = explorer.list_strategies(kind="minima")
 
         assert isinstance(strategies, dict)
-        # If filtering is implemented, all strategies should match
-        # Otherwise, this should still return all strategies
         assert len(strategies) > 0
+        # Registered names use "minima:..." ; aliases may omit the prefix.
+        for name in strategies:
+            assert "ts:" not in name and "path:" not in name
 
 
 class TestExplorerExplainRun:
@@ -598,6 +598,20 @@ class TestExplorerCalculateFrequencies:
 
         assert results["temperature"] == 500.0
         assert "thermodynamic_properties" in results
+
+    def test_calculate_frequencies_passes_open_shell_multiplicity(self, h2_molecule):
+        import math
+
+        from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV
+
+        atoms = h2_molecule.copy()
+        atoms.info["spin"] = 3
+        explorer = Explorer(atoms, backend="mock", default_spin=1)
+
+        results = explorer.calculate_frequencies()
+        thermo = results["thermodynamic_properties"]
+        expected_ev = GAS_CONSTANT * math.log(3) * J_PER_MOL_TO_EV
+        assert thermo["entropy_elec"] == pytest.approx(expected_ev)
 
 
 class TestExplorerSaveMethods:

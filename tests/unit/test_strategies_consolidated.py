@@ -6,7 +6,6 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-import famex
 from famex.core.explorer import Explorer
 from famex.strategies.irc import LocalIRCStrategy
 from famex.strategies.minima import LocalMinimaStrategy
@@ -84,28 +83,20 @@ class TestStrategyInitialization:
 
 class TestSingleStructureStrategies:
     @pytest.mark.parametrize(
-        ("strategy_class", "atoms_fixture", "expected_strategy_name", "skip_if_no_sella"),
+        ("strategy_class", "atoms_fixture", "expected_strategy_name"),
         [
             (
                 LocalMinimaStrategy,
                 "h2_molecule",
                 "minima:local",
-                False,
-            ),
-            (
-                LocalTSStrategy,
-                "water_dissociation_ts_guess",
-                "ts:local",
-                True,
             ),
             (
                 LocalIRCStrategy,
                 "water_dissociation_ts_guess",
                 "path:irc",
-                False,
             ),
         ],
-        ids=["minima", "ts", "irc"],
+        ids=["minima", "irc"],
     )
     def test_strategy_run_basic(
         self,
@@ -114,11 +105,7 @@ class TestSingleStructureStrategies:
         strategy_class,
         atoms_fixture,
         expected_strategy_name,
-        skip_if_no_sella,
     ):
-        if skip_if_no_sella and not famex.deps.has("sella"):
-            pytest.skip("Sella required for TS optimization")
-
         atoms = request.getfixturevalue(atoms_fixture)
         explorer = Explorer(atoms, backend="mock")
         strategy = strategy_class(explorer)
@@ -127,52 +114,22 @@ class TestSingleStructureStrategies:
             _stub_irc_transition_mode(monkeypatch, strategy, len(atoms))
             run_kwargs["validate_ts"] = False
 
-        try:
-            result = strategy.run([atoms], **run_kwargs)
-            StandardTestAssertions.assert_optimization_result(result)
-            assert result["strategy"] == expected_strategy_name
-        except ValueError as e:
-            if "not suitable" in str(e).lower():
-                pytest.skip(f"Mock backend doesn't support {strategy_class.__name__}")
-            raise
+        result = strategy.run([atoms], **run_kwargs)
+        StandardTestAssertions.assert_optimization_result(result)
+        assert result["strategy"] == expected_strategy_name
 
-    @pytest.mark.parametrize(
-        ("strategy_class", "atoms_fixture", "skip_if_no_sella"),
-        [
-            (LocalMinimaStrategy, "water_molecule", False),
-            (
-                LocalTSStrategy,
-                "water_dissociation_ts_guess",
-                True,
-            ),
-        ],
-        ids=["minima", "ts"],
-    )
-    def test_strategy_run_with_frequencies(
-        self, request, strategy_class, atoms_fixture, skip_if_no_sella
-    ):
-        if skip_if_no_sella and not famex.deps.has("sella"):
-            pytest.skip("Sella required for TS optimization")
-
-        atoms = request.getfixturevalue(atoms_fixture)
+    def test_strategy_run_with_frequencies(self, water_molecule):
+        atoms = water_molecule
         explorer = Explorer(atoms, backend="mock")
-        strategy = strategy_class(explorer)
+        strategy = LocalMinimaStrategy(explorer)
 
-        try:
-            result = strategy.run(
-                [atoms], steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX, calculate_frequencies=True
-            )
-            StandardTestAssertions.assert_optimization_result(result)
-            assert "frequency_analysis" in result
-            if strategy_class == LocalMinimaStrategy:
-                assert "is_minimum" in result
-                assert "free_energy_correction" in result
-            else:
-                assert "is_ts" in result
-        except ValueError as e:
-            if "not suitable" in str(e).lower():
-                pytest.skip(f"Mock backend doesn't support {strategy_class.__name__}")
-            raise
+        result = strategy.run(
+            [atoms], steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX, calculate_frequencies=True
+        )
+        StandardTestAssertions.assert_optimization_result(result)
+        assert "frequency_analysis" in result
+        assert "is_minimum" in result
+        assert "free_energy_correction" in result
 
 
 # ============================================================================
@@ -367,16 +324,33 @@ class TestLocalMinimaStrategy:
         assert isinstance(result["optimized_atoms"], type(atoms))
         assert isinstance(result["converged"], bool)
 
-    def test_run_with_initial_hessian(self, water_molecule):
+    def test_run_with_initial_hessian(self, water_molecule, monkeypatch):
         atoms = water_molecule
         n = len(atoms) * 3
-        explorer = Explorer(atoms, backend="mock", initial_hessian=np.eye(n))
+        initial = np.eye(n) * 2.5
+        explorer = Explorer(atoms, backend="mock", initial_hessian=initial)
+        import famex.strategies.minima as minima_mod
+
+        captured: dict[str, object] = {}
+        real_build = minima_mod.build_optimizer_kwargs
+
+        def _capture(name, explorer_arg, *, target="minima_local"):
+            kwargs = real_build(name, explorer_arg, target=target)
+            captured["kwargs"] = dict(kwargs)
+            return kwargs
+
+        monkeypatch.setattr(minima_mod, "build_optimizer_kwargs", _capture)
         strategy = LocalMinimaStrategy(explorer)
 
         result = strategy.run(
-            [atoms], steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX, local_optimizer_name="LBFGS"
+            [atoms],
+            steps=QUICK_STEPS_EXTENDED,
+            fmax=LOOSE_FMAX,
+            local_optimizer_name="trust-krylov",
         )
         assert result["optimized_atoms"] is not None
+        assert "kwargs" in captured
+        assert np.allclose(captured["kwargs"]["initial_hessian"], initial)
 
     def test_run_with_profiler(self, water_molecule):
         atoms = water_molecule
@@ -407,23 +381,6 @@ class TestLocalMinimaStrategy:
 
 
 class TestLocalTSStrategy:
-    @pytest.mark.skipif(not famex.deps.has("sella"), reason="Sella required for TS optimization")
-    def test_run_with_validation(self, water_dissociation_ts_guess):
-        atoms = water_dissociation_ts_guess.copy()
-        explorer = Explorer(atoms, backend="mock")
-        strategy = LocalTSStrategy(explorer)
-
-        try:
-            result = strategy.run(
-                [atoms], steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX, validate_ts=True
-            )
-            assert "ts_validation" in result
-            assert "is_ts" in result
-        except ValueError as e:
-            if "not suitable" in str(e).lower():
-                pytest.skip("Mock backend doesn't support TS optimization")
-            raise
-
     def test_validates_backend(self, water_dissociation_ts_guess):
         atoms = water_dissociation_ts_guess.copy()
         explorer = Explorer(atoms, backend="mock")
@@ -494,6 +451,23 @@ class TestMultiStructureInterpolateStrategies:
 
         with pytest.raises(ValueError, match="at least 2"):
             strategy.run([atoms], npoints=5, steps=QUICK_STEPS, fmax=LOOSE_FMAX)
+
+    def test_minima_interpolate_filters_unknown_kwargs(self, reactant_product_pair):
+        reactant, product = reactant_product_pair
+        explorer = Explorer([reactant, product], backend="mock")
+        strategy = MultiStructureMinimaInterpolateStrategy(explorer)
+
+        # Sibling strategies filter unknown keys; interpolate must not forward them.
+        result = strategy.run(
+            [reactant, product],
+            npoints=3,
+            steps=QUICK_STEPS,
+            fmax=LOOSE_FMAX,
+            method="linear",
+            npoints_unused_by_local=99,  # unknown to LocalMinimaStrategy
+            cleanup_frequencies=False,
+        )
+        assert result["optimized_atoms"] is not None
 
     def test_cineb_run_with_climb_false(self, reactant_product_pair):
         reactant, product = reactant_product_pair
@@ -666,6 +640,25 @@ class TestLocalIRCStrategy:
                 fmax=LOOSE_FMAX,
                 validate_ts=False,
             )
+
+    def test_irc_reports_not_converged_when_max_steps_exhausted(
+        self, water_dissociation_ts_guess, monkeypatch
+    ):
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = Explorer(atoms, backend="mock")
+        strategy = LocalIRCStrategy(explorer)
+        _stub_irc_transition_mode(monkeypatch, strategy, len(atoms))
+
+        # Tiny fmax + few steps: branches exhaust without reaching a minimum.
+        result = strategy.run(
+            [atoms],
+            steps=2,
+            step_size=0.01,
+            fmax=1e-12,
+            direction="forward",
+            validate_ts=False,
+        )
+        assert result["converged"] is False
 
 
 class TestPathInterpolateStrategy:

@@ -18,6 +18,7 @@ class TestMACEHessianSymmetrization:
         pot._calc = MagicMock()
         pot._calc.get_hessian = MagicMock(return_value=hessian)
         pot.atoms = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+        pot.results = {}
         return pot
 
     def test_symmetrize_square_hessian(self):

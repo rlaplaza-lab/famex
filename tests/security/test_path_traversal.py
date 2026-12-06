@@ -123,13 +123,9 @@ class TestModelCachePathTraversal:
             evil_name = "model\x00../../etc/passwd"
             model_data = b"test"
 
-            # Should either sanitize or reject
-            try:
-                cached_path = cache.cache_model(evil_name, "http://test.com", model_data)
-                assert "\x00" not in str(cached_path)
-                assert str(cached_path).startswith(str(tmpdir))
-            except ValueError:
-                pass  # Also acceptable to reject
+            cached_path = cache.cache_model(evil_name, "http://test.com", model_data)
+            assert "\x00" not in str(cached_path)
+            assert cached_path.parent == Path(tmpdir)
 
     def test_cache_model_windows_paths(self):
         with tempfile.TemporaryDirectory() as tmpdir:

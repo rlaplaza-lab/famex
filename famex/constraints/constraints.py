@@ -147,7 +147,7 @@ class FAMEXConstraintManager:
         self,
         constraint_type: str,
         atom_indices: list[int],
-        force_constant: float = DEFAULT_HARMONIC_FORCE_CONSTANT,
+        force_constant: float | None = None,
     ) -> None:
         """Add a harmonic restraint toward the reference geometry.
 
@@ -157,8 +157,8 @@ class FAMEXConstraintManager:
             Quantity to restrain.
         atom_indices : list[int]
             Atoms involved: any number for ``position``, 2 for ``bond``, 3 for ``angle``.
-        force_constant : float, default 10.0
-            Force constant in eV/Å² (eV/rad² for ``angle``).
+        force_constant : float, optional
+            eV/Å² (eV/rad² for angle). Defaults: 10.0 position/bond, 5.0 angle.
 
         Raises
         ------
@@ -166,6 +166,12 @@ class FAMEXConstraintManager:
             If ``constraint_type`` is unknown or the number of atoms is wrong.
 
         """
+        if force_constant is None:
+            force_constant = (
+                DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT
+                if constraint_type == "angle"
+                else DEFAULT_HARMONIC_FORCE_CONSTANT
+            )
         if constraint_type == "position":
             constraint: Any = HarmonicPositionConstraint(
                 atom_indices,
@@ -296,14 +302,13 @@ class FixedAtomsConstraint:
     ----------
     atom_indices : list[int]
         Indices of the atoms to fix.
-    reference_atoms : Atoms
-        Structure that provides the reference positions.
+    _reference_atoms : Atoms
+        Accepted for API parity with other constraint classes; unused.
 
     """
 
-    def __init__(self, atom_indices: list[int], reference_atoms: Atoms) -> None:
+    def __init__(self, atom_indices: list[int], _reference_atoms: Atoms) -> None:
         self.atom_indices = atom_indices
-        self.reference_positions = reference_atoms.positions[atom_indices].copy()
 
     def to_ase_constraints(self) -> list:
         """Return the equivalent ASE constraint objects."""
@@ -545,7 +550,11 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
         elif constraint_type.startswith("harmonic_"):
             harmonic_type = constraint_type.replace("harmonic_", "")
             atom_indices = [int(x.strip()) for x in parts[1].split(",")]
-            force_constant = DEFAULT_CLI_HARMONIC_FORCE_CONSTANT
+            force_constant: float | None = (
+                DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT
+                if harmonic_type == "angle"
+                else DEFAULT_CLI_HARMONIC_FORCE_CONSTANT
+            )
             for part in parts[2:]:
                 if part.startswith("k="):
                     force_constant = float(part.replace("k=", ""))

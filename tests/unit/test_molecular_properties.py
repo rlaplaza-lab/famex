@@ -59,12 +59,27 @@ class TestIsLinearMolecule:
 
     def test_almost_linear_but_not(self):
         """Test molecule that is almost but not quite linear."""
-        # Slightly bent triatomic
+        # Clearly bent triatomic (0.1 Å displacement)
         atoms = Atoms(
             "OCO",
             positions=[[-1.16, 0, 0], [0, 0, 0], [1.16, 0.1, 0]],
         )
         assert is_linear_molecule(atoms, [0, 1, 2]) is False
+
+    def test_near_linear_matches_inertia_floor(self):
+        """Sub-threshold bend is treated as linear (matches rotational θ floor)."""
+        from famex.analysis.molecular_properties import rotational_temperatures_from_atoms
+        from famex.analysis.statistical_thermo import calculate_rotational_entropy
+
+        atoms = Atoms(
+            "OCO",
+            positions=[[-1.16, 0, 0], [0, 0, 0], [1.16, 0.001, 0]],
+        )
+        assert is_linear_molecule(atoms, [0, 1, 2]) is True
+        thetas = rotational_temperatures_from_atoms(atoms, linear=True)
+        # Must not raise ValueError for missing third θ
+        entropy = calculate_rotational_entropy(thetas, 1, 298.15, linear=True)
+        assert np.isfinite(entropy)
 
     def test_subset_indices(self):
         """Test that only specified indices are considered."""

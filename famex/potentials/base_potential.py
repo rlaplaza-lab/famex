@@ -215,6 +215,8 @@ class BasePotential:
             int(charge) if charge is not None else int(info.get("charge", default_charge))
         )
         resolved_mult = int(mult) if mult is not None else int(info.get("spin", default_spin))
+        if resolved_mult == 0:
+            resolved_mult = 1
         if resolved_mult < 1:
             msg = f"Spin multiplicity must be >= 1, got {resolved_mult}"
             raise ValueError(msg)
@@ -224,9 +226,13 @@ class BasePotential:
         self, prop: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
         """Get energy, forces, or hessian via the ASE property protocol."""
-        _ = allow_calculation
         if atoms is not None:
             self.atoms = atoms
+
+        if not allow_calculation:
+            if prop in self.results:
+                return self.results[prop]
+            return None
 
         if prop == "energy":
             return self.get_potential_energy(atoms)
@@ -268,7 +274,7 @@ class BasePotential:
         atoms_list : List[Atoms]
             List of ASE Atoms objects to calculate properties for
         properties : List[str], optional
-            Properties to calculate (default: ["energy", "forces"])
+            Forwarded to ``calculate``; ``None`` uses each backend's default.
 
         Returns
         -------
