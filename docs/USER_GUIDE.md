@@ -63,7 +63,7 @@ pip install -e ".[dev,uma]"
 
 Install commands are in the [README](https://github.com/rlaplaza-lab/famex#readme). Checkpoints are in [Default models](#default-models).
 
-Python 3.11+. UMA and MACE need separate environments ([Dependency Conflicts](#dependency-conflicts)).
+Python 3.11–3.14. UMA and MACE need separate environments ([Dependency Conflicts](#dependency-conflicts)).
 
 CLI and `Explorer` default to `uma`, checkpoint `uma-s-1p2`, task `omol`. `--backend aimnet2` needs only `torch` and loads `aimnet2_wb97m_0`; optional `aimnet2-2025` / `nse` / `rxn` need `famex[aimnet]` (see [AIMNet2 optional checkpoints](#aimnet2-optional-checkpoints)).
 

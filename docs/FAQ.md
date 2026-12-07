@@ -12,7 +12,7 @@ UMA and MACE conflict on `e3nn`. Use separate environments ([Dependency Conflict
 
 ### What Python version do I need?
 
-Python 3.11+ required. The **Orb** backend (`pip install famex[orb]`) requires Python 3.12+.
+Python 3.11–3.14 required (tested in CI). The **Orb** backend (`pip install famex[orb]`) requires Python 3.12+.
 
 ### Backend not available after installation?
 

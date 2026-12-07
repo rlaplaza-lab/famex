@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
+### Added
+
+- Official support and CI coverage for Python 3.13 and 3.14 (3.11–3.14).
+- PEP 508 environment marker on the `orb` extra so `famex[orb]` resolves only
+  on Python 3.12+.
+
 ### Fixed
 
 - Propagate spin multiplicity to the TBLite (xTB) backend. FAMEX previously

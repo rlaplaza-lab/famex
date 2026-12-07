@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "famex"
-version = "0.5.0"
+version = "0.6.0"
 description = "Fast mechanistic explorer using machine learning potentials"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Chemistry",
 ]
 dependencies = [
@@ -41,7 +43,7 @@ pet = ["upet"]
 smiles = ["pysmiles>=1.1.0"]
 rdkit = ["rdkit>=2023.9.1"]
 # orb-models 0.7.0 adds OrbMol-v2 and requires Python 3.12+.
-orb = ["orb-models>=0.7.0"]
+orb = ["orb-models>=0.7.0; python_version>='3.12'"]
 pyscf = ["pyscf>=2.4.0", "pyscf-dispersion"]
 docs = [
     "sphinx>=7.0",
