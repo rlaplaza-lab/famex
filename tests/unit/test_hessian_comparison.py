@@ -248,16 +248,16 @@ class TestHessianComparisonReport:
         assert "force_fd" in report.hessians
         assert report.atoms is not None
 
-    def test_print_summary(self, water_molecule_with_mock, caplog):
+    def test_print_summary(self, water_molecule_with_mock, famex_caplog):
         """Test summary printing."""
         atoms = water_molecule_with_mock
 
         results = compare_hessian_methods(atoms, atoms.calc, methods=["force_fd"])
         report = HessianComparisonReport(results)
-        with caplog.at_level("INFO"):
+        with famex_caplog.at_level("INFO", logger="famex.analysis.hessian_comparison"):
             report.print_summary()
 
-        text = "\n".join(record.message for record in caplog.records)
+        text = "\n".join(record.message for record in famex_caplog.records)
         assert "HESSIAN METHOD COMPARISON SUMMARY" in text
         assert "FORCE_FD" in text or "force_fd" in text
 

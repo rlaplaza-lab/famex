@@ -117,16 +117,18 @@ class TestRegistryLazyLoading:
             registry._load_backend("test_fail")
             assert "test_fail" not in registry._registry
 
-    def test_load_with_attribute_error(self, caplog, registry):
+    def test_load_with_attribute_error(self, famex_caplog, registry):
         with patch.dict(
             BACKEND_CLASSES,
             {"test_attr_fail": ("famex.backends.registry", "nonexistent_attribute")},
         ):
-            with caplog.at_level("ERROR"):
+            with famex_caplog.at_level("ERROR", logger="famex.backends.registry"):
                 registry._load_backend("test_attr_fail")
 
             assert "test_attr_fail" not in registry._registry
-            assert any("Failed to load backend" in record.message for record in caplog.records)
+            assert any(
+                "Failed to load backend" in record.message for record in famex_caplog.records
+            )
 
     @patch("famex.backends.registry.importlib.import_module")
     def test_load_backend_import_error(self, mock_import, registry):

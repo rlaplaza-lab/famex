@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import logging
-
 import numpy as np
 import pytest
 from ase.constraints import FixInternals, Hookean
@@ -263,23 +261,13 @@ class TestParseConstraintsFunction:
         with pytest.raises(NotImplementedError, match="not yet implemented"):
             parse_constraints({"fix": [0, 1]}, h2o_molecule)
 
-    def test_parse_constraints_verbose_output(self, h2o_molecule, caplog):
+    def test_parse_constraints_verbose_output(self, h2o_molecule, famex_caplog):
         """Test verbose logging reaches caplog after setup_famex_logging."""
-        # Explorer/setup_famex_logging set famex.propagate=False. pytest<9 only
-        # attaches caplog to the root logger, so re-enable propagation for capture.
-        famex_logger = logging.getLogger("famex")
-        previous_propagate = famex_logger.propagate
-        famex_logger.propagate = True
-        try:
-            with caplog.at_level("INFO", logger="famex.constraints.parser"):
-                result = parse_constraints(
-                    "fix 0; harmonic_bond 1,2 k=5.0", h2o_molecule, verbose=1
-                )
-        finally:
-            famex_logger.propagate = previous_propagate
+        with famex_caplog.at_level("INFO", logger="famex.constraints.parser"):
+            result = parse_constraints("fix 0; harmonic_bond 1,2 k=5.0", h2o_molecule, verbose=1)
 
         assert result is not None
-        assert "Applied constraints" in caplog.text
+        assert "Applied constraints" in famex_caplog.text
 
     def test_parse_constraints_quiet_mode(self, h2o_molecule, caplog):
         """Test that verbose=0 doesn't log."""

@@ -180,3 +180,22 @@ def clear_famex_logger():
     logger.level = original_level
     logger.propagate = original_propagate
     famex_logging._famex_log_level = original_famex_level
+
+
+@pytest.fixture
+def famex_caplog(caplog):
+    """Expose FAMEX logs to caplog after ``setup_famex_logging``.
+
+    ``setup_famex_logging`` sets ``famex.propagate = False``. On pytest 8
+    (Kaggle GPU images), caplog only attaches to the root logger, so FAMEX
+    records never appear in ``caplog.records`` unless propagation is on.
+    """
+    import logging
+
+    famex_logger = logging.getLogger("famex")
+    previous = famex_logger.propagate
+    famex_logger.propagate = True
+    try:
+        yield caplog
+    finally:
+        famex_logger.propagate = previous
