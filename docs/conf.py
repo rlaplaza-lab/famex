@@ -32,7 +32,7 @@ myst_heading_anchors = 4
 master_doc = "index"
 
 templates_path = ["_templates"]
-exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
+exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", "dev/**"]
 smartquotes = False
 
 # -- autodoc / napoleon --------------------------------------------------
