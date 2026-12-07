@@ -6,8 +6,9 @@ providing universal forcefields for molecular and materials calculations.
 
 from __future__ import annotations
 
+import contextlib
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -22,6 +23,24 @@ from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 
 _ORB_HESSIAN_PATCH_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _temporary_torch_dynamo_disable() -> Iterator[None]:
+    """Disable torch dynamo for a block without leaving process-global state."""
+    import torch
+
+    dynamo_config = getattr(getattr(torch, "_dynamo", None), "config", None)
+    if dynamo_config is None:
+        yield
+        return
+    previous = bool(getattr(dynamo_config, "disable", False))
+    dynamo_config.disable = True
+    try:
+        yield
+    finally:
+        dynamo_config.disable = previous
+
 
 _ORB_INSTALL = format_install_command(BACKEND_ORB)
 _TORCH_INSTALL = format_install_command("torch")
@@ -134,9 +153,9 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                 self.model_name = "orb-v3-conservative-omol"
             model_loader, self.model_name = _resolve_orb_loader(pretrained, self.model_name)
 
+            # Eager mode keeps the force graph differentiable. torch.compile
+            # on this model rejects the second backward used for the Hessian.
             try:
-                # Eager mode keeps the force graph differentiable. torch.compile
-                # on this model rejects the second backward used for the Hessian.
                 loaded = model_loader(device=self.device, compile=False)
             except TypeError:
                 loaded = model_loader(device=self.device)
@@ -149,11 +168,6 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             if atoms_adapter is not None:
                 calc_kwargs["atoms_adapter"] = atoms_adapter
             self._calc = orb_calculator(orbff, **calc_kwargs)
-
-            import torch
-
-            if hasattr(torch._dynamo, "config"):
-                torch._dynamo.config.disable = True
 
     def _apply_charge_spin(self) -> None:
         if self.atoms is not None:
@@ -253,7 +267,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             device=calc.device,
         )
 
-        with _ORB_HESSIAN_PATCH_LOCK:
+        with _ORB_HESSIAN_PATCH_LOCK, _temporary_torch_dynamo_disable():
             original = orb_regressor.compute_gradient_forces_and_stress
 
             def _keep_force_graph(*args: Any, **kwargs: Any) -> Any:

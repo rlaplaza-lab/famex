@@ -31,8 +31,11 @@ from famex.strategies.helpers import (
     TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
 )
 from famex.utils.device import resolve_backend_device
+from famex.utils.logging import get_famex_logger
 from famex.utils.profiler import PerformanceProfiler
 from famex.utils.validation import require_compatible_structures
+
+logger = get_famex_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -571,6 +574,12 @@ class Explorer:
         """
         geom = read_geometry(str(filename))
         if isinstance(geom, list):
+            if len(geom) > 1:
+                logger.warning(
+                    "Explorer.from_file(%s) received %d frames; using the first frame only",
+                    filename,
+                    len(geom),
+                )
             geom = geom[0]
         return cls._from_geometry(
             geom,

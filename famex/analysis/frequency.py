@@ -334,6 +334,7 @@ class FrequencyAnalysis:
             raise RuntimeError(msg)
 
         result_idx = 0
+        selected = np.asarray(self.indices, dtype=np.intp)
 
         for i in range(n_atoms):
             for j in range(3):
@@ -350,13 +351,11 @@ class FrequencyAnalysis:
                 result_idx += 1
 
                 hessian_row = 3 * i + j
-                for k in range(n_atoms):
-                    atom_k = self.indices[k]
-                    for coord in range(3):
-                        hessian_col = 3 * k + coord
-                        hessian[hessian_row, hessian_col] = (
-                            neg_forces[atom_k, coord] - pos_forces[atom_k, coord]
-                        ) / (2 * self.delta)
+                force_diff = (
+                    np.asarray(neg_forces, dtype=np.float64)[selected]
+                    - np.asarray(pos_forces, dtype=np.float64)[selected]
+                ) / (2 * self.delta)
+                hessian[hessian_row, :] = force_diff.reshape(-1)
 
         symmetrized = finalize_assembled_hessian(
             self.atoms,
@@ -496,9 +495,11 @@ class FrequencyAnalysis:
         return self._frequencies, self._normal_modes
 
     def _ensure_calculated(self) -> None:
-        if not self._is_calculated:
+        if self._is_calculated:
+            return
+        if self._hessian is None:
             self.calculate_hessian()
-            self.diagonalize_hessian()
+        self.diagonalize_hessian()
 
     def get_frequencies(
         self,

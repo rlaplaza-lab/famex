@@ -74,22 +74,22 @@ class LocalIRCStrategy(BaseStrategy):
             self.explorer._create_and_attach_calculator(ts_atoms)
             self.explorer._apply_constraints(ts_atoms)
 
-        hessian: NDArray[np.float64] | None = None
+        validated_freq: FrequencyAnalysis | None = None
         if validate_ts:
             with self.profiler.profile_section("ts_validation") if self.profiler else nullcontext():
-                _validation_result, hessian_raw = validate_ts_structure(
+                _validation_result, freq_raw = validate_ts_structure(
                     ts_atoms,
                     self.explorer,
                     threshold=imag_threshold,
                     return_hessian=True,
                     verbose=verbose,
                 )
-                if hessian_raw is not None:
-                    hessian = np.asarray(hessian_raw, dtype=np.float64)
+                if isinstance(freq_raw, FrequencyAnalysis):
+                    validated_freq = freq_raw
 
         transition_mode, hessian_used = self._get_transition_vector(
             ts_atoms,
-            hessian=hessian,
+            freq_analysis=validated_freq,
             imag_threshold=imag_threshold,
             verbose=verbose,
         )
@@ -223,7 +223,9 @@ class LocalIRCStrategy(BaseStrategy):
             if pending_polish:
                 labels = [label for label, _atoms in pending_polish]
                 polished = self._polish_irc_endpoints(
-                    [atoms for _label, atoms in pending_polish], fmax=fmax
+                    [atoms for _label, atoms in pending_polish],
+                    fmax=fmax,
+                    local_optimizer_name=local_optimizer_name,
                 )
                 for label, polished_atoms in zip(labels, polished, strict=True):
                     paths[label].append(snapshot(polished_atoms))
@@ -298,7 +300,13 @@ class LocalIRCStrategy(BaseStrategy):
 
         return self._merge_profiler_results(result)
 
-    def _polish_irc_endpoints(self, tips: list[Atoms], *, fmax: float) -> list[Atoms]:
+    def _polish_irc_endpoints(
+        self,
+        tips: list[Atoms],
+        *,
+        fmax: float,
+        local_optimizer_name: str = "lbfgs",
+    ) -> list[Atoms]:
         """Polish one or two IRC endpoints; use batched LBFGS when possible."""
         if not tips:
             return []
@@ -312,13 +320,15 @@ class LocalIRCStrategy(BaseStrategy):
             self.explorer._apply_constraints(opt_copy)
             prepared.append(opt_copy)
 
-        batched = try_optimize_independent_lbfgs(
-            prepared[0].calc, prepared, fmax=fmax, max_steps=100
-        )
-        if batched is not None:
-            return batched[0]
+        optimizer_key = str(local_optimizer_name).lower().replace("-", "").replace("_", "")
+        if optimizer_key == "lbfgs":
+            batched = try_optimize_independent_lbfgs(
+                prepared[0].calc, prepared, fmax=fmax, max_steps=100
+            )
+            if batched is not None:
+                return batched[0]
 
-        opt_class = _get_local_optimizer_class("lbfgs")
+        opt_class = _get_local_optimizer_class(local_optimizer_name)
         polished: list[Atoms] = []
         for atoms in prepared:
             opt = opt_class(atoms)
@@ -329,22 +339,23 @@ class LocalIRCStrategy(BaseStrategy):
     def _get_transition_vector(
         self,
         ts_atoms: Atoms,
-        hessian: NDArray[np.float64] | None,
         imag_threshold: float,
         verbose: int,
+        freq_analysis: FrequencyAnalysis | None = None,
     ) -> tuple[np.ndarray, NDArray[np.float64]]:
         """Return the imaginary-mode eigenvector and the Hessian used for it."""
-        if ts_atoms.calc is None:
-            self.explorer._create_and_attach_calculator(ts_atoms)
+        if freq_analysis is not None:
+            freq = freq_analysis
+            if freq._hessian is None:
+                raise RuntimeError("Validated FrequencyAnalysis is missing a Hessian matrix")
+            hessian_used = np.asarray(freq._hessian, dtype=np.float64)
+        else:
+            if ts_atoms.calc is None:
+                self.explorer._create_and_attach_calculator(ts_atoms)
+            freq = FrequencyAnalysis(atoms=ts_atoms, calculator=ts_atoms.calc, verbose=0)
+            hessian_used = np.asarray(freq.require_hessian(method="auto"), dtype=np.float64)
+            freq.diagonalize_hessian()
 
-        freq = FrequencyAnalysis(atoms=ts_atoms, calculator=ts_atoms.calc, verbose=0)
-        hessian_used = (
-            freq.set_hessian(hessian)
-            if hessian is not None
-            else np.asarray(freq.require_hessian(method="auto"), dtype=np.float64)
-        )
-
-        freq.diagonalize_hessian()
         frequencies = freq.get_frequencies(unit="cm-1", imag_threshold=imag_threshold)
         modes = freq.get_normal_modes()
 

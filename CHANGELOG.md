@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-07
+
+### Changed
+
+- Calculator cache keys omit `verbose` (logging only); charge/spin remain keyed.
+- Timing for Hessian work uses `time.perf_counter()`.
+- Constraint parsing cache keys on `id(atoms)` so identical formulas with
+  different geometries do not collide.
+- CLI no longer re-validates structure compatibility before Explorer/strategy
+  validation.
+- Hot paths vectorized: inertia tensor, min pairwise distance (`pdist`),
+  geodesic distance refinement, hydrogen distance pairing, and batch Hessian
+  row assembly.
+- `clear_all_caches()` clears only via `UnifiedCache.clear_all()`.
+- TS guess refinement reuses frequency analysis for validation when frequencies
+  were already computed; IRC reuses a validated `FrequencyAnalysis` instead of
+  re-diagonalizing.
+
+### Fixed
+
+- `FrequencyAnalysis._ensure_calculated` no longer overwrites a Hessian set via
+  `set_hessian()`.
+- Hessian frequency comparison applies the same T/R projection as
+  `FrequencyAnalysis`.
+- Model cache reads sanitize/validate metadata filenames before open/unlink.
+- SO3LR `calculate(properties=None)` fills energy/forces results.
+- Orb no longer leaves process-global `torch._dynamo.config.disable` mutated;
+  disable is scoped around analytical Hessian evaluation.
+- TBLite stdout/stderr suppression is serialized with a lock.
+- `Explorer.from_file` warns when dropping frames beyond the first.
+- Local optimization honors the run `verbose` argument for optimizer kwargs.
+- IRC endpoint polish respects `local_optimizer_name` (batched LBFGS only for
+  LBFGS).
+- DHS stops the bracket when constrained minimization fails to converge.
+- `validate_ts_structure` attaches calculators with `needs_hessian=True`.
+
 ## [0.6.1] - 2026-12-07
 
 ### Added

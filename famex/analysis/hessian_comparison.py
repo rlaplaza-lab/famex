@@ -14,7 +14,10 @@ from ase import Atoms
 
 from famex.analysis.hessian import CalculatorProtocol
 from famex.analysis.utils import has_calculator_property, validate_indices
-from famex.utils.hessian_ops import condition_number_and_vibrational_eigenvalues
+from famex.utils.hessian_ops import (
+    condition_number_and_vibrational_eigenvalues,
+    frequencies_from_hessian,
+)
 from famex.utils.logging import MARK_OK, SEPARATOR_LINE, get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -89,9 +92,9 @@ def compare_hessian_methods(
             logger.info("Testing method: %s", method)
 
         try:
-            start_time = time.time()
+            start_time = time.perf_counter()
             hessian = _compute_hessian_method(atoms, calculator, method, delta, indices)
-            elapsed_time = time.time() - start_time
+            elapsed_time = time.perf_counter() - start_time
 
             hessians[method] = hessian
             timings[method] = elapsed_time
@@ -366,20 +369,19 @@ class HessianComparisonReport:
             Atoms object to use for frequency calculation.
             If None, uses atoms from comparison_results.
         """
-        from famex.analysis.normal_modes import diagonalize_mass_weighted_hessian
-
         if atoms is None:
             atoms = self.atoms
 
-        if atoms is None:
+        if not isinstance(atoms, Atoms):
             logger.warning("Cannot compare frequencies: atoms not available")
             return
 
         frequencies_dict = {}
+        indices = self.indices if self.indices else list(range(len(atoms)))
 
         for method, hessian in self.hessians.items():
             try:
-                frequencies, _ = diagonalize_mass_weighted_hessian(hessian, atoms, self.indices)
+                frequencies, _ = frequencies_from_hessian(hessian, atoms, indices, project_tr=True)
                 frequencies_dict[method] = frequencies
             except (
                 RuntimeError,

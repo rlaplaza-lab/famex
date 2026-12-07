@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from famex.analysis.frequency import FrequencyAnalysis
 from famex.core.explorer import Explorer
 from famex.strategies.helpers import (
     _get_local_optimizer_class,
@@ -38,6 +39,34 @@ class TestValidateTSStructure:
 
         assert isinstance(result, dict)
         assert atoms.calc is not None
+
+    def test_validate_ts_structure_requests_needs_hessian(self, water_dissociation_ts_guess):
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
+        atoms.calc = None
+        original = explorer._create_and_attach_calculator
+        calls: list[dict] = []
+
+        def _tracking_attach(a, needs_hessian=False, **kwargs):
+            calls.append({"needs_hessian": needs_hessian, **kwargs})
+            return original(a, needs_hessian=needs_hessian, **kwargs)
+
+        explorer._create_and_attach_calculator = _tracking_attach  # type: ignore[method-assign]
+        validate_ts_structure(atoms, explorer, threshold=50.0)
+        assert calls
+        assert calls[0]["needs_hessian"] is True
+
+    def test_validate_ts_structure_return_hessian_returns_frequency_analysis(
+        self, mock_backend, water_dissociation_ts_guess
+    ):
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
+        atoms.calc = mock_backend
+
+        result, freq = validate_ts_structure(atoms, explorer, threshold=50.0, return_hessian=True)
+        assert isinstance(result, dict)
+        assert isinstance(freq, FrequencyAnalysis)
+        assert freq._hessian is not None
 
     def test_validate_ts_structure_with_invalid_structure(
         self, mock_backend, h2_equilibrium_molecule

@@ -165,13 +165,21 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 break
             moving.positions = moving.positions + direction * (step_size / direction_norm)
 
-            distance_constrained_minimize(
+            constrained_ok = distance_constrained_minimize(
                 moving,
                 pivot,
                 fmax=constrain_fmax,
                 max_steps=constrain_steps,
                 trust_radius=min(step_size, trust_radius),
             )
+            if not constrained_ok:
+                logger.warning(
+                    "DHS constrained minimization failed to converge at macro step %d; "
+                    "stopping bracket search",
+                    macro + 1,
+                )
+                converged_bracket = False
+                break
             _record_bracket(macro + 1)
             dist_after = _euclidean_distance(left, right)
             logger.info(

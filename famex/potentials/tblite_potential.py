@@ -10,6 +10,7 @@ import contextlib
 import io
 import os
 import sys
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -24,6 +25,8 @@ from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
 
+_TBLITE_OUTPUT_LOCK = threading.Lock()
+
 
 @contextlib.contextmanager
 def suppress_tblite_output() -> Any:
@@ -31,34 +34,34 @@ def suppress_tblite_output() -> Any:
 
     Redirects stdout and stderr at the file descriptor level using os.dup2()
     to catch output from TBLite's Fortran/C backend that bypasses Python's
-    stdout/stderr redirection. Calculations are wrapped in this context manager
-    regardless of the TBLite ``verbosity`` constructor argument.
+    stdout/stderr redirection. A lock serializes FD redirection under concurrency.
     """
-    try:
-        stdout_fd = sys.stdout.fileno()
-        stderr_fd = sys.stderr.fileno()
-    except (AttributeError, OSError, io.UnsupportedOperation):
-        # Captured/virtual streams (pytest, Jupyter) have no OS file descriptor.
-        yield
-        return
+    with _TBLITE_OUTPUT_LOCK:
+        try:
+            stdout_fd = sys.stdout.fileno()
+            stderr_fd = sys.stderr.fileno()
+        except (AttributeError, OSError, io.UnsupportedOperation):
+            # Captured/virtual streams (pytest, Jupyter) have no OS file descriptor.
+            yield
+            return
 
-    devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    saved_stdout_fd = None
-    saved_stderr_fd = None
-    try:
-        saved_stdout_fd = os.dup(stdout_fd)
-        saved_stderr_fd = os.dup(stderr_fd)
-        os.dup2(devnull_fd, stdout_fd)
-        os.dup2(devnull_fd, stderr_fd)
-        yield
-    finally:
-        if saved_stdout_fd is not None:
-            os.dup2(saved_stdout_fd, stdout_fd)
-            os.close(saved_stdout_fd)
-        if saved_stderr_fd is not None:
-            os.dup2(saved_stderr_fd, stderr_fd)
-            os.close(saved_stderr_fd)
-        os.close(devnull_fd)
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        saved_stdout_fd = None
+        saved_stderr_fd = None
+        try:
+            saved_stdout_fd = os.dup(stdout_fd)
+            saved_stderr_fd = os.dup(stderr_fd)
+            os.dup2(devnull_fd, stdout_fd)
+            os.dup2(devnull_fd, stderr_fd)
+            yield
+        finally:
+            if saved_stdout_fd is not None:
+                os.dup2(saved_stdout_fd, stdout_fd)
+                os.close(saved_stdout_fd)
+            if saved_stderr_fd is not None:
+                os.dup2(saved_stderr_fd, stderr_fd)
+                os.close(saved_stderr_fd)
+            os.close(devnull_fd)
 
 
 class TBLitePotential(BasePotential):

@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
+from ase.data import covalent_radii
 
 # Constants for mock potential calculations
 from ase.units import Ang, eV
@@ -224,8 +225,6 @@ class MockCalculator(Calculator):
 
         # Pairwise harmonic bond mock: find bonded pairs using covalent radii
         # and apply harmonic potential around equilibrium bond lengths.
-        from ase.data import covalent_radii
-
         positions = atoms.get_positions()
         numbers = atoms.get_atomic_numbers()
         natoms = len(atoms)

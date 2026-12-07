@@ -125,32 +125,21 @@ class GeodesicInterpolation(InterpolationStrategy):
         Uses simple iterative coordinate adjustment to improve bond lengths.
         """
         coords = coords.copy()
-        n_atoms = len(coords)
 
         for _iteration in range(max_iter):
-            current_dists = self._get_distance_matrix(coords)
-
-            # Calculate forces to adjust distances
-            forces = np.zeros_like(coords)
-
-            for i in range(n_atoms):
-                for j in range(i + 1, n_atoms):
-                    current_dist = current_dists[i, j]
-                    target_dist = target_dists[i, j]
-
-                    if current_dist > 1e-6:  # Avoid division by zero
-                        # Direction vector
-                        direction = coords[j] - coords[i]
-                        direction /= current_dist
-
-                        # Force magnitude proportional to distance error
-                        force_mag = (target_dist - current_dist) * 0.1
-
-                        # Apply forces
-                        forces[i] -= force_mag * direction
-                        forces[j] += force_mag * direction
-
-            # Update coordinates
+            diffs = coords[np.newaxis, :, :] - coords[:, np.newaxis, :]
+            current_dists = np.linalg.norm(diffs, axis=2)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                direction = np.divide(
+                    diffs,
+                    current_dists[..., np.newaxis],
+                    out=np.zeros_like(diffs),
+                    where=current_dists[..., np.newaxis] > 1e-6,
+                )
+            force_mag = (target_dists - current_dists) * 0.1
+            np.fill_diagonal(force_mag, 0.0)
+            pair_forces = force_mag[..., np.newaxis] * direction
+            forces = 0.5 * (pair_forces.sum(axis=0) - pair_forces.sum(axis=1))
             coords += forces * 0.1
 
         return coords

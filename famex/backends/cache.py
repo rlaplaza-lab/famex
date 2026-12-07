@@ -255,7 +255,29 @@ class ModelCache:
             return None
 
         cache_entry = self.metadata[model_hash]
-        cached_path: Path = self.cache_dir / cache_entry["filename"]
+        raw_filename = cache_entry.get("filename")
+        if not isinstance(raw_filename, str) or not raw_filename:
+            del self.metadata[model_hash]
+            self._save_metadata()
+            return None
+
+        # SECURITY: Do not trust metadata filenames; reject path traversal.
+        try:
+            safe_filename = sanitize_filename(raw_filename, allow_path_sep=False)
+            cached_path = validate_safe_path(
+                self.cache_dir / safe_filename,
+                base_dir=self.cache_dir,
+                must_exist=False,
+                allow_absolute=False,
+            )
+        except PathSecurityError:
+            logger.warning(
+                "Cached model %s has unsafe filename in metadata; removing entry",
+                model_name,
+            )
+            del self.metadata[model_hash]
+            self._save_metadata()
+            return None
 
         # Check if file exists and is valid
         if not cached_path.exists():
@@ -576,7 +598,5 @@ def get_unified_cache() -> UnifiedCache:
 
 
 def clear_all_caches() -> None:
-    """Clear the module-level calculator/model caches and the unified-cache pair."""
-    _get_calculator_cache().clear()
-    _get_model_cache().clear_cache()
+    """Clear the module-level calculator/model caches via the unified facade."""
     _get_unified_cache().clear_all()

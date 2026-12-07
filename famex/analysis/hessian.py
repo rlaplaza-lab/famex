@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
+from scipy.spatial.distance import pdist
 
 from famex.analysis.ase_integration import can_use_ase, hessian_via_ase
 from famex.analysis.finite_differences import (
@@ -271,12 +272,8 @@ class HessianCalculator:
 
         if len(self.indices) > 1:
             positions = atoms.positions[self.indices]
-            pair_distances = [
-                np.linalg.norm(pos - positions[j])
-                for i, pos in enumerate(positions)
-                for j in range(i + 1, len(positions))
-            ]
-            if pair_distances:
+            pair_distances = pdist(positions)
+            if pair_distances.size:
                 min_distance = float(np.min(pair_distances))
                 if delta > 0.1 * min_distance:
                     logger.warning(
@@ -946,7 +943,7 @@ class HessianCalculator:
             logger.warning("Calculator has no copy() method; computing Hessian serially")
 
         use_progress_bar = self.verbose >= 3 and HAS_TQDM and not use_parallel
-        start_time = time.time() if self.verbose >= 1 else None
+        start_time = time.perf_counter() if self.verbose >= 1 else None
 
         if use_parallel:
             with ThreadPoolExecutor(max_workers=self.n_workers) as executor:
@@ -968,7 +965,7 @@ class HessianCalculator:
                         hessian[:, j] = column
                         completed += 1
                         if self.verbose >= 2:
-                            elapsed = time.time() - (start_time or 0)
+                            elapsed = time.perf_counter() - (start_time or 0)
                             rate = completed / elapsed if elapsed > 0 else 0
                             eta = (n_coords - completed) / rate if rate > 0 else 0
                             logger.debug(
@@ -995,7 +992,7 @@ class HessianCalculator:
                     raise RuntimeError(msg) from e
 
                 if self.verbose >= 2 and not use_progress_bar:
-                    elapsed = time.time() - (start_time or 0) if start_time else 0
+                    elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
                     rate = (j + 1) / elapsed if elapsed > 0 else 0
                     eta = (n_coords - j - 1) / rate if rate > 0 else 0
                     logger.debug(
@@ -1013,6 +1010,6 @@ class HessianCalculator:
         )
 
         if self.verbose >= 1:
-            elapsed = time.time() - (start_time or 0) if start_time else 0
+            elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
             logger.info("Hessian calculation completed in %.2f seconds", elapsed)
         return symmetrized

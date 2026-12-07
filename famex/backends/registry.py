@@ -250,7 +250,7 @@ def create_calculator(
         )
 
     resolved_device = resolve_backend_device(backend, device)
-    cache_kwargs = {**factory_kwargs, "verbose": verbose}
+    cache_kwargs = dict(factory_kwargs)
 
     if use_cache and backend_lower != BACKEND_SO3LR:
         cached_calc = cache.get_cached_calculator(

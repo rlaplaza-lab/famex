@@ -35,7 +35,6 @@ from famex.io.reaction import split_reaction_smiles
 from famex.io.run_output import write_run_outputs
 from famex.optimizers.constants import DEFAULT_DHS_SMALL_STEP, DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.utils.ml_warnings import quiet_backend_loading
-from famex.utils.validation import require_compatible_structures
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -59,13 +58,6 @@ def _validate_temperature(ctx: Any, _param: Any, value: float) -> float:
         msg = f"Temperature must be positive, got {value} K"
         raise click.BadParameter(msg)
     return value
-
-
-def _require_compatible_structures_cli(atoms_list: list[Atoms], labels: list[str]) -> None:
-    try:
-        require_compatible_structures(atoms_list, labels)
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from exc
 
 
 def _handle_frequency_results(
@@ -308,16 +300,13 @@ def _load_two_ended_inputs(
         target == "ts" and strategy in _PRODUCT_REQUIRED_STRATEGIES
     )
     use_product = needs_product and (bool(product_paths) or has_reaction_smiles)
-    atoms_list = load_reaction_endpoints(
+    return load_reaction_endpoints(
         reactant_inputs,
         product_paths if use_product else None,
         embedder=embedder,
         charge=default_charge,
         spin=default_spin,
     )
-    if len(atoms_list) > 1:
-        _require_compatible_structures_cli(atoms_list, ["reactant", "product"])
-    return atoms_list
 
 
 def _create_explorer(
@@ -1415,14 +1404,6 @@ def path(
     # IRC validation warns when extra structures are provided; keep only the first.
     if strategy == "irc" and warnings and len(atoms_list) > 1:
         atoms_list = [atoms_list[0]]
-
-    if len(structures) == len(atoms_list) and not product and not has_reaction_smiles:
-        labels = list(structures)
-    elif len(atoms_list) == 2:
-        labels = ["reactant", "product"]
-    else:
-        labels = [f"{structures[0]} frame {index}" for index in range(len(atoms_list))]
-    _require_compatible_structures_cli(atoms_list, labels)
 
     optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
     ts_kwargs = parse_kv_pairs(list(ts_kw))

@@ -161,17 +161,17 @@ def _pair_by_distance(
     mapping: list[int],
     used_p: set[int],
 ) -> None:
-    remaining = set(p_idxs)
-    for r_idx in r_idxs:
-        best_p = min(
-            remaining,
-            key=lambda p_idx: (
-                float(np.linalg.norm(r_pos[r_idx] - p_pos[p_idx])),
-                p_idx,
-            ),
-        )
+    remaining = list(p_idxs)
+    if not r_idxs or not remaining:
+        return
+    r_coords = r_pos[list(r_idxs)]
+    for r_local, r_idx in enumerate(r_idxs):
+        p_coords = p_pos[remaining]
+        dists = np.linalg.norm(r_coords[r_local] - p_coords, axis=1)
+        order = np.lexsort((np.asarray(remaining, dtype=np.int64), dists))
+        best_local = int(order[0])
+        best_p = remaining.pop(best_local)
         mapping[r_idx] = best_p
-        remaining.remove(best_p)
         used_p.add(best_p)
 
 

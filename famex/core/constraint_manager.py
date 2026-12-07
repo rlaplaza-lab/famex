@@ -20,7 +20,7 @@ class ConstraintManager:
         self.constraints_spec = constraints_spec
         self.cache_parsed = cache_parsed
         self._cached_constraints: list[Any] | None = None
-        self._cached_atoms_hash: int | None = None
+        self._cached_atoms_id: int | None = None
 
     def _can_cache_constraints(self) -> bool:
         if not self.cache_parsed or not isinstance(self.constraints_spec, list):
@@ -36,10 +36,10 @@ class ConstraintManager:
             return []
 
         can_cache = self._can_cache_constraints()
-        atoms_hash = None
+        atoms_id = None
         if can_cache:
-            atoms_hash = hash((len(atoms), tuple(atoms.get_chemical_symbols())))
-            if self._cached_constraints is not None and atoms_hash == self._cached_atoms_hash:
+            atoms_id = id(atoms)
+            if self._cached_constraints is not None and atoms_id == self._cached_atoms_id:
                 constraints = self._cached_constraints.copy()
                 atoms.set_constraint(constraints)
                 return constraints
@@ -48,6 +48,6 @@ class ConstraintManager:
 
         if can_cache:
             self._cached_constraints = constraints.copy()
-            self._cached_atoms_hash = atoms_hash
+            self._cached_atoms_id = atoms_id
 
         return constraints

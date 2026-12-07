@@ -12,6 +12,7 @@ from ase import Atoms
 from ase.data import atomic_numbers
 from ase.io import read as ase_read
 from ase.io import write as ase_write
+from scipy.spatial.distance import pdist
 
 from famex.utils.hessian_ops import optional_int
 from famex.utils.logging import get_famex_logger
@@ -174,9 +175,8 @@ def validate_xyz_structure(atoms: Atoms, strict: bool = False) -> list[str]:
             issues.append(f"Very large coordinates detected (max distance: {max_distance:.1f} Å)")
 
         if len(atoms) > 1:
-            distances = atoms.get_all_distances()
-            np.fill_diagonal(distances, np.inf)
-            min_distance = np.min(distances)
+            pair_distances = pdist(atoms.get_positions())
+            min_distance = float(np.min(pair_distances)) if pair_distances.size else float("inf")
             if min_distance < 0.1:
                 issues.append(f"Atoms very close together (min distance: {min_distance:.3f} Å)")
 

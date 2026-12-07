@@ -133,14 +133,15 @@ class SO3LRPotential(BasePotential):
 
         self._ensure_default_charge(atoms)
         calc = self._require_calc()
+        if properties is None:
+            properties = ["energy", "forces"]
         calc.calculate(atoms, properties, system_changes)
 
-        if properties is not None:
-            results = calc.results
-            if "energy" in properties:
-                self.results["energy"] = results["energy"]
-            if "forces" in properties:
-                self.results["forces"] = results["forces"]
+        results = calc.results
+        if "energy" in properties:
+            self.results["energy"] = results["energy"]
+        if "forces" in properties:
+            self.results["forces"] = results["forces"]
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Analytical Hessian (3N x 3N, eV/Å²) from SO3LR's JAX second derivatives."""

@@ -253,8 +253,22 @@ def refine_ts_guess_workflow(
 
     validation_result = None
     optimized_atoms = ts_result["optimized_atoms"]
-    if validate_ts and isinstance(optimized_atoms, Atoms):
-        validation_result = validate_ts_structure(optimized_atoms, strategy.explorer)
+    freq_val: Any = ts_result.get("frequency_analysis")
+
+    if validate_ts and calculate_frequencies and isinstance(freq_val, dict):
+        ts_info = freq_val.get("ts_analysis")
+        validation_result = (
+            ts_info
+            if isinstance(ts_info, dict)
+            else {
+                "is_transition_state": bool(freq_val.get("is_ts")),
+                "n_imaginary_frequencies": freq_val.get("n_imaginary_frequencies"),
+            }
+        )
+    elif validate_ts and isinstance(optimized_atoms, Atoms):
+        validation_result = cast(
+            dict[str, Any], validate_ts_structure(optimized_atoms, strategy.explorer)
+        )
 
     extra = prepare_result_kwargs or {}
     if isinstance(optimized_atoms, Atoms) or (
@@ -372,7 +386,7 @@ def validate_ts_structure(
     from famex.analysis.frequency import FrequencyAnalysis
 
     if getattr(atoms, "calc", None) is None:
-        explorer._create_and_attach_calculator(atoms)
+        explorer._create_and_attach_calculator(atoms, needs_hessian=True)
 
     try:
         freq_analysis = FrequencyAnalysis(atoms=atoms, calculator=atoms.calc, verbose=0)
@@ -403,10 +417,8 @@ def validate_ts_structure(
             if verbose >= 1:
                 logger.info("TS validation passed: structure has exactly 1 imaginary frequency")
 
-        hessian = getattr(freq_analysis, "_hessian", None) if return_hessian else None
-
         if return_hessian:
-            return validation_result, hessian
+            return validation_result, freq_analysis
         return validation_result
 
     except Exception as e:
@@ -512,7 +524,7 @@ def _run_local_optimization_common(
         cleanup_frequencies=cleanup_frequencies,
     )
     opt_kwargs_base = prepare_optimizer_kwargs(local_optimizer_name, strategy.explorer)
-    opt_kwargs_base.setdefault("verbose", getattr(strategy.explorer, "verbose", 1))
+    opt_kwargs_base.setdefault("verbose", verbose)
     if strategy.profiler is not None:
         opt_kwargs_base["profiler"] = strategy.profiler
 

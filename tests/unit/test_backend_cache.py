@@ -273,6 +273,23 @@ class TestModelCacheEdgeCases:
         assert ":" not in cached_path.name
         assert cached_path.exists()
 
+    def test_get_cached_model_rejects_path_traversal_filename(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
+        model_name = "safe_model"
+        model_url = "http://example.com/model"
+        model_hash = cache._get_model_hash(model_name, model_url)
+        cache.metadata[model_hash] = {
+            "model_name": model_name,
+            "model_url": model_url,
+            "filename": "../../etc/passwd",
+            "checksum": "deadbeef",
+            "size": 1,
+        }
+        cache._save_metadata()
+
+        assert cache.get_cached_model(model_name, model_url) is None
+        assert model_hash not in cache.metadata
+
     def test_model_cache_get_info_empty_cache(self, tmp_path):
         cache = ModelCache(cache_dir=str(tmp_path))
 

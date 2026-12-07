@@ -72,9 +72,10 @@ def _check_linearity_inertia(atoms: Atoms, indices: list[int]) -> bool:
     positions_centered = positions - com
 
     # Moment of inertia tensor
-    inertia_tensor = np.zeros((3, 3))
-    for pos, mass in zip(positions_centered, masses, strict=True):
-        inertia_tensor += mass * (np.dot(pos, pos) * np.eye(3) - np.outer(pos, pos))
+    r_sq = np.sum(positions_centered * positions_centered, axis=1)
+    inertia_tensor = (float(np.sum(masses * r_sq)) * np.eye(3)) - (
+        positions_centered.T * masses
+    ) @ positions_centered
 
     # Eigenvalues of moment of inertia tensor
     eigenvalues = np.linalg.eigvals(inertia_tensor)
