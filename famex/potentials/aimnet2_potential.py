@@ -564,6 +564,7 @@ class AIMNet2Potential(BasePotential):
 
         self._calc: Any | None = None
         self._uses_aimnet_package = False
+        self._batch_probe_failed = False
         self.charge = charge
         self.mult = mult
 
@@ -638,6 +639,166 @@ class AIMNet2Potential(BasePotential):
                 return
 
             assert_never(kind)
+
+    @property
+    def supports_batch_evaluation(self) -> bool:
+        """Native TorchScript AIMNet2 can pack equal-topology images; package ASE cannot."""
+        if self._batch_probe_failed:
+            return False
+        if self._uses_aimnet_package:
+            return False
+        # Lazy: true once the native calculator is loaded.
+        try:
+            self.ensure_loaded()
+        except (ImportError, RuntimeError, OSError, ValueError):
+            self._batch_probe_failed = True
+            return False
+        return not self._uses_aimnet_package and self._calc is not None
+
+    def _native_pack_fits(self, atoms_list: list[Atoms]) -> bool:
+        """Heuristic GPU-capacity gate for the native stacked forward."""
+        from famex.potentials.torchsim_batch import (
+            GPU_CAPACITY_SAFETY,
+            free_cuda_memory_bytes,
+        )
+
+        if not str(self.device).lower().startswith("cuda"):
+            return True
+        free = free_cuda_memory_bytes(self.device)
+        if free is None:
+            return True
+        # Conservative upper bound for activations / neighbor scratch (~2 MiB/atom).
+        total_atoms = sum(len(atoms) for atoms in atoms_list)
+        estimated = total_atoms * 2 * 1024 * 1024
+        fits = estimated <= int(free * GPU_CAPACITY_SAFETY)
+        if not fits:
+            logger.info(
+                "AIMNet2 packed forward of %d systems (~%.2f GiB estimate) exceeds "
+                "free GPU memory; using serial evaluation.",
+                len(atoms_list),
+                estimated / (1024**3),
+            )
+        return fits
+
+    def calculate_batch(
+        self,
+        atoms_list: list[Atoms],
+        properties: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """One native AIMNet2 forward over a stacked band (mol_idx + spatial offset).
+
+        Falls back to the serial ``calculate`` path when GPU capacity is
+        insufficient or a packed forward OOMs.
+        """
+        from famex.potentials.torchsim_batch import (
+            apply_ase_force_constraints,
+            is_cuda_oom,
+            serial_calculate_batch,
+        )
+
+        if not self.supports_batch_evaluation:
+            raise NotImplementedError(
+                "Batch evaluation not supported by AIMNet2Potential "
+                "(requires native TorchScript calculator)."
+            )
+        if not atoms_list:
+            return []
+
+        if not self._native_pack_fits(list(atoms_list)):
+            return serial_calculate_batch(self, list(atoms_list), properties)
+
+        calc = self._require_calc()
+        assert isinstance(calc, NativeAIMNet2Calculator)
+
+        # Offset systems far apart so neighbor lists cannot cross molecules.
+        spatial_offset = 1.0e3
+        coords: list[np.ndarray] = []
+        numbers: list[np.ndarray] = []
+        mol_idx_parts: list[np.ndarray] = []
+        charges: list[float] = []
+        mults: list[float] = []
+        atom_counts: list[int] = []
+
+        for system_i, atoms in enumerate(atoms_list):
+            self._validate_system_for_model(atoms)
+            n_atoms = len(atoms)
+            atom_counts.append(n_atoms)
+            shift = np.array([system_i * spatial_offset, 0.0, 0.0], dtype=np.float64)
+            coords.append(np.asarray(atoms.positions, dtype=np.float64) + shift)
+            numbers.append(np.asarray(atoms.numbers, dtype=np.int64))
+            mol_idx_parts.append(np.full(n_atoms, system_i, dtype=np.int64))
+            info = getattr(atoms, "info", None) or {}
+            charges.append(float(info.get("charge", self.charge)))
+            mults.append(float(info.get("spin", info.get("mult", self.mult))))
+
+        data = {
+            "coord": np.concatenate(coords, axis=0),
+            "numbers": np.concatenate(numbers, axis=0),
+            "charge": np.asarray(charges, dtype=np.float64),
+            "mult": np.asarray(mults, dtype=np.float64),
+            "mol_idx": np.concatenate(mol_idx_parts, axis=0),
+        }
+
+        try:
+            packed = calc(data, forces=True, hessian=False)
+        except (RuntimeError, ValueError, TypeError, OSError) as exc:
+            if is_cuda_oom(exc):
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                logger.warning(
+                    "AIMNet2 packed forward OOM; falling back to serial for %d systems.",
+                    len(atoms_list),
+                )
+                return serial_calculate_batch(self, list(atoms_list), properties)
+            self._batch_probe_failed = True
+            raise RuntimeError(f"AIMNet2 packed batch forward failed: {exc}") from exc
+
+        energy = packed.get("energy")
+        forces = packed.get("forces")
+        if energy is None or forces is None:
+            self._batch_probe_failed = True
+            raise RuntimeError("AIMNet2 batch result missing energy or forces")
+
+        energy_np = np.asarray(
+            energy.detach().cpu().numpy() if hasattr(energy, "detach") else energy,
+            dtype=np.float64,
+        ).reshape(-1)
+        forces_np = np.asarray(
+            forces.detach().cpu().numpy() if hasattr(forces, "detach") else forces,
+            dtype=np.float64,
+        ).reshape(-1, 3)
+
+        n_systems = len(atoms_list)
+        if energy_np.size == 1 and n_systems > 1:
+            logger.warning(
+                "AIMNet2 batch returned a single energy for multiple systems; "
+                "using serial evaluation."
+            )
+            return serial_calculate_batch(self, list(atoms_list), properties)
+        if energy_np.size not in (1, n_systems):
+            self._batch_probe_failed = True
+            raise RuntimeError(
+                f"AIMNet2 batch returned {energy_np.size} energies for {n_systems} systems"
+            )
+
+        results: list[dict[str, Any]] = []
+        start = 0
+        for system_i, (atoms, n_atoms) in enumerate(zip(atoms_list, atom_counts, strict=True)):
+            forces_i = forces_np[start : start + n_atoms]
+            start += n_atoms
+            energy_i = float(energy_np[0] if energy_np.size == 1 else energy_np[system_i])
+            results.append(
+                {
+                    "energy": energy_i,
+                    "forces": apply_ase_force_constraints(atoms, forces_i),
+                }
+            )
+
+        self.atoms = None
+        self.results = {}
+        return results
 
     def calculate(
         self,

@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-07
+
+### Added
+
+- Optional TorchSim packed multi-structure evaluation (`famex.potentials.torchsim_batch`)
+  with GPU capacity gating, OOM/serial fallback, and batched independent LBFGS.
+  MACE, Orb, PET, and UMA adopt the shared mixin; AIMNet2 adds a native stacked
+  TorchScript `calculate_batch`.
+- Symmetry-reduced finite-difference Hessians via libmolsymm `DisplacementSet`
+  (`famex.analysis.symmetry_fd`), wired into `HessianCalculator` and
+  `FrequencyAnalysis` when molecular symmetry projection is active.
+- Strategy/path batching: NEB bands, GSM perpendicular relaxation and endpoint
+  LBFGS, DHS bracket energies, IRC dual-direction lockstep forces / endpoint
+  polish, minima-interpolate path LBFGS, and `PathManager.path_energies` issue
+  one packed eval per iteration when the calculator supports it.
+- `SymmetryCalculatorWrapper.calculate_batch` projects batched forces (and
+  Hessians when present).
+
+### Changed
+
+- UMA analytical Hessians support only FairChem's Hessian task (`method='auto'`);
+  legacy local autograd method names are rejected.
+- FIRE NEB step capping uses the largest per-atom displacement (not the whole
+  band Euclidean norm).
+- Translation/rotation basis construction filters QR-dependent columns so linear
+  molecules keep five vibrational modes after projection.
+
+### Fixed
+
+- TorchSim `atoms_to_state` charge/spin plumbing works on both older releases
+  (info fields only) and newer ones that require `system_extras_map`.
+
 ## [0.6.0] - 2026-12-07
 
 ### Added

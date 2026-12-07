@@ -18,6 +18,7 @@ from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_inst
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
+from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 
 _ORB_HESSIAN_PATCH_LOCK = threading.Lock()
@@ -61,7 +62,7 @@ def _resolve_orb_loader(pretrained: Any, model_name: str) -> tuple[Any, str]:
     return loader, model_name
 
 
-class OrbPotential(BasePotential):
+class OrbPotential(TorchSimBatchMixin, BasePotential):
     """ASE Calculator interface for Orb neural network potential.
 
     Orb provides universal neural network potentials for molecular and materials
@@ -105,6 +106,7 @@ class OrbPotential(BasePotential):
             raise ImportError(msg)
 
         self._calc: Any | None = None
+        self._init_torchsim_batch_state()
         self.charge = charge
         self.spin = spin
 
@@ -157,6 +159,31 @@ class OrbPotential(BasePotential):
         if self.atoms is not None:
             self.atoms.info["charge"] = self.charge
             self.atoms.info["spin"] = self.spin
+
+    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
+        for atoms in atoms_list:
+            if not hasattr(atoms, "info") or atoms.info is None:
+                atoms.info = {}
+            atoms.info.setdefault("charge", self.charge)
+            atoms.info.setdefault("spin", self.spin)
+
+    def _build_torchsim_model(self) -> Any:
+        # OrbModel accepts the pretrained module; force-head checkpoints use
+        # predicted forces (non-conservative), not energy autograd.
+        import torch
+        from torch_sim.models.orb import OrbModel
+
+        calc = self._require_calc()
+        orb_module = getattr(calc, "model", None) or getattr(calc, "orbff", None)
+        if orb_module is None:
+            raise RuntimeError("Orb calculator has no underlying forcefield module")
+        # TorchSim stubs mark ModelInterface.forward abstract; runtime OrbModel is concrete.
+        model_cls: Any = OrbModel
+        init_kwargs: dict[str, Any] = {"device": torch.device(self.device)}
+        try:
+            return model_cls(orb_module, **init_kwargs)
+        except TypeError:
+            return model_cls(model=orb_module, **init_kwargs)
 
     def calculate(
         self,

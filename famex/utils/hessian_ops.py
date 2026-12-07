@@ -9,6 +9,7 @@ from ase import Atoms
 from numpy.typing import NDArray
 
 MAX_CONDITION_NUMBER = 1e18
+_TR_BASIS_RANK_TOL = 1e-12
 
 
 def optional_int(value: Any) -> int | None:
@@ -69,7 +70,7 @@ def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) 
         mode = np.zeros(n_coords)
         mode[axis::3] = 1.0
         norm = np.linalg.norm(mode)
-        if norm > 1e-12:
+        if norm > _TR_BASIS_RANK_TOL:
             modes.append(mode / norm)
 
     if n_atoms >= 2:
@@ -81,15 +82,15 @@ def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) 
                 disp = np.cross(axis_vec, rel[i])
                 rot[3 * i : 3 * i + 3] = disp
             norm = np.linalg.norm(rot)
-            if norm > 1e-12:
+            if norm > _TR_BASIS_RANK_TOL:
                 modes.append(rot / norm)
 
     if not modes:
         return np.zeros((n_coords, 0))
 
     basis = np.column_stack(modes)
-    q, _ = np.linalg.qr(basis)
-    return q
+    q, r = np.linalg.qr(basis)
+    return q[:, np.abs(np.diag(r)) > _TR_BASIS_RANK_TOL]
 
 
 def project_gradient(gradient: np.ndarray, basis: np.ndarray) -> np.ndarray:

@@ -16,6 +16,7 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.strategies.helpers import _get_local_optimizer_class, validate_ts_structure
 from famex.strategies.kwargs_policy import IRC_RUN_KEYS, take_allowed_kwargs
+from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -101,11 +102,12 @@ class LocalIRCStrategy(BaseStrategy):
         forward_path: list[Atoms] = []
         backward_path: list[Atoms] = []
 
-        def snapshot(atoms: Atoms) -> Atoms:
+        def snapshot(atoms: Atoms, energy: float | None = None) -> Atoms:
             """Copy a frame and keep its potential energy after the calculator is dropped."""
-            energy = float(atoms.get_potential_energy())
+            if energy is None:
+                energy = float(atoms.get_potential_energy())
             saved = cast(Atoms, atoms.copy())
-            saved.info["potential_energy"] = energy
+            saved.info["potential_energy"] = float(energy)
             return saved
 
         def displace_along_mode(sign: float) -> Atoms:
@@ -118,6 +120,29 @@ class LocalIRCStrategy(BaseStrategy):
             self.explorer._apply_constraints(displaced)
             return displaced
 
+        def _polish_endpoint(current: Atoms) -> Atoms:
+            opt_class = _get_local_optimizer_class(local_optimizer_name)
+            opt_copy = current.copy()
+            self.explorer._create_and_attach_calculator(opt_copy)
+            self.explorer._apply_constraints(opt_copy)
+            opt = opt_class(opt_copy)
+            opt.run(fmax=fmax, steps=100)
+            return cast(Atoms, opt_copy)
+
+        def _advance_one_step(current: Atoms, forces: np.ndarray) -> Atoms | None:
+            masses = current.get_masses()
+            mw_forces = forces / np.sqrt(masses[:, np.newaxis])
+            mw_forces_norm = float(np.linalg.norm(mw_forces))
+            if mw_forces_norm < 1e-10:
+                return None
+            step_direction = mw_forces / mw_forces_norm
+            displacement = step_size * step_direction / np.sqrt(masses[:, np.newaxis])
+            next_atoms = current.copy()
+            next_atoms.set_positions(current.get_positions() + displacement)
+            self.explorer._create_and_attach_calculator(next_atoms)
+            self.explorer._apply_constraints(next_atoms)
+            return cast(Atoms, next_atoms)
+
         def follow_irc_downhill(initial_atoms: Atoms, max_steps: int) -> tuple[list[Atoms], bool]:
             path: list[Atoms] = []
             current = initial_atoms.copy()
@@ -125,7 +150,6 @@ class LocalIRCStrategy(BaseStrategy):
                 self.explorer._create_and_attach_calculator(current)
                 self.explorer._apply_constraints(current)
 
-            current_masses = current.get_masses()
             branch_converged = False
             for _step in range(max_steps):
                 current_forces = current.get_forces()
@@ -136,49 +160,107 @@ class LocalIRCStrategy(BaseStrategy):
                             "IRC converged to minimum (max force: %.6f eV/Å), optimizing endpoint",
                             max_force,
                         )
-                    opt_class = _get_local_optimizer_class(local_optimizer_name)
-                    opt_copy = current.copy()
-                    self.explorer._create_and_attach_calculator(opt_copy)
-                    self.explorer._apply_constraints(opt_copy)
-                    opt = opt_class(opt_copy)
-                    opt.run(fmax=fmax, steps=100)
-                    path.append(snapshot(opt_copy))
+                    path.append(snapshot(_polish_endpoint(current)))
                     branch_converged = True
                     break
 
-                mw_forces = current_forces / np.sqrt(current_masses[:, np.newaxis])
-                mw_forces_norm = float(np.linalg.norm(mw_forces))
-                if mw_forces_norm < 1e-10:
+                next_atoms = _advance_one_step(current, current_forces)
+                if next_atoms is None:
                     break
-
-                step_direction = mw_forces / mw_forces_norm
-                # Δq has length step_size; Cartesian step is Δq / sqrt(m).
-                displacement = step_size * step_direction / np.sqrt(current_masses[:, np.newaxis])
-                next_atoms = current.copy()
-                next_atoms.set_positions(current.get_positions() + displacement)
-                self.explorer._create_and_attach_calculator(next_atoms)
-                self.explorer._apply_constraints(next_atoms)
                 path.append(snapshot(next_atoms))
                 current = next_atoms
 
             return path, branch_converged
 
+        def follow_irc_downhill_both(
+            forward_start: Atoms,
+            backward_start: Atoms,
+            max_steps: int,
+        ) -> tuple[list[Atoms], bool, list[Atoms], bool]:
+            """Advance forward and backward tips in lockstep with batched force evals."""
+            tips: dict[str, Atoms] = {
+                "forward": forward_start.copy(),
+                "backward": backward_start.copy(),
+            }
+            paths: dict[str, list[Atoms]] = {"forward": [], "backward": []}
+            active = {"forward": True, "backward": True}
+            converged = {"forward": False, "backward": False}
+            for tip in tips.values():
+                if tip.calc is None:
+                    self.explorer._create_and_attach_calculator(tip)
+                    self.explorer._apply_constraints(tip)
+
+            calculator = tips["forward"].calc or tips["backward"].calc
+            supports_batch = StrategyUtils.check_batch_support(calculator)
+            pending_polish: list[tuple[str, Atoms]] = []
+
+            for _step in range(max_steps):
+                eval_labels = [label for label, is_active in active.items() if is_active]
+                if not eval_labels:
+                    break
+
+                _energies, forces_list, supports_batch = (
+                    StrategyUtils.calculate_batch_energies_forces(
+                        [tips[label] for label in eval_labels],
+                        calculator,
+                        supports_batch,
+                    )
+                )
+                for label, forces in zip(eval_labels, forces_list, strict=True):
+                    force_arr = np.asarray(forces, dtype=float)
+                    if float(np.max(np.abs(force_arr))) < fmax:
+                        pending_polish.append((label, tips[label]))
+                        active[label] = False
+                        converged[label] = True
+                        continue
+                    next_atoms = _advance_one_step(tips[label], force_arr)
+                    if next_atoms is None:
+                        active[label] = False
+                    else:
+                        paths[label].append(snapshot(next_atoms))
+                        tips[label] = next_atoms
+
+            if pending_polish:
+                labels = [label for label, _atoms in pending_polish]
+                polished = self._polish_irc_endpoints(
+                    [atoms for _label, atoms in pending_polish], fmax=fmax
+                )
+                for label, polished_atoms in zip(labels, polished, strict=True):
+                    paths[label].append(snapshot(polished_atoms))
+
+            return (
+                paths["forward"],
+                converged["forward"],
+                paths["backward"],
+                converged["backward"],
+            )
+
         forward_converged = True
         backward_converged = True
         with self.profiler.profile_section("irc_calculation") if self.profiler else nullcontext():
-            if direction_key in ("forward", "both"):
+            if direction_key == "both":
                 if verbose >= 2:
-                    logger.debug("Following IRC in forward direction")
-                forward_path, forward_converged = follow_irc_downhill(
-                    displace_along_mode(1.0), steps
+                    logger.debug("Following IRC in forward and backward directions (batched)")
+                forward_path, forward_converged, backward_path, backward_converged = (
+                    follow_irc_downhill_both(
+                        displace_along_mode(1.0),
+                        displace_along_mode(-1.0),
+                        steps,
+                    )
                 )
-
-            if direction_key in ("backward", "both"):
-                if verbose >= 2:
-                    logger.debug("Following IRC in backward direction")
-                backward_path, backward_converged = follow_irc_downhill(
-                    displace_along_mode(-1.0), steps
-                )
+            else:
+                if direction_key == "forward":
+                    if verbose >= 2:
+                        logger.debug("Following IRC in forward direction")
+                    forward_path, forward_converged = follow_irc_downhill(
+                        displace_along_mode(1.0), steps
+                    )
+                if direction_key == "backward":
+                    if verbose >= 2:
+                        logger.debug("Following IRC in backward direction")
+                    backward_path, backward_converged = follow_irc_downhill(
+                        displace_along_mode(-1.0), steps
+                    )
 
         ts_snapshot = snapshot(ts_atoms)
         if direction_key == "both":
@@ -215,6 +297,34 @@ class LocalIRCStrategy(BaseStrategy):
         result["hessian"] = hessian_used
 
         return self._merge_profiler_results(result)
+
+    def _polish_irc_endpoints(self, tips: list[Atoms], *, fmax: float) -> list[Atoms]:
+        """Polish one or two IRC endpoints; use batched LBFGS when possible."""
+        if not tips:
+            return []
+
+        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
+
+        prepared: list[Atoms] = []
+        for tip in tips:
+            opt_copy = tip.copy()
+            self.explorer._create_and_attach_calculator(opt_copy)
+            self.explorer._apply_constraints(opt_copy)
+            prepared.append(opt_copy)
+
+        batched = try_optimize_independent_lbfgs(
+            prepared[0].calc, prepared, fmax=fmax, max_steps=100
+        )
+        if batched is not None:
+            return batched[0]
+
+        opt_class = _get_local_optimizer_class("lbfgs")
+        polished: list[Atoms] = []
+        for atoms in prepared:
+            opt = opt_class(atoms)
+            opt.run(fmax=fmax, steps=100)
+            polished.append(atoms)
+        return polished
 
     def _get_transition_vector(
         self,

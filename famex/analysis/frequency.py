@@ -274,6 +274,31 @@ class FrequencyAnalysis:
         if self.verbose >= 1:
             logger.info("Using batch evaluation for Hessian calculation...")
 
+        from famex.analysis.symmetry_fd import (
+            build_symmetry_displacement_set,
+            evaluate_symmetry_reduced_hessian,
+            unique_displacement_count,
+        )
+
+        displacement_set = build_symmetry_displacement_set(
+            self.atoms,
+            delta=self.delta,
+            calculator=self.calculator,
+            indices=list(self.indices),
+        )
+        if displacement_set is not None:
+            if self.verbose >= 1:
+                logger.info(
+                    "Symmetry-reduced batch FD Hessian: %d unique ± displacements",
+                    unique_displacement_count(displacement_set),
+                )
+            return evaluate_symmetry_reduced_hessian(
+                self.atoms,
+                displacement_set,
+                calculator=self.calculator,
+                batch=True,
+            )
+
         displaced_structures = self._generate_displaced_structures()
 
         batch_results = self.calculator.calculate_batch(

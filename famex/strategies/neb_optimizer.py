@@ -197,9 +197,11 @@ class _FIREBandStepper:
 
         self.v = self.v + self.dt * f
         dr = self.dt * self.v
-        normdr = float(np.sqrt(np.vdot(dr, dr)))
-        if normdr > self.maxstep:
-            dr = self.maxstep * dr / normdr
+        # Cap so the largest single-atom displacement is maxstep (not the
+        # Euclidean norm of the whole band, which shrinks steps as N grows).
+        max_atom = float(np.max(np.linalg.norm(dr, axis=1)))
+        if max_atom > self.maxstep:
+            dr = self.maxstep * dr / max_atom
         return (r + dr).ravel()
 
 

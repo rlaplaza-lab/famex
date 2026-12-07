@@ -199,6 +199,57 @@ class TestStrategyUtils:
         assert energies[1] == 1.1
         assert batch_ok is True
 
+    def test_calculate_batch_energies_forces_batch_matches_serial(self, mock_backend):
+        """Batch and serial StrategyUtils paths return the same energies/forces."""
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class TwinPathCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.supports_batch_evaluation = True
+                self.batch_calls = 0
+                self.single_calls = 0
+
+            def _eval(self, atoms: Atoms) -> dict[str, object]:
+                energy = 0.05 * float(np.sum(atoms.positions**2))
+                forces = -0.1 * (atoms.positions - np.mean(atoms.positions, axis=0, keepdims=True))
+                return {"energy": energy, "forces": np.asarray(forces, dtype=float)}
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                self.single_calls += 1
+                assert atoms is not None
+                self.results = self._eval(atoms)
+
+            def calculate_batch(self, atoms_list, properties=None):
+                self.batch_calls += 1
+                return [self._eval(atoms) for atoms in atoms_list]
+
+        atoms1 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        atoms2 = Atoms("H2", positions=[[0, 0, 0], [0.8, 0, 0]])
+        calc_batch = TwinPathCalc()
+        calc_serial = TwinPathCalc()
+        calc_serial.supports_batch_evaluation = False
+        path_batch = [atoms1.copy(), atoms2.copy()]
+        path_serial = [atoms1.copy(), atoms2.copy()]
+        for atoms in path_batch:
+            atoms.calc = calc_batch
+        for atoms in path_serial:
+            atoms.calc = calc_serial
+
+        e_b, f_b, ok_b = StrategyUtils.calculate_batch_energies_forces(path_batch, calc_batch, True)
+        e_s, f_s, ok_s = StrategyUtils.calculate_batch_energies_forces(
+            path_serial, calc_serial, False
+        )
+        assert ok_b is True and ok_s is False
+        assert calc_batch.batch_calls == 1 and calc_batch.single_calls == 0
+        # Serial path calls get_potential_energy + get_forces per image.
+        assert calc_serial.batch_calls == 0 and calc_serial.single_calls == 4
+        assert e_b == pytest.approx(e_s, abs=1e-12, rel=0.0)
+        for fb, fs in zip(f_b, f_s, strict=True):
+            np.testing.assert_allclose(fb, fs, atol=1e-12, rtol=0.0)
+
     def test_calculate_batch_energies_forces_batch_fallback(self, mock_backend):
         """Test calculate_batch_energies_forces falls back to individual calculations."""
         atoms1 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])

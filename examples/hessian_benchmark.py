@@ -203,12 +203,8 @@ def compare_backend_methods(
     supports_method_param = "method" in params
 
     if supports_method_param:
-        method_candidates = [
-            "double_backward",
-            "vmap",
-            "fairchem",
-            "fairchem_loop",
-        ]
+        # UMA only supports FairChem's Hessian task (method='auto').
+        method_candidates = ["auto"]
         methods_to_test = [
             (method_name, symmetrize)
             for method_name in method_candidates

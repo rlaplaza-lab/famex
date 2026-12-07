@@ -69,7 +69,6 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         path_mgr = PathManager(atoms_list)
         initial_path = path_mgr.interpolate(npoints=npoints, method=method)
 
-        # Now optimize each structure in the path to minima
         local_minima_strategy = LocalMinimaStrategy(explorer=self.explorer, profiler=self.profiler)
 
         optimized_structures: list[Atoms | list[Atoms]] = []
@@ -80,52 +79,74 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         optimization_trajectory: list[Atoms] = []
         run_extra = pick_pass_through_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS)
 
-        for image_index, atoms in enumerate(initial_path):
-            run_result = local_minima_strategy.run(
-                atoms_list=[atoms],
-                fmax=fmax,
-                steps=steps,
-                calculate_frequencies=calculate_frequencies,
-                **run_extra,
-            )
-            optimized_atoms = run_result["optimized_atoms"]
-            if isinstance(optimized_atoms, Atoms | list):
-                optimized_structures.append(optimized_atoms)
+        working_path: list[Atoms] = [atoms.copy() for atoms in initial_path]
+        if self.explorer is not None:
+            PathManager.attach_calculators(self.explorer, working_path)
+
+        batched = self._try_batched_lbfgs(working_path, fmax=fmax, steps=steps)
+        if batched is not None:
+            optimized_structures, converged_flags, steps_taken = batched
+            if calculate_frequencies and self.explorer is not None:
+                temperature = float(run_extra.get("temperature", 298.15))
+                for structure in optimized_structures:
+                    atoms = structure[0] if isinstance(structure, list) else structure
+                    batch_freq = self.explorer.calculate_frequencies(
+                        atoms=atoms,
+                        temperature=temperature,
+                        save_hessian=False,
+                    )
+                    frequency_results.append(batch_freq if isinstance(batch_freq, dict) else None)
             else:
-                msg = (
-                    "Local minima strategy returned unexpected optimized_atoms "
-                    f"type: {type(optimized_atoms)!r}"
+                frequency_results = [None] * len(optimized_structures)
+        else:
+            for image_index, atoms in enumerate(working_path):
+                run_result = local_minima_strategy.run(
+                    atoms_list=[atoms],
+                    fmax=fmax,
+                    steps=steps,
+                    calculate_frequencies=calculate_frequencies,
+                    **run_extra,
                 )
-                raise TypeError(msg)
-            if "converged" not in run_result:
-                raise KeyError("Local minima strategy result is missing required key 'converged'")
-            converged = run_result["converged"]
-            steps_val = run_result.get("steps_taken", 0)
-            if not isinstance(converged, bool | int):
-                raise TypeError(
-                    f"Local minima strategy returned unexpected converged type: {type(converged)!r}"
-                )
-            converged_flags.append(bool(converged))
-            if isinstance(steps_val, int | float):
-                steps_taken.append(int(steps_val))
-            else:
-                steps_taken.append(0)
-            if record_history:
-                image_frames = run_result.get("optimization_trajectory")
-                if isinstance(image_frames, list):
-                    for frame in image_frames:
-                        info = dict(frame.info or {})
-                        info["image"] = image_index
-                        frame.info = info
-                        optimization_trajectory.append(frame)
-            if calculate_frequencies and "frequency_analysis" in run_result:
-                freq_result: Any = run_result["frequency_analysis"]
-                if isinstance(freq_result, dict):
-                    frequency_results.append(freq_result)
+                optimized_atoms = run_result["optimized_atoms"]
+                if isinstance(optimized_atoms, Atoms | list):
+                    optimized_structures.append(optimized_atoms)
+                else:
+                    msg = (
+                        "Local minima strategy returned unexpected optimized_atoms "
+                        f"type: {type(optimized_atoms)!r}"
+                    )
+                    raise TypeError(msg)
+                if "converged" not in run_result:
+                    raise KeyError(
+                        "Local minima strategy result is missing required key 'converged'"
+                    )
+                converged = run_result["converged"]
+                steps_val = run_result.get("steps_taken", 0)
+                if not isinstance(converged, bool | int):
+                    raise TypeError(
+                        "Local minima strategy returned unexpected converged type: "
+                        f"{type(converged)!r}"
+                    )
+                converged_flags.append(bool(converged))
+                if isinstance(steps_val, int | float):
+                    steps_taken.append(int(steps_val))
+                else:
+                    steps_taken.append(0)
+                if record_history:
+                    image_frames = run_result.get("optimization_trajectory")
+                    if isinstance(image_frames, list):
+                        for frame in image_frames:
+                            info = dict(frame.info or {})
+                            info["image"] = image_index
+                            frame.info = info
+                            optimization_trajectory.append(frame)
+                if calculate_frequencies and "frequency_analysis" in run_result:
+                    # Local minima may attach a frequency dict after prepare_result;
+                    # treat as Any so we do not fight prepare_result's value union.
+                    serial_freq: Any = run_result["frequency_analysis"]
+                    frequency_results.append(serial_freq if isinstance(serial_freq, dict) else None)
                 else:
                     frequency_results.append(None)
-            else:
-                frequency_results.append(None)
 
         if not optimized_structures:
             raise RuntimeError("Minima interpolate produced no optimized structures")
@@ -158,6 +179,23 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
                     result["free_energy_correction"] = correction
 
         return result
+
+    def _try_batched_lbfgs(
+        self,
+        path: Sequence[Atoms],
+        *,
+        fmax: float,
+        steps: int,
+    ) -> tuple[list[Atoms | list[Atoms]], list[bool], list[int]] | None:
+        """Optimize all path images with one TorchSim LBFGS when available."""
+        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
+
+        calc = next((atoms.calc for atoms in path if atoms.calc is not None), None)
+        batched = try_optimize_independent_lbfgs(calc, list(path), fmax=fmax, max_steps=steps)
+        if batched is None:
+            return None
+        optimized, converged_flags, steps_taken = batched
+        return list(optimized), converged_flags, steps_taken
 
 
 # Register the strategy

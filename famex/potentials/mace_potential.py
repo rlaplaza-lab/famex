@@ -15,6 +15,7 @@ from famex.backends.dependencies import deps
 from famex.backends.mace_compat import format_mace_e3nn_conflict_message, is_mace_e3nn_error
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
+from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 logger = get_famex_logger(__name__)
 
 
-class MACEPotential(BasePotential):
+class MACEPotential(TorchSimBatchMixin, BasePotential):
     """MACE potential calculator using foundation models.
 
     This calculator provides access to MACE foundation models, particularly
@@ -64,6 +65,7 @@ class MACEPotential(BasePotential):
         if model_name is None:
             model_name = DEFAULT_MACE_MODEL
         self._calc: Any | None = None
+        self._init_torchsim_batch_state()
 
         super().__init__(
             backend="mace",
@@ -113,6 +115,23 @@ class MACEPotential(BasePotential):
             if is_mace_e3nn_error(exc):
                 self._raise_e3nn_conflict(exc, context="compatibility issue")
             raise_backend_load_error("mace", self.model_name, exc)
+
+    def _build_torchsim_model(self) -> Any:
+        import torch
+        from torch_sim.models.mace import MaceModel
+
+        calc = self._require_calc()
+        models = getattr(calc, "models", None)
+        if not models:
+            raise RuntimeError("MACE calculator has no loaded models")
+        # TorchSim stubs mark ModelInterface.forward abstract; runtime MaceModel is concrete.
+        model_cls: Any = MaceModel
+        return model_cls(
+            model=models[0],
+            device=torch.device(self.device),
+            compute_forces=True,
+            compute_stress=False,
+        )
 
     def calculate(
         self,

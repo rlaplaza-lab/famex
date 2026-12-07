@@ -38,10 +38,32 @@ def test_build_translation_rotation_basis_orthonormal():
     positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     masses = np.ones(3)
     basis = build_translation_rotation_basis(positions, masses)
-    assert basis.ndim == 2
-    assert basis.shape[0] == 9
-    gram = basis.T @ basis
-    np.testing.assert_allclose(gram, np.eye(gram.shape[0]), atol=1e-10)
+    assert basis.shape == (9, 6)
+    np.testing.assert_allclose(basis.T @ basis, np.eye(6), atol=1e-10)
+
+
+def test_translation_rotation_basis_axis_aligned_linear_has_five_modes():
+    positions = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    basis = build_translation_rotation_basis(positions, np.ones(2))
+    assert basis.shape == (6, 5)
+
+
+def test_translation_rotation_basis_rotated_linear_rank_and_projection():
+    direction = np.ones(3) / np.sqrt(3.0)
+    positions = np.array([-0.37 * direction, 0.37 * direction])
+    basis = build_translation_rotation_basis(positions, np.ones(2))
+    assert basis.shape == (6, 5)
+    np.testing.assert_allclose(basis.T @ basis, np.eye(5), atol=1e-10)
+    eigenvalues = np.linalg.eigvalsh(project_hessian(np.eye(6) * 2.0, basis))
+    assert np.count_nonzero(np.abs(eigenvalues) > 1e-8) == 1
+
+
+def test_translation_rotation_basis_rotated_linear_triatomic_has_five_modes():
+    axis = np.array([1.0, 2.0, 3.0])
+    axis /= np.linalg.norm(axis)
+    positions = np.array([-1.16 * axis, np.zeros(3), 1.16 * axis])
+    basis = build_translation_rotation_basis(positions, np.array([12.0, 16.0, 16.0]))
+    assert basis.shape == (9, 5)
 
 
 def test_project_gradient_removes_translation():

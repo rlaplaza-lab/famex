@@ -235,6 +235,35 @@ class SymmetryCalculatorWrapper(Calculator):
     def check_state(self, atoms: Atoms, tol: float = 1e-15) -> bool:
         return self.calculator.check_state(atoms, tol)  # type: ignore[no-any-return]
 
+    @property
+    def supports_batch_evaluation(self) -> bool:
+        return bool(getattr(self.calculator, "supports_batch_evaluation", False))
+
+    def calculate_batch(
+        self,
+        atoms_list: list[Atoms],
+        properties: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Batch-evaluate then project forces when point-group projection is active."""
+        calculate_batch = getattr(self.calculator, "calculate_batch", None)
+        if not callable(calculate_batch):
+            raise NotImplementedError(
+                f"Batch evaluation not supported by {type(self.calculator).__name__}"
+            )
+        batch_results = cast(list[dict[str, Any]], calculate_batch(atoms_list, properties))
+        if not self.molecular_symmetry.should_project:
+            return batch_results
+
+        projected: list[dict[str, Any]] = []
+        for atoms, result in zip(atoms_list, batch_results, strict=True):
+            out = dict(result)
+            if out.get("forces") is not None:
+                out["forces"] = self.molecular_symmetry.project_forces(atoms, out["forces"])
+            if out.get("hessian") is not None:
+                out["hessian"] = self.molecular_symmetry.project_hessian(atoms, out["hessian"])
+            projected.append(out)
+        return projected
+
 
 class VerboseOptimizerWrapper(Optimizer):
     def __init__(

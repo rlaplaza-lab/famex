@@ -195,117 +195,55 @@ class TestBackendHessianConsistency:
 
 @pytest.mark.slow
 class TestUMAHessianMethods:
-    """Tests specific to UMA backend's different hessian computation methods."""
+    """UMA analytical Hessian via FairChem's Hessian task (``method='auto'``).
 
-    @pytest.mark.parametrize(
-        "method",
-        ["vmap", "double_backward", "fairchem", "fairchem_loop"],
-        ids=["vmap", "double_backward", "fairchem", "fairchem_loop"],
-    )
+    Older local autograd paths (``vmap`` / ``double_backward`` / ``fairchem*``)
+    no longer work with current fairchem-core + torch and were removed.
+    """
+
     @pytest.mark.parametrize("symmetrize", [True, False], ids=["sym", "no_sym"])
-    def test_uma_hessian_method_consistency(self, uma_water_with_hessian, method, symmetrize):
-        """Test UMA's different hessian computation methods."""
+    def test_uma_auto_hessian_reproducible_and_matches_fd(self, uma_water_with_hessian, symmetrize):
+        """FairChem-task Hessian is reproducible and matches tight FD."""
         atoms = uma_water_with_hessian
 
-        hessian1 = atoms.calc.get_hessian(atoms, method=method, symmetrize=symmetrize)
-        hessian2 = atoms.calc.get_hessian(atoms, method=method, symmetrize=symmetrize)
+        hessian1 = atoms.calc.get_hessian(atoms, method="auto", symmetrize=symmetrize)
+        hessian2 = atoms.calc.get_hessian(atoms, method="auto", symmetrize=symmetrize)
 
-        # UMA autograd Hessian paths can show minor run-to-run non-determinism
         rtol_repro, atol_repro = FAIRCHEM_LOOP_REPRO_TOL
         np.testing.assert_allclose(
             hessian1,
             hessian2,
             rtol=rtol_repro,
             atol=atol_repro,
-            err_msg=f"UMA {method} symmetrize={symmetrize} not reproducible",
+            err_msg=f"UMA auto symmetrize={symmetrize} not reproducible",
         )
 
-        # Use smaller delta for higher accuracy reference
         hc = HessianCalculator(atoms, atoms.calc, delta=TIGHT_DELTA, method="central", verbose=0)
         hessian_fd = hc.calculate_numerical_hessian()
 
-        # Tightened tolerances: improved implementation should match FD very closely
         rtol, atol = UMA_MACE_HESSIAN_TOL
         np.testing.assert_allclose(
             hessian1,
             hessian_fd,
             rtol=rtol,
             atol=atol,
-            err_msg=f"UMA {method} symmetrize={symmetrize} does not match FD",
+            err_msg=f"UMA auto symmetrize={symmetrize} does not match FD",
         )
 
-    def test_uma_methods_consistency(self, uma_water_with_hessian):
-        """Test that all UMA hessian methods give consistent results."""
+    def test_uma_rejects_removed_legacy_methods(self, uma_water_with_hessian):
+        """Legacy method names should fail clearly instead of silent autograd errors."""
         atoms = uma_water_with_hessian
-
-        hessian_vmap = atoms.calc.get_hessian(atoms, method="vmap", symmetrize=True)
-        hessian_db = atoms.calc.get_hessian(atoms, method="double_backward", symmetrize=True)
-        hessian_fairchem = atoms.calc.get_hessian(atoms, method="fairchem", symmetrize=True)
-        hessian_fairchem_loop = atoms.calc.get_hessian(
-            atoms, method="fairchem_loop", symmetrize=True
-        )
-
-        # All methods should give very similar results with improved implementation
-        rtol, atol = UMA_MACE_HESSIAN_TOL
-        np.testing.assert_allclose(
-            hessian_vmap,
-            hessian_db,
-            rtol=rtol,
-            atol=atol,
-            err_msg="UMA vmap and double_backward methods give different results",
-        )
-        np.testing.assert_allclose(
-            hessian_fairchem,
-            hessian_db,
-            rtol=rtol,
-            atol=atol,
-            err_msg="UMA fairchem and double_backward methods give different results",
-        )
-        np.testing.assert_allclose(
-            hessian_fairchem_loop,
-            hessian_db,
-            rtol=rtol,
-            atol=atol,
-            err_msg="UMA fairchem_loop and double_backward methods give different results",
-        )
-
-        # Use smaller delta for higher accuracy reference
-        hc = HessianCalculator(atoms, atoms.calc, delta=TIGHT_DELTA, method="central", verbose=0)
-        hessian_fd = hc.calculate_numerical_hessian()
-
-        # Tightened tolerances: improved implementation should match FD very closely
-        np.testing.assert_allclose(
-            hessian_vmap, hessian_fd, rtol=rtol, atol=atol, err_msg="UMA vmap does not match FD"
-        )
-        np.testing.assert_allclose(
-            hessian_db,
-            hessian_fd,
-            rtol=rtol,
-            atol=atol,
-            err_msg="UMA double_backward does not match FD",
-        )
-        np.testing.assert_allclose(
-            hessian_fairchem,
-            hessian_fd,
-            rtol=rtol,
-            atol=atol,
-            err_msg="UMA fairchem does not match FD",
-        )
-        np.testing.assert_allclose(
-            hessian_fairchem_loop,
-            hessian_fd,
-            rtol=rtol,
-            atol=atol,
-            err_msg="UMA fairchem_loop does not match FD",
-        )
+        for method in ("vmap", "double_backward", "fairchem", "fairchem_loop"):
+            with pytest.raises(ValueError, match="method='auto'"):
+                atoms.calc.get_hessian(atoms, method=method)
 
     def test_uma_symmetrization_effect(self, water_molecule):
-        """Test the effect of symmetrization on UMA hessian."""
+        """Symmetrization keeps the FairChem-task Hessian near the FD reference."""
         atoms = water_molecule.copy()
         atoms.calc = get_backend_calculator_with_hessian("uma")
 
-        hessian_sym = atoms.calc.get_hessian(atoms, method="double_backward", symmetrize=True)
-        hessian_no_sym = atoms.calc.get_hessian(atoms, method="double_backward", symmetrize=False)
+        hessian_sym = atoms.calc.get_hessian(atoms, method="auto", symmetrize=True)
+        hessian_no_sym = atoms.calc.get_hessian(atoms, method="auto", symmetrize=False)
 
         sym_error_sym = np.max(np.abs(hessian_sym - hessian_sym.T))
         sym_error_no_sym = np.max(np.abs(hessian_no_sym - hessian_no_sym.T))
@@ -315,14 +253,12 @@ class TestUMAHessianMethods:
             "Non-symmetrized Hessian should be nearly symmetric"
         )
 
-        # Use smaller delta for higher accuracy reference
         hc = HessianCalculator(atoms, atoms.calc, delta=TIGHT_DELTA, method="central", verbose=0)
         hessian_fd = hc.calculate_numerical_hessian()
 
         error_sym = np.max(np.abs(hessian_sym - hessian_fd))
         error_no_sym = np.max(np.abs(hessian_no_sym - hessian_fd))
 
-        # With improved implementation, both should be very accurate
         assert error_sym < 0.01, f"Symmetrized Hessian error too large: {error_sym:.6f}"
         assert error_no_sym < 0.02, f"Non-symmetrized Hessian error too large: {error_no_sym:.6f}"
         assert error_sym <= error_no_sym * 1.2, (

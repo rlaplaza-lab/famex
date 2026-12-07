@@ -26,8 +26,7 @@ class TestTSStep:
         positions = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
         masses = np.array([16.0, 1.0])
         basis = build_translation_rotation_basis(positions, masses)
-        assert basis.shape[0] == 6
-        assert basis.shape[1] >= 5
+        assert basis.shape == (6, 5)
 
     def test_project_gradient_removes_translation(self):
         n = 9

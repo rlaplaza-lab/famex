@@ -81,6 +81,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.sk: float = 0.0  # Desired spacing on normalized arclength
         self.new_image_inds: list[int] = []  # Track indices of newly added images
         self.reparam_check: str = "rms"  # Method for checking convergence: "rms" or "norm"
+        self.supports_batch: bool = False
 
     @property
     def left_size(self) -> int:
@@ -124,13 +125,24 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         """
         self.images = self.left_string + self.right_string[::-1]
 
+    def _band_calculator(self) -> Any | None:
+        """Return the calculator shared by band images, if any."""
+        for atoms in self.images:
+            if atoms.calc is not None:
+                return atoms.calc
+        return None
+
     def _evaluate_band(self) -> tuple[list[float], list[np.ndarray]]:
         """Return potential energies and forces for the current band."""
-        energies: list[float] = []
-        forces_list: list[np.ndarray] = []
-        for atoms in self.images:
-            energies.append(float(atoms.get_potential_energy()))
-            forces_list.append(atoms.get_forces())
+        calculator = self._band_calculator()
+        if not self.supports_batch and calculator is not None:
+            self.supports_batch = StrategyUtils.check_batch_support(calculator)
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
+            self.images,
+            calculator,
+            self.supports_batch,
+        )
+        self.supports_batch = batch_ok
         return energies, forces_list
 
     @property
@@ -600,87 +612,147 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         midpoint = full_path[len(full_path) // 2]
         return None, ensure_atoms(midpoint, "TS fallback"), False
 
+    def _perpendicular_force(self, image_i: int, forces: np.ndarray) -> tuple[np.ndarray, float]:
+        """Return (perp force, max per-atom |perp|) for a free node."""
+        forces_arr = np.asarray(forces, dtype=float)
+        forces_flat = forces_arr.flatten()
+        tangent = self.get_tangent(image_i)
+        parallel = np.dot(forces_flat, tangent) * tangent
+        perp = (forces_flat - parallel).reshape(forces_arr.shape)
+        max_perp = float(np.max(np.linalg.norm(perp, axis=1)))
+        return perp, max_perp
+
     def optimize_perpendicular(self, fmax: float, max_steps: int = 20) -> None:
-        """Optimize images perpendicular to the path using adaptive steepest descent.
+        """Optimize free nodes perpendicular to the path (iteration-major batching).
 
-        Parameters
-        ----------
-        fmax : float
-            Force convergence threshold
-        max_steps : int
-            Maximum optimization steps per image
+        Each micro-step evaluates all active free nodes in one packed forward,
+        then applies per-node accept/reject and step-length adaptation.
         """
-        perp_forces = self.get_perpendicular_forces()
-
-        if len(perp_forces) == 0:
+        free_indices = list(range(1, len(self.images) - 1))
+        if not free_indices:
             return
 
-        for i, atoms in enumerate(self.images):
-            if i == 0 or i == len(self.images) - 1:
-                continue  # Skip endpoints
+        calculator = self._band_calculator()
+        if not self.supports_batch and calculator is not None:
+            self.supports_batch = StrategyUtils.check_batch_support(calculator)
 
-            if i >= len(perp_forces):
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
+            [self.images[i] for i in free_indices],
+            calculator,
+            self.supports_batch,
+        )
+        self.supports_batch = batch_ok
+
+        active: dict[int, dict[str, Any]] = {}
+        for local_i, image_i in enumerate(free_indices):
+            forces = np.asarray(forces_list[local_i], dtype=float)
+            _perp, max_perp = self._perpendicular_force(image_i, forces)
+            if max_perp < fmax:
+                continue
+            active[image_i] = {
+                "step_size": min(0.1, max(0.01, max_perp * 0.001)),
+                "previous_energy": float(energies[local_i]),
+                "forces": forces,
+            }
+
+        min_step_size = 1e-4
+        max_step_size = 0.1
+
+        for _step_iter in range(max_steps):
+            if not active:
+                break
+
+            old_positions: dict[int, np.ndarray] = {}
+            for image_i, state in list(active.items()):
+                atoms = self.images[image_i]
+                perp, max_perp = self._perpendicular_force(image_i, state["forces"])
+                if max_perp < fmax:
+                    del active[image_i]
+                    continue
+                perp_norm = float(np.linalg.norm(perp))
+                if perp_norm < 1e-10:
+                    del active[image_i]
+                    continue
+                step = float(state["step_size"]) * (perp / perp_norm)
+                old_positions[image_i] = atoms.positions.copy()
+                atoms.positions = atoms.positions + step
+
+            if not active:
+                break
+
+            eval_indices = list(active.keys())
+            try:
+                new_energies, new_forces, batch_ok = StrategyUtils.calculate_batch_energies_forces(
+                    [self.images[i] for i in eval_indices],
+                    calculator,
+                    self.supports_batch,
+                )
+                self.supports_batch = batch_ok
+            except (RuntimeError, ValueError, OSError, FloatingPointError) as exc:
+                logger.debug("GSM perpendicular batch failed; reverting: %s", exc, exc_info=True)
+                for image_i in eval_indices:
+                    self.images[image_i].positions = old_positions[image_i]
+                    active[image_i]["step_size"] = max(
+                        min_step_size, float(active[image_i]["step_size"]) * 0.5
+                    )
+                    if float(active[image_i]["step_size"]) < min_step_size:
+                        del active[image_i]
                 continue
 
-            perp_force = perp_forces[i]
-            max_perp_force = np.max(np.linalg.norm(perp_force, axis=1))
+            for local_i, image_i in enumerate(eval_indices):
+                if image_i not in active:
+                    continue
+                new_energy = float(new_energies[local_i])
+                energy_change = new_energy - float(active[image_i]["previous_energy"])
+                if energy_change < 0:
+                    active[image_i]["step_size"] = min(
+                        max_step_size, float(active[image_i]["step_size"]) * 1.2
+                    )
+                    active[image_i]["previous_energy"] = new_energy
+                    active[image_i]["forces"] = np.asarray(new_forces[local_i], dtype=float)
+                else:
+                    self.images[image_i].positions = old_positions[image_i]
+                    active[image_i]["step_size"] = max(
+                        min_step_size, float(active[image_i]["step_size"]) * 0.5
+                    )
+                    if float(active[image_i]["step_size"]) < min_step_size:
+                        del active[image_i]
 
-            if max_perp_force < fmax:
-                continue  # Already converged
+    def _optimize_endpoints_lbfgs(
+        self,
+        reactant: Atoms,
+        product: Atoms,
+        *,
+        fmax: float,
+    ) -> tuple[Atoms, Atoms]:
+        """Relax both endpoints; use one batched TorchSim LBFGS when available."""
+        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
 
-            # Adaptive step size based on force magnitude
-            # Use larger steps for larger forces, but cap at reasonable maximum
-            initial_step_size = min(0.1, max(0.01, max_perp_force * 0.001))
-            step_size = initial_step_size
-            min_step_size = 1e-4
-            max_step_size = 0.1
+        calc = reactant.calc or product.calc
+        batched = try_optimize_independent_lbfgs(
+            calc, [reactant, product], fmax=fmax, max_steps=200
+        )
+        if batched is not None:
+            logger.info("Growing String: Batched LBFGS of reactant and product endpoints...")
+            optimized, _converged, _steps = batched
+            return (
+                ensure_atoms(optimized[0], "Batched endpoint optimization"),
+                ensure_atoms(optimized[1], "Batched endpoint optimization"),
+            )
 
-            previous_energy = atoms.get_potential_energy()
-            for _step_iter in range(max_steps):
-                # Get current perpendicular forces
-                forces = atoms.get_forces()
-                tangent = self.get_tangent(i)
-                forces_flat = forces.flatten()
-                parallel = np.dot(forces_flat, tangent) * tangent
-                perp_force = forces_flat - parallel
-                perp_force_reshaped = perp_force.reshape(forces.shape)
+        logger.info("Growing String: Optimizing reactant to local minimum...")
+        minima_strategy = LocalMinimaStrategy(explorer=self.explorer)
+        r_result = minima_strategy.run(
+            [reactant], fmax=fmax, steps=200, local_optimizer_name="lbfgs"
+        )
+        reactant_out = ensure_atoms(r_result["optimized_atoms"], "Local minima optimization")
 
-                max_perp_force = np.max(np.linalg.norm(perp_force_reshaped, axis=1))
-
-                if max_perp_force < fmax:
-                    break
-
-                # Normalize perpendicular force for step direction
-                perp_norm = np.linalg.norm(perp_force_reshaped)
-                if perp_norm < 1e-10:
-                    break
-
-                # Take adaptive step along perpendicular forces
-                step = step_size * (perp_force_reshaped / perp_norm)
-                old_positions = atoms.positions.copy()
-                atoms.positions += step
-
-                # Recalculate energy/forces
-                try:
-                    new_energy = atoms.get_potential_energy()
-                    energy_change = new_energy - previous_energy
-
-                    # Adaptive step size: increase if energy decreases, decrease if it increases
-                    if energy_change < 0:
-                        step_size = min(max_step_size, step_size * 1.2)
-                        previous_energy = new_energy
-                    else:
-                        # Energy increased, reject step and reduce step size
-                        atoms.positions = old_positions
-                        step_size = max(min_step_size, step_size * 0.5)
-                        if step_size < min_step_size:
-                            break
-                except (RuntimeError, ValueError, OSError, FloatingPointError) as exc:
-                    logger.debug("GSM node step failed; reverting: %s", exc, exc_info=True)
-                    atoms.positions = old_positions
-                    step_size = max(min_step_size, step_size * 0.5)
-                    if step_size < min_step_size:
-                        break
+        logger.info("Growing String: Optimizing product to local minimum...")
+        p_result = minima_strategy.run(
+            [product], fmax=fmax, steps=200, local_optimizer_name="lbfgs"
+        )
+        product_out = ensure_atoms(p_result["optimized_atoms"], "Local minima optimization")
+        return reactant_out, product_out
 
     def _prepare_growth_run(
         self,
@@ -711,18 +783,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             StrategyUtils.ensure_charge_spin_info(product)
 
         if bool(run_extra.get("optimize_endpoints", True)):
-            logger.info("Growing String: Optimizing reactant to local minimum...")
-            minima_strategy = LocalMinimaStrategy(explorer=self.explorer)
-            r_result = minima_strategy.run(
-                [reactant], fmax=fmax, steps=200, local_optimizer_name="lbfgs"
-            )
-            reactant = ensure_atoms(r_result["optimized_atoms"], "Local minima optimization")
-
-            logger.info("Growing String: Optimizing product to local minimum...")
-            p_result = minima_strategy.run(
-                [product], fmax=fmax, steps=200, local_optimizer_name="lbfgs"
-            )
-            product = ensure_atoms(p_result["optimized_atoms"], "Local minima optimization")
+            reactant, product = self._optimize_endpoints_lbfgs(reactant, product, fmax=fmax)
 
             if self.explorer is not None:
                 PathManager.attach_calculators(self.explorer, [reactant, product])

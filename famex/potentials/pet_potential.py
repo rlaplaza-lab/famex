@@ -16,6 +16,7 @@ from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL, format_inst
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
+from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
@@ -66,7 +67,7 @@ def parse_pet_model_name(model_name: str | None) -> tuple[str, str]:
     return model_name, "latest"
 
 
-class PETPotential(BasePotential):
+class PETPotential(TorchSimBatchMixin, BasePotential):
     """ASE Calculator interface for UPET neural network potentials.
 
     Wraps UPET's ``UPETCalculator`` for universal materials and molecular
@@ -102,6 +103,8 @@ class PETPotential(BasePotential):
         """
         self._calc: Any | None = None
         self._hessian_calc: Any | None = None
+        self._exported_atomistic_model: Any | None = None
+        self._init_torchsim_batch_state()
         self.model_path = model_path
 
         parsed_model, parsed_version = parse_pet_model_name(model_name)
@@ -153,12 +156,11 @@ class PETPotential(BasePotential):
                     device=device,
                 )
 
-    def _ensure_hessian_calculator(self) -> Any:
-        """Load an unscripted model; TorchScripted ASE path cannot second-differentiate."""
-        if self._hessian_calc is not None:
-            return self._hessian_calc
+    def _load_exported_atomistic_model(self) -> Any:
+        """Load the unscripted UPET AtomisticModel shared by Hessian and TorchSim."""
+        if self._exported_atomistic_model is not None:
+            return self._exported_atomistic_model
 
-        from metatomic_ase import MetatomicCalculator
         from upet._models import _get_upet_exported_atomistic_model
 
         with quiet_backend_loading(
@@ -180,14 +182,33 @@ class PETPotential(BasePotential):
 
             for parameter in model.parameters():
                 parameter.requires_grad_(False)
-            model = model.eval()
-            self._hessian_calc = MetatomicCalculator(
-                model,
-                device=self.device,
-                do_gradients_with_energy=False,
-            )
+            self._exported_atomistic_model = model.eval()
+        return self._exported_atomistic_model
 
+    def _ensure_hessian_calculator(self) -> Any:
+        """Load an unscripted model; TorchScripted ASE path cannot second-differentiate."""
+        if self._hessian_calc is not None:
+            return self._hessian_calc
+
+        from metatomic_ase import MetatomicCalculator
+
+        model = self._load_exported_atomistic_model()
+        self._hessian_calc = MetatomicCalculator(
+            model,
+            device=self.device,
+            do_gradients_with_energy=False,
+        )
         return self._hessian_calc
+
+    def _build_torchsim_model(self) -> Any:
+        from metatomic_torchsim import MetatomicModel
+
+        return MetatomicModel(
+            self._load_exported_atomistic_model(),
+            device=self.device,
+            compute_forces=True,
+            compute_stress=False,
+        )
 
     def calculate(
         self,

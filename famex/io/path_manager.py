@@ -221,15 +221,35 @@ class PathManager:
 
     @staticmethod
     def path_energies(path: Sequence[Atoms], *, image_label: str = "path") -> list[float]:
-        energies: list[float] = []
-        for index, atoms in enumerate(path):
+        path_list = list(path)
+        if not path_list:
+            raise RuntimeError("Path is empty; cannot select extrema")
+
+        from famex.strategies.utils import StrategyUtils
+
+        calculator = next((atoms.calc for atoms in path_list if atoms.calc is not None), None)
+        supports_batch = StrategyUtils.check_batch_support(calculator)
+        if supports_batch and calculator is not None:
+            try:
+                batch_results = calculator.calculate_batch(
+                    path_list, properties=["energy", "forces"]
+                )
+                energies = [float(result["energy"]) for result in batch_results]
+                if len(energies) == len(path_list):
+                    return energies
+            except (RuntimeError, AttributeError, TypeError, KeyError, ValueError, OSError) as exc:
+                logger.warning(
+                    "Batch path energy evaluation failed; falling back to serial: %s",
+                    exc,
+                )
+
+        energies = []
+        for index, atoms in enumerate(path_list):
             try:
                 energies.append(float(atoms.get_potential_energy()))
             except (RuntimeError, ValueError, OSError, TypeError) as exc:
                 msg = f"Failed to evaluate energy for {image_label} image {index}"
                 raise RuntimeError(msg) from exc
-        if not energies:
-            raise RuntimeError("Path is empty; cannot select extrema")
         return energies
 
     @staticmethod

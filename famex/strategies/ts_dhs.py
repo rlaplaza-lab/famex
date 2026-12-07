@@ -87,6 +87,18 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         requires_multiple_structures=True,
     )
 
+    @staticmethod
+    def _pair_energies(left: Atoms, right: Atoms) -> tuple[float, float]:
+        """Evaluate both bracket energies, preferring one packed batch call."""
+        calculator = left.calc or right.calc
+        supports_batch = StrategyUtils.check_batch_support(calculator)
+        energies, _forces, _ok = StrategyUtils.calculate_batch_energies_forces(
+            [left, right],
+            calculator,
+            supports_batch,
+        )
+        return float(energies[0]), float(energies[1])
+
     def run(
         self,
         atoms_list: list[Atoms],
@@ -143,8 +155,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 break
 
             step_size = large_step if dist > switch_thresh else small_step
-            left_energy = float(left.get_potential_energy())
-            right_energy = float(right.get_potential_energy())
+            left_energy, right_energy = self._pair_energies(left, right)
             moving, pivot = (left, right) if left_energy <= right_energy else (right, left)
 
             direction = pivot.positions - moving.positions
@@ -173,8 +184,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 logger.info("DHS converged at distance %.4f Å", dist_after)
                 break
 
-        left_energy = float(left.get_potential_energy())
-        right_energy = float(right.get_potential_energy())
+        left_energy, right_energy = self._pair_energies(left, right)
         ts_guess = left if left_energy >= right_energy else right
 
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")

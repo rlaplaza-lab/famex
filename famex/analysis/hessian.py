@@ -394,6 +394,11 @@ class HessianCalculator:
             # 5-point, 7-point, etc. - not supported by ASE
             method_str = "unknown"
 
+        if method_str == "central" and not self.richardson and not self.adaptive_delta:
+            symmetry_hessian = self._try_symmetry_reduced_hessian()
+            if symmetry_hessian is not None:
+                return symmetry_hessian
+
         # ASE central path is serial; skip it when parallel workers are requested.
         want_parallel = self.n_workers is not None and self.n_workers > 1
         if (
@@ -586,6 +591,36 @@ class HessianCalculator:
             f"for atom {atom_index}, {coord_name}-displacement {displacement:+.4f} Å: {last_error}"
         )
         raise RuntimeError(msg) from (last_error.__cause__ or last_error)
+
+    def _try_symmetry_reduced_hessian(self) -> np.ndarray | None:
+        """Build a Hessian from libmolsymm unique displacements when applicable."""
+        from famex.analysis.symmetry_fd import (
+            build_symmetry_displacement_set,
+            evaluate_symmetry_reduced_hessian,
+            unique_displacement_count,
+        )
+
+        displacement_set = build_symmetry_displacement_set(
+            self.atoms,
+            delta=self.delta,
+            calculator=self.calculator,
+            indices=list(self.indices),
+        )
+        if displacement_set is None:
+            return None
+
+        if self.verbose >= 1:
+            logger.info(
+                "Symmetry-reduced FD Hessian via libmolsymm: %d unique ± displacements",
+                unique_displacement_count(displacement_set),
+            )
+
+        return evaluate_symmetry_reduced_hessian(
+            self.atoms,
+            displacement_set,
+            calculator=self.calculator,
+            attach_calc=self._calculator_for_displacement,
+        )
 
     def _supports_parallel_workers(self) -> bool:
         return isinstance(self.calculator, CopyableCalculator)

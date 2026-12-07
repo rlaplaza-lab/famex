@@ -19,6 +19,7 @@ from famex.backends.constants import (
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
+from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 
@@ -32,7 +33,7 @@ logger = get_famex_logger(__name__)
 _DFTD3_FUNCTIONALS = frozenset({"r2scan", "pbe"})
 
 
-class UMAPotential(BasePotential):
+class UMAPotential(TorchSimBatchMixin, BasePotential):
     """ASE calculator for UMA (Universal Model for Atoms) via fairchem-core."""
 
     implemented_properties = ["energy", "forces", "hessian"]
@@ -51,6 +52,7 @@ class UMAPotential(BasePotential):
         self.predictor: Any = None
         self._calc: Any = None
         self._fairchem_calc: Any = None
+        self._init_torchsim_batch_state()
         self.default_charge = default_charge
         self.default_spin = default_spin
         self.needs_hessian = needs_hessian
@@ -218,6 +220,27 @@ class UMAPotential(BasePotential):
         if not self._hessian_capable or self._calc is None:
             raise RuntimeError("Failed to reload UMA calculator for analytical Hessian")
 
+    def _torchsim_batch_allowed(self) -> bool:
+        # FairChemModel has no DFT-D3 path; keep serial ASE+D3 evaluation.
+        return self.dftd3_functional is None
+
+    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
+        for atoms in atoms_list:
+            self._prepare_atoms_charge_spin(atoms)
+
+    def _build_torchsim_model(self) -> Any:
+        from torch_sim.models.fairchem import FairChemModel
+
+        # TorchSim stubs mark ModelInterface.forward abstract; runtime FairChemModel is concrete.
+        model_cls: Any = FairChemModel
+        return model_cls(
+            model=self.model_name or DEFAULT_UMA_MODEL,
+            device=torch.device(self.device),
+            dtype=torch.float32,
+            compute_stress=False,
+            task_name=self.task_name,
+        )
+
     def calculate(
         self,
         atoms: Atoms | None = None,
@@ -266,22 +289,26 @@ class UMAPotential(BasePotential):
     ) -> np.ndarray:
         """Return the analytical Hessian (3N x 3N) in eV/Å².
 
-        Uses fairchem's Hessian task. Reloads once without compile if needed.
-        With DFT-D3, analytical Hessian omits D3 second derivatives.
+        Uses fairchem's Hessian task (``method='auto'``). Reloads once without
+        compile if needed. With DFT-D3, analytical Hessian omits D3 second
+        derivatives. Older local autograd method names are rejected.
         """
         if atoms is not None:
             self.atoms = atoms
 
         if self.atoms is None:
             raise ValueError("atoms cannot be None")
+        if method != "auto":
+            raise ValueError(
+                f"Unsupported UMA Hessian method={method!r}. "
+                "Only method='auto' (FairChem Hessian task) is supported; "
+                "legacy autograd paths (vmap/double_backward/fairchem*) were removed."
+            )
         self._prepare_atoms_charge_spin(self.atoms)
 
         try:
             self._ensure_hessian_capable()
-            if method == "auto":
-                hessian_np = self._hessian_via_fairchem_task()
-            else:
-                hessian_np = self._hessian_via_legacy_autograd(method=method)
+            hessian_np = self._hessian_via_fairchem_task()
             return self._finalize_hessian(hessian_np, symmetrize=symmetrize)
         except ImportError as exc:
             raise ImportError(
@@ -326,127 +353,3 @@ class UMAPotential(BasePotential):
         if "forces" in calc.results:
             self.results["forces"] = calc.results["forces"]
         return hessian
-
-    def _hessian_via_legacy_autograd(self, *, method: str) -> np.ndarray:
-        """Compute Hessian via legacy autograd methods (double_backward / vmap / fairchem*)."""
-        from fairchem.core.datasets import data_list_collater
-        from fairchem.core.datasets.atomic_data import AtomicData
-
-        if self.predictor is None:
-            raise RuntimeError("UMA predictor not loaded. Cannot calculate analytical Hessian.")
-        if self.atoms is None:
-            raise ValueError("atoms cannot be None")
-
-        device = next(self.predictor.model.parameters()).device
-        atoms_copy = self.atoms.copy()
-        atoms_copy.info["charge"] = int(self.atoms.info.get("charge", self.default_charge))
-        atoms_copy.info["spin"] = int(self.atoms.info.get("spin", self._effective_default_spin()))
-
-        data = AtomicData.from_ase(
-            atoms_copy,
-            task_name=self.task_name,
-            r_edges=False,
-            r_data_keys=["spin", "charge"],
-        ).to(device)
-        batch = data_list_collater([data], otf_graph=True).to(device)
-        batch.pos.requires_grad_(True)
-
-        result = self.predictor.predict(batch)
-        energy = result["energy"]
-
-        if method == "double_backward":
-            hessian_tensor = self._compute_hessian_double_backward(energy, batch.pos)
-        elif method == "vmap":
-            forces = -torch.autograd.grad(
-                energy,
-                batch.pos,
-                create_graph=True,
-                retain_graph=True,
-            )[0]
-            hessian_tensor = self._hessian_from_forces_vjp(forces, batch.pos, use_vmap=True)
-        elif method in {"fairchem", "fairchem_vmap"}:
-            hessian_tensor = self._hessian_from_forces_vjp(
-                result["forces"],
-                batch.pos,
-                use_vmap=True,
-            )
-        elif method == "fairchem_loop":
-            hessian_tensor = self._hessian_from_forces_vjp(
-                result["forces"],
-                batch.pos,
-                use_vmap=False,
-            )
-        else:
-            raise ValueError(
-                f"Unknown Hessian computation method: {method}. "
-                "Use 'vmap', 'double_backward', 'fairchem', 'fairchem_loop', or 'auto'"
-            )
-
-        return np.asarray(hessian_tensor.detach().cpu().numpy(), dtype=np.float64)
-
-    def _hessian_from_forces_vjp(
-        self,
-        forces: torch.Tensor,
-        positions: torch.Tensor,
-        *,
-        use_vmap: bool,
-    ) -> torch.Tensor:
-        forces_flat = forces.view(-1)
-        num_dofs = forces_flat.shape[0]
-
-        def grad_wrt_positions(vec: torch.Tensor) -> torch.Tensor:
-            grad_pos = torch.autograd.grad(
-                -forces_flat,
-                positions,
-                grad_outputs=vec,
-                retain_graph=True,
-                allow_unused=False,
-                create_graph=False,
-            )[0]
-            return grad_pos.reshape(-1)
-
-        identity = torch.eye(num_dofs, dtype=forces_flat.dtype, device=forces_flat.device)
-
-        if use_vmap and hasattr(torch, "vmap"):
-            try:
-                chunk_size = 1 if num_dofs < 64 else 16
-                return torch.vmap(
-                    grad_wrt_positions,
-                    in_dims=0,
-                    out_dims=0,
-                    chunk_size=chunk_size,
-                )(identity)
-            except RuntimeError:
-                use_vmap = False
-
-        rows = [grad_wrt_positions(identity[idx]) for idx in range(num_dofs)]
-        return torch.stack(rows, dim=0)
-
-    def _compute_hessian_double_backward(
-        self,
-        energy: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        n_atoms = positions.shape[0]
-        num_elements = 3 * n_atoms
-
-        forces = -torch.autograd.grad(
-            energy,
-            positions,
-            create_graph=True,
-            retain_graph=True,
-        )[0]
-        forces_flat = forces.view(-1)
-
-        hessian_list = []
-        for i in range(num_elements):
-            hess_row = torch.autograd.grad(
-                forces_flat[i],
-                positions,
-                retain_graph=True,
-                create_graph=False,
-                allow_unused=False,
-            )[0]
-            hessian_list.append((-hess_row).view(-1))
-
-        return torch.stack(hessian_list)
