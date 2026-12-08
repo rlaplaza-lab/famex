@@ -308,8 +308,8 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
 
             self.hessian = hessian
-
-            logger.debug("Full Hessian computed (shape: %s)", hessian.shape)
+            if hessian is not None:
+                logger.debug("Full Hessian computed (shape: %s)", hessian.shape)
 
             self._last_positions = current_positions.copy()
             self._last_gradient = None

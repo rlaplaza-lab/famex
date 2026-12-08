@@ -83,25 +83,26 @@ def parse_constraints(
     # Apply constraints to atoms and get ASE constraint list
     constraint_manager.apply_constraints(atoms)
 
-    info = constraint_manager.get_constraint_info()
-    logger.info("Applied constraints:")
-    if info["fixed_atoms"]:
-        logger.info("  Fixed atoms: %s", info["fixed_atoms"])
-    for hc in info["harmonic_constraints"]:
-        logger.info(
-            "  Harmonic %s: atoms %s, k=%s, ref=%s",
-            hc["type"],
-            hc["atoms"],
-            hc["force_constant"],
-            hc["reference_value"],
-        )
-    for fic in info["fixinternals_constraints"]:
-        logger.info(
-            "  FixInternals %s: atoms %s, value=%s",
-            fic["type"],
-            fic["atoms"],
-            fic["target_value"],
-        )
+    if verbose >= 1:
+        info = constraint_manager.get_constraint_info()
+        logger.info("Applied constraints:")
+        if info["fixed_atoms"]:
+            logger.info("  Fixed atoms: %s", info["fixed_atoms"])
+        for hc in info["harmonic_constraints"]:
+            logger.info(
+                "  Harmonic %s: atoms %s, k=%s, ref=%s",
+                hc["type"],
+                hc["atoms"],
+                hc["force_constant"],
+                hc["reference_value"],
+            )
+        for fic in info["fixinternals_constraints"]:
+            logger.info(
+                "  FixInternals %s: atoms %s, value=%s",
+                fic["type"],
+                fic["atoms"],
+                fic["target_value"],
+            )
 
     # atoms.constraints is a list of FixConstraint objects
     return cast(list[FixConstraint], list(atoms.constraints))
