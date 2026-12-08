@@ -17,6 +17,8 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_install_command
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import ensure_atoms_charge_spin
+from famex.core.exceptions import DependencyError
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
@@ -73,11 +75,11 @@ def _resolve_orb_loader(pretrained: Any, model_name: str) -> tuple[Any, str]:
     attr = _ORB_LOADERS[model_name]
     loader = getattr(pretrained, attr, None)
     if loader is None:
-        msg = (
-            f"Orb model '{model_name}' requires orb-models>=0.7.0 on Python 3.12+. "
-            f"Install with: {_ORB_INSTALL}"
+        raise DependencyError(
+            "orb-models",
+            f"Orb model '{model_name}' (orb-models>=0.7.0 on Python 3.12+)",
+            _ORB_INSTALL,
         )
-        raise ImportError(msg)
     return loader, model_name
 
 
@@ -116,13 +118,8 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         **kwargs: Any,
     ) -> None:
         """Initialize Orb potential calculator."""
-        if not deps.has("orb_models"):
-            msg = f"orb-models is required for Orb potentials. Install with: {_ORB_INSTALL}"
-            raise ImportError(msg)
-
-        if not deps.has("torch"):
-            msg = f"PyTorch is required for Orb potentials. Install with: {_TORCH_INSTALL}"
-            raise ImportError(msg)
+        deps.require("orb_models", purpose="Orb potentials")
+        deps.require("torch", purpose="Orb potentials")
 
         self._calc: Any | None = None
         self._init_torchsim_batch_state()
@@ -171,15 +168,11 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
 
     def _apply_charge_spin(self) -> None:
         if self.atoms is not None:
-            self.atoms.info["charge"] = self.charge
-            self.atoms.info["spin"] = self.spin
+            ensure_atoms_charge_spin(self.atoms, self.charge, self.spin, overwrite=True)
 
     def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
         for atoms in atoms_list:
-            if not hasattr(atoms, "info") or atoms.info is None:
-                atoms.info = {}
-            atoms.info.setdefault("charge", self.charge)
-            atoms.info.setdefault("spin", self.spin)
+            ensure_atoms_charge_spin(atoms, self.charge, self.spin, overwrite=False)
 
     def _build_torchsim_model(self) -> Any:
         # OrbModel accepts the pretrained module; force-head checkpoints use

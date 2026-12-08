@@ -89,12 +89,11 @@ class ProjectedHessianOptimizerMixin:
             self.atoms.set_positions(self._x_to_positions(x))
             self.hessian_calls += 1
             self._last_full_hessian_step = self.nsteps
-            if self.verbose >= 1:
-                logger.info(
-                    "Computing full Hessian at step %s (call #%s)",
-                    self.nsteps,
-                    self.hessian_calls,
-                )
+            logger.info(
+                "Computing full Hessian at step %s (call #%s)",
+                self.nsteps,
+                self.hessian_calls,
+            )
             self.freq_analysis.atoms = self.atoms
             hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
             basis = build_translation_rotation_basis(
@@ -103,8 +102,7 @@ class ProjectedHessianOptimizerMixin:
             )
             self.hessian = prepare_ts_hessian(hessian, basis)
         elif log_reuse:
-            log = logger.info if self.verbose >= 1 else logger.debug
-            log("Reusing Hessian (computed %s steps ago)", steps_since_full)
+            logger.info("Reusing Hessian (computed %s steps ago)", steps_since_full)
 
         if self.hessian is None:
             raise RuntimeError("Hessian is None after update logic")
@@ -224,28 +222,27 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             msg = f"Invalid method '{method}'. Valid methods: {valid_methods}"
             raise ValueError(msg)
 
-        if self.verbose >= 2:
-            logger.info(MSG_INITIALIZED_SCIPY_HESSIAN, method)
-            if adaptive_hessian:
-                if self.hessian_update_freq is None:
-                    logger.info(
-                        "Adaptive Hessian updates enabled (force-triggered; no periodic updates)",
-                    )
-                else:
-                    logger.info(
-                        "Adaptive Hessian updates enabled (base frequency: every %s step(s))",
-                        self.hessian_update_freq,
-                    )
-            elif self.hessian_update_freq is None:
-                logger.info("Periodic Hessian updates disabled (compute once and reuse)")
+        logger.debug(MSG_INITIALIZED_SCIPY_HESSIAN, method)
+        if adaptive_hessian:
+            if self.hessian_update_freq is None:
+                logger.debug(
+                    "Adaptive Hessian updates enabled (force-triggered; no periodic updates)",
+                )
             else:
-                logger.info(
-                    "Fixed Hessian update frequency: every %s step(s)",
+                logger.debug(
+                    "Adaptive Hessian updates enabled (base frequency: every %s step(s))",
                     self.hessian_update_freq,
                 )
-            if use_bfgs_update:
-                logger.info("BFGS approximate updates enabled between full Hessians")
-            logger.info("Hessian calculation method: %s", hessian_method)
+        elif self.hessian_update_freq is None:
+            logger.debug("Periodic Hessian updates disabled (compute once and reuse)")
+        else:
+            logger.debug(
+                "Fixed Hessian update frequency: every %s step(s)",
+                self.hessian_update_freq,
+            )
+        if use_bfgs_update:
+            logger.debug("BFGS approximate updates enabled between full Hessians")
+        logger.debug("Hessian calculation method: %s", hessian_method)
 
     def _cartesian_gradient(self, x: np.ndarray) -> np.ndarray:
         """Unscaled Cartesian gradient, ``-forces``."""
@@ -300,21 +297,19 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             self.hessian_calls += 1
             self._last_full_hessian_step = self.nsteps
 
-            if self.verbose >= 1:
-                logger.info(
-                    "Computing full Hessian at step %s (call #%s, reason: %s)",
-                    self.nsteps,
-                    self.hessian_calls,
-                    reason,
-                )
+            logger.info(
+                "Computing full Hessian at step %s (call #%s, reason: %s)",
+                self.nsteps,
+                self.hessian_calls,
+                reason,
+            )
 
             self.freq_analysis.atoms = self.atoms
             hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
 
             self.hessian = hessian
 
-            if self.verbose >= 2:
-                logger.info("Full Hessian computed (shape: %s)", hessian.shape)
+            logger.debug("Full Hessian computed (shape: %s)", hessian.shape)
 
             self._last_positions = current_positions.copy()
             self._last_gradient = None
@@ -355,8 +350,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             self._last_positions = current_positions.copy()
             self._last_gradient = current_gradient.copy()
         else:
-            log = logger.info if self.verbose >= 1 else logger.debug
-            log("Reusing Hessian (computed %s steps ago)", steps_since_full)
+            logger.info("Reusing Hessian (computed %s steps ago)", steps_since_full)
 
         if self.hessian is None:
             raise RuntimeError("Hessian is None after update logic")
@@ -421,8 +415,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         x = self._positions_to_x()
         self._previous_energy = float(self.atoms.get_potential_energy())
 
-        if self.verbose >= 2:
-            logger.info("Starting %s transition-state search (%s)", self.method, self._ts_step_mode)
+        logger.debug("Starting %s transition-state search (%s)", self.method, self._ts_step_mode)
 
         update_alpha = (
             (lambda alpha: setattr(self, "_rfo_alpha", alpha))
@@ -467,10 +460,9 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         if self.ts_search:
             return self._run_ts_search()
 
-        if self.verbose >= 2:
-            logger.info(MSG_STARTING_NAMED_OPTIMIZATION, self.method)
-            logger.info(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
-            logger.info(MSG_MAXIMUM_STEPS, steps)
+        logger.debug(MSG_STARTING_NAMED_OPTIMIZATION, self.method)
+        logger.debug(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
+        logger.debug(MSG_MAXIMUM_STEPS, steps)
 
         try:
             options: dict[str, Any] = {"maxiter": steps, "disp": False}

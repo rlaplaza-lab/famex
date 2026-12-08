@@ -13,6 +13,7 @@ import numpy as np
 from ase import Atoms
 
 from famex.analysis.hessian import CalculatorProtocol
+from famex.analysis.physics_constants import HESSIAN_ASYMMETRY_WARN_THRESHOLD
 from famex.analysis.utils import has_calculator_property, validate_indices
 from famex.utils.hessian_ops import (
     condition_number_and_vibrational_eigenvalues,
@@ -88,8 +89,7 @@ def compare_hessian_methods(
     masses = atoms.get_masses()[validated_indices]
 
     for method in methods:
-        if verbose >= 1:
-            logger.info("Testing method: %s", method)
+        logger.info("Testing method: %s", method)
 
         try:
             start_time = time.perf_counter()
@@ -107,10 +107,9 @@ def compare_hessian_methods(
             )
             metrics[method] = metric
 
-            if verbose >= 1:
-                logger.info("  %s Completed in %.3f s", MARK_OK, elapsed_time)
-                logger.info("  RMS value: %.6e eV/Å²", metric["rms_value"])
-                logger.info("  Max asymmetry: %.6e eV/Å²", metric["max_asymmetry"])
+            logger.info("  %s Completed in %.3f s", MARK_OK, elapsed_time)
+            logger.info("  RMS value: %.6e eV/Å²", metric["rms_value"])
+            logger.info("  Max asymmetry: %.6e eV/Å²", metric["max_asymmetry"])
 
         except (
             RuntimeError,
@@ -119,8 +118,7 @@ def compare_hessian_methods(
             np.linalg.LinAlgError,
             FloatingPointError,
         ) as e:
-            if verbose >= 1:
-                logger.warning("  Failed: %s", e, exc_info=True)
+            logger.warning("  Failed: %s", e, exc_info=True)
             continue
 
     # Generate recommendations
@@ -284,7 +282,7 @@ def _generate_recommendations(
         # Reward low asymmetry
         if metric["max_asymmetry"] < 1e-6:
             score += 10
-        elif metric["max_asymmetry"] < 1e-4:
+        elif metric["max_asymmetry"] < HESSIAN_ASYMMETRY_WARN_THRESHOLD:
             score += 5
 
         # Reward reasonable condition number
@@ -305,7 +303,7 @@ def _generate_recommendations(
     # Filter out methods with negative scores
     valid_methods = [method for method, score in sorted_methods if score > 0]
 
-    if verbose >= 1 and len(valid_methods) > 0:
+    if len(valid_methods) > 0:
         logger.info("\nMethod recommendations (best to worst):")
         for i, method in enumerate(valid_methods, 1):
             logger.info("  %s. %s (score: %.1f)", i, method, scores[method])

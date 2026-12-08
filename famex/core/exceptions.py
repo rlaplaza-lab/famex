@@ -28,8 +28,8 @@ class BackendError(FAMEXError, ImportError):
                 "No backends are currently available. "
                 "Install at least one backend (e.g., pip install torch for aimnet2)."
             )
-        message = f"Backend '{backend}' is not available for {operation}. {suggestion}"
-        FAMEXError.__init__(self, message)
+        message = f"Backend '{backend}' is not available for {operation}."
+        FAMEXError.__init__(self, message, suggestion=suggestion)
         ImportError.__init__(self, message)
         self.backend = backend
         self.available_backends = available
@@ -40,11 +40,9 @@ class DependencyError(FAMEXError, ImportError):
     """Raised when an optional dependency is missing (also an ``ImportError``)."""
 
     def __init__(self, dependency: str, purpose: str, install_command: str) -> None:
-        message = (
-            f"Missing dependency '{dependency}' required for {purpose}. "
-            f"Install with: {install_command}"
-        )
-        FAMEXError.__init__(self, message)
+        message = f"Missing dependency '{dependency}' required for {purpose}."
+        suggestion = f"Install with: {install_command}"
+        FAMEXError.__init__(self, message, suggestion=suggestion)
         ImportError.__init__(self, message)
         self.dependency = dependency
         self.purpose = purpose
@@ -55,7 +53,7 @@ class DownloadError(FAMEXError):
     """Raised when an HTTP download fails after retries."""
 
 
-class StrategyError(Exception):
+class StrategyError(FAMEXError):
     """Base exception for strategy-related errors."""
 
 

@@ -12,9 +12,8 @@ from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.strategies.helpers import (
     copy_labeled_frame,
-    merge_ts_frequency_fields,
+    finalize_ts_frequency_result,
     take_optimization_trajectory,
-    validate_ts_structure,
 )
 from famex.strategies.kwargs_policy import DHS_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.ts import LocalTSStrategy
@@ -218,9 +217,13 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             dhs_distance=_euclidean_distance(left, right),
             dhs_converged=converged_bracket,
         )
-        if validate_ts and isinstance(optimized_atoms, Atoms):
-            result["ts_validation"] = validate_ts_structure(optimized_atoms, self.explorer)
-        merge_ts_frequency_fields(result, ts_result)
+        finalize_ts_frequency_result(
+            result,
+            optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
+            self.explorer,
+            ts_result=ts_result,
+            validate_ts=validate_ts and isinstance(optimized_atoms, Atoms),
+        )
         if search_path:
             result["search_path"] = search_path
         take_optimization_trajectory(result, ts_result)

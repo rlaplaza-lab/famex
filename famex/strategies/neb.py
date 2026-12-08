@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from typing import Any
 
 from ase import Atoms
@@ -14,6 +13,9 @@ from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import neb_method_name, preflight_band_path
 from famex.strategies.kwargs_policy import NEB_OPTIMIZER_KEYS, pick_pass_through_kwargs
 from famex.strategies.neb_optimizer import NEBOptimizer
+from famex.utils.logging import get_famex_logger
+
+logger = get_famex_logger(__name__)
 
 
 class MultiStructureNEBStrategy(BaseStrategy):
@@ -115,7 +117,7 @@ class MultiStructureNEBStrategy(BaseStrategy):
             )
 
             for warning_msg in warnings_list:
-                warnings.warn(warning_msg, stacklevel=2)
+                logger.warning("%s", warning_msg)
 
             optimized_path = filtered_path
 

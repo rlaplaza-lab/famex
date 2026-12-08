@@ -31,6 +31,10 @@ def log_optimization_converged() -> None:
     logger.info(MSG_OPTIMIZATION_CONVERGED)
 
 
+def log_optimization_stopped(steps: int) -> None:
+    logger.warning(MSG_OPTIMIZATION_STOPPED, steps)
+
+
 def log_step_size_zero() -> None:
     logger.warning(MSG_STEP_SIZE_ZERO)
 

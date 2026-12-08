@@ -25,19 +25,19 @@ def raise_backend_load_error(
         msg = (
             f"Failed to load {backend} model '{label}': missing required dependencies. Error: {exc}"
         )
-        logger.error("%s", msg)
+        logger.debug("%s", msg)
         raise ImportError(msg) from exc
     if isinstance(exc, ValueError | TypeError | KeyError):
         msg = f"Failed to load {backend} model '{label}': invalid model configuration. Error: {exc}"
-        logger.error("%s", msg)
+        logger.debug("%s", msg)
         raise ValueError(msg) from exc
     if isinstance(exc, OSError):
         msg = f"Failed to load {backend} model '{label}': file access error. Error: {exc}"
-        logger.error("%s", msg)
+        logger.debug("%s", msg)
         raise RuntimeError(msg) from exc
     if isinstance(exc, RuntimeError):
         msg = f"Failed to load {backend} model '{label}': runtime error. Error: {exc}"
-        logger.error("%s", msg)
+        logger.debug("%s", msg)
         raise RuntimeError(msg) from exc
     raise TypeError(f"Unexpected backend load exception type: {type(exc).__name__}") from exc
 

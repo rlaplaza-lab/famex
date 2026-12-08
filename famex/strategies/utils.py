@@ -8,6 +8,7 @@ import numpy as np
 from ase import Atoms
 
 from famex.core.charge_spin import ensure_atoms_charge_spin
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -74,7 +75,7 @@ class StrategyUtils:
                     energies.append(result["energy"])
                     forces_list.append(result["forces"])
 
-            except (RuntimeError, AttributeError, TypeError, KeyError) as e:
+            except CALCULATION_ERRORS as e:
                 logger.warning(
                     "Batch evaluation failed, falling back to individual calculations: %s",
                     e,

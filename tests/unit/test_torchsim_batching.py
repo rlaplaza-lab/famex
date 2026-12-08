@@ -121,8 +121,8 @@ def test_gsm_perpendicular_one_batch_per_descent_iteration() -> None:
     before = calc.batch_calls
     # Tiny fmax keeps free nodes active for all micro-steps.
     strategy.optimize_perpendicular(fmax=1e-12, max_steps=4)
-    # Seed eval + 4 descent batches.
-    assert calc.batch_calls - before == 5
+    # Seed eval + 4 descent batches + final full-band eval.
+    assert calc.batch_calls - before == 6
     assert calc.single_calls == 0
 
 

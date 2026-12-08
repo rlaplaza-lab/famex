@@ -99,13 +99,13 @@ class CalculatorManager:
                 missing_parts.append(f"spin={spin}")
             missing_msg = ", ".join(missing_parts)
 
-            if self.verbose >= 2:
-                logger.debug(
+            if charge != 0 or spin != 1:
+                logger.warning(
                     "Charge and/or spin not specified in atoms. Using defaults: %s",
                     missing_msg,
                 )
-            elif charge != 0 or spin != 1:
-                logger.warning(
+            else:
+                logger.debug(
                     "Charge and/or spin not specified in atoms. Using defaults: %s",
                     missing_msg,
                 )

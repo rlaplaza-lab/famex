@@ -14,6 +14,7 @@ import numpy as np
 from famex.analysis.physics_constants import (
     AVOGADRO_CONSTANT,
     BOLTZMANN_CONSTANT,
+    DEFAULT_FREQ_CUTOFF,
     GAS_CONSTANT,
     HC_OVER_KB,
     J_PER_MOL_TO_EV,
@@ -251,7 +252,7 @@ class QuasiHarmonicHandler:
     def __init__(
         self,
         method: str = "rrho",
-        freq_cutoff: float = 100.0,
+        freq_cutoff: float = DEFAULT_FREQ_CUTOFF,
         freq_scale_factor: float = 1.0,
         alpha: float = 4.0,
         average_moment_of_inertia: float = 1.0e-44,

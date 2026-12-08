@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from ase.calculators.calculator import all_changes
 
-from famex.backends.constants import BACKEND_SO3LR, DEFAULT_SO3LR_MODEL, format_install_command
+from famex.backends.constants import BACKEND_SO3LR, DEFAULT_SO3LR_MODEL
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
@@ -72,12 +72,7 @@ class SO3LRPotential(BasePotential):
             atoms.info["charge"] = 0
 
     def _create_so3lr_calculator(self, *, calculate_hessian: bool, dtype: Any) -> Any:
-        if not deps.has("so3lr"):
-            msg = (
-                f"SO3LR is required for SO3LR potentials. "
-                f"Install with: {format_install_command(BACKEND_SO3LR)}"
-            )
-            raise ImportError(msg)
+        deps.require(BACKEND_SO3LR, purpose="SO3LR potentials")
 
         so3lr = deps.get("so3lr")
         if so3lr is None:

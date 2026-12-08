@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, HessianCalculator
 from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.utils.device import resolve_backend_device
+from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -298,6 +299,25 @@ class BasePotential:
             results.append(self.results.copy())
 
         return results
+
+    def _finalize_hessian(
+        self,
+        hessian_np: np.ndarray,
+        *,
+        symmetrize: bool = True,
+    ) -> np.ndarray:
+        if self.atoms is None:
+            msg = "No atoms provided for Hessian finalization"
+            raise ValueError(msg)
+        n_atoms = len(self.atoms)
+        hessian_np = coerce_square_hessian_shape(
+            np.asarray(hessian_np, dtype=np.float64),
+            n_atoms,
+        )
+        if symmetrize:
+            hessian_np = symmetrize_hessian(hessian_np)
+        self.results["hessian"] = hessian_np
+        return hessian_np
 
     def _hessian_via_finite_differences(
         self,

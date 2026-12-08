@@ -11,6 +11,7 @@ from famex.embed.mapping import AtomMapSpec, shared_atom_orders, split_reaction_
 from famex.embed.parse import parse_smiles
 from famex.embed.typing import assign_parameters
 from famex.io.geometry import Geometry
+from famex.io.reaction_policy import forbid_reaction_smiles_split_sides
 from famex.utils.hessian_ops import bond_key
 from famex.utils.logging import get_famex_logger
 
@@ -298,11 +299,8 @@ def smiles_pair_to_atoms(
                 f"Expected reactant and product SMILES, or a single 'R>>P' string; got {reactant!r}"
             )
         reactant, product = split
-    elif ">>" in reactant or ">>" in product:
-        raise ValueError(
-            "Reaction SMILES (R>>P) must be a single string; do not pass '>>' on either "
-            "side when reactant and product are given separately"
-        )
+    else:
+        forbid_reaction_smiles_split_sides(reactant, product)
     return embed_smiles_pair(
         reactant,
         product,

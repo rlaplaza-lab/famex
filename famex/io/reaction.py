@@ -15,6 +15,7 @@ from famex.io.reaction_assemble import (
     split_fragment_token,
     split_reaction_smiles,
 )
+from famex.io.reaction_policy import forbid_reaction_smiles_with_product
 
 __all__ = [
     "align_endpoints",
@@ -46,9 +47,11 @@ def load_reaction_endpoints(
 
     if len(reactant_tokens) == 1:
         reaction = split_reaction_smiles(reactant_tokens[0])
+        forbid_reaction_smiles_with_product(
+            has_reaction_smiles=reaction is not None,
+            product_tokens=product_tokens,
+        )
         if reaction is not None:
-            if product_tokens:
-                raise ValueError("Do not combine a reaction SMILES (>>) with --product")
             left, right = reaction
             reactant_tokens = [left]
             product_tokens = [right]

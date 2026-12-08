@@ -207,13 +207,12 @@ def estimate_optimal_delta(
         current_delta = (current_low + current_high) / 2.0
         half_delta = current_delta / 2.0
 
-        if verbose >= 1:
-            logger.info(
-                "Iteration %s: trying delta=%.4f, half=%.4f",
-                iteration + 1,
-                current_delta,
-                half_delta,
-            )
+        logger.info(
+            "Iteration %s: trying delta=%.4f, half=%.4f",
+            iteration + 1,
+            current_delta,
+            half_delta,
+        )
 
         # Compute Hessians at both deltas
         try:
@@ -225,8 +224,7 @@ def estimate_optimal_delta(
             # Estimate noise
             noise_estimate = estimate_richardson_noise(hessian_current, hessian_half)
 
-            if verbose >= 1:
-                logger.info("Noise estimate: %.2e eV/Å²", noise_estimate)
+            logger.info("Noise estimate: %.2e eV/Å²", noise_estimate)
 
             # Track best result
             if noise_estimate < best_noise:
@@ -248,15 +246,11 @@ def estimate_optimal_delta(
             np.linalg.LinAlgError,
             FloatingPointError,
         ) as e:
-            if verbose >= 1:
-                logger.warning(
-                    "Failed to compute at delta=%.4f: %s", current_delta, e, exc_info=True
-                )
+            logger.warning("Failed to compute at delta=%.4f: %s", current_delta, e, exc_info=True)
             # If calculation fails, try smaller delta
             current_high = current_delta
 
-    if verbose >= 1:
-        logger.info("Final delta: %.4f, noise: %.2e eV/Å²", best_delta, best_noise)
+    logger.info("Final delta: %.4f, noise: %.2e eV/Å²", best_delta, best_noise)
 
     return best_delta, best_noise
 

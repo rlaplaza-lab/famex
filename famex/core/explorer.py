@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from ase import Atoms
 
-from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
+from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE, STANDARD_TEMPERATURE_K
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
@@ -196,7 +196,7 @@ class Explorer:
         dftd3_functional: str | None = None,
         symmetry: bool = True,
         point_group: str | None = None,
-        symmetry_tolerance: float = 1e-3,
+        symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
     ) -> None:
         """Initialize the Explorer; parameters are documented on the class."""
         if isinstance(atoms, Atoms):
@@ -814,7 +814,7 @@ class Explorer:
                 raise FileNotFoundError(f"File not found: {file_path}")
             try:
                 geom: Atoms | list[Atoms] = read_geometry(str(filename_or_geom))  # type: ignore[assignment]
-            except (OSError, ValueError, RuntimeError, UnicodeDecodeError, IndexError) as e:
+            except (OSError, ValueError, RuntimeError, IndexError) as e:
                 raise ValueError(f"Failed to load geometry from {file_path}: {e}") from e
         elif isinstance(filename_or_geom, Atoms):
             geom = filename_or_geom

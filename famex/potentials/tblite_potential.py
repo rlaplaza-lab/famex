@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from famex.backends.constants import BACKEND_TBLITE, DEFAULT_TBLITE_MODEL, format_install_command
+from famex.backends.constants import BACKEND_TBLITE, DEFAULT_TBLITE_MODEL
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
@@ -138,12 +138,7 @@ class TBLitePotential(BasePotential):
             return
 
         with load_backend_calculator("tblite", self.method, None, None, show_model_info=False):
-            if not deps.has("tblite"):
-                msg = (
-                    "TBLite is required for TBLite backend. "
-                    f"Install with: {format_install_command(BACKEND_TBLITE)}"
-                )
-                raise ImportError(msg)
+            deps.require(BACKEND_TBLITE, purpose="TBLite backend")
 
             from tblite.ase import TBLite
 
@@ -188,7 +183,7 @@ class TBLitePotential(BasePotential):
             with suppress_tblite_output():
                 calc.calculate(self.atoms, properties, system_changes)
         except (AttributeError, RuntimeError) as e:
-            logger.exception("TBLite calculation failed")
+            logger.debug("TBLite calculation failed", exc_info=True)
             msg = f"TBLite calculation failed: {e}"
             raise RuntimeError(msg) from e
 

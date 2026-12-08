@@ -9,7 +9,7 @@ is unavailable, a clear ImportError is raised with installation instructions.
 import importlib
 from typing import Any
 
-from famex.backends.availability import get_backend_error_message, is_backend_available
+from famex.backends.availability import get_available_backends, is_backend_available
 from famex.backends.constants import (
     BACKEND_AIMNET2,
     BACKEND_MACE,
@@ -22,6 +22,7 @@ from famex.backends.constants import (
     BACKEND_UMA,
 )
 from famex.backends.registry import BACKEND_CLASSES
+from famex.core.exceptions import BackendError
 from famex.potentials._load_utils import raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.mock_potential import MockCalculator
@@ -45,11 +46,16 @@ _BACKEND_MODULES = {name: spec for name, spec in BACKEND_CLASSES.items() if name
 
 def _get_calculator_generic(backend: str, **kwargs: Any) -> Any:
     """Create a calculator instance for the given backend."""
+    available = get_available_backends()
     if not is_backend_available(backend):
-        raise ImportError(get_backend_error_message(backend))
+        raise BackendError(backend, available, "calculator creation")
 
     if backend not in _BACKEND_MODULES:
-        raise ImportError(f"Unknown backend: {backend}")
+        raise BackendError(
+            backend,
+            sorted(_BACKEND_MODULES.keys()),
+            "calculator creation",
+        )
 
     module_name, class_or_func_name = _BACKEND_MODULES[backend]
 
@@ -63,7 +69,7 @@ def _get_calculator_generic(backend: str, **kwargs: Any) -> Any:
 
     except ImportError as e:
         if not is_backend_available(backend):
-            raise ImportError(get_backend_error_message(backend)) from e
+            raise BackendError(backend, available, "calculator creation") from e
         raise_backend_load_error(backend, kwargs.get("model_name"), e)
     except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
         raise_backend_load_error(backend, kwargs.get("model_name"), exc)

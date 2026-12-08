@@ -12,6 +12,9 @@ from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, HessianCalculator
 from famex.analysis.molecular_properties import determine_degrees_of_freedom
 from famex.analysis.normal_modes import convert_frequency_unit
 from famex.analysis.physics_constants import (
+    DEFAULT_FREQ_CUTOFF,
+    FORCE_NOISE_ENERGY_FD_THRESHOLD,
+    HESSIAN_ASYMMETRY_WARN_THRESHOLD,
     IMAGINARY_MODE_THRESHOLD_CM,
     STANDARD_TEMPERATURE_K,
     filter_positive_frequencies,
@@ -27,10 +30,7 @@ from famex.analysis.utils import (
     validate_indices,
 )
 from famex.analysis.validation import validate_hessian
-from famex.utils.hessian_ops import (
-    MAX_CONDITION_NUMBER,
-    frequencies_from_hessian,
-)
+from famex.utils.hessian_ops import frequencies_from_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import FAMEXError
 
@@ -200,45 +200,45 @@ class FrequencyAnalysis:
 
         """
         if method == "autoselect":
-            return self._calculate_hessian_autoselect()
-
-        if method == "auto":
-            if has_calculator_property(self.calculator, "frequencies"):
-                method = "direct_frequencies"
-            elif has_calculator_property(self.calculator, "hessian"):
-                method = "direct"
-            elif (
-                hasattr(self.calculator, "supports_batch_evaluation")
-                and self.calculator.supports_batch_evaluation
-            ):
-                method = "batch"
-            else:
-                method = "finite_differences"
-
-        if method == "direct_frequencies":
-            self._hessian = None
-            self._direct_frequencies = self._calculate_direct_frequencies()
-            return None
-
-        if method == "direct":
-            self._hessian = self._calculate_direct_hessian()
-        elif method == "batch":
-            self._hessian = self._calculate_hessian_batch()
-        elif method == "finite_differences":
-            hessian_calc = HessianCalculator(
-                self.atoms,
-                self.calculator,
-                self.delta,
-                method="central",
-                richardson=self.richardson,
-                delta2=self.delta2,
-                indices=self.indices,
-                verbose=self.verbose,
-            )
-            self._hessian = hessian_calc.calculate_numerical_hessian()
+            self._hessian = self._calculate_hessian_autoselect()
         else:
-            msg = f"Unknown Hessian method: {method}"
-            raise ValueError(msg)
+            if method == "auto":
+                if has_calculator_property(self.calculator, "frequencies"):
+                    method = "direct_frequencies"
+                elif has_calculator_property(self.calculator, "hessian"):
+                    method = "direct"
+                elif (
+                    hasattr(self.calculator, "supports_batch_evaluation")
+                    and self.calculator.supports_batch_evaluation
+                ):
+                    method = "batch"
+                else:
+                    method = "finite_differences"
+
+            if method == "direct_frequencies":
+                self._hessian = None
+                self._direct_frequencies = self._calculate_direct_frequencies()
+                return None
+
+            if method == "direct":
+                self._hessian = self._calculate_direct_hessian()
+            elif method == "batch":
+                self._hessian = self._calculate_hessian_batch()
+            elif method == "finite_differences":
+                hessian_calc = HessianCalculator(
+                    self.atoms,
+                    self.calculator,
+                    self.delta,
+                    method="central",
+                    richardson=self.richardson,
+                    delta2=self.delta2,
+                    indices=self.indices,
+                    verbose=self.verbose,
+                )
+                self._hessian = hessian_calc.calculate_numerical_hessian()
+            else:
+                msg = f"Unknown Hessian method: {method}"
+                raise ValueError(msg)
 
         warn = not self._hessian_validation_warned
         kwargs: dict[str, Any] = {"warn_on_issues": warn}
@@ -250,15 +250,12 @@ class FrequencyAnalysis:
             kwargs["masses"] = self.atoms.get_masses()
 
         results = validate_hessian(self._hessian, **kwargs)
-        cond = results["condition_number"]
-        ill_conditioned = isinstance(cond, float) and cond > MAX_CONDITION_NUMBER
-        if warn and (not results["is_valid"] or ill_conditioned):
+        if warn and not results["is_valid"]:
             self._hessian_validation_warned = True
-            if not results["is_valid"]:
-                logger.warning(
-                    "Hessian validation detected issues. Results may be unreliable. Validation results: %s",
-                    results,
-                )
+            logger.warning(
+                "Hessian validation detected issues. Results may be unreliable. Validation results: %s",
+                results,
+            )
 
         return self._hessian
 
@@ -271,8 +268,7 @@ class FrequencyAnalysis:
             msg = "Calculator does not support batch evaluation"
             raise RuntimeError(msg)
 
-        if self.verbose >= 1:
-            logger.info("Using batch evaluation for Hessian calculation...")
+        logger.info("Using batch evaluation for Hessian calculation...")
 
         from famex.analysis.symmetry_fd import (
             build_symmetry_displacement_set,
@@ -287,11 +283,10 @@ class FrequencyAnalysis:
             indices=list(self.indices),
         )
         if displacement_set is not None:
-            if self.verbose >= 1:
-                logger.info(
-                    "Symmetry-reduced batch FD Hessian: %d unique ± displacements",
-                    unique_displacement_count(displacement_set),
-                )
+            logger.info(
+                "Symmetry-reduced batch FD Hessian: %d unique ± displacements",
+                unique_displacement_count(displacement_set),
+            )
             return evaluate_symmetry_reduced_hessian(
                 self.atoms,
                 displacement_set,
@@ -316,8 +311,7 @@ class FrequencyAnalysis:
                 displaced_structures.append(displaced_atoms(self.atoms, i, j, self.delta))
                 displaced_structures.append(displaced_atoms(self.atoms, i, j, -self.delta))
 
-        if self.verbose >= 2:
-            logger.debug("Generated %s structures for batch calculation", len(displaced_structures))
+        logger.debug("Generated %s structures for batch calculation", len(displaced_structures))
 
         return displaced_structures
 
@@ -363,8 +357,7 @@ class FrequencyAnalysis:
             calculator=self.calculator,
         )
 
-        if self.verbose >= 2:
-            logger.debug("Hessian constructed from batch results")
+        logger.debug("Hessian constructed from batch results")
 
         return symmetrized
 
@@ -413,7 +406,7 @@ class FrequencyAnalysis:
                     )
                 else:
                     asymmetry = np.max(np.abs(analytical_hessian - analytical_hessian.T))
-                    if asymmetry >= 1e-4:
+                    if asymmetry >= HESSIAN_ASYMMETRY_WARN_THRESHOLD:
                         logger.warning(
                             "Analytical Hessian has high asymmetry (%.2e), "
                             "falling back to finite differences",
@@ -421,7 +414,6 @@ class FrequencyAnalysis:
                         )
                     else:
                         logger.info("Using analytical Hessian")
-                        self._hessian = analytical_hessian
                         return analytical_hessian
             except (AttributeError, RuntimeError) as e:
                 logger.warning("Analytical Hessian failed: %s, falling back to FD", e)
@@ -437,7 +429,7 @@ class FrequencyAnalysis:
             logger.warning("Force noise estimation failed: %s, assuming moderate noise", e)
             force_noise = 1e-5
 
-        if force_noise > 1e-4:
+        if force_noise > FORCE_NOISE_ENERGY_FD_THRESHOLD:
             try:
                 from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
 
@@ -453,7 +445,6 @@ class FrequencyAnalysis:
                     logger.warning("Energy-based FD failed: invalid Hessian, falling back")
                 else:
                     logger.info("Using energy-based finite-difference Hessian")
-                    self._hessian = energy_hessian
                     return energy_hessian
             except (RuntimeError, ValueError) as e:
                 logger.warning("Energy-based FD failed: %s, falling back to force-based FD", e)
@@ -469,9 +460,9 @@ class FrequencyAnalysis:
             verbose=self.verbose,
             adaptive_delta=False,
         )
-        self._hessian = hessian_calc.calculate_numerical_hessian()
+        force_hessian = hessian_calc.calculate_numerical_hessian()
         logger.info("Using force-based finite-difference Hessian")
-        return self._hessian
+        return force_hessian
 
     def diagonalize_hessian(self) -> tuple[np.ndarray, np.ndarray]:
         """Diagonalize mass-weighted Hessian to get normal modes and frequencies.
@@ -741,7 +732,7 @@ class FrequencyAnalysis:
         *,
         # Quasi-harmonic parameters
         method: str = "rrho",
-        freq_cutoff: float = 100.0,
+        freq_cutoff: float = DEFAULT_FREQ_CUTOFF,
         freq_scale_factor: float = 1.0,
         # Statistical thermodynamics parameters
         rotational_temperatures: np.ndarray | None = None,

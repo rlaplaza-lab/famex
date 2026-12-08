@@ -12,7 +12,7 @@ import numpy as np
 from ase import Atoms
 from ase.units import Bohr, Hartree
 
-from famex.backends.constants import BACKEND_PYSCF, DEFAULT_PYSCF_MODEL, format_install_command
+from famex.backends.constants import BACKEND_PYSCF, DEFAULT_PYSCF_MODEL
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
@@ -91,18 +91,9 @@ class PySCFPotential(BasePotential):
             self.model_name,
             quiet=False,
         ):
-            if not deps.has("pyscf"):
-                msg = (
-                    f"PySCF is required for the pyscf backend. "
-                    f"Install with: {format_install_command(BACKEND_PYSCF)}"
-                )
-                raise ImportError(msg)
-            if xc_needs_dispersion(self.xc) and not deps.has("pyscf_dispersion"):
-                msg = (
-                    f"XC '{self.xc}' requires dispersion corrections. "
-                    f"Install with: {format_install_command(BACKEND_PYSCF)}"
-                )
-                raise ImportError(msg)
+            deps.require(BACKEND_PYSCF, purpose="pyscf backend")
+            if xc_needs_dispersion(self.xc):
+                deps.require("pyscf_dispersion", purpose=f"XC '{self.xc}' dispersion corrections")
             from pyscf import dft, gto
 
             self._pyscf_gto = gto

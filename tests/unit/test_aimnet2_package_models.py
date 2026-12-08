@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import warnings
 from unittest.mock import MagicMock
 
@@ -96,21 +97,25 @@ class TestAimnet2Guardrails:
     def test_rxn_accepts_hcno_neutral(self) -> None:
         validate_aimnet2_rxn_system(0, [1, 6, 7, 8])
 
-    def test_closed_shell_mult_warning_once(self) -> None:
-        aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
-        with pytest.warns(UserWarning, match="aimnet2-nse"):
-            warn_closed_shell_mult("aimnet2", 2)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            warn_closed_shell_mult("aimnet2", 3)
-        assert caught == []
+    def test_closed_shell_mult_warning_once(self, caplog) -> None:
+        import logging
 
-    def test_nse_does_not_warn_for_open_shell(self) -> None:
         aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
+        with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
+            warn_closed_shell_mult("aimnet2", 2)
+        assert "aimnet2-nse" in caplog.text
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
+            warn_closed_shell_mult("aimnet2", 3)
+        assert caplog.records == []
+
+    def test_nse_does_not_warn_for_open_shell(self, caplog) -> None:
+        import logging
+
+        aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
+        with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
             warn_closed_shell_mult("aimnet2-nse", 2)
-        assert caught == []
+        assert caplog.records == []
 
 
 class TestAimnet2PackageLoadErrors:
@@ -214,7 +219,7 @@ class TestAimnet2PackageEvaluation:
         assert atoms.info["spin"] == 1
         assert atoms.info["mult"] == 1
 
-    def test_prepare_warns_only_on_torchscript_path(self) -> None:
+    def test_prepare_warns_only_on_torchscript_path(self, caplog) -> None:
         aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
         atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
 
@@ -226,5 +231,6 @@ class TestAimnet2PackageEvaluation:
 
         aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
         torch_pot = _bare_potential(model_name="aimnet2", mult=2, uses_package=False)
-        with pytest.warns(UserWarning, match="aimnet2-nse"):
+        with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
             torch_pot._prepare_evaluation(atoms)
+        assert "aimnet2-nse" in caplog.text

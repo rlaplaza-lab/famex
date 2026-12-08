@@ -111,10 +111,6 @@ class DependencyManager:
                     import so3lr
 
                     self._cache["so3lr"] = so3lr
-                elif name == "mace":
-                    import mace.calculators
-
-                    self._cache["mace"] = mace.calculators
                 elif name == "tblite":
                     import tblite.ase
 

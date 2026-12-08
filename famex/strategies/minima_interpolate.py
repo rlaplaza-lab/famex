@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from ase import Atoms
 
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
@@ -87,7 +88,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         if batched is not None:
             optimized_structures, converged_flags, steps_taken = batched
             if calculate_frequencies and self.explorer is not None:
-                temperature = float(run_extra.get("temperature", 298.15))
+                temperature = float(run_extra.get("temperature", STANDARD_TEMPERATURE_K))
                 for structure in optimized_structures:
                     atoms = structure[0] if isinstance(structure, list) else structure
                     batch_freq = self.explorer.calculate_frequencies(

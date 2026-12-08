@@ -11,9 +11,9 @@ import numpy as np
 from famex.optimizers._exceptions import ConvergedError
 from famex.optimizers.messages import (
     MSG_OPTIMIZATION_CONVERGED,
-    MSG_OPTIMIZATION_STOPPED,
     log_converged_error_caught,
     log_final_max_force,
+    log_optimization_stopped,
     log_rejected_poor_ts_step,
     log_step_size_zero,
 )
@@ -117,9 +117,9 @@ def run_ts_optimization_loop(
             log_converged_error_caught(options.converged_error_message)
         return True, x, current_trust, prev_energy
 
-    if options.log_stopped_without_converging and verbose >= 1:
+    if options.log_stopped_without_converging:
         reported_steps = stop_message_steps if stop_message_steps is not None else max_steps
-        logger.warning(MSG_OPTIMIZATION_STOPPED, reported_steps)
+        log_optimization_stopped(reported_steps)
         log_final_max_force(float(np.max(np.abs(forces))))
 
     return converged, x, current_trust, prev_energy

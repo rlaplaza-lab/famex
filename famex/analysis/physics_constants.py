@@ -23,6 +23,14 @@ GHZ_TO_CM1 = 1e9 / SPEED_OF_LIGHT
 # Imaginary-mode cutoff shared by frequency analysis, cleanup, and mode I/O
 IMAGINARY_MODE_THRESHOLD_CM = 50.0
 STANDARD_TEMPERATURE_K = 298.15
+# Quasi-harmonic / Truhlar–Grimme low-frequency cutoff (cm⁻¹)
+DEFAULT_FREQ_CUTOFF = 100.0
+# molsymm / MolecularSymmetryPolicy primary distance tolerance (Å)
+DEFAULT_SYMMETRY_TOLERANCE = 1e-3
+# Analytical Hessian asymmetry above this → prefer FD in autoselect (eV/Å²)
+HESSIAN_ASYMMETRY_WARN_THRESHOLD = 1e-4
+# Force noise above this → prefer energy-based FD in autoselect (eV/Å)
+FORCE_NOISE_ENERGY_FD_THRESHOLD = 1e-4
 J_PER_MOL_TO_EV = units.J / units.mol
 ATMOS = 101.325  # kPa; GoodVibes 1 atm concentration is ATMOS/(R T) mol/L
 ATMOS_PA = ATMOS * 1000.0  # 1 atm in pascal
@@ -91,6 +99,10 @@ __all__ = [
     "GHZ_TO_CM1",
     "HC_OVER_KB",
     "HBAR",
+    "DEFAULT_FREQ_CUTOFF",
+    "DEFAULT_SYMMETRY_TOLERANCE",
+    "FORCE_NOISE_ENERGY_FD_THRESHOLD",
+    "HESSIAN_ASYMMETRY_WARN_THRESHOLD",
     "IMAGINARY_MODE_THRESHOLD_CM",
     "STANDARD_TEMPERATURE_K",
     "J_PER_MOL_TO_EV",

@@ -16,11 +16,11 @@ from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_OPTIMIZER_VERBOSITY,
     MSG_MAXIMUM_STEPS,
-    MSG_OPTIMIZATION_CONVERGED,
-    MSG_OPTIMIZATION_STOPPED,
     MSG_STARTING_NAMED_OPTIMIZATION,
     is_max_iteration_message,
     log_final_max_force,
+    log_optimization_converged,
+    log_optimization_stopped,
 )
 from famex.optimizers.sella_utils import SELLA_ANALYTICAL_ALIASES
 from famex.utils.logging import get_famex_logger
@@ -317,8 +317,8 @@ class VerboseOptimizerWrapper(Optimizer):
             result = self.wrapped_optimizer.run(fmax=fmax, steps=steps)
 
         if result:
-            logger.info(MSG_OPTIMIZATION_CONVERGED)
-        elif self.verbose >= 1:
+            log_optimization_converged()
+        else:
             actual_steps = self.wrapped_optimizer.get_number_of_steps()
             scipy_reason = ""
             if (
@@ -327,7 +327,7 @@ class VerboseOptimizerWrapper(Optimizer):
             ):
                 scipy_reason = str(getattr(self.wrapped_optimizer._scipy_result, "message", ""))
 
-            logger.warning(MSG_OPTIMIZATION_STOPPED, actual_steps)
+            log_optimization_stopped(actual_steps)
             if scipy_reason and not is_max_iteration_message(scipy_reason):
                 logger.warning("  SciPy reason: %s", scipy_reason)
             logger.warning("  (Max outer iterations limit: %s)", steps)

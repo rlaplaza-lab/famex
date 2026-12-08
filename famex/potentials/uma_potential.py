@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import gc
-import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 from ase.calculators.calculator import all_changes
 
+from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
 from famex.backends.constants import (
     BACKEND_UMA,
     DEFAULT_UMA_MODEL,
@@ -17,10 +17,11 @@ from famex.backends.constants import (
     format_install_command,
 )
 from famex.backends.dependencies import deps
+from famex.core.exceptions import DependencyError
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
-from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
+from famex.utils.hessian_ops import coerce_square_hessian_shape
 from famex.utils.logging import get_famex_logger
 
 if TYPE_CHECKING:
@@ -87,12 +88,11 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             and self.default_spin == 1
             and "spin" not in atoms.info
         ):
-            warnings.warn(
-                f"UMA task_name={self.task_name!r} typically expects spin=0; "
+            logger.warning(
+                "UMA task_name=%r typically expects spin=0; "
                 "overriding FAMEX molecular default spin=1. Pass default_spin=0 "
                 "explicitly for materials/catalysis heads.",
-                UserWarning,
-                stacklevel=3,
+                self.task_name,
             )
         self._set_atoms_charge_spin(atoms, self.default_charge, spin)
 
@@ -157,12 +157,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             self.device,
             show_model_info=False,
         ):
-            if not deps.has("fairchem"):
-                msg = (
-                    f"fairchem-core is required for UMA potentials. "
-                    f"Install with: {format_install_command(BACKEND_UMA)}"
-                )
-                raise ImportError(msg)
+            deps.require(BACKEND_UMA, purpose="UMA potentials")
 
             pretrained_mlip = deps.get("fairchem_pretrained_mlip")
             fairchem_calculator = deps.get("fairchem_calculator")
@@ -182,17 +177,8 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             self._calc = self._wrap_dftd3(self._fairchem_calc)
             self._hessian_capable = self.needs_hessian
 
-    def _ensure_uma_calc(self) -> Any:
-        if self._calc is None:
-            self._load_calculator()
-        if self._calc is None:
-            msg = "Failed to load UMA calculator"
-            logger.error("%s", msg)
-            raise RuntimeError(msg)
-        return self._calc
-
     def _ensure_fairchem_calc(self) -> Any:
-        self._ensure_uma_calc()
+        self._require_calc()
         if self._fairchem_calc is None:
             raise RuntimeError("FairChem calculator not loaded")
         return self._fairchem_calc
@@ -214,7 +200,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         self._load_calculator()
 
     def _ensure_hessian_capable(self) -> None:
-        self._ensure_uma_calc()
+        self._require_calc()
         if not self._hessian_capable:
             self._reload_for_hessian()
         if not self._hessian_capable or self._calc is None:
@@ -252,7 +238,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         super().calculate(atoms, properties, system_changes)
 
         self._prepare_atoms_charge_spin(atoms)
-        calc = self._ensure_uma_calc()
+        calc = self._require_calc()
 
         try:
             calc.calculate(atoms, properties, system_changes)
@@ -265,7 +251,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                 self._set_model_precision("float32")
                 calc.calculate(atoms, properties, system_changes)
             else:
-                logger.exception("Unexpected error during UMA calculation")
+                logger.debug("Unexpected error during UMA calculation", exc_info=True)
                 raise
 
         if properties is not None:
@@ -311,33 +297,28 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             hessian_np = self._hessian_via_fairchem_task()
             return self._finalize_hessian(hessian_np, symmetrize=symmetrize)
         except ImportError as exc:
-            raise ImportError(
-                f"PyTorch is required for analytical Hessian calculation. Install PyTorch: {exc}"
+            raise DependencyError(
+                "torch",
+                "analytical Hessian calculation",
+                format_install_command("torch"),
             ) from exc
 
-    def _finalize_hessian(self, hessian_np: np.ndarray, *, symmetrize: bool) -> np.ndarray:
-        if self.atoms is None:
-            raise ValueError("atoms cannot be None")
-        n_atoms = len(self.atoms)
-        hessian_np = coerce_square_hessian_shape(hessian_np, n_atoms)
-
-        if symmetrize:
-            asymmetry = np.abs(hessian_np - hessian_np.T)
-            max_asymmetry = float(np.max(asymmetry))
-            # ML analytical Hessians are typically noisy at ~1e-5; only warn when
-            # asymmetry is large enough to suggest a real problem.
-            if max_asymmetry > 1e-3:
-                warnings.warn(
-                    f"Hessian asymmetry detected (max deviation: {max_asymmetry:.2e}). "
+    def _finalize_hessian(self, hessian_np: np.ndarray, *, symmetrize: bool = True) -> np.ndarray:
+        if symmetrize and self.atoms is not None:
+            shaped = coerce_square_hessian_shape(
+                np.asarray(hessian_np, dtype=np.float64),
+                len(self.atoms),
+            )
+            max_asymmetry = float(np.max(np.abs(shaped - shaped.T)))
+            # Analytical ML Hessians are noisy near 1e-5; warn only for larger asymmetry.
+            if max_asymmetry > DEFAULT_SYMMETRY_TOLERANCE:
+                logger.warning(
+                    "Hessian asymmetry detected (max deviation: %.2e). "
                     "Symmetrization will be applied.",
-                    UserWarning,
-                    stacklevel=3,
+                    max_asymmetry,
                 )
-            hessian_np = symmetrize_hessian(hessian_np)
-
-        hessian_np = np.asarray(hessian_np, dtype=np.float64)
-        self.results["hessian"] = hessian_np
-        return hessian_np
+            return super()._finalize_hessian(shaped, symmetrize=symmetrize)
+        return super()._finalize_hessian(hessian_np, symmetrize=symmetrize)
 
     def _hessian_via_fairchem_task(self) -> np.ndarray:
         # Unwrapped FairChem calc: DFTD3Calculator does not expose hessian.

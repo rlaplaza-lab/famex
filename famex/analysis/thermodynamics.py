@@ -14,6 +14,7 @@ from ase import Atoms, units
 
 from famex.analysis.physics_constants import (
     ATMOS_PA,
+    DEFAULT_FREQ_CUTOFF,
     GAS_CONSTANT,
     J_PER_MOL_TO_EV,
     STANDARD_TEMPERATURE_K,
@@ -104,7 +105,7 @@ class ThermodynamicProperties:
         pressure: float = ATMOS_PA,
         # Quasi-harmonic parameters
         method: str = "rrho",
-        freq_cutoff: float = 100.0,
+        freq_cutoff: float = DEFAULT_FREQ_CUTOFF,
         freq_scale_factor: float = 1.0,
         # Statistical thermodynamics parameters
         rotational_temperatures: np.ndarray | None = None,

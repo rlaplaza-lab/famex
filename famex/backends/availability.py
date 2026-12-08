@@ -22,6 +22,7 @@ from famex.backends.mace_compat import (
     MACE_BUILT_E3NN_VERSION,
     get_e3nn_version,
 )
+from famex.core.exceptions import BackendError
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -332,8 +333,11 @@ def require_backend(backend: str) -> None:
     except ImportError:
         # If pytest not available, just check availability
         if not is_backend_available(backend):
-            msg = f"Backend '{backend}' is not available in this environment"
-            raise ImportError(msg)
+            raise BackendError(
+                backend,
+                get_available_backends(),
+                "testing",
+            )
         return
 
     if not is_backend_available(backend):

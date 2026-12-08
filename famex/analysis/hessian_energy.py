@@ -161,9 +161,8 @@ class EnergyBasedHessianCalculator:
                 expected_evals,
             )
 
-        if self.verbose >= 2:
-            logger.info("Calculating energy-based Hessian for %s atoms", n_atoms)
-            logger.info("Total energy calculations: %s", expected_evals)
+        logger.debug("Calculating energy-based Hessian for %s atoms", n_atoms)
+        logger.debug("Total energy calculations: %s", expected_evals)
 
         # Compute upper triangle (Hessian is symmetric)
         total_elements = n_coords * (n_coords + 1) // 2
@@ -175,7 +174,7 @@ class EnergyBasedHessianCalculator:
                     hessian[i, j] = self._compute_cross_derivative(i, j)
                     completed += 1
 
-                    if self.verbose >= 2 and completed % 10 == 0:
+                    if completed % 10 == 0:
                         logger.debug("Completed %s/%s elements", completed, total_elements)
 
                 except (
@@ -199,8 +198,7 @@ class EnergyBasedHessianCalculator:
             calculator=self.calculator,
         )
 
-        if self.verbose >= 2:
-            logger.info("Energy-based Hessian calculation completed")
+        logger.debug("Energy-based Hessian calculation completed")
 
         return symmetrized
 

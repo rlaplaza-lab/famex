@@ -188,7 +188,7 @@ def preflight_band_path(
 ) -> None:
     """Validate band length and attach calculators before NEB/CI-NEB runs."""
     if len(path) < 3:
-        logger.error(
+        logger.debug(
             "%s requires at least 3 images (npoints >= 3), got %d",
             method_name,
             len(path),
@@ -199,7 +199,7 @@ def preflight_band_path(
     if explorer is not None:
         PathManager.attach_calculators(explorer, path)
         if any(getattr(img, "calc", None) is None for img in path):
-            logger.error(
+            logger.debug(
                 "Failed to attach calculators to %s images. Check backend/model availability.",
                 method_name,
             )
@@ -251,24 +251,7 @@ def refine_ts_guess_workflow(
         **ts_run_kwargs,
     )
 
-    validation_result = None
     optimized_atoms = ts_result["optimized_atoms"]
-    freq_val: Any = ts_result.get("frequency_analysis")
-
-    if validate_ts and calculate_frequencies and isinstance(freq_val, dict):
-        ts_info = freq_val.get("ts_analysis")
-        validation_result = (
-            ts_info
-            if isinstance(ts_info, dict)
-            else {
-                "is_transition_state": bool(freq_val.get("is_ts")),
-                "n_imaginary_frequencies": freq_val.get("n_imaginary_frequencies"),
-            }
-        )
-    elif validate_ts and isinstance(optimized_atoms, Atoms):
-        validation_result = cast(
-            dict[str, Any], validate_ts_structure(optimized_atoms, strategy.explorer)
-        )
 
     extra = prepare_result_kwargs or {}
     if isinstance(optimized_atoms, Atoms) or (
@@ -285,9 +268,13 @@ def refine_ts_guess_workflow(
             f"TS strategy returned unexpected optimized_atoms type: {type(optimized_atoms)!r}"
         )
 
-    if validation_result is not None:
-        result["ts_validation"] = validation_result
-    merge_ts_frequency_fields(result, ts_result)
+    finalize_ts_frequency_result(
+        result,
+        optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
+        strategy.explorer,
+        ts_result=ts_result,
+        validate_ts=validate_ts and (calculate_frequencies or isinstance(optimized_atoms, Atoms)),
+    )
     if record_history:
         if search_path:
             result["search_path"] = [image.copy() for image in search_path]
@@ -398,32 +385,28 @@ def validate_ts_structure(
             n_imaginary = validation_result["n_imaginary_frequencies"]
             assessment = validation_result["assessment"]
 
-            if verbose >= 1:
-                logger.warning(
-                    "TS validation failed: %s. Expected exactly 1 imaginary frequency, "
-                    "found %d imaginary frequencies.",
-                    assessment,
-                    n_imaginary,
-                )
+            logger.warning(
+                "TS validation failed: %s. Expected exactly 1 imaginary frequency, "
+                "found %d imaginary frequencies.",
+                assessment,
+                n_imaginary,
+            )
 
-            if verbose >= 2:
-                imaginary_freqs = validation_result.get("imaginary_frequencies")
-                if imaginary_freqs and isinstance(imaginary_freqs, list | tuple):
-                    logger.warning(
-                        "Imaginary frequencies (cm^-1): %s",
-                        [f"{f:.1f}" for f in imaginary_freqs],
-                    )
+            imaginary_freqs = validation_result.get("imaginary_frequencies")
+            if imaginary_freqs and isinstance(imaginary_freqs, list | tuple):
+                logger.debug(
+                    "Imaginary frequencies (cm^-1): %s",
+                    [f"{f:.1f}" for f in imaginary_freqs],
+                )
         else:
-            if verbose >= 1:
-                logger.info("TS validation passed: structure has exactly 1 imaginary frequency")
+            logger.info("TS validation passed: structure has exactly 1 imaginary frequency")
 
         if return_hessian:
             return validation_result, freq_analysis
         return validation_result
 
     except Exception as e:
-        if verbose >= 1:
-            logger.warning("Could not validate transition state: %s", e)
+        logger.warning("Could not validate transition state: %s", e)
         raise
 
 
@@ -507,9 +490,8 @@ def _run_local_optimization_common(
     if strategy.profiler is not None:
         strategy.profiler.snapshot_memory()
 
-    if verbose >= 1:
-        logger.info("Starting local %s optimization with %s", log_prefix, local_optimizer_name)
-        logger.info("Force threshold: %s eV/Å, Max steps: %s", fmax, steps)
+    logger.info("Starting local %s optimization with %s", log_prefix, local_optimizer_name)
+    logger.info("Force threshold: %s eV/Å, Max steps: %s", fmax, steps)
 
     opt_class = _get_local_optimizer_class(local_optimizer_name)
     single_input = len(atoms_list) == 1
@@ -560,25 +542,24 @@ def _run_local_optimization_common(
         step_counts.append(steps_taken)
         converged_flags.append(converged)
 
-    if verbose >= 1:
-        if single_input and results:
-            converged = bool(converged_flags[0])
-            steps_taken = step_counts[0]
-            logger.info(
-                "%s optimization completed: converged=%s, steps=%s",
-                log_prefix,
-                converged,
-                steps_taken,
-            )
-        else:
-            total_converged = sum(converged_flags)
-            total_structures = len(converged_flags)
-            logger.info(
-                "%s optimization completed: %s/%s structures converged",
-                log_prefix,
-                total_converged,
-                total_structures,
-            )
+    if single_input and results:
+        converged = bool(converged_flags[0])
+        steps_taken = step_counts[0]
+        logger.info(
+            "%s optimization completed: converged=%s, steps=%s",
+            log_prefix,
+            converged,
+            steps_taken,
+        )
+    else:
+        total_converged = sum(converged_flags)
+        total_structures = len(converged_flags)
+        logger.info(
+            "%s optimization completed: %s/%s structures converged",
+            log_prefix,
+            total_converged,
+            total_structures,
+        )
 
     if validation_hook is not None:
         with profiler_section(strategy.profiler, "validation"):
@@ -726,3 +707,68 @@ def merge_ts_frequency_fields(result: dict[str, Any], ts_result: dict[str, Any])
     result["frequency_analysis"] = ts_result["frequency_analysis"]
     result["is_ts"] = ts_result.get("is_ts")
     result["free_energy_correction"] = ts_result.get("free_energy_correction")
+
+
+def _ts_validation_from_frequency_analysis(freq_analysis: dict[str, Any]) -> dict[str, Any]:
+    ts_info = freq_analysis.get("ts_analysis")
+    if isinstance(ts_info, dict):
+        return ts_info
+    return {
+        "is_transition_state": bool(freq_analysis.get("is_ts")),
+        "n_imaginary_frequencies": freq_analysis.get("n_imaginary_frequencies"),
+    }
+
+
+def _freq_analysis_from_ts_validation(ts_validation: Any) -> dict[str, Any] | None:
+    if not isinstance(ts_validation, dict) or "n_imaginary_frequencies" not in ts_validation:
+        return None
+    return {
+        "n_imaginary_frequencies": ts_validation["n_imaginary_frequencies"],
+        "is_ts": ts_validation.get("is_transition_state"),
+        "ts_analysis": ts_validation,
+    }
+
+
+def _as_freq_dict(value: Any) -> dict[str, Any] | None:
+    return value if isinstance(value, dict) else None
+
+
+def finalize_ts_frequency_result(
+    result: dict[str, Any],
+    atoms: Atoms | None,
+    explorer: Any,
+    *,
+    ts_result: dict[str, Any] | None = None,
+    validate_ts: bool = False,
+    require_ts: bool = False,
+    freq_analysis: dict[str, Any] | None = None,
+    check_converged: bool | None = None,
+    temperature: float = STANDARD_TEMPERATURE_K,
+    publish_frequency_fields: bool = False,
+) -> dict[str, Any] | None:
+    if ts_result is not None:
+        merge_ts_frequency_fields(result, ts_result)
+        freq_analysis = freq_analysis or _as_freq_dict(ts_result.get("frequency_analysis"))
+    freq_analysis = freq_analysis or _as_freq_dict(result.get("frequency_analysis"))
+
+    if validate_ts:
+        if freq_analysis is not None:
+            result["ts_validation"] = _ts_validation_from_frequency_analysis(freq_analysis)
+        elif atoms is not None and "ts_validation" not in result:
+            validation = validate_ts_structure(atoms, explorer)
+            if isinstance(validation, dict):
+                result["ts_validation"] = validation
+
+    freq_analysis = freq_analysis or _freq_analysis_from_ts_validation(result.get("ts_validation"))
+    freq_analysis = enforce_require_ts(
+        require_ts=require_ts,
+        atoms=atoms,
+        explorer=explorer,
+        freq_analysis=freq_analysis,
+        check_converged=check_converged,
+        temperature=temperature,
+    )
+    if freq_analysis is not None and (publish_frequency_fields or require_ts):
+        result["frequency_analysis"] = freq_analysis
+        result["is_ts"] = freq_analysis.get("is_ts")
+    return freq_analysis

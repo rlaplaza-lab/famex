@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -13,6 +15,7 @@ from famex.analysis.noise_estimation import (
     estimate_optimal_delta,
     estimate_richardson_noise,
 )
+from famex.analysis.validation import validate_hessian
 from famex.backends.constants import DEFAULT_UMA_MODEL
 from tests.test_constants import ADAPTIVE_HESSIAN_ASYMMETRY_TOL, ADAPTIVE_HESSIAN_TOL, DEFAULT_DELTA
 from tests.test_utils import HarmonicCalculator, NoisyCalculator, requires_backend
@@ -201,6 +204,20 @@ class TestAutoMethodPrefersAnalytical:
 
 
 class TestAutoselectMethod:
+    def test_autoselect_runs_validate_hessian(self, harmonic_atoms):
+        calc = HarmonicCalculator()
+        atoms = harmonic_atoms.copy()
+        atoms.calc = calc
+        calc.atoms = atoms
+
+        freq_analysis = FrequencyAnalysis(atoms, calc, verbose=0)
+        with patch(
+            "famex.analysis.frequency.validate_hessian",
+            wraps=validate_hessian,
+        ) as mock_validate:
+            freq_analysis.calculate_hessian(method="autoselect")
+        mock_validate.assert_called_once()
+
     def test_autoselect_analytical(self, harmonic_atoms):
         calc = HarmonicCalculator()
         atoms = harmonic_atoms.copy()

@@ -14,7 +14,7 @@ from typing import Any
 import click
 from ase import Atoms
 
-from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
+from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE, STANDARD_TEMPERATURE_K
 from famex.backends.constants import UMA_TASKS
 from famex.cli.cache_commands import cache
 from famex.cli.cli_helpers import (
@@ -29,9 +29,11 @@ from famex.cli.cli_helpers import (
 )
 from famex.core.exceptions import StrategyNotFoundError
 from famex.core.explorer import Explorer
+from famex.embed.api import EMBEDDERS
 from famex.interpolation.strategies import INTERPOLATION_REGISTRY
 from famex.io.modes import modes_output_dir, write_vibrational_modes
 from famex.io.reaction import split_reaction_smiles
+from famex.io.reaction_policy import forbid_multi_arg_reaction_smiles
 from famex.io.run_output import write_run_outputs
 from famex.optimizers.constants import DEFAULT_DHS_SMALL_STEP, DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.utils.ml_warnings import quiet_backend_loading
@@ -87,9 +89,11 @@ def _handle_frequency_results(
         return
 
     freq_analysis = results["frequency_analysis"]
+    freq_warnings: list[str] | None = None
     if isinstance(freq_analysis, dict):
         try:
-            _echo_frequency_warnings(validate_frequency_analysis(freq_analysis))
+            freq_warnings = validate_frequency_analysis(freq_analysis)
+            _echo_frequency_warnings(freq_warnings)
             print_frequency_summary(freq_analysis, target=target, validate=False)
         except KeyError as e:
             click.echo(
@@ -109,7 +113,12 @@ def _handle_frequency_results(
     jobs = _vibrational_mode_jobs(results) if write_modes else None
 
     if isinstance(freq_analysis, dict):
-        save_results_json(results, output_path)
+        save_results_json(
+            results,
+            output_path,
+            frequency_warnings=freq_warnings,
+            validate_frequency=False,
+        )
 
     if jobs is not None:
         _write_vibrational_mode_files(
@@ -309,6 +318,80 @@ def _load_two_ended_inputs(
     )
 
 
+def _run_two_ended_target(
+    *,
+    target: str,
+    strategy: str,
+    inputs: tuple[str, ...],
+    product: tuple[str, ...],
+    embedder: str,
+    default_charge: int,
+    default_spin: int,
+    require_ts: bool,
+    optimizer_kw: list[str],
+    ts_kw: list[str],
+    completed_message: str,
+    calculate_frequencies: bool,
+    cleanup_frequencies: bool,
+    write_modes: bool,
+    modes_which: str,
+    selected_modes: list[int] | None,
+    mode_frames: int,
+    mode_amplitude: float,
+    output: str | None,
+    history: bool,
+    dry_run: bool,
+    build_run_kwargs: Callable[[Explorer], dict[str, Any]],
+    **explorer_opts: Any,
+) -> None:
+    atoms_list = _load_two_ended_inputs(
+        inputs,
+        product,
+        strategy=strategy,
+        target=target,
+        embedder=embedder,
+        default_charge=default_charge,
+        default_spin=default_spin,
+    )
+
+    optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
+    ts_kwargs = parse_kv_pairs(list(ts_kw))
+    if require_ts:
+        ts_kwargs["require_ts"] = True
+
+    exp, ctx = _create_explorer(
+        atoms=atoms_list,
+        target=target,
+        strategy=strategy,
+        default_charge=default_charge,
+        default_spin=default_spin,
+        optimizer_kwargs=optimizer_kwargs,
+        ts_kwargs=ts_kwargs,
+        cleanup_frequencies=cleanup_frequencies,
+        **explorer_opts,
+    )
+
+    run_kwargs = build_run_kwargs(exp)
+    _prepare_and_run(
+        explorer=exp,
+        ctx=ctx,
+        dry_run=dry_run,
+        run_fn=lambda: _run_optimization(exp=exp, **run_kwargs),
+        input_path=inputs[0],
+        strategy=strategy,
+        target=target,
+        output=output,
+        history=history,
+        completed_message=completed_message,
+        calculate_frequencies=calculate_frequencies,
+        write_modes=write_modes,
+        modes_which=modes_which,
+        selected_modes=selected_modes,
+        mode_frames=mode_frames,
+        mode_amplitude=mode_amplitude,
+    )
+
+
 def _create_explorer(
     atoms: Any,
     target: str,
@@ -330,7 +413,7 @@ def _create_explorer(
     dftd3_functional: str | None = None,
     symmetry: bool = True,
     point_group: str | None = None,
-    symmetry_tolerance: float = 1e-3,
+    symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
 ) -> tuple[Explorer, AbstractContextManager[list[str]]]:
     ctx: AbstractContextManager[list[str]]
     if verbose == 0:
@@ -700,7 +783,7 @@ def _common_explorer_options(*, include_freq: bool = True) -> Callable[[Any], An
             click.option(
                 "--symmetry-tolerance",
                 type=float,
-                default=1e-3,
+                default=DEFAULT_SYMMETRY_TOLERANCE,
                 show_default=True,
                 help="libmolsymm primary geometry tolerance in Å",
             ),
@@ -810,8 +893,8 @@ def _embedder_option(func: Any) -> Any:
     """Add ``--embedder`` for commands that accept SMILES."""
     return click.option(
         "--embedder",
-        type=click.Choice(["pysmiles", "rdkit"]),
-        default="pysmiles",
+        type=click.Choice(list(EMBEDDERS)),
+        default=EMBEDDERS[0],
         show_default=True,
         help="SMILES 3D method: pysmiles (UFF distance geometry) or rdkit (ETKDGv3)",
     )(func)
@@ -922,72 +1005,53 @@ def minima(
         mode_amplitude,
         mode_indices,
     )
-    atoms_list = _load_two_ended_inputs(
-        inputs,
-        product,
-        strategy=strategy,
+    _run_two_ended_target(
         target="minima",
+        strategy=strategy,
+        inputs=inputs,
+        product=product,
         embedder=embedder,
         default_charge=default_charge,
         default_spin=default_spin,
-    )
-
-    optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
-    ts_kwargs = parse_kv_pairs(list(ts_kw))
-
-    exp, ctx = _create_explorer(
-        atoms=atoms_list,
-        target="minima",
-        strategy=strategy,
-        backend=backend,
-        model_name=model_name,
-        model_path=model_path,
-        device=device,
-        default_charge=default_charge,
-        default_spin=default_spin,
-        local_optimizer=local_optimizer,
-        optimizer_kwargs=optimizer_kwargs,
-        ts_kwargs=ts_kwargs,
-        constraints=constraints,
-        verbose=verbose,
-        force_finite_diff_hessian=force_finite_diff_hessian,
-        cleanup_frequencies=cleanup_frequencies,
-        task_name=task_name,
-        dftd3_functional=dftd3_functional,
-        symmetry=symmetry,
-        point_group=point_group,
-        symmetry_tolerance=symmetry_tolerance,
-    )
-
-    _prepare_and_run(
-        explorer=exp,
-        ctx=ctx,
-        dry_run=dry_run,
-        run_fn=lambda: _run_optimization(
-            exp=exp,
-            strategy=strategy,
-            target="minima",
-            fmax=fmax,
-            steps=steps,
-            calculate_frequencies=calculate_frequencies,
-            cleanup_frequencies=cleanup_frequencies,
-            temperature=temperature,
-            npoints=npoints if strategy == "interpolate" else None,
-            interp=interp if strategy == "interpolate" else None,
-            record_history=history,
-        ),
-        input_path=inputs[0],
-        strategy=strategy,
-        target="minima",
-        output=output,
-        history=history,
+        require_ts=False,
+        optimizer_kw=optimizer_kw,
+        ts_kw=ts_kw,
         completed_message="Minima optimization completed.",
         calculate_frequencies=calculate_frequencies,
+        cleanup_frequencies=cleanup_frequencies,
         write_modes=write_modes,
         modes_which=modes_which,
         selected_modes=selected_modes,
         mode_frames=mode_frames,
         mode_amplitude=mode_amplitude,
+        output=output,
+        history=history,
+        dry_run=dry_run,
+        build_run_kwargs=lambda _exp: {
+            "strategy": strategy,
+            "target": "minima",
+            "fmax": fmax,
+            "steps": steps,
+            "calculate_frequencies": calculate_frequencies,
+            "cleanup_frequencies": cleanup_frequencies,
+            "temperature": temperature,
+            "npoints": npoints if strategy == "interpolate" else None,
+            "interp": interp if strategy == "interpolate" else None,
+            "record_history": history,
+        },
+        backend=backend,
+        model_name=model_name,
+        model_path=model_path,
+        device=device,
+        task_name=task_name,
+        dftd3_functional=dftd3_functional,
+        local_optimizer=local_optimizer,
+        constraints=constraints,
+        verbose=verbose,
+        force_finite_diff_hessian=force_finite_diff_hessian,
+        symmetry=symmetry,
+        point_group=point_group,
+        symmetry_tolerance=symmetry_tolerance,
     )
 
 
@@ -1149,90 +1213,73 @@ def ts(
         mode_amplitude,
         mode_indices,
     )
-    atoms_list = _load_two_ended_inputs(
-        inputs,
-        product,
-        strategy=strategy,
-        target="ts",
-        embedder=embedder,
-        default_charge=default_charge,
-        default_spin=default_spin,
-    )
-
-    optimizer_kwargs = parse_kv_pairs(list(optimizer_kw))
-    ts_kwargs = parse_kv_pairs(list(ts_kw))
-    if require_ts:
-        ts_kwargs["require_ts"] = True
-
-    exp, ctx = _create_explorer(
-        atoms=atoms_list,
-        target="ts",
-        strategy=strategy,
-        backend=backend,
-        model_name=model_name,
-        model_path=model_path,
-        device=device,
-        default_charge=default_charge,
-        default_spin=default_spin,
-        local_optimizer=local_optimizer,
-        optimizer_kwargs=optimizer_kwargs,
-        ts_kwargs=ts_kwargs,
-        constraints=constraints,
-        verbose=verbose,
-        force_finite_diff_hessian=force_finite_diff_hessian,
-        cleanup_frequencies=cleanup_frequencies,
-        task_name=task_name,
-        dftd3_functional=dftd3_functional,
-        symmetry=symmetry,
-        point_group=point_group,
-        symmetry_tolerance=symmetry_tolerance,
-    )
-
     dist_default = 0.5 if strategy == "dhs" else 0.1
     step_default = 0.2 if strategy == "dhs" else 0.1
-    _prepare_and_run(
-        explorer=exp,
-        ctx=ctx,
-        dry_run=dry_run,
-        run_fn=lambda: _run_optimization(
-            exp=exp,
-            strategy=strategy,
-            target="ts",
-            fmax=fmax,
-            steps=steps,
-            calculate_frequencies=calculate_frequencies,
-            cleanup_frequencies=cleanup_frequencies,
-            temperature=temperature,
-            npoints=npoints if strategy in ("interpolate", "growing_string", "cineb") else None,
-            interp=interp if strategy in ("interpolate", "cineb") else None,
-            spring_constant=spring_constant if strategy == "cineb" else None,
-            max_images=max_images if strategy == "growing_string" else None,
-            distance_threshold=(
+
+    def _ts_run_kwargs(_exp: Explorer) -> dict[str, Any]:
+        return {
+            "strategy": strategy,
+            "target": "ts",
+            "fmax": fmax,
+            "steps": steps,
+            "calculate_frequencies": calculate_frequencies,
+            "cleanup_frequencies": cleanup_frequencies,
+            "temperature": temperature,
+            "npoints": npoints if strategy in ("interpolate", "growing_string", "cineb") else None,
+            "interp": interp if strategy in ("interpolate", "cineb") else None,
+            "spring_constant": spring_constant if strategy == "cineb" else None,
+            "max_images": max_images if strategy == "growing_string" else None,
+            "distance_threshold": (
                 (distance_threshold if distance_threshold is not None else dist_default)
                 if strategy in ("growing_string", "dhs")
                 else None
             ),
-            step_size=(
+            "step_size": (
                 (step_size if step_size is not None else step_default)
                 if strategy in ("growing_string", "dhs")
                 else None
             ),
-            dhs_small_step=dhs_small_step if strategy == "dhs" else None,
-            dhs_switch_thresh=dhs_switch_thresh if strategy == "dhs" else None,
-            record_history=history,
-        ),
-        input_path=inputs[0],
-        strategy=strategy,
+            "dhs_small_step": dhs_small_step if strategy == "dhs" else None,
+            "dhs_switch_thresh": dhs_switch_thresh if strategy == "dhs" else None,
+            "record_history": history,
+        }
+
+    _run_two_ended_target(
         target="ts",
-        output=output,
-        history=history,
+        strategy=strategy,
+        inputs=inputs,
+        product=product,
+        embedder=embedder,
+        default_charge=default_charge,
+        default_spin=default_spin,
+        require_ts=require_ts,
+        optimizer_kw=optimizer_kw,
+        ts_kw=ts_kw,
         completed_message="Transition state optimization completed.",
         calculate_frequencies=calculate_frequencies,
+        cleanup_frequencies=cleanup_frequencies,
         write_modes=write_modes,
         modes_which=modes_which,
         selected_modes=selected_modes,
         mode_frames=mode_frames,
         mode_amplitude=mode_amplitude,
+        output=output,
+        history=history,
+        dry_run=dry_run,
+        build_run_kwargs=_ts_run_kwargs,
+        backend=backend,
+        model_name=model_name,
+        model_path=model_path,
+        device=device,
+        task_name=task_name,
+        dftd3_functional=dftd3_functional,
+        local_optimizer=local_optimizer,
+        constraints=constraints,
+        verbose=verbose,
+        force_finite_diff_hessian=force_finite_diff_hessian,
+        symmetry=symmetry,
+        point_group=point_group,
+        symmetry_tolerance=symmetry_tolerance,
     )
 
 
@@ -1372,11 +1419,10 @@ def path(
     For irc: provide 1 structure (transition state).
     """
     has_reaction_smiles = len(structures) == 1 and split_reaction_smiles(structures[0]) is not None
-    if len(structures) > 1 and any(">>" in text for text in structures):
-        raise click.BadParameter(
-            "Reaction SMILES (R>>P) must be a single string; do not pass '>>' on either "
-            "side when reactant and product are given separately"
-        )
+    try:
+        forbid_multi_arg_reaction_smiles(structures)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
     try:
         if product or has_reaction_smiles:
             atoms_list = load_reaction_endpoints(

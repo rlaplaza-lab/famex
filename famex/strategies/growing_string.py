@@ -17,11 +17,10 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.strategies.helpers import (
-    enforce_require_ts,
+    finalize_ts_frequency_result,
     resolve_require_ts,
     take_optimization_trajectory,
     ts_has_one_imaginary_mode,
-    validate_ts_structure,
 )
 from famex.strategies.kwargs_policy import (
     GSM_RUN_KEYS,
@@ -622,7 +621,9 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         max_perp = float(np.max(np.linalg.norm(perp, axis=1)))
         return perp, max_perp
 
-    def optimize_perpendicular(self, fmax: float, max_steps: int = 20) -> None:
+    def optimize_perpendicular(
+        self, fmax: float, max_steps: int = 20
+    ) -> tuple[list[float], list[np.ndarray]]:
         """Optimize free nodes perpendicular to the path (iteration-major batching).
 
         Each micro-step evaluates all active free nodes in one packed forward,
@@ -630,7 +631,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         """
         free_indices = list(range(1, len(self.images) - 1))
         if not free_indices:
-            return
+            return self._evaluate_band()
 
         calculator = self._band_calculator()
         if not self.supports_batch and calculator is not None:
@@ -717,6 +718,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     )
                     if float(active[image_i]["step_size"]) < min_step_size:
                         del active[image_i]
+
+        return self._evaluate_band()
 
     def _optimize_endpoints_lbfgs(
         self,
@@ -884,14 +887,9 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     strings_met = True
                 break
 
-            energies, forces_list = self._evaluate_band()
+            energies, forces_list = self.optimize_perpendicular(fmax, max_steps=20)
             self.all_energies.append(energies)
             self.all_forces.append(forces_list)
-
-            self.optimize_perpendicular(fmax, max_steps=20)
-            energies, forces_list = self._evaluate_band()
-            self.all_energies[-1] = energies
-            self.all_forces[-1] = forces_list
 
             if _check_strings_met():
                 strings_met = True
@@ -966,10 +964,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
         ts_structure = ensure_atoms(ts_structure, "Growing string TS candidate")
 
-        validation_result = None
-        if validate_ts:
-            validation_result = validate_ts_structure(ts_structure, self.explorer)
-
         result = self.prepare_result(
             ts_structure,
             converged=ts_converged,
@@ -981,38 +975,35 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         if growth_settings.get("record_history"):
             result["search_path"] = full_path
 
-        freq_analysis: dict[str, Any] | None = None
         if ts_result is not None:
-            freq_analysis_val: Any = ts_result.get("frequency_analysis")
-            if freq_analysis_val is not None and isinstance(freq_analysis_val, dict):
-                freq_analysis = freq_analysis_val
             take_optimization_trajectory(result, ts_result)
 
         temperature = float(growth_settings.get("temperature", STANDARD_TEMPERATURE_K))
-        if require_ts:
-            freq_analysis = enforce_require_ts(
-                require_ts=True,
-                atoms=ts_structure,
-                explorer=self.explorer,
-                freq_analysis=freq_analysis,
-                check_converged=(False if (refine_ts and not ts_converged) else None),
-                temperature=temperature,
-            )
-        elif calculate_frequencies and freq_analysis is None and self.explorer is not None:
+        freq_analysis = finalize_ts_frequency_result(
+            result,
+            ts_structure,
+            self.explorer,
+            ts_result=ts_result,
+            validate_ts=validate_ts,
+            require_ts=require_ts,
+            check_converged=(False if (refine_ts and not ts_converged) else None),
+            temperature=temperature,
+            publish_frequency_fields=True,
+        )
+        if (
+            not require_ts
+            and calculate_frequencies
+            and freq_analysis is None
+            and self.explorer is not None
+        ):
             freq_analysis = self.explorer.calculate_frequencies(
                 atoms=ts_structure,
                 temperature=temperature,
                 save_hessian=False,
             )
-
-        if validation_result is not None:
-            result["ts_validation"] = validation_result
-
-        if freq_analysis is not None:
-            result["frequency_analysis"] = freq_analysis
-            result["is_ts"] = freq_analysis.get("is_ts")
-            if ts_result is not None and "free_energy_correction" in ts_result:
-                result["free_energy_correction"] = ts_result["free_energy_correction"]
+            if freq_analysis is not None:
+                result["frequency_analysis"] = freq_analysis
+                result["is_ts"] = freq_analysis.get("is_ts")
 
         return result
 

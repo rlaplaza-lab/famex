@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL, format_install_command
+from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
@@ -137,12 +137,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             show_model_info=False,
         ):
             deps.require("torch", purpose="PET backend")
-            if not deps.has("upet"):
-                msg = (
-                    f"upet is required for PET backend. "
-                    f"Install with: {format_install_command(BACKEND_PET)}"
-                )
-                raise ImportError(msg)
+            deps.require(BACKEND_PET, purpose="PET backend")
 
             from upet.calculator import UPETCalculator
 

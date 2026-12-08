@@ -363,6 +363,21 @@ class ModelCache:
         logger.info("Cached model: %s", cached_path)
         return cached_path
 
+    def _cached_path_from_entry(self, entry: dict[str, Any]) -> Path | None:
+        raw_filename = entry.get("filename")
+        if not isinstance(raw_filename, str) or not raw_filename:
+            return None
+        try:
+            safe_filename = sanitize_filename(raw_filename, allow_path_sep=False)
+            return validate_safe_path(
+                self.cache_dir / safe_filename,
+                base_dir=self.cache_dir,
+                must_exist=False,
+                allow_absolute=False,
+            )
+        except PathSecurityError:
+            return None
+
     def _verify_checksum(self, file_path: Path, expected_checksum: str) -> bool:
         """Verify file checksum."""
         try:
@@ -398,8 +413,8 @@ class ModelCache:
             to_remove = []
             for model_hash, entry in self.metadata.items():
                 if entry["model_name"] == model_name:
-                    cached_path = self.cache_dir / entry["filename"]
-                    if cached_path.exists():
+                    cached_path = self._cached_path_from_entry(entry)
+                    if cached_path is not None and cached_path.exists():
                         cached_path.unlink()
                     to_remove.append(model_hash)
 
@@ -413,8 +428,8 @@ class ModelCache:
         model_count = 0
 
         for entry in self.metadata.values():
-            cached_path = self.cache_dir / entry["filename"]
-            if cached_path.exists():
+            cached_path = self._cached_path_from_entry(entry)
+            if cached_path is not None and cached_path.exists():
                 total_size += entry.get("size", 0)
                 model_count += 1
 

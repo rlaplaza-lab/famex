@@ -7,7 +7,6 @@ detection drives optional force and Hessian symmetrization.
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,6 +15,7 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
+from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
 from famex.utils.hessian_ops import symmetrize_hessian
 from famex.utils.kabsch import kabsch_transform
 from famex.utils.logging import get_famex_logger
@@ -105,7 +105,7 @@ _PATH_STRATEGIES = frozenset({"neb", "cineb", "growing_string", "gsm", "dhs", "i
 def _warn_assumption(message: str, exc: BaseException | None = None) -> None:
     if exc is not None:
         message = f"{message} ({exc})"
-    warnings.warn(message, UserWarning, stacklevel=3)
+    logger.warning("%s", message)
 
 
 def get_point_group_symmetry_number(point_group: str) -> int:
@@ -131,7 +131,7 @@ def _positions(atoms: Atoms) -> NDArray[np.float64]:
 def detect_symmetry_from_atoms(
     atoms: Atoms,
     *,
-    primary: float = 1e-3,
+    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
 ) -> tuple[int, str]:
     """Return ``(symmetry_number, point_group)`` via molsymm.
 
@@ -176,7 +176,7 @@ def endpoints_share_point_group_axis(
     atoms_a: Atoms,
     atoms_b: Atoms,
     *,
-    primary: float = 1e-3,
+    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
     axis_tol: float = _AXIS_DOT_TOL,
 ) -> bool:
     """Return True when endpoints share the same non-C1 PG and principal axis."""
@@ -203,7 +203,7 @@ class MolecularSymmetryPolicy:
 
     enabled: bool = True
     point_group: str | None = None
-    primary: float = 1e-3
+    primary: float = DEFAULT_SYMMETRY_TOLERANCE
 
 
 class MolecularSymmetry:

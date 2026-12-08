@@ -61,6 +61,16 @@ class TestLogging:
         print_model_info(backend="test", device="cuda")
         assert mock_logger.info.called
 
+    def test_print_model_info_hidden_at_warning_log_level(self, clear_famex_logger, caplog):
+        import logging
+
+        from famex.utils.logging import setup_famex_logging
+
+        setup_famex_logging(verbosity=0, force=True)
+        with caplog.at_level(logging.WARNING):
+            print_model_info("test_backend")
+        assert "Initializing" not in caplog.text
+
     @patch("famex.utils.logging.logger")
     def test_print_model_info_quiet(self, mock_logger):
         print_model_info("test_backend", verbose=0)

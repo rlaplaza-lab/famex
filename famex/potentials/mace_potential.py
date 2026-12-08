@@ -16,7 +16,6 @@ from famex.backends.mace_compat import format_mace_e3nn_conflict_message, is_mac
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
-from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
 
@@ -78,7 +77,7 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         self, error: Exception, *, hessian: bool = False, context: str
     ) -> None:
         msg = format_mace_e3nn_conflict_message(error, hessian=hessian)
-        logger.error("MACE %s failed due to e3nn compatibility issues", context)
+        logger.debug("MACE %s failed due to e3nn compatibility issues", context)
         logger.debug("%s error details: %s", context, error)
         raise ImportError(msg) from error
 
@@ -149,7 +148,7 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, context="calculation")
-            logger.exception("Unexpected error during MACE calculation")
+            logger.debug("Unexpected error during MACE calculation", exc_info=True)
             raise
 
         self.results = calc.results.copy()
@@ -163,7 +162,7 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, context="energy calculation")
-            logger.exception("Unexpected error during MACE energy calculation")
+            logger.debug("Unexpected error during MACE energy calculation", exc_info=True)
             raise
 
     def get_hessian(self, atoms: Atoms | None = None) -> Any:
@@ -203,10 +202,7 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             n_atoms = len(self.atoms)
             if hasattr(hessian, "shape") and hessian.shape == (3 * n_atoms, n_atoms, 3):
                 hessian = hessian.reshape(3 * n_atoms, 3 * n_atoms)
-            hessian = coerce_square_hessian_shape(np.asarray(hessian, dtype=np.float64), n_atoms)
-            hessian = symmetrize_hessian(hessian)
-            self.results["hessian"] = hessian
-            return hessian
+            return self._finalize_hessian(np.asarray(hessian, dtype=np.float64))
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, hessian=True, context="Hessian calculation")

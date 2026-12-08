@@ -147,27 +147,25 @@ class _UFFModel:
             )
 
         neigh = graph.neighbor_lists()
-        pair_i: list[int] = []
-        pair_j: list[int] = []
-        pair_x: list[float] = []
-        pair_d: list[float] = []
-        pair_w: list[float] = []
         n = graph.n_atoms
-        topo = [_topo_distance(neigh, i) for i in range(n)]
-        for i in range(n):
-            for j in range(i + 1, n):
-                separation = topo[i][j]
-                if 0 <= separation < 4:
-                    continue
-                x_ij = math.sqrt(max(params[i].x * params[j].x, 1e-8))
-                depth = math.sqrt(max(params[i].d * params[j].d, 0.0))
-                if x_ij <= 0.0 or depth <= 0.0:
-                    continue
-                pair_i.append(i)
-                pair_j.append(j)
-                pair_x.append(x_ij)
-                pair_d.append(depth)
-                pair_w.append(0.5 if separation == 4 else 1.0)
+        topo = np.asarray([_topo_distance(neigh, i) for i in range(n)], dtype=int)
+        i_idx, j_idx = np.triu_indices(n, k=1)
+        separation = topo[i_idx, j_idx]
+        keep = (separation < 0) | (separation >= 4)
+        i_keep = i_idx[keep]
+        j_keep = j_idx[keep]
+        separation_keep = separation[keep]
+        xs = np.asarray([p.x for p in params], dtype=float)
+        ds = np.asarray([p.d for p in params], dtype=float)
+        x_ij = np.sqrt(np.maximum(xs[i_keep] * xs[j_keep], 1e-8))
+        depth = np.sqrt(np.maximum(ds[i_keep] * ds[j_keep], 0.0))
+        valid = (x_ij > 0.0) & (depth > 0.0)
+        pair_i = i_keep[valid]
+        pair_j = j_keep[valid]
+        pair_x = x_ij[valid]
+        pair_d = depth[valid]
+        sep_valid = separation_keep[valid]
+        pair_w = np.where(sep_valid == 4, 0.5, 1.0)
         self.pair_i = np.asarray(pair_i, dtype=np.intp)
         self.pair_j = np.asarray(pair_j, dtype=np.intp)
         self.pair_x = np.asarray(pair_x, dtype=float)

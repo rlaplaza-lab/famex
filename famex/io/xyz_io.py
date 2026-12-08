@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,10 +25,10 @@ logger = get_famex_logger(__name__)
 
 def _raise_xyz_write_error(filename: Path | str, error: Exception, *, data_error: bool) -> None:
     if data_error:
-        logger.exception("Failed to write XYZ file %s: data format error", filename)
+        logger.debug("Failed to write XYZ file %s: data format error", filename, exc_info=True)
         detail = "This may indicate invalid or corrupted structure data."
     else:
-        logger.exception("Failed to write XYZ file %s: file system error", filename)
+        logger.debug("Failed to write XYZ file %s: file system error", filename, exc_info=True)
         detail = (
             "This may be due to file system permissions, insufficient disk space, "
             "or an invalid file path."
@@ -228,7 +227,7 @@ def read_xyz_with_metadata(
     """
     filename = Path(filename)
     if not filename.exists():
-        logger.error("XYZ file not found: %s", filename)
+        logger.debug("XYZ file not found: %s", filename)
         raise FileNotFoundError(f"XYZ file not found: {filename}")
 
     if frame == "all":
@@ -239,28 +238,28 @@ def read_xyz_with_metadata(
         ase_index = -1
     elif isinstance(frame, int):
         if frame < 0:
-            logger.error("Frame index %d out of range for file %s", frame, filename)
+            logger.debug("Frame index %d out of range for file %s", frame, filename)
             raise ValueError(f"Frame index {frame} out of range")
         ase_index = frame
     else:
-        logger.error("Invalid frame selection '%s' for file %s", frame, filename)
+        logger.debug("Invalid frame selection '%s' for file %s", frame, filename)
         raise ValueError(f"Invalid frame selection: {frame}")
 
     try:
         # Single-frame ASE indices avoid parsing later frames; ":" still reads all.
         atoms_list = ase_read(str(filename), ase_index, **kwargs)
     except StopIteration as e:
-        logger.exception("Failed to read XYZ file %s", filename)
+        logger.debug("Failed to read XYZ file %s", filename, exc_info=True)
         raise ValueError(f"Frame index {ase_index} out of range for file {filename}") from e
     except (OSError, ValueError, IndexError) as e:
-        logger.exception("Failed to read XYZ file %s", filename)
+        logger.debug("Failed to read XYZ file %s", filename, exc_info=True)
         raise ValueError(f"Failed to read XYZ file {filename}: {e}") from e
 
     if not isinstance(atoms_list, list):
         atoms_list = [atoms_list]
 
     if not atoms_list:
-        logger.error("XYZ file %s contains no structures", filename)
+        logger.debug("XYZ file %s contains no structures", filename)
         raise ValueError(f"XYZ file {filename} contains no structures")
 
     from famex.io.geometry import Geometry
@@ -281,10 +280,10 @@ def read_xyz_with_metadata(
         if validate:
             issues = validate_xyz_structure(geom)
             if issues:
-                warnings.warn(
-                    f"XYZ validation issues in {filename}: {'; '.join(issues)}",
-                    UserWarning,
-                    stacklevel=2,
+                logger.warning(
+                    "XYZ validation issues in %s: %s",
+                    filename,
+                    "; ".join(issues),
                 )
 
         geometries.append(geom)

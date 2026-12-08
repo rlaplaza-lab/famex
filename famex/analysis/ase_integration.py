@@ -122,8 +122,7 @@ def hessian_via_ase(
             name=str(Path(tmpdir) / "vib"),
         )
 
-        if verbose >= 1:
-            logger.info("Computing Hessian using ASE Vibrations...")
+        logger.info("Computing Hessian using ASE Vibrations...")
 
         # Run calculations
         vib.run()
@@ -138,8 +137,7 @@ def hessian_via_ase(
             raise RuntimeError(msg)
         hessian = cast(NDArray[np.float64], np.asarray(hessian_raw).copy())
 
-    if verbose >= 2:
-        logger.info("Hessian computed via ASE: shape %s", hessian.shape)
+    logger.debug("Hessian computed via ASE: shape %s", hessian.shape)
 
     return hessian
 

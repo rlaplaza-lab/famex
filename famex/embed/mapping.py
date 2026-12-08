@@ -6,9 +6,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from famex.embed.parse import MolGraph
+from famex.io.reaction_smiles import split_reaction_smiles
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
+
+__all__ = [
+    "AtomMapSpec",
+    "shared_atom_orders",
+    "split_reaction_smiles",
+]
 
 
 @dataclass(frozen=True)
@@ -26,21 +33,6 @@ class AtomMapSpec:
             atom_maps=tuple(int(m) for m in graph.atom_maps),
             neighbors=tuple(tuple(nbs) for nbs in graph.neighbor_lists()),
         )
-
-
-def split_reaction_smiles(text: str) -> tuple[str, str] | None:
-    """Split ``reactant>>product`` into the two sides, or return ``None``."""
-    stripped = text.strip()
-    if ">>" not in stripped:
-        return None
-    left, _, right = stripped.partition(">>")
-    reactant = left.strip()
-    product = right.strip()
-    if not reactant or not product:
-        raise ValueError(f"Reaction SMILES {text!r} must have non-empty reactant and product sides")
-    if ">>" in product:
-        raise ValueError(f"Reaction SMILES {text!r} has more than one '>>' separator")
-    return reactant, product
 
 
 def _require_compatible_composition(reactant: AtomMapSpec, product: AtomMapSpec) -> None:

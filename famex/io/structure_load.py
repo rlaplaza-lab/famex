@@ -7,10 +7,10 @@ from pathlib import Path
 from ase import Atoms
 
 from famex.embed.api import smiles_to_atoms
-from famex.embed.mapping import split_reaction_smiles
 from famex.io import pubchem
 from famex.io.geometry import read_geometry
 from famex.io.pubchem import parse_pubchem_query
+from famex.io.reaction_policy import forbid_reaction_smiles_single_loader
 
 _GEOM_SUFFIXES = {".xyz", ".cif", ".pdb", ".vasp", ".json", ".com", ".gjf", ".mol", ".sdf"}
 
@@ -66,11 +66,7 @@ def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
     if stripped.isdigit() or _is_pubchem_query(stripped):
         return pubchem.fetch_pubchem(stripped, embedder=embedder)
 
-    if split_reaction_smiles(stripped) is not None:
-        raise ValueError(
-            f"{text!r} looks like a reaction SMILES (R>>P). Pass it as a single "
-            "path endpoint, or provide reactant and product separately."
-        )
+    forbid_reaction_smiles_single_loader(text)
 
     try:
         return smiles_to_atoms(text, embedder=embedder)

@@ -8,7 +8,6 @@ for legacy TorchScript checkpoints, plus an optional path through the official
 from __future__ import annotations
 
 import os
-import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 
@@ -20,7 +19,7 @@ from famex.backends.constants import format_install_command
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
-from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.logging import get_famex_logger
 from famex.utils.path_security import (
     PathSecurityError,
@@ -158,13 +157,10 @@ def warn_closed_shell_mult(model_name: str, mult: int) -> None:
     if mult <= 1 or _CLOSED_SHELL_MULT_WARNED or not is_closed_shell_aimnet2_model(model_name):
         return
     _CLOSED_SHELL_MULT_WARNED = True
-    warnings.warn(
-        (
-            f"AIMNet2 model '{model_name}' is closed-shell and ignores spin channels; "
-            "for open-shell systems (mult > 1) use --model-name aimnet2-nse."
-        ),
-        UserWarning,
-        stacklevel=2,
+    logger.warning(
+        "AIMNet2 model '%s' is closed-shell and ignores spin channels; "
+        "for open-shell systems (mult > 1) use --model-name aimnet2-nse.",
+        model_name,
     )
 
 
@@ -286,9 +282,7 @@ class NativeAIMNet2Calculator:
     """Native AIMNet2 calculator implementation."""
 
     def __init__(self, model_path: str, device: str = "cpu") -> None:
-        if not deps.has("torch"):
-            msg = "PyTorch is required for AIMNet2 calculations"
-            raise ImportError(msg)
+        deps.require("torch", purpose="AIMNet2 calculations")
 
         # torch is now available globally as a lazy import
 
@@ -741,7 +735,7 @@ class AIMNet2Potential(BasePotential):
 
         try:
             packed = calc(data, forces=True, hessian=False)
-        except (RuntimeError, ValueError, TypeError, OSError) as exc:
+        except CALCULATION_ERRORS as exc:
             if is_cuda_oom(exc):
                 import torch
 
@@ -840,7 +834,7 @@ class AIMNet2Potential(BasePotential):
 
         if hessian_needed and "hessian" in results:
             hessian = results["hessian"].detach().cpu().numpy()
-            self.results["hessian"] = symmetrize_hessian(hessian)
+            self._finalize_hessian(np.asarray(hessian, dtype=np.float64))
 
     def get_potential_energy(
         self,
@@ -867,10 +861,7 @@ class AIMNet2Potential(BasePotential):
 
         if self._uses_aimnet_package:
             hessian_arr = np.asarray(calc.get_hessian(atoms), dtype=np.float64)
-            hessian_arr = coerce_square_hessian_shape(hessian_arr, len(atoms))
-            hessian_arr = symmetrize_hessian(hessian_arr)
-            self.results["hessian"] = hessian_arr
-            return hessian_arr
+            return self._finalize_hessian(hessian_arr)
 
         data = {
             "coord": atoms.positions,
@@ -882,7 +873,4 @@ class AIMNet2Potential(BasePotential):
         hessian: np.ndarray = np.asarray(
             results["hessian"].detach().cpu().numpy(), dtype=np.float64
         )
-        hessian = coerce_square_hessian_shape(hessian, len(atoms))
-        hessian = symmetrize_hessian(hessian)
-        self.results["hessian"] = hessian
-        return hessian
+        return self._finalize_hessian(hessian)

@@ -463,7 +463,12 @@ def _serialize_value(value: Any) -> Any:
     return str(value)
 
 
-def _serialize_frequency_analysis(freq_analysis: Any) -> dict[str, Any] | None:
+def _serialize_frequency_analysis(
+    freq_analysis: Any,
+    *,
+    frequency_warnings: list[str] | None = None,
+    validate: bool = True,
+) -> dict[str, Any] | None:
     """Serialize frequency analysis dictionary to JSON-compatible format."""
     if not isinstance(freq_analysis, dict):
         click.echo(
@@ -472,10 +477,13 @@ def _serialize_frequency_analysis(freq_analysis: Any) -> dict[str, Any] | None:
         )
         return None
 
-    _echo_frequency_warnings(
-        validate_frequency_analysis(freq_analysis),
-        header="Warning: Frequency analysis validation issues before saving JSON:",
-    )
+    if frequency_warnings is None and validate:
+        frequency_warnings = validate_frequency_analysis(freq_analysis)
+    if frequency_warnings:
+        _echo_frequency_warnings(
+            frequency_warnings,
+            header="Warning: Frequency analysis validation issues before saving JSON:",
+        )
 
     freq_data: dict[str, Any] = {}
     for k, v in freq_analysis.items():
@@ -486,7 +494,13 @@ def _serialize_frequency_analysis(freq_analysis: Any) -> dict[str, Any] | None:
     return freq_data
 
 
-def save_results_json(results: Any, output_path: str | Path) -> None:
+def save_results_json(
+    results: Any,
+    output_path: str | Path,
+    *,
+    frequency_warnings: list[str] | None = None,
+    validate_frequency: bool = True,
+) -> None:
     """Save complete results dictionary to JSON file."""
     json_path = os.path.splitext(str(Path(output_path)))[0] + ".json"
 
@@ -502,7 +516,11 @@ def save_results_json(results: Any, output_path: str | Path) -> None:
             continue
 
         if key == "frequency_analysis" and value:
-            freq_data = _serialize_frequency_analysis(value)
+            freq_data = _serialize_frequency_analysis(
+                value,
+                frequency_warnings=frequency_warnings,
+                validate=validate_frequency,
+            )
             if freq_data is not None:
                 serializable_results[key] = freq_data
         else:

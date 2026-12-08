@@ -64,6 +64,10 @@ def _read_charge_spin_sources(
             spin, spin_present = _apply_source(
                 spin, spin_present, info.get("spin"), prefer_existing=True
             )
+        elif "mult" in info:
+            spin, spin_present = _apply_source(
+                spin, spin_present, info.get("mult"), prefer_existing=True
+            )
 
     return charge, spin, charge_present, spin_present
 

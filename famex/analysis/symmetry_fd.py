@@ -9,6 +9,7 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
+from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     finalize_assembled_hessian,
@@ -51,7 +52,7 @@ def build_symmetry_displacement_set(
     if indices is not None and list(indices) != list(range(len(atoms))):
         return None
 
-    primary = float(getattr(symmetry.policy, "primary", 1e-3))
+    primary = float(getattr(symmetry.policy, "primary", DEFAULT_SYMMETRY_TOLERANCE))
     point_group = symmetry.resolved_point_group
     numbers = [int(z) for z in atoms.get_atomic_numbers()]
     positions = np.asarray(atoms.get_positions(), dtype=np.float64)

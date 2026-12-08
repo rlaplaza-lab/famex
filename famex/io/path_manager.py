@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from ase import Atoms
 
+from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.interpolation.strategies import get_interpolation_strategy
 from famex.io.geometry import Geometry
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import bond_key
 from famex.utils.kabsch import kabsch_rmsd
 from famex.utils.logging import get_famex_logger
@@ -209,9 +211,7 @@ class PathManager:
                 mult=start.mult,
             )
 
-            if hasattr(geom, "info") and geom.info is not None:
-                geom.info.setdefault("charge", start.charge)
-                geom.info.setdefault("spin", start.mult)
+            ensure_atoms_charge_spin(geom, start.charge, start.mult, overwrite=False)
 
             if self.calculator is not None:
                 geom.calc = self.calculator
@@ -225,29 +225,30 @@ class PathManager:
         if not path_list:
             raise RuntimeError("Path is empty; cannot select extrema")
 
-        from famex.strategies.utils import StrategyUtils
-
         calculator = next((atoms.calc for atoms in path_list if atoms.calc is not None), None)
-        supports_batch = StrategyUtils.check_batch_support(calculator)
+        supports_batch = (
+            calculator is not None
+            and hasattr(calculator, "calculate_batch")
+            and hasattr(calculator, "supports_batch_evaluation")
+            and calculator.supports_batch_evaluation
+        )
         if supports_batch and calculator is not None:
             try:
-                batch_results = calculator.calculate_batch(
-                    path_list, properties=["energy", "forces"]
-                )
-                energies = [float(result["energy"]) for result in batch_results]
-                if len(energies) == len(path_list):
-                    return energies
-            except (RuntimeError, AttributeError, TypeError, KeyError, ValueError, OSError) as exc:
+                batch_results = calculator.calculate_batch(path_list, properties=["energy"])
+                batch_energies = [float(result["energy"]) for result in batch_results]
+                if len(batch_energies) == len(path_list):
+                    return batch_energies
+            except CALCULATION_ERRORS as exc:
                 logger.warning(
                     "Batch path energy evaluation failed; falling back to serial: %s",
                     exc,
                 )
 
-        energies = []
+        energies: list[float] = []
         for index, atoms in enumerate(path_list):
             try:
                 energies.append(float(atoms.get_potential_energy()))
-            except (RuntimeError, ValueError, OSError, TypeError) as exc:
+            except CALCULATION_ERRORS as exc:
                 msg = f"Failed to evaluate energy for {image_label} image {index}"
                 raise RuntimeError(msg) from exc
         return energies
@@ -560,9 +561,9 @@ class PathManager:
             return None
 
         for struct in struct_list:
-            if hasattr(struct, "info") and struct.info is not None:
-                struct.info.setdefault("charge", explorer.default_charge)
-                struct.info.setdefault("spin", explorer.default_spin)
+            ensure_atoms_charge_spin(
+                struct, explorer.default_charge, explorer.default_spin, overwrite=False
+            )
 
         for struct in struct_list:
             explorer._create_and_attach_calculator(struct)

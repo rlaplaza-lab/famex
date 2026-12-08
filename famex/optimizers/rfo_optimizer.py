@@ -90,16 +90,15 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         self.fmax: float = DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)  # type: ignore[assignment]
         self.max_steps: int = 0
 
-        if self.verbose >= 2:
-            logger.info(MSG_INITIALIZED_RFO)
-            if self.hessian_update_freq is None:
-                logger.info("Periodic Hessian updates disabled (compute once and reuse)")
-            else:
-                logger.info(
-                    "Hessian update frequency: every %s step(s)",
-                    self.hessian_update_freq,
-                )
-            logger.info("Initial trust radius: %.4f Å", trust_radius)
+        logger.debug(MSG_INITIALIZED_RFO)
+        if self.hessian_update_freq is None:
+            logger.debug("Periodic Hessian updates disabled (compute once and reuse)")
+        else:
+            logger.debug(
+                "Hessian update frequency: every %s step(s)",
+                self.hessian_update_freq,
+            )
+        logger.debug("Initial trust radius: %.4f Å", trust_radius)
 
     def run(self, fmax: float = DEFAULT_FMAX, steps: int = 100) -> bool:
         """Run the RFO optimization."""
@@ -114,9 +113,8 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
             self.call_observers()
             self.nsteps += 1
 
-        if self.verbose >= 2:
-            logger.info(MSG_STARTING_RFO)
-            logger.info(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
+        logger.debug(MSG_STARTING_RFO)
+        logger.debug(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
 
         def compute_step(pos: np.ndarray) -> TSStepResult:
             step_result = compute_restricted_prfo_step(

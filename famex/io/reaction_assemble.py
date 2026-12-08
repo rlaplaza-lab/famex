@@ -12,8 +12,8 @@ from ase.data import atomic_numbers, covalent_radii
 from numpy.typing import NDArray
 
 from famex.core.charge_spin import ensure_atoms_charge_spin
-from famex.embed.mapping import split_reaction_smiles
 from famex.io.geometry import Geometry
+from famex.io.reaction_smiles import split_reaction_smiles
 from famex.io.structure_load import load_structure_or_smiles
 from famex.utils.hessian_ops import bond_key
 
@@ -66,15 +66,15 @@ def perceive_bonds(atoms: Atoms) -> list[tuple[int, int]]:
     positions = np.asarray(atoms.get_positions(), dtype=float)
     numbers = atoms.get_atomic_numbers()
     n = len(atoms)
-    bonds: list[tuple[int, int]] = []
-    for i in range(n):
-        ri = float(covalent_radii[int(numbers[i])])
-        for j in range(i + 1, n):
-            rj = float(covalent_radii[int(numbers[j])])
-            cutoff = _COVALENT_SCALE * (ri + rj)
-            if float(np.linalg.norm(positions[i] - positions[j])) <= cutoff:
-                bonds.append((i, j))
-    return bonds
+    if n < 2:
+        return []
+    radii = np.asarray([float(covalent_radii[int(z)]) for z in numbers], dtype=float)
+    cutoffs = _COVALENT_SCALE * (radii[:, np.newaxis] + radii[np.newaxis, :])
+    diff = positions[:, np.newaxis, :] - positions[np.newaxis, :, :]
+    distances = np.linalg.norm(diff, axis=2)
+    i_idx, j_idx = np.triu_indices(n, k=1)
+    bonded = distances[i_idx, j_idx] <= cutoffs[i_idx, j_idx]
+    return [(int(i), int(j)) for i, j in zip(i_idx[bonded], j_idx[bonded], strict=True)]
 
 
 def get_bonds(atoms: Atoms) -> list[tuple[int, int]]:

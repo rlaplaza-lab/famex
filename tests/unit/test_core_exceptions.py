@@ -52,6 +52,7 @@ class TestStrategyError:
     def test_strategy_error_is_exception(self):
         """Test that StrategyError is an Exception."""
         error = StrategyError("Test error")
+        assert isinstance(error, FAMEXError)
         assert isinstance(error, Exception)
         assert str(error) == "Test error"
 

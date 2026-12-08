@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ase import Atoms
 
+from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_compatible_structures
+
+logger = get_famex_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -133,12 +135,12 @@ class BaseStrategy(ABC):
             if isinstance(value, (Atoms, list, bool, int, float, str)):
                 result[key] = value
             else:
-                warnings.warn(
-                    f"Metadata key '{key}' has non-standard type {type(value).__name__}. "
-                    f"Converting to string. Consider using standard types (Atoms, list, bool, int, float, str) "
-                    f"to preserve information.",
-                    UserWarning,
-                    stacklevel=2,
+                logger.warning(
+                    "Metadata key '%s' has non-standard type %s. "
+                    "Converting to string. Consider using standard types "
+                    "(Atoms, list, bool, int, float, str) to preserve information.",
+                    key,
+                    type(value).__name__,
                 )
                 result[key] = str(value)
         return result

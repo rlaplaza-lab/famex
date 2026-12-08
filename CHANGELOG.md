@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-08
+
+### Changed
+
+- Unified logging/exception/constant cleanup across analysis, potentials, CLI, and strategies.
+- Shared `CALCULATION_ERRORS`, reaction-SMILES policy helpers, and TS frequency finalize helper.
+- Growing-string / IRC reuse band and batch energies; CLI frequency validation runs once.
+- TorchSim memory cache keys are stable (not `id(model)`); disk cache sanitize on clear/info.
+
+### Fixed
+
+- Autoselect Hessian path now runs `validate_hessian`.
+- Circular imports for `famex.io.path_manager` and `famex.io.reaction_policy`.
+- `info["mult"]` spin fallback restored for TorchSim/charge-spin extraction.
+
 ## [0.6.2] - 2026-12-07
 
 ### Changed

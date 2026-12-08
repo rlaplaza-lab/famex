@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 from ase.data import atomic_numbers
 
+from famex.core.exceptions import DependencyError
 from famex.embed.mapping import AtomMapSpec
 from famex.embed.parse import _guess_multiplicity
 from famex.io.geometry import Geometry
@@ -30,8 +31,10 @@ def _import_rdkit() -> tuple[Any, Any, Any]:
         from rdkit import Chem, RDLogger
         from rdkit.Chem import AllChem
     except ImportError as exc:
-        raise ImportError(
-            "RDKit is required for embedder='rdkit'. Install it with: pip install 'famex[rdkit]'"
+        raise DependencyError(
+            "rdkit",
+            "embedder='rdkit'",
+            "pip install 'famex[rdkit]'",
         ) from exc
     return Chem, AllChem, RDLogger
 

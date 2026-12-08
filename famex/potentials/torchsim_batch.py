@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
+from famex.core.exceptions import DependencyError
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.logging import get_famex_logger
+
+_TORCHSIM_PROBE_ERRORS = (ImportError, *CALCULATION_ERRORS)
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -25,7 +30,26 @@ logger = get_famex_logger(__name__)
 _TORCH_SIM: Any | None = None
 _TORCH_SIM_IMPORT_ERROR: Exception | None = None
 _TORCH_SIM_PROBED = False
-_SINGLE_FORWARD_BYTES_CACHE: dict[tuple[int, int], int] = {}
+_SINGLE_FORWARD_BYTES_CACHE: dict[tuple[Any, ...], int] = {}
+
+
+def _single_forward_bytes_cache_key(model: Any, atoms: Atoms) -> tuple[Any, ...]:
+    model_type = type(model)
+    device = getattr(model, "device", None)
+    identity: list[Any] = []
+    for attr in ("model_path", "name", "identifier", "checkpoint_path"):
+        value = getattr(model, attr, None)
+        if isinstance(value, (str, int)):
+            identity.append(value)
+    return (
+        model_type.__module__,
+        model_type.__qualname__,
+        tuple(identity),
+        str(device),
+        len(atoms),
+    )
+
+
 GPU_CAPACITY_SAFETY = 0.75
 
 
@@ -95,7 +119,7 @@ def _estimate_single_forward_bytes(model: Any, atoms: Atoms) -> int | None:
     if not _device_is_cuda(device):
         return 0
 
-    cache_key = (id(model), len(atoms))
+    cache_key = _single_forward_bytes_cache_key(model, atoms)
     cached = _SINGLE_FORWARD_BYTES_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -109,7 +133,7 @@ def _estimate_single_forward_bytes(model: Any, atoms: Atoms) -> int | None:
             dtype=getattr(model, "dtype", None),
         )
         peak_bytes = max(int(float(measure_model_memory_forward(state, model)) * (1024**3)), 1)
-    except (ImportError, RuntimeError, TypeError, ValueError, OSError) as exc:
+    except _TORCHSIM_PROBE_ERRORS as exc:
         logger.debug("Could not measure TorchSim forward memory: %s", exc)
         return None
 
@@ -187,17 +211,15 @@ def atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
     """
     ts = try_import_torch_sim()
     if ts is None:
-        raise ImportError(
-            "torch-sim is required for packed batch evaluation"
+        raise DependencyError(
+            "torch-sim",
+            "packed batch evaluation",
+            "pip install torch-sim",
         ) from _TORCH_SIM_IMPORT_ERROR
 
     for atoms in atoms_list:
-        info = getattr(atoms, "info", None)
-        if info is None:
-            atoms.info = {}
-            info = atoms.info
-        info.setdefault("charge", int(info.get("charge") or 0))
-        info.setdefault("spin", int(info.get("spin") or info.get("mult") or 1))
+        charge, spin = extract_charge_spin_from_atoms(atoms, default_charge=0, default_spin=1)
+        ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
 
     convert_kwargs: dict[str, Any] = {"device": device, "dtype": dtype}
     convert_params = inspect.signature(ts.io.atoms_to_state).parameters
@@ -288,7 +310,11 @@ def optimize_independent_lbfgs(
     """Batched LBFGS over uncoupled structures via ``ts.optimize``."""
     ts = try_import_torch_sim()
     if ts is None:
-        raise ImportError("torch-sim is required for batched LBFGS") from _TORCH_SIM_IMPORT_ERROR
+        raise DependencyError(
+            "torch-sim",
+            "batched LBFGS",
+            "pip install torch-sim",
+        ) from _TORCH_SIM_IMPORT_ERROR
     if not atoms_list:
         return [], [], []
 
@@ -419,7 +445,7 @@ def try_optimize_independent_lbfgs(
         return None
     try:
         return optimize_independent_lbfgs(model, list(atoms_list), fmax=fmax, max_steps=max_steps)
-    except (ImportError, RuntimeError, TypeError, ValueError, OSError) as exc:
+    except _TORCHSIM_PROBE_ERRORS as exc:
         logger.debug("Batched LBFGS unavailable; caller should fall back: %s", exc)
         return None
 
@@ -465,7 +491,7 @@ class TorchSimBatchMixin:
             self._torchsim_model = self._build_torchsim_model()
             self._supports_batch_evaluation = True
             return self._torchsim_model
-        except (ImportError, RuntimeError, TypeError, ValueError, AttributeError, OSError) as exc:
+        except _TORCHSIM_PROBE_ERRORS as exc:
             logger.debug("%s TorchSim model unavailable: %s", type(self).__name__, exc)
             self._torchsim_probe_failed = True
             self._supports_batch_evaluation = False

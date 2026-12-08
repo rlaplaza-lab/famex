@@ -94,10 +94,9 @@ class LocalIRCStrategy(BaseStrategy):
             verbose=verbose,
         )
 
-        if verbose >= 1:
-            logger.info("Starting IRC calculation from transition state")
-            logger.info("Direction: %s, Max steps: %s, Step size: %s", direction, steps, step_size)
-            logger.info("Force threshold: %s eV/Å", fmax)
+        logger.info("Starting IRC calculation from transition state")
+        logger.info("Direction: %s, Max steps: %s, Step size: %s", direction, steps, step_size)
+        logger.info("Force threshold: %s eV/Å", fmax)
 
         forward_path: list[Atoms] = []
         backward_path: list[Atoms] = []
@@ -155,11 +154,10 @@ class LocalIRCStrategy(BaseStrategy):
                 current_forces = current.get_forces()
                 max_force = float(np.max(np.abs(current_forces)))
                 if max_force < fmax:
-                    if verbose >= 2:
-                        logger.debug(
-                            "IRC converged to minimum (max force: %.6f eV/Å), optimizing endpoint",
-                            max_force,
-                        )
+                    logger.debug(
+                        "IRC converged to minimum (max force: %.6f eV/Å), optimizing endpoint",
+                        max_force,
+                    )
                     path.append(snapshot(_polish_endpoint(current)))
                     branch_converged = True
                     break
@@ -193,20 +191,46 @@ class LocalIRCStrategy(BaseStrategy):
             calculator = tips["forward"].calc or tips["backward"].calc
             supports_batch = StrategyUtils.check_batch_support(calculator)
             pending_polish: list[tuple[str, Atoms]] = []
+            pending_frames: dict[str, Atoms] = {}
 
             for _step in range(max_steps):
                 eval_labels = [label for label, is_active in active.items() if is_active]
                 if not eval_labels:
                     break
 
-                _energies, forces_list, supports_batch = (
+                batch_energies, forces_list, supports_batch = (
                     StrategyUtils.calculate_batch_energies_forces(
                         [tips[label] for label in eval_labels],
                         calculator,
                         supports_batch,
                     )
                 )
-                for label, forces in zip(eval_labels, forces_list, strict=True):
+                if len(batch_energies) != len(eval_labels) or len(forces_list) != len(eval_labels):
+                    logger.warning(
+                        "IRC batch size mismatch (energies=%s, forces=%s, tips=%s); "
+                        "falling back to per-tip evaluation",
+                        len(batch_energies),
+                        len(forces_list),
+                        len(eval_labels),
+                    )
+                    batch_energies, forces_list, supports_batch = (
+                        StrategyUtils.calculate_batch_energies_forces(
+                            [tips[label] for label in eval_labels],
+                            calculator,
+                            False,
+                        )
+                    )
+                energy_by_label = dict(zip(eval_labels, batch_energies, strict=False))
+                for label in list(pending_frames):
+                    if label not in energy_by_label:
+                        continue
+                    paths[label].append(
+                        snapshot(
+                            pending_frames.pop(label),
+                            energy=float(energy_by_label[label]),
+                        )
+                    )
+                for label, forces in zip(eval_labels, forces_list, strict=False):
                     force_arr = np.asarray(forces, dtype=float)
                     if float(np.max(np.abs(force_arr))) < fmax:
                         pending_polish.append((label, tips[label]))
@@ -217,8 +241,23 @@ class LocalIRCStrategy(BaseStrategy):
                     if next_atoms is None:
                         active[label] = False
                     else:
-                        paths[label].append(snapshot(next_atoms))
+                        pending_frames[label] = next_atoms
                         tips[label] = next_atoms
+
+            if pending_frames:
+                flush_labels = list(pending_frames.keys())
+                flush_energies, _forces_list, supports_batch = (
+                    StrategyUtils.calculate_batch_energies_forces(
+                        [pending_frames[label] for label in flush_labels],
+                        calculator,
+                        supports_batch,
+                    )
+                )
+                for label, energy in zip(flush_labels, flush_energies, strict=False):
+                    if label in pending_frames:
+                        paths[label].append(
+                            snapshot(pending_frames.pop(label), energy=float(energy))
+                        )
 
             if pending_polish:
                 labels = [label for label, _atoms in pending_polish]
@@ -228,7 +267,8 @@ class LocalIRCStrategy(BaseStrategy):
                     local_optimizer_name=local_optimizer_name,
                 )
                 for label, polished_atoms in zip(labels, polished, strict=True):
-                    paths[label].append(snapshot(polished_atoms))
+                    polished_energy = float(polished_atoms.get_potential_energy())
+                    paths[label].append(snapshot(polished_atoms, energy=polished_energy))
 
             return (
                 paths["forward"],
@@ -241,8 +281,7 @@ class LocalIRCStrategy(BaseStrategy):
         backward_converged = True
         with self.profiler.profile_section("irc_calculation") if self.profiler else nullcontext():
             if direction_key == "both":
-                if verbose >= 2:
-                    logger.debug("Following IRC in forward and backward directions (batched)")
+                logger.debug("Following IRC in forward and backward directions (batched)")
                 forward_path, forward_converged, backward_path, backward_converged = (
                     follow_irc_downhill_both(
                         displace_along_mode(1.0),
@@ -252,14 +291,12 @@ class LocalIRCStrategy(BaseStrategy):
                 )
             else:
                 if direction_key == "forward":
-                    if verbose >= 2:
-                        logger.debug("Following IRC in forward direction")
+                    logger.debug("Following IRC in forward direction")
                     forward_path, forward_converged = follow_irc_downhill(
                         displace_along_mode(1.0), steps
                     )
                 if direction_key == "backward":
-                    if verbose >= 2:
-                        logger.debug("Following IRC in backward direction")
+                    logger.debug("Following IRC in backward direction")
                     backward_path, backward_converged = follow_irc_downhill(
                         displace_along_mode(-1.0), steps
                     )
@@ -279,13 +316,12 @@ class LocalIRCStrategy(BaseStrategy):
             trajectory = [*list(reversed(backward_path)), ts_snapshot]
             irc_converged = backward_converged
 
-        if verbose >= 1:
-            logger.info("IRC calculation completed: %s images generated", len(trajectory))
-            logger.info(
-                "Forward path: %s images, Backward path: %s images",
-                len(forward_path),
-                len(backward_path),
-            )
+        logger.info("IRC calculation completed: %s images generated", len(trajectory))
+        logger.info(
+            "Forward path: %s images, Backward path: %s images",
+            len(forward_path),
+            len(backward_path),
+        )
 
         result = self.prepare_result(
             trajectory,
@@ -374,11 +410,10 @@ class LocalIRCStrategy(BaseStrategy):
             msg = "IRC transition vector has zero norm"
             raise RuntimeError(msg)
 
-        if verbose >= 2:
-            logger.debug(
-                "IRC transition vector from mode %.1f cm^-1",
-                float(frequencies[mode_idx]),
-            )
+        logger.debug(
+            "IRC transition vector from mode %.1f cm^-1",
+            float(frequencies[mode_idx]),
+        )
         return mode / norm, hessian_used
 
 

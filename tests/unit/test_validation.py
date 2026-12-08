@@ -36,6 +36,7 @@ class TestFAMEXError:
         assert error.dependency == "torch"
         assert error.purpose == "calculations"
         assert error.install_command == "pip install torch"
+        assert error.suggestion == "Install with: pip install torch"
         assert isinstance(error, ImportError)
 
     def test_deps_require_raises_dependency_error(self):
@@ -58,6 +59,8 @@ class TestFAMEXError:
         assert error.backend == "so3lr"
         assert error.available_backends == available
         assert error.operation == "optimization"
+        assert error.suggestion is not None
+        assert "Available backends" in error.suggestion
 
     def test_backend_error_no_available_backends(self):
         """Test BackendError when no backends are available."""

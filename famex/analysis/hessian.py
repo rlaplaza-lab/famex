@@ -407,8 +407,7 @@ class HessianCalculator:
                 adaptive_delta=self.adaptive_delta,
             )
         ):
-            if self.verbose >= 1:
-                logger.info("Using ASE Vibrations for Hessian calculation")
+            logger.info("Using ASE Vibrations for Hessian calculation")
             ase_hessian = hessian_via_ase(
                 atoms=self.atoms,
                 calculator=self.calculator,
@@ -570,7 +569,7 @@ class HessianCalculator:
                 return self._get_forces_displaced(atom_index, direction, displacement)
             except (RuntimeError, ValueError, OSError) as e:
                 last_error = e
-                if attempt < self.max_retries - 1 and self.verbose >= 2:
+                if attempt < self.max_retries - 1:
                     coord_name = COORD_NAMES[direction]
                     logger.debug(
                         "Retry %s/%s for atom %s, %s-displacement %s Å: %s",
@@ -606,11 +605,10 @@ class HessianCalculator:
         if displacement_set is None:
             return None
 
-        if self.verbose >= 1:
-            logger.info(
-                "Symmetry-reduced FD Hessian via libmolsymm: %d unique ± displacements",
-                unique_displacement_count(displacement_set),
-            )
+        logger.info(
+            "Symmetry-reduced FD Hessian via libmolsymm: %d unique ± displacements",
+            unique_displacement_count(displacement_set),
+        )
 
         return evaluate_symmetry_reduced_hessian(
             self.atoms,
@@ -793,17 +791,15 @@ class HessianCalculator:
         best_delta = current_delta
 
         for iteration in range(self.max_iterations):
-            if self.verbose >= 1:
-                logger.info(
-                    "Adaptive delta iteration %s: trying δ=%.4f Å", iteration + 1, current_delta
-                )
+            logger.info(
+                "Adaptive delta iteration %s: trying δ=%.4f Å", iteration + 1, current_delta
+            )
 
             # Compute Hessian at current delta
             try:
                 hessian_current = self._calculate_hessian_at_delta(current_delta)
             except RuntimeError as e:
-                if self.verbose >= 1:
-                    logger.warning("  Failed at delta=%.4f: %s", current_delta, e)
+                logger.warning("  Failed at delta=%.4f: %s", current_delta, e)
                 # Try smaller delta
                 current_delta = current_delta / 2.0
                 if current_delta < min_delta:
@@ -815,16 +811,14 @@ class HessianCalculator:
             try:
                 hessian_half = self._calculate_hessian_at_delta(half_delta)
             except RuntimeError as e:
-                if self.verbose >= 1:
-                    logger.warning("  Failed at half-delta=%.4f: %s", half_delta, e)
+                logger.warning("  Failed at half-delta=%.4f: %s", half_delta, e)
                 # Use current result
                 return hessian_current
 
             # Estimate noise level
             noise_estimate = estimate_richardson_noise(hessian_current, hessian_half)
 
-            if self.verbose >= 1:
-                logger.info("  Noise estimate: %.2e eV/Å²", noise_estimate)
+            logger.info("  Noise estimate: %.2e eV/Å²", noise_estimate)
 
             # Track best result
             if noise_estimate < best_noise:
@@ -834,25 +828,20 @@ class HessianCalculator:
 
             # Check convergence
             if noise_estimate < self.target_noise:
-                if self.verbose >= 1:
-                    logger.info("  Converged! Noise below threshold %.2e", self.target_noise)
+                logger.info("  Converged! Noise below threshold %.2e", self.target_noise)
                 return hessian_current
 
             if noise_estimate > self.target_noise * 100:  # Way too noisy
                 # Try smaller delta
                 current_delta = half_delta
                 if current_delta < min_delta:
-                    if self.verbose >= 1:
-                        logger.warning(
-                            "  Delta %.4f below minimum, using best result.", current_delta
-                        )
+                    logger.warning("  Delta %.4f below minimum, using best result.", current_delta)
                     break
             else:
                 # Acceptable noise level
                 break
 
-        if self.verbose >= 1:
-            logger.info("Final delta: %.4f Å, noise: %.2e eV/Å²", best_delta, best_noise)
+        logger.info("Final delta: %.4f Å, noise: %.2e eV/Å²", best_delta, best_noise)
 
         if best_hessian is None:
             msg = "Adaptive delta selection failed to produce any valid Hessian"
@@ -926,12 +915,11 @@ class HessianCalculator:
         n_coords = 3 * n_atoms
         hessian = np.zeros((n_coords, n_coords))
 
-        if self.verbose >= 2:
-            logger.info(
-                "Calculating Hessian for %s atoms using %s", n_atoms, type(self.scheme).__name__
-            )
-            if self.n_workers and self.n_workers > 1:
-                logger.info("Using %s parallel workers", self.n_workers)
+        logger.debug(
+            "Calculating Hessian for %s atoms using %s", n_atoms, type(self.scheme).__name__
+        )
+        if self.n_workers and self.n_workers > 1:
+            logger.debug("Using %s parallel workers", self.n_workers)
 
         forces_ref = None
         if isinstance(self.scheme, ForwardDifferenceScheme):
@@ -939,11 +927,11 @@ class HessianCalculator:
 
         want_parallel = self.n_workers is not None and self.n_workers > 1 and not self.richardson
         use_parallel = want_parallel and self._supports_parallel_workers()
-        if want_parallel and not use_parallel and self.verbose >= 1:
+        if want_parallel and not use_parallel:
             logger.warning("Calculator has no copy() method; computing Hessian serially")
 
         use_progress_bar = self.verbose >= 3 and HAS_TQDM and not use_parallel
-        start_time = time.perf_counter() if self.verbose >= 1 else None
+        start_time = time.perf_counter()
 
         if use_parallel:
             with ThreadPoolExecutor(max_workers=self.n_workers) as executor:
@@ -955,8 +943,7 @@ class HessianCalculator:
 
                 # Collect results as they complete with progress tracking
                 completed = 0
-                if self.verbose >= 1:
-                    logger.info("Computing %s columns in parallel...", n_coords)
+                logger.info("Computing %s columns in parallel...", n_coords)
 
                 for future in as_completed(futures):
                     j = futures[future]  # Get column index from future mapping
@@ -964,17 +951,16 @@ class HessianCalculator:
                         _, column = future.result()
                         hessian[:, j] = column
                         completed += 1
-                        if self.verbose >= 2:
-                            elapsed = time.perf_counter() - (start_time or 0)
-                            rate = completed / elapsed if elapsed > 0 else 0
-                            eta = (n_coords - completed) / rate if rate > 0 else 0
-                            logger.debug(
-                                "Completed %s/%s columns (%.1f cols/s, ETA: %.1fs)",
-                                completed,
-                                n_coords,
-                                rate,
-                                eta,
-                            )
+                        elapsed = time.perf_counter() - (start_time or 0)
+                        rate = completed / elapsed if elapsed > 0 else 0
+                        eta = (n_coords - completed) / rate if rate > 0 else 0
+                        logger.debug(
+                            "Completed %s/%s columns (%.1f cols/s, ETA: %.1fs)",
+                            completed,
+                            n_coords,
+                            rate,
+                            eta,
+                        )
                     except RuntimeError as e:
                         msg = hessian_column_failure_message(j, self.indices, n_coords, e)
                         raise RuntimeError(msg) from e
@@ -991,7 +977,7 @@ class HessianCalculator:
                     msg = hessian_column_failure_message(j, self.indices, n_coords, e)
                     raise RuntimeError(msg) from e
 
-                if self.verbose >= 2 and not use_progress_bar:
+                if not use_progress_bar:
                     elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
                     rate = (j + 1) / elapsed if elapsed > 0 else 0
                     eta = (n_coords - j - 1) / rate if rate > 0 else 0
@@ -1009,7 +995,6 @@ class HessianCalculator:
             calculator=self.calculator,
         )
 
-        if self.verbose >= 1:
-            elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
-            logger.info("Hessian calculation completed in %.2f seconds", elapsed)
+        elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
+        logger.info("Hessian calculation completed in %.2f seconds", elapsed)
         return symmetrized

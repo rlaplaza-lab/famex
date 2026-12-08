@@ -262,21 +262,19 @@ def run_frequency_cleanup(
     rng = np.random.default_rng()
 
     if stationary_point_is_clean(frequency_result, target):
-        if verbose >= 1:
-            logger.info(
-                "Frequency cleanup skipped: structure already has %d relevant imaginary mode(s)",
-                relevant_imaginary_count(frequency_result, target),
-            )
+        logger.info(
+            "Frequency cleanup skipped: structure already has %d relevant imaginary mode(s)",
+            relevant_imaginary_count(frequency_result, target),
+        )
         return atoms, frequency_result, 0, {"attempts": attempts, "skipped": True}
 
-    if verbose >= 1:
-        logger.info(
-            "Starting frequency cleanup from current geometry with %s "
-            "(found %d relevant imaginary mode(s), target %d)",
-            cleanup_optimizer,
-            relevant_imaginary_count(frequency_result, target),
-            desired_count,
-        )
+    logger.info(
+        "Starting frequency cleanup from current geometry with %s "
+        "(found %d relevant imaginary mode(s), target %d)",
+        cleanup_optimizer,
+        relevant_imaginary_count(frequency_result, target),
+        desired_count,
+    )
 
     for attempt_idx in range(1, max_attempts + 1):
         n_imaginary_before = relevant_imaginary_count(frequency_result, target)
@@ -287,13 +285,12 @@ def run_frequency_cleanup(
         if attempt_idx > 1:
             amplitude = _BASE_PERTURBATION_AMPLITUDE * (attempt_idx - 1)
             perturbation = _apply_perturbation(atoms, frequency_result, target, amplitude, rng)
-            if verbose >= 1:
-                logger.info(
-                    "Frequency cleanup: applied %s perturbation (amplitude %.3f Å) before retry %d",
-                    perturbation,
-                    amplitude,
-                    attempt_idx,
-                )
+            logger.info(
+                "Frequency cleanup: applied %s perturbation (amplitude %.3f Å) before retry %d",
+                perturbation,
+                amplitude,
+                attempt_idx,
+            )
 
         opt_class = _get_local_optimizer_class(cleanup_optimizer)
         opt_kwargs = prepare_optimizer_kwargs(cleanup_optimizer, explorer)
@@ -323,28 +320,25 @@ def run_frequency_cleanup(
             }
         )
 
-        if verbose >= 1:
-            logger.info(
-                "Frequency cleanup attempt %d/%d: %d -> %d relevant imaginary mode(s)",
-                attempt_idx,
-                max_attempts,
-                n_imaginary_before,
-                n_imaginary_after,
-            )
+        logger.info(
+            "Frequency cleanup attempt %d/%d: %d -> %d relevant imaginary mode(s)",
+            attempt_idx,
+            max_attempts,
+            n_imaginary_before,
+            n_imaginary_after,
+        )
 
         if stationary_point_is_clean(frequency_result, target):
-            if verbose >= 1:
-                logger.info("Frequency cleanup succeeded after %d attempt(s)", attempt_idx)
+            logger.info("Frequency cleanup succeeded after %d attempt(s)", attempt_idx)
             break
     final_imaginary_count = relevant_imaginary_count(frequency_result, target)
     if not stationary_point_is_clean(frequency_result, target):
-        if verbose >= 1:
-            logger.warning(
-                "Frequency cleanup finished without reaching target "
-                "(%d relevant imaginary mode(s), wanted %d)",
-                final_imaginary_count,
-                desired_count,
-            )
+        logger.warning(
+            "Frequency cleanup finished without reaching target "
+            "(%d relevant imaginary mode(s), wanted %d)",
+            final_imaginary_count,
+            desired_count,
+        )
     cleanup_summary = {
         "attempts": attempts,
         "skipped": False,

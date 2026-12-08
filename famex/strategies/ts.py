@@ -15,7 +15,7 @@ from famex.strategies.helpers import (
     _run_local_optimization_common,
     _validate_ts_optimization_setup,
     build_optimizer_kwargs,
-    enforce_require_ts,
+    finalize_ts_frequency_result,
     force_fd_frequency_kwargs,
     resolve_require_ts,
     validate_ts_structure,
@@ -61,7 +61,7 @@ class LocalTSStrategy(BaseStrategy):
         _validate_ts_optimization_setup(self.explorer.backend, local_optimizer_name)
 
         def post_ts_optimization_hook(opt: Any, atoms: Atoms, opt_kwargs: dict[str, Any]) -> None:
-            if hasattr(opt, "hessian_calls") and verbose >= 1:
+            if hasattr(opt, "hessian_calls"):
                 logger.info(
                     "Hessian computed %s time(s) over %s steps (update_freq=%s)",
                     opt.hessian_calls,
@@ -91,7 +91,7 @@ class LocalTSStrategy(BaseStrategy):
             calculate_frequencies=calculate_frequencies,
             temperature=temperature,
             prepare_optimizer_kwargs=_prepare,
-            post_optimization_hook=post_ts_optimization_hook if verbose >= 1 else None,
+            post_optimization_hook=post_ts_optimization_hook,
             validation_hook=(
                 ts_validation_hook if validate_ts and not calculate_frequencies else None
             ),
@@ -108,37 +108,16 @@ class LocalTSStrategy(BaseStrategy):
         freq_val = result.get("frequency_analysis")
         freq_analysis = freq_val if isinstance(freq_val, dict) else None
 
-        if validate_ts and calculate_frequencies and isinstance(freq_analysis, dict):
-            ts_info = freq_analysis.get("ts_analysis")
-            result["ts_validation"] = (
-                ts_info
-                if isinstance(ts_info, dict)
-                else {
-                    "is_transition_state": bool(freq_analysis.get("is_ts")),
-                    "n_imaginary_frequencies": freq_analysis.get("n_imaginary_frequencies"),
-                }
-            )
-
-        if freq_analysis is None:
-            ts_val = result.get("ts_validation")
-            if isinstance(ts_val, dict) and "n_imaginary_frequencies" in ts_val:
-                freq_analysis = {
-                    "n_imaginary_frequencies": ts_val["n_imaginary_frequencies"],
-                    "is_ts": ts_val.get("is_transition_state"),
-                    "ts_analysis": ts_val,
-                }
-
-        freq_analysis = enforce_require_ts(
+        finalize_ts_frequency_result(
+            result,
+            optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
+            self.explorer,
+            validate_ts=validate_ts and calculate_frequencies,
             require_ts=require_ts,
-            atoms=optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
-            explorer=self.explorer,
             freq_analysis=freq_analysis,
             check_converged=(False if not result.get("converged") else None),
             temperature=temperature,
         )
-        if require_ts and freq_analysis is not None:
-            result["frequency_analysis"] = freq_analysis
-            result["is_ts"] = freq_analysis.get("is_ts")
         return result
 
 
