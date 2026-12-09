@@ -54,7 +54,7 @@ No. Both embedders only produce a starting geometry — run `famex minima` (or t
 
 ### How do I specify charge and spin?
 
-CLI: `--default-charge` and `--default-spin`. Python: `Explorer(..., default_charge=0, default_spin=1)`. Values are written to `atoms.info` when missing. Required for consistent UMA/MACE/Orb results on charged or open-shell systems. For non-`omol` UMA tasks (`omat`, `oc20`, …), use `--default-spin 0`.
+CLI: `--default-charge` and `--default-spin`. Python: `Explorer(..., default_charge=0, default_spin=1)`. Values are written to `atoms.info` when missing. Used across charge/spin-aware backends (`uma`, `aimnet2`, `mace`, `orb`, `so3lr`, `tblite`, `pyscf`) for consistent results on charged or open-shell systems. For non-`omol` UMA tasks (`omat`, `oc20`, …), use `--default-spin 0`.
 
 ### How do I choose a UMA task or fine-tune?
 
@@ -69,7 +69,7 @@ famex minima --strategy local molecule.xyz --constraints "fix 0,1,2"
 famex minima --strategy local molecule.xyz --constraints "fix 0,1; harmonic_bond 2,3 k=5.0"
 ```
 
-Supported types: `fix`, `harmonic_position`, `harmonic_bond`, `harmonic_angle`, `fixinternals_bond`, `fixinternals_angle`, `fixinternals_dihedral`. See [Global Options](USER_GUIDE.md#global-options).
+Supported types: `fix`, `harmonic_position`, `harmonic_bond` (symmetric two-sided harmonic restraint), `harmonic_angle`, `fixinternals_bond`, `fixinternals_angle`, `fixinternals_dihedral` (multiple `fixinternals_*` specs are combined into one coupled `FixInternals`). See [Global Options](USER_GUIDE.md#global-options).
 
 ## Troubleshooting
 
@@ -109,7 +109,7 @@ They require incompatible `e3nn` versions. Use separate conda environments (see 
 
 ### How do I speed up calculations?
 
-Use a GPU (`--device cuda`) when available, or relax `--fmax` / `--steps` while prototyping.
+Use a GPU (`--device cuda`) when available, install optional `torch-sim` for packed multi-structure batching (AIMNet2 batches natively), keep point-group symmetry enabled for symmetry-reduced finite-difference Hessians, or relax `--fmax` / `--steps` while prototyping.
 
 ### Which backend is fastest?
 

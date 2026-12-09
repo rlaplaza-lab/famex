@@ -928,7 +928,7 @@ def _common_explorer_options(*, include_freq: bool = True) -> Callable[[Any], An
                         type=int,
                         default=DEFAULT_MODE_FRAMES,
                         show_default=True,
-                        help="Frames per vibrational-mode animation.",
+                        help="Frames per vibrational-mode animation (minimum 3).",
                     ),
                     click.option(
                         "--mode-amplitude",
@@ -1527,7 +1527,7 @@ def path(
     """Reaction path optimization using various strategies.
 
     Strategies:
-    - interpolate: Raw geodesic interpolation (no optimization)
+    - interpolate: Raw path interpolation via --interp (linear, geodesic, or idpp; no optimization)
     - neb: Nudged Elastic Band path optimization
     - cineb: Climbing Image NEB path optimization
     - irc: IRC path from transition state

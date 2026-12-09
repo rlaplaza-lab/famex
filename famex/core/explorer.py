@@ -82,10 +82,13 @@ class Explorer:
     model_name : str, optional
         Name of the specific model to use. If None, uses backend defaults.
     model_path : str, optional
-        Path to local model file (required for SO3LR, optional for others).
+        Path to a local model file (supported by ``aimnet2`` and ``pet``;
+        ignored with a warning for other backends; ``aimnet2`` requires a safe
+        relative path under the working directory).
     device : str, optional
         Device for computations ("cpu" or "cuda"). For MLIP backends, defaults
-        to CUDA when available. TBLite is CPU-only and raises if CUDA is requested.
+        to CUDA when available. TBLite and PySCF are CPU-only and raise if CUDA
+        is requested.
     task_name : str, optional
         UMA task head (``omol``, ``omat``, ``oc20``, …). Ignored for other backends.
         Defaults to ``omol`` when using UMA.
@@ -103,6 +106,7 @@ class Explorer:
 
         - ``default``: Auto-select based on target (default)
         - ``sella``: SELLA optimizer
+        - ``sella-analytical``: SELLA optimizer with analytical Hessians
         - ``lbfgs``: L-BFGS optimizer
         - ``bfgs``: BFGS optimizer
         - ``fire``: FIRE optimizer
@@ -536,7 +540,8 @@ class Explorer:
         """Create Explorer instance from a geometry file.
 
         This is a convenience method that loads a molecular structure from a file
-        and creates an Explorer instance ready for optimization.
+        and creates an Explorer instance ready for optimization. For multi-frame
+        files, the last frame (``geom[-1]``) is selected with a warning.
 
         Parameters
         ----------
@@ -933,7 +938,10 @@ class Explorer:
         output_dir : str or Path
             Directory that receives one XYZ file per mode.
         atoms : Atoms, optional
-            Equilibrium structure. Uses the first loaded structure when omitted.
+            Equilibrium structure. Uses the initial loaded structure
+            (``self.atoms_list[0]``) when omitted — pass
+            ``result["optimized_atoms"]`` to animate modes around an optimized
+            geometry.
         which : {"all", "imaginary"}
             Modes to write when ``mode_indices`` is omitted.
         mode_indices : list of int, optional
@@ -980,7 +988,9 @@ class Explorer:
         Parameters
         ----------
         atoms : Atoms, optional
-            Structure to analyze (uses first in atoms_list if None).
+            Structure to analyze. Uses the initial loaded structure
+            (``self.atoms_list[0]``) when omitted — pass
+            ``result["optimized_atoms"]`` to analyze an optimized geometry.
         delta : float, default DEFAULT_FD_HESSIAN_DELTA
             Finite-difference step size in Å for the Hessian.
         method : str, default "auto"

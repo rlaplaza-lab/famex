@@ -89,9 +89,11 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
 ```
 
 `FAMEXError`, `BackendError`, `DependencyError`, and `DownloadError` are also
-re-exported from `famex.utils.validation` (and the first three from the
-top-level `famex` package). `BackendError` and `DependencyError` subclass
-`ImportError`. `DownloadError` covers failed model downloads.
+re-exported from `famex.core` (along with `StrategyError` and
+`StrategyNotFoundError`) and `famex.utils.validation`, and the first three from
+the top-level `famex` package. `BackendError` and `DependencyError` subclass
+`ImportError`. `DownloadError` covers failed HTTP downloads (model checkpoints
+and PubChem lookups).
 
 `Explorer` accepts `constraints` as a string or ASE constraint list; dict form
 raises `NotImplementedError`.
@@ -219,9 +221,21 @@ raises `NotImplementedError`.
 
 ## Potentials
 
+Top-level `famex` and `famex.potentials` lazily export the backend potential
+classes (`UMAPotential`, `AIMNet2Potential`, `MACEPotential`, `OrbPotential`,
+`PETPotential`, `SO3LRPotential`, `TBLitePotential`, `PySCFPotential`, and
+`MockCalculator`) together with their convenience factory functions
+(`get_uma_calculator`, `get_aimnet2_calculator`, `get_mace_calculator`,
+`get_orb_calculator`, `get_pet_calculator`, `get_so3lr_calculator`,
+`get_tblite_calculator`, and `get_pyscf_calculator`).
+
 ```{eval-rst}
 .. automodule:: famex.potentials.base_potential
    :members: BasePotential
+
+.. automodule:: famex.potentials
+   :members: get_uma_calculator, get_aimnet2_calculator, get_mace_calculator, get_orb_calculator, get_pet_calculator, get_so3lr_calculator, get_tblite_calculator, get_pyscf_calculator
+   :noindex:
 ```
 
 ## Logging

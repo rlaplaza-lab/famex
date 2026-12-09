@@ -181,7 +181,9 @@ if freq_result["is_ts"]:
     print("Valid transition state")
 # or explicitly:
 n_imag = freq_result["ts_analysis"]["n_imaginary_frequencies"]
-explorer.save_vibrational_modes(freq_result, "ts_modes", which="imaginary")
+explorer.save_vibrational_modes(
+    freq_result, "ts_modes", atoms=result["optimized_atoms"], which="imaginary"
+)
 ```
 
 Gas-phase free energies: [Frequencies and thermochemistry](USER_GUIDE.md#frequencies-and-thermochemistry). See `examples/thermochemistry.py`.

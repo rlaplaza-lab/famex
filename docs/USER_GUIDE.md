@@ -82,7 +82,7 @@ FAMEX assembles each side into one complex, then finds an atom correspondence (O
 
 ### Global Options
 
-`minima`, `ts`, and `path` share these options. `famex cache` does not take them. `--freq`, `--temperature`, `--cleanup-frequencies`, and the vibrational-mode animation flags apply to `minima` and `ts` only.
+`minima`, `ts`, and `path` share these options. `famex cache` does not take them. `--freq`, `--temperature`, `--cleanup-frequencies`, and the vibrational-mode animation flags apply to `minima` and `ts` only; `--ts-kw` applies to `ts` only (see [Transition State Optimization](#transition-state-optimization)).
 
 ```{list-table}
 :class: options-table
@@ -99,7 +99,7 @@ FAMEX assembles each side into one complex, then finds an atom correspondence (O
   - Override model (see [Default models](#default-models) when omitted)
 * - `--model-path`
   - `None`
-  - Path to model file (if applicable)
+  - Path to local model file (supported by `aimnet2` and `pet`; ignored with a warning for other backends; `aimnet2` requires a safe relative path under the working directory)
 * - `--device`
   - `None`
   - `cpu` or `cuda`. Omitted: CUDA when PyTorch sees a GPU, otherwise CPU. `tblite` and `pyscf` stay on CPU and reject CUDA
@@ -121,12 +121,9 @@ FAMEX assembles each side into one complex, then finds an atom correspondence (O
 * - `--optimizer-kw`
   - `None`
   - Optimizer kwargs as key=value, repeatable
-* - `--ts-kw`
-  - `None`
-  - `ts` only. TS optimizer kwargs as key=value, repeatable
 * - `--constraints`
   - `None`
-  - Constraints spec string; e.g., `'fix 0,1; harmonic_bond 2,3 k=5.0; fixinternals_bond 4,5 value=1.25'`
+  - Constraints spec string; e.g., `'fix 0,1; harmonic_bond 2,3 k=5.0; fixinternals_bond 4,5 value=1.25'`. `harmonic_bond` is a symmetric two-sided harmonic restraint; multiple `fixinternals_*` specs are combined into one coupled `FixInternals`; `Explorer` constraints are applied idempotently
 * - `--verbose`, `-v`
   - `0` (quiet)
   - `0` quiet / `1` normal / `2+` debug. Same scale as `Explorer(verbose=…)`; CLI default is `0`, Python default is `1`.
@@ -252,6 +249,8 @@ The default file follows the target. `local` omits the strategy name.
 
 `--write-modes` writes one multi-frame XYZ per mode under `{output_stem}_modes/` (e.g. `water.minima_modes/mode_000_1234.5cm-1.xyz`). Frame 0 is the optimized geometry; peak displacement is `--mode-amplitude`. Interpolated minima use an `image{i}_` prefix and skip images without frequency analysis.
 
+When `--freq`, `--cleanup-frequencies`, or `--write-modes` runs frequency analysis, a companion `{output_stem}.json` file is written alongside the XYZ output with frequencies, thermochemistry, and validation metadata.
+
 ### Transition State Optimization
 
 Find and optimize transition state structures.
@@ -313,6 +312,9 @@ Find and optimize transition state structures.
 * - `--dhs-switch-thresh`
   - `1.5`
   - DHS distance below which small_step is used
+* - `--ts-kw`
+  - `None`
+  - TS optimizer kwargs as `key=value`, repeatable (`famex ts` only)
 * - `--require-ts/--allow-ts`
   - `--allow-ts`
   - For all `famex ts` strategies: raise unless the result is vibrationally a first-order saddle (exactly one imaginary mode). For growing string, whether the two sides formally met does not affect this check.
@@ -376,6 +378,8 @@ The default file is always the single optimized saddle.
 - The search geometry that is not the default file: `{input}.ts.{strategy}_path.xyz` (interpolation guess, CI-NEB band, DHS bracket images, or the growing-string path from reactant to product)
 
 `--write-modes` writes the same mode animations as `minima`, in a directory beside the TS geometry file (`{output_stem}_modes/`).
+
+When `--freq`, `--cleanup-frequencies`, `--write-modes`, or `--require-ts` runs frequency analysis, a companion `{output_stem}.json` file is written alongside the TS XYZ output.
 
 ### Reaction Path Optimization
 
@@ -470,7 +474,7 @@ Manages the on-disk model cache (downloaded checkpoints for any backend that use
 
 ```bash
 famex cache info              # Show cache directory, size, and cached models
-famex cache verify            # Checksum-verify cached model files
+famex cache verify            # Checksum-verify cached model files (exits non-zero on corruption)
 famex cache clear             # Clear entire cache (prompts for confirmation)
 famex cache clear --model M   # Clear one model entry
 famex cache clear --yes       # Skip confirmation prompt
@@ -561,12 +565,13 @@ result = explorer.run(fmax=0.05, steps=1000, calculate_frequencies=False)
 # famex.io.run_output.write_run_outputs(..., history=True).
 result = explorer.run(record_history=True)
 
-# Load from file
+# Load from file (multi-frame files select the last frame with a warning), SMILES, or reaction SMILES
 explorer = Explorer.from_file("molecule.xyz", backend="uma", target="minima")
 explorer = Explorer.from_smiles("CCO", backend="uma", target="minima", strategy="local")
+rxn_explorer = Explorer.from_reaction("C=CC=C.C=C>>C1CCC=CC1", backend="uma", target="ts", strategy="interpolate")
 
-# Calculate frequencies (after optimization or on any structure)
-freq_result = explorer.calculate_frequencies(atoms=None, delta=0.01, method="auto")
+# Calculate frequencies on the optimized structure (omitting atoms uses self.atoms_list[0])
+freq_result = explorer.calculate_frequencies(result["optimized_atoms"], delta=0.01, method="auto")
 # TS check: freq_result["is_ts"] or freq_result["ts_analysis"]["n_imaginary_frequencies"] == 1
 
 # Save results
@@ -576,7 +581,7 @@ explorer.save_trajectory(path, "path.xyz")
 
 # One multi-frame XYZ per mode. which="imaginary" keeps frequencies below -50 cm⁻¹.
 # famex.io.write_vibrational_modes writes the same files without an Explorer.
-explorer.save_vibrational_modes(freq_result, "water.minima_modes")
+explorer.save_vibrational_modes(freq_result, "water.minima_modes", atoms=result["optimized_atoms"])
 ```
 
 ### Run Result Keys
@@ -602,14 +607,20 @@ Strategy results always include `optimized_atoms` and `strategy`. Common optiona
 * - `converged`, `steps_taken`
   - After optimization. Path NEB/CI-NEB: the band reached `fmax` (images are still returned). `ts` CI-NEB and growing string: the local refinement
 * - `frequency_analysis`
-  - When `calculate_frequencies=True` or `--freq` (also computed when `--require-ts` needs frequencies)
+  - When `calculate_frequencies=True` (`--freq`), `cleanup_frequencies=True` (`--cleanup-frequencies`), or when `--require-ts` needs frequencies
+* - `frequency_cleanup`
+  - Cleanup summary when `cleanup_frequencies=True` (`--cleanup-frequencies`)
+* - `free_energy_correction`, `is_minimum` / `is_ts`
+  - Attached alongside `frequency_analysis` when frequencies are computed
 * - `ts_validation`
   - When `validate_ts=True` (soft check; does not raise). CLI `--require-ts` / `run(require_ts=True)` raises instead of only attaching this key
+* - `performance`
+  - Profiling timing and resource summary when `Explorer(..., profile=True)`
 ```
 
 ### Frequencies and Thermochemistry
 
-`--freq` and `calculate_frequencies=True` attach `frequency_analysis`. Frequencies are in cm⁻¹, with imaginary modes negative. `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums.
+`--freq` and `calculate_frequencies=True` attach `frequency_analysis`. Translational and rotational modes are projected out in mass-weighted Eckart coordinates before diagonalization. Frequencies are in cm⁻¹, with imaginary modes negative; `FrequencyAnalysis.is_minima()` partitions negative modes into significant imaginary (`< -threshold`), moderate negative (`[-threshold, small_negative_cutoff]`), and small negative (`(small_negative_cutoff, 0)`). `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums.
 
 `FrequencyAnalysis.calculate_hessian(method=...)` returns a Cartesian Hessian, or `None` when `method="direct_frequencies"` (frequencies only). Use `require_hessian` when a matrix is required. `Explorer.calculate_frequencies(save_hessian=True)` raises if no Hessian was produced.
 
@@ -653,7 +664,12 @@ By default, FAMEX uses [libmolsymm](https://github.com/rlaplaza-lab/libmolsymm/)
 
 - Disable with `--no-symmetry` / `Explorer(..., symmetry=False)`.
 - Enforce a group with `--point-group C2v` / `point_group="C2v"`: the input must fit within `--symmetry-tolerance` (default `1e-3` Å); FAMEX then projects the geometry onto that group, or raises a clear error if it does not fit.
+- When point-group symmetry is active, finite-difference Hessians automatically use `libmolsymm` `DisplacementSet` to reduce the number of displaced force evaluations.
 - Path strategies (NEB, CI-NEB, GSM, DHS, IRC, interpolate) only keep projection active when the endpoints share the same point group and principal axis; otherwise path forces/Hessians are left alone.
+
+### Batched multi-structure evaluation (TorchSim & AIMNet2)
+
+When optional [`torch-sim`](https://github.com/TorchSim/torch-sim) is installed, UMA, MACE, Orb, and PET automatically use packed multi-structure evaluation and batched independent LBFGS (for unconstrained, non-symmetry-projected runs) across NEB, CI-NEB, GSM, DHS, IRC, minima interpolation, and `PathManager.path_energies`, with GPU memory gating and automatic serial fallback on OOM. AIMNet2 uses a native stacked TorchScript batch evaluator without requiring `torch-sim`.
 
 ### Default Models
 
