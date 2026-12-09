@@ -118,6 +118,7 @@ class CentralDifferenceScheme:
         forces_minus: np.ndarray | None,
         forces_ref: np.ndarray | None,
         delta: float,
+        **kwargs: Any,
     ) -> np.ndarray:
         """Compute Hessian column using central differences.
 
@@ -211,7 +212,7 @@ class FivePointCentralDifferenceScheme:
     Notes
     -----
     - Requires forces at 4 displacement points: ±δ and ±2δ (4 force calculations per column)
-    - Highest accuracy (4th order) but slowest
+    - High accuracy (4th order); slower than 3-point central
     - Best for high-accuracy applications where computation time is acceptable
     - Compatible with Richardson extrapolation (can achieve 6th+ order effectively)
     - May be sensitive to very large displacements (>2δ approaching bond lengths)
@@ -271,11 +272,6 @@ class FivePointCentralDifferenceScheme:
         # - H = ∂²E/∂x² (Hessian of energy)
         # - dF/dx = ∂(-∇E)/∂x = -∂²E/∂x² = -H
         # - Therefore: H = -dF/dx
-        #
-        # The 3-point scheme computes: -(F_plus - F_minus)/(2*delta) = (F_minus - F_plus)/(2*delta)
-        # This is dF/dx (first derivative of forces), and we return it directly as H = -dF/dx.
-        #
-        # For 5-point, we use the first derivative stencil instead of second derivative
         hessian_col = (-forces_plus2 + 8 * forces_plus - 8 * forces_minus + forces_minus2) / (
             12 * delta
         )

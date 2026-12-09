@@ -52,11 +52,19 @@ class _Session:
         self.headers: dict[str, str] = {}
         self._responses = list(responses)
         self.calls: list[str] = []
+        self.allow_redirects_calls: list[bool] = []
         self.closed = False
 
-    def get(self, url: str, timeout: float | None = None) -> _Response:
-        _ = timeout  # match requests.Session.get signature
+    def get(
+        self,
+        url: str,
+        timeout: float | None = None,
+        allow_redirects: bool = True,
+        stream: bool = False,
+    ) -> _Response:
+        _ = timeout, stream  # match requests.Session.get signature
         self.calls.append(url)
+        self.allow_redirects_calls.append(allow_redirects)
         if not self._responses:
             raise AssertionError(f"unexpected request {url}")
         return self._responses.pop(0)
@@ -90,11 +98,27 @@ class TestPubChemQuery:
             parse_pubchem_query("a" * 1025)
         with pytest.raises(ValueError, match="digits"):
             parse_pubchem_query("1" * 13)
+        with pytest.raises(ValueError, match="ASCII digits"):
+            parse_pubchem_query("cid:aspirin")
+        with pytest.raises(ValueError, match="ASCII digits"):
+            parse_pubchem_query("pubchem:cid:abc")
+        with pytest.raises(ValueError, match="ASCII digits"):
+            parse_pubchem_query("cid:\u0662\u0662\u0664\u0664")
+        assert parse_pubchem_query("\u0662\u0662\u0664\u0664") == (
+            "name",
+            "\u0662\u0662\u0664\u0664",
+        )
+        with pytest.raises(ValueError, match="Invalid PubChem name"):
+            parse_pubchem_query(".")
+        with pytest.raises(ValueError, match="Invalid PubChem name"):
+            parse_pubchem_query("..")
+        with pytest.raises(ValueError, match="Invalid PubChem name"):
+            parse_pubchem_query("pubchem:..")
 
 
 class TestPubChemDownload:
     def test_uses_3d_conformer(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _patch_session(
+        session = _patch_session(
             monkeypatch,
             [
                 _Response(200, payload=_NAME_JSON),
@@ -110,6 +134,14 @@ class TestPubChemDownload:
         assert geom.info["smiles"] == "O"
         assert geom.charge == 0
         assert geom.mult == 1
+        assert session.allow_redirects_calls == [False, False, False]
+
+    def test_empty_sdf_list_raises_value_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from famex.io.pubchem import _geometry_from_sdf
+
+        monkeypatch.setattr("famex.io.pubchem.ase_read", lambda *_args, **_kwargs: [])
+        with pytest.raises(ValueError, match="empty"):
+            _geometry_from_sdf("dummy", cid=962, charge=0)
 
     def test_retries_while_pubchem_is_busy(self, monkeypatch: pytest.MonkeyPatch) -> None:
         session = _patch_session(

@@ -64,16 +64,27 @@ def normalize_bonds(raw: Any) -> list[tuple[int, int]]:
 def perceive_bonds(atoms: Atoms) -> list[tuple[int, int]]:
     """Covalent-radius neighbor bonds when ``info['bonds']`` is absent."""
     positions = np.asarray(atoms.get_positions(), dtype=float)
-    numbers = atoms.get_atomic_numbers()
+    numbers = np.asarray(atoms.get_atomic_numbers(), dtype=int)
     n = len(atoms)
     if n < 2:
         return []
-    radii = np.asarray([float(covalent_radii[int(z)]) for z in numbers], dtype=float)
+    max_z = len(covalent_radii)
+    radii = np.asarray(
+        [
+            0.0 if int(z) <= 0 else (float(covalent_radii[int(z)]) if int(z) < max_z else 1.5)
+            for z in numbers
+        ],
+        dtype=float,
+    )
     cutoffs = _COVALENT_SCALE * (radii[:, np.newaxis] + radii[np.newaxis, :])
     diff = positions[:, np.newaxis, :] - positions[np.newaxis, :, :]
     distances = np.linalg.norm(diff, axis=2)
     i_idx, j_idx = np.triu_indices(n, k=1)
-    bonded = distances[i_idx, j_idx] <= cutoffs[i_idx, j_idx]
+    bonded = (
+        (numbers[i_idx] > 0)
+        & (numbers[j_idx] > 0)
+        & (distances[i_idx, j_idx] <= cutoffs[i_idx, j_idx])
+    )
     return [(int(i), int(j)) for i, j in zip(i_idx[bonded], j_idx[bonded], strict=True)]
 
 
@@ -194,7 +205,6 @@ def concatenate_fragments(
         return atoms
 
     symbols: list[str] = []
-    positions: list[np.ndarray] = []
     bonds: list[tuple[int, int]] = []
     atom_maps: list[int | None] = []
     have_any_map = False
@@ -216,14 +226,13 @@ def concatenate_fragments(
             have_any_map = True
             atom_maps.extend(frag_map)
         symbols.extend(frag_symbols)
-        positions.append(frag_pos)
         assembled_pos = (
             frag_pos if len(assembled_pos) == 0 else np.vstack([assembled_pos, frag_pos])
         )
         assembled_symbols.extend(frag_symbols)
         offset += len(frag)
 
-    coords = np.vstack(positions) if positions else np.zeros((0, 3))
+    coords = assembled_pos
     if len(coords):
         coords = coords - coords.mean(axis=0)
     geom = Geometry(atoms=symbols, positions=coords, charge=charge, mult=spin)

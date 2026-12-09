@@ -11,7 +11,7 @@ from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import interpolate_and_preflight, refine_ts_guess_workflow
-from famex.strategies.kwargs_policy import TS_GUESS_RUN_KEYS, pick_pass_through_kwargs
+from famex.strategies.kwargs_policy import TS_GUESS_RUN_KEYS, take_allowed_kwargs
 
 
 class MultiStructureTSGuessStrategy(BaseStrategy):
@@ -66,7 +66,7 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
         """
         self.validate_inputs(atoms_list)
 
-        run_extra = pick_pass_through_kwargs(kwargs, TS_GUESS_RUN_KEYS)
+        run_extra = take_allowed_kwargs(kwargs, TS_GUESS_RUN_KEYS, context="ts:interpolate")
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
         record_history = bool(run_extra.get("record_history", False))
 

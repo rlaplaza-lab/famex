@@ -52,10 +52,11 @@ def make_analytical_hessian_function() -> Callable[[Atoms], np.ndarray]:
 
     def hessian_function(atoms: Atoms) -> np.ndarray:
         from famex.analysis.utils import get_calculator_property
+        from famex.utils.hessian_ops import coerce_square_hessian_shape
 
         calc = atoms.calc
         validate_calculator_supports_hessian(calc)
         hessian = get_calculator_property(calc, "hessian", atoms)
-        return np.asarray(hessian, dtype=float)
+        return coerce_square_hessian_shape(np.asarray(hessian, dtype=float), len(atoms))
 
     return hessian_function

@@ -206,7 +206,7 @@ raises `NotImplementedError`.
 ```{eval-rst}
 .. automodule:: famex.constraints.constraints
    :members:
-   :exclude-members: HarmonicAngleASEConstraint
+   :exclude-members: HarmonicAngleASEConstraint, HarmonicBondASEConstraint
 ```
 
 ### Interpolation

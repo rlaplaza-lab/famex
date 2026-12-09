@@ -6,12 +6,22 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import NoReturn
 
+from famex.core.exceptions import FAMEXError
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
 
 logger = get_famex_logger(__name__)
 
-BACKEND_LOAD_EXCEPTIONS = (ImportError, ValueError, TypeError, KeyError, OSError, RuntimeError)
+_LOAD_ERROR_RULES: tuple[tuple[tuple[type[BaseException], ...], type[BaseException], str], ...] = (
+    ((ImportError,), ImportError, "missing required dependencies"),
+    ((ValueError, TypeError, KeyError), ValueError, "invalid model configuration"),
+    ((OSError,), RuntimeError, "file access error"),
+    ((RuntimeError,), RuntimeError, "runtime error"),
+)
+
+BACKEND_LOAD_EXCEPTIONS: tuple[type[BaseException], ...] = tuple(
+    exc_type for catch_types, _, _ in _LOAD_ERROR_RULES for exc_type in catch_types
+)
 
 
 def raise_backend_load_error(
@@ -20,25 +30,14 @@ def raise_backend_load_error(
     exc: BaseException,
 ) -> NoReturn:
     """Re-raise *exc* with a backend-specific message."""
+    if isinstance(exc, FAMEXError):
+        raise exc
     label = model_name or backend
-    if isinstance(exc, ImportError):
-        msg = (
-            f"Failed to load {backend} model '{label}': missing required dependencies. Error: {exc}"
-        )
-        logger.debug("%s", msg)
-        raise ImportError(msg) from exc
-    if isinstance(exc, ValueError | TypeError | KeyError):
-        msg = f"Failed to load {backend} model '{label}': invalid model configuration. Error: {exc}"
-        logger.debug("%s", msg)
-        raise ValueError(msg) from exc
-    if isinstance(exc, OSError):
-        msg = f"Failed to load {backend} model '{label}': file access error. Error: {exc}"
-        logger.debug("%s", msg)
-        raise RuntimeError(msg) from exc
-    if isinstance(exc, RuntimeError):
-        msg = f"Failed to load {backend} model '{label}': runtime error. Error: {exc}"
-        logger.debug("%s", msg)
-        raise RuntimeError(msg) from exc
+    for catch_types, raise_type, reason in _LOAD_ERROR_RULES:
+        if isinstance(exc, catch_types):
+            msg = f"Failed to load {backend} model '{label}': {reason}. Error: {exc}"
+            logger.debug("%s", msg)
+            raise raise_type(msg) from exc
     raise TypeError(f"Unexpected backend load exception type: {type(exc).__name__}") from exc
 
 
@@ -65,5 +64,7 @@ def load_backend_calculator(
                 yield
         else:
             yield
+    except FAMEXError:
+        raise
     except BACKEND_LOAD_EXCEPTIONS as exc:
         raise_backend_load_error(backend, model_name, exc)

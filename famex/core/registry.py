@@ -79,7 +79,6 @@ class StrategyRegistry:
             available = sorted(
                 {name for name, cls in self._strategies.items() if name == cls.metadata.name}
             )
-            logger.error("Strategy '%s' not found. Available: %s", strategy_name, available)
             raise StrategyNotFoundError(strategy_name, available)
         logger.debug(
             "Retrieved strategy '%s': %s",

@@ -385,6 +385,62 @@ class TestOptimizerErrors:
         opt = TrustKrylov(atoms, logfile=None, hessian_update_freq=update_freq)
         assert opt.hessian_update_freq is None
 
+    @pytest.mark.parametrize("bad_alpha", [0.0, -1.0, float("nan"), float("inf"), True])
+    def test_invalid_alpha_raises_before_creating_files(
+        self, bad_alpha, h2o_molecule_with_mock, tmp_path
+    ):
+        logfile = tmp_path / "no_alpha.log"
+        traj = tmp_path / "no_alpha.traj"
+        with pytest.raises(ValueError, match="alpha"):
+            TrustKrylov(
+                h2o_molecule_with_mock,
+                alpha=bad_alpha,
+                logfile=str(logfile),
+                trajectory=str(traj),
+            )
+        assert not logfile.exists()
+        assert not traj.exists()
+
+    def test_unsafe_paths_and_missing_calc_do_not_create_files(
+        self, h2o_molecule, h2o_molecule_with_mock, tmp_path
+    ):
+        from famex.utils.path_security import PathSecurityError
+
+        logfile = tmp_path / "no_calc.log"
+        traj = tmp_path / "no_calc.traj"
+        with pytest.raises(ValueError, match="calculator"):
+            TrustKrylov(h2o_molecule.copy(), logfile=str(logfile), trajectory=str(traj))
+        assert not logfile.exists()
+        assert not traj.exists()
+
+        with pytest.raises(PathSecurityError):
+            TrustKrylov(h2o_molecule_with_mock, logfile="../bad.log")
+        with pytest.raises(PathSecurityError):
+            TrustKrylov(h2o_molecule_with_mock, trajectory="../bad.traj")
+
+    def test_step_zero_convergence_returns_without_calling_minimize(self, h2o_molecule_with_mock):
+        opt = TrustKrylov(h2o_molecule_with_mock, logfile=None)
+        with patch("famex.optimizers.scipy_optimizers.minimize") as mock_min:
+            converged = opt.run(fmax=1e6, steps=5)
+        assert converged is True
+        assert opt.nsteps == 0
+        mock_min.assert_not_called()
+
+    def test_scipy_not_converged_logs_euclidean_force_norm(self):
+        from famex.optimizers.messages import log_scipy_trust_region_not_converged
+
+        forces = np.array([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
+        with patch("famex.optimizers.messages.log_final_max_force") as mock_fmax:
+            log_scipy_trust_region_not_converged(
+                method="trust-krylov",
+                actual_steps=2,
+                steps=2,
+                scipy_message="Maximum number of iterations has been exceeded.",
+                forces=forces,
+            )
+        mock_fmax.assert_called_once()
+        assert mock_fmax.call_args.args[0] == pytest.approx(np.sqrt(3.0))
+
 
 class TestHessianErrorPaths:
     def test_hessian_none_raises_error(self, h2o_molecule_with_mock, monkeypatch):
@@ -452,3 +508,9 @@ class TestSciPyTSOptimizers:
         opt.max_trust_radius = 0.3
         opt.run(fmax=0.5, steps=2)
         assert opt.trust_radius >= 0.1
+
+    def test_ts_search_step_budget_not_off_by_one(self, h2o_molecule_perturbed_with_mock):
+        atoms = h2o_molecule_perturbed_with_mock
+        opt = TrustExact(atoms, logfile=None, ts_search=True, hessian_update_freq=1)
+        opt.run(fmax=1e-12, steps=1)
+        assert opt.nsteps == 1

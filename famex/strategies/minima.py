@@ -16,6 +16,7 @@ from famex.strategies.helpers import (
     _run_local_optimization_common,
     build_optimizer_kwargs,
     force_fd_frequency_kwargs,
+    supports_initial_hessian,
 )
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 
@@ -43,14 +44,18 @@ class LocalMinimaStrategy(BaseStrategy):
     ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
         run_extra = take_allowed_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:local")
         local_optimizer_name = run_extra.get("local_optimizer_name", "lbfgs")
-        verbose = run_extra.get("verbose", 1)
+        verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))
         temperature = run_extra.get("temperature", STANDARD_TEMPERATURE_K)
         if cleanup_frequencies is None:
             cleanup_frequencies = bool(getattr(self.explorer, "cleanup_frequencies", False))
 
         def _prepare(name: str, explorer: Any, *, target: OptimizerKwargsTarget) -> dict[str, Any]:
             opt_kwargs = build_optimizer_kwargs(name, explorer, target=target)
-            if "initial_hessian" in run_extra:
+            if (
+                "initial_hessian" in run_extra
+                and run_extra["initial_hessian"] is not None
+                and supports_initial_hessian(name)
+            ):
                 opt_kwargs["initial_hessian"] = run_extra["initial_hessian"]
             return opt_kwargs
 

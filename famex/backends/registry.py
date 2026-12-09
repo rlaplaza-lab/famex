@@ -48,22 +48,23 @@ class CalculatorRegistry:
         self._registry: dict[str, Callable[..., Any]] = {}
 
     def _load_backend(self, backend_name: str) -> None:
-        if backend_name in self._registry or backend_name not in BACKEND_CLASSES:
+        backend_key = backend_name.lower()
+        if backend_key in self._registry or backend_key not in BACKEND_CLASSES:
             return
 
-        module_name, class_name = BACKEND_CLASSES[backend_name]
+        module_name, class_name = BACKEND_CLASSES[backend_key]
         try:
-            logger.debug("Loading backend '%s' from %s.%s", backend_name, module_name, class_name)
+            logger.debug("Loading backend '%s' from %s.%s", backend_key, module_name, class_name)
             module = importlib.import_module(module_name)
             calculator_cls = getattr(module, class_name)
-            self._registry[backend_name] = calculator_cls
-            logger.debug("Successfully loaded backend '%s'", backend_name)
+            self._registry[backend_key] = calculator_cls
+            logger.debug("Successfully loaded backend '%s'", backend_key)
         except ImportError as exc:
-            logger.debug("Backend '%s' not available (ImportError): %s", backend_name, exc)
+            logger.debug("Backend '%s' not available (ImportError): %s", backend_key, exc)
         except AttributeError as exc:
             logger.error(
                 "Failed to load backend '%s': class '%s' not found in module '%s'. Error: %s",
-                backend_name,
+                backend_key,
                 class_name,
                 module_name,
                 exc,
@@ -71,7 +72,7 @@ class CalculatorRegistry:
         except (RuntimeError, ValueError, TypeError) as exc:
             logger.exception(
                 "Failed to load backend '%s' from module '%s': %s",
-                backend_name,
+                backend_key,
                 module_name,
                 exc,
             )
@@ -87,7 +88,7 @@ class CalculatorRegistry:
             Callable that returns a calculator.
 
         """
-        self._registry[backend_name] = factory_func
+        self._registry[backend_name.lower()] = factory_func
 
     def create_calculator(
         self,
@@ -123,20 +124,16 @@ class CalculatorRegistry:
             If the backend is not available.
 
         """
-        self._load_backend(backend)
-        if backend not in self._registry:
+        backend_key = backend.lower()
+        self._load_backend(backend_key)
+        if backend_key not in self._registry:
             available = get_available_backends(include_mock=False)
-            logger.error(
-                "Backend '%s' is not available for calculator creation. Available: %s",
-                backend,
-                available,
-            )
             raise BackendError(backend, available, "calculator creation")
 
-        calculator_cls = self._registry[backend]
+        calculator_cls = self._registry[backend_key]
         factory_kwargs = kwargs.copy()
 
-        if backend.lower() == BACKEND_TBLITE:
+        if backend_key == BACKEND_TBLITE:
             factory_kwargs["method"] = model_name or DEFAULT_TBLITE_MODEL
         elif model_name is not None:
             factory_kwargs["model_name"] = model_name
@@ -144,9 +141,9 @@ class CalculatorRegistry:
         if model_path is not None:
             factory_kwargs["model_path"] = model_path
         # Always resolve: MLIP → CUDA if available; tblite → CPU (error if CUDA).
-        factory_kwargs["device"] = resolve_backend_device(backend, device)
+        factory_kwargs["device"] = resolve_backend_device(backend_key, device)
 
-        if backend == BACKEND_MOCK:
+        if backend_key == BACKEND_MOCK:
             factory_kwargs.setdefault("backend", "generic")
 
         return calculator_cls(**factory_kwargs)
@@ -249,12 +246,12 @@ def create_calculator(
             backend,
         )
 
-    resolved_device = resolve_backend_device(backend, device)
+    resolved_device = resolve_backend_device(backend_lower, device)
     cache_kwargs = dict(factory_kwargs)
 
     if use_cache and backend_lower != BACKEND_SO3LR:
         cached_calc = cache.get_cached_calculator(
-            backend=backend,
+            backend=backend_lower,
             model_name=model_name,
             model_path=model_path,
             device=resolved_device,
@@ -264,7 +261,7 @@ def create_calculator(
             return cached_calc
 
     calculator = calculator_registry.create_calculator(
-        backend=backend,
+        backend=backend_lower,
         model_name=model_name,
         model_path=model_path,
         device=resolved_device,
@@ -275,7 +272,7 @@ def create_calculator(
     if use_cache and backend_lower != BACKEND_SO3LR:
         cache.cache_calculator(
             calculator=calculator,
-            backend=backend,
+            backend=backend_lower,
             model_name=model_name,
             model_path=model_path,
             device=resolved_device,

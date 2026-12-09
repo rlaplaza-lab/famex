@@ -457,17 +457,106 @@ class TestMultiStructureInterpolateStrategies:
         explorer = Explorer([reactant, product], backend="mock")
         strategy = MultiStructureMinimaInterpolateStrategy(explorer)
 
-        # Sibling strategies filter unknown keys; interpolate must not forward them.
+        # Strict kwargs policy: unknown keys must raise TypeError.
+        with pytest.raises(TypeError, match="Unknown keyword arguments for minima:interpolate"):
+            strategy.run(
+                [reactant, product],
+                npoints=3,
+                steps=QUICK_STEPS,
+                fmax=LOOSE_FMAX,
+                method="linear",
+                npoints_unused_by_local=99,
+            )
+
+        # Explorer-injected keys (e.g. cleanup_frequencies, verbose, local_optimizer_name) succeed.
         result = strategy.run(
             [reactant, product],
             npoints=3,
             steps=QUICK_STEPS,
             fmax=LOOSE_FMAX,
             method="linear",
-            npoints_unused_by_local=99,  # unknown to LocalMinimaStrategy
             cleanup_frequencies=False,
+            verbose=0,
+            local_optimizer_name="lbfgs",
         )
         assert result["optimized_atoms"] is not None
+
+    def test_minima_interpolate_returns_per_image_frequency_lists(self, reactant_product_pair):
+        reactant, product = reactant_product_pair
+        explorer = Explorer([reactant, product], backend="mock")
+        strategy = MultiStructureMinimaInterpolateStrategy(explorer)
+
+        result = strategy.run(
+            [reactant, product],
+            npoints=3,
+            steps=QUICK_STEPS,
+            fmax=LOOSE_FMAX,
+            method="linear",
+            calculate_frequencies=True,
+        )
+        assert isinstance(result["is_minimum"], list)
+        assert len(result["is_minimum"]) == 3
+        assert isinstance(result["free_energy_correction"], list)
+        assert len(result["free_energy_correction"]) == 3
+
+    def test_minima_interpolate_gates_batched_lbfgs(self, reactant_product_pair):
+        from ase.constraints import FixAtoms
+
+        reactant, product = reactant_product_pair
+        explorer = Explorer([reactant, product], backend="mock")
+        strategy = MultiStructureMinimaInterpolateStrategy(explorer)
+        path = [reactant.copy(), product.copy()]
+
+        assert strategy._can_use_batched_lbfgs(
+            path,
+            local_optimizer_name="lbfgs",
+            record_history=False,
+            cleanup_frequencies=False,
+            run_extra={},
+        )
+        assert not strategy._can_use_batched_lbfgs(
+            path,
+            local_optimizer_name="bfgs",
+            record_history=False,
+            cleanup_frequencies=False,
+            run_extra={},
+        )
+        assert not strategy._can_use_batched_lbfgs(
+            path,
+            local_optimizer_name="lbfgs",
+            record_history=True,
+            cleanup_frequencies=False,
+            run_extra={},
+        )
+        assert not strategy._can_use_batched_lbfgs(
+            path,
+            local_optimizer_name="lbfgs",
+            record_history=False,
+            cleanup_frequencies=True,
+            run_extra={},
+        )
+        assert not strategy._can_use_batched_lbfgs(
+            path,
+            local_optimizer_name="lbfgs",
+            record_history=False,
+            cleanup_frequencies=False,
+            run_extra={"initial_hessian": np.eye(9)},
+        )
+        constrained_path = [reactant.copy(), product.copy()]
+        constrained_path[0].set_constraint(FixAtoms(indices=[0]))
+        assert not strategy._can_use_batched_lbfgs(
+            constrained_path,
+            local_optimizer_name="lbfgs",
+            record_history=False,
+            cleanup_frequencies=False,
+            run_extra={},
+        )
+
+    def test_minima_rejects_require_ts_kwarg(self, water_molecule):
+        explorer = Explorer(water_molecule, backend="mock")
+        strategy = LocalMinimaStrategy(explorer)
+        with pytest.raises(TypeError, match="Unknown keyword arguments for minima:local"):
+            strategy.run([water_molecule], steps=1, require_ts=True)
 
     def test_cineb_run_with_climb_false(self, reactant_product_pair):
         reactant, product = reactant_product_pair
@@ -659,6 +748,69 @@ class TestLocalIRCStrategy:
             validate_ts=False,
         )
         assert result["converged"] is False
+
+    def test_irc_does_not_duplicate_constraints_and_requests_hessian(
+        self, water_dissociation_ts_guess, monkeypatch
+    ):
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = Explorer(atoms, backend="mock", constraints="harmonic_bond 0,1 k=10.0")
+        strategy = LocalIRCStrategy(explorer)
+        _stub_irc_transition_mode(monkeypatch, strategy, len(atoms))
+
+        attach_calls: list[bool] = []
+        orig_attach = explorer._create_and_attach_calculator
+
+        def _track_attach(target_atoms, needs_hessian=False, **kw):
+            attach_calls.append(bool(needs_hessian))
+            return orig_attach(target_atoms, needs_hessian=needs_hessian, **kw)
+
+        monkeypatch.setattr(explorer, "_create_and_attach_calculator", _track_attach)
+        result = strategy.run(
+            [atoms],
+            steps=4,
+            step_size=0.05,
+            fmax=1e-12,
+            direction="both",
+            validate_ts=False,
+        )
+        assert attach_calls and attach_calls[0] is True
+        for frame in result["trajectory"]:
+            assert len(frame.constraints) == 1
+
+    def test_irc_honors_force_finite_diff_hessian(self, water_dissociation_ts_guess, monkeypatch):
+        from famex.analysis.frequency import FrequencyAnalysis
+
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = Explorer(atoms, backend="mock", force_finite_diff_hessian=True)
+        strategy = LocalIRCStrategy(explorer)
+
+        methods_seen: list[str] = []
+
+        def _fake_require_hessian(self, method="auto", **_kw):
+            methods_seen.append(method)
+            self._hessian = np.eye(3 * len(atoms), dtype=np.float64)
+            return self._hessian
+
+        def _fake_diag(self):
+            return None
+
+        monkeypatch.setattr(FrequencyAnalysis, "require_hessian", _fake_require_hessian)
+        monkeypatch.setattr(FrequencyAnalysis, "diagonalize_hessian", _fake_diag)
+        monkeypatch.setattr(
+            FrequencyAnalysis,
+            "get_frequencies",
+            lambda self, **_kw: np.array([-300.0] + [200.0] * (3 * len(atoms) - 1)),
+        )
+        monkeypatch.setattr(
+            FrequencyAnalysis,
+            "get_normal_modes",
+            lambda self: np.eye(3 * len(atoms), dtype=np.float64),
+        )
+
+        explorer._create_and_attach_calculator(atoms, needs_hessian=True)
+        vec, _hess = strategy._get_transition_vector(atoms, imag_threshold=50.0)
+        assert methods_seen == ["finite_differences"]
+        assert np.isclose(np.linalg.norm(vec), 1.0)
 
 
 class TestPathInterpolateStrategy:

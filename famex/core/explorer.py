@@ -13,12 +13,14 @@ from typing import TYPE_CHECKING, Any
 
 from ase import Atoms
 
+from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
 from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE, STANDARD_TEMPERATURE_K
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
     is_path_workflow,
 )
+from famex.backends.constants import BACKEND_UMA
 from famex.core.calculator_manager import CalculatorManager
 from famex.core.constraint_manager import ConstraintManager
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
@@ -175,7 +177,7 @@ class Explorer:
     def __init__(
         self,
         atoms: Atoms | Sequence[Atoms],
-        backend: str = "uma",
+        backend: str = BACKEND_UMA,
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
@@ -199,6 +201,11 @@ class Explorer:
         symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
     ) -> None:
         """Initialize the Explorer; parameters are documented on the class."""
+        if isinstance(atoms, (str, bytes, Path)):
+            raise TypeError(
+                f"Explorer expects an Atoms object or sequence of Atoms, got {type(atoms).__name__}. "
+                "Use Explorer.from_file() to load a structure from a path."
+            )
         if isinstance(atoms, Atoms):
             self.atoms_list: list[Atoms] = [atoms]
         else:
@@ -225,7 +232,7 @@ class Explorer:
 
         setup_famex_logging(verbosity=verbose)
 
-        self.local_optimizer_name = local_optimizer
+        self.local_optimizer_name = (local_optimizer or "default").strip().lower()
         self.optimizer_kwargs = dict(optimizer_kwargs or {})
         self.strategy = (strategy or "").strip().lower()
         self.target = (target or "").strip().lower()
@@ -238,12 +245,13 @@ class Explorer:
 
         self.initial_hessian = initial_hessian
 
+        self._symmetry_policy = MolecularSymmetryPolicy(
+            enabled=symmetry,
+            point_group=point_group,
+            primary=symmetry_tolerance,
+        )
         self.molecular_symmetry = MolecularSymmetry(
-            MolecularSymmetryPolicy(
-                enabled=symmetry,
-                point_group=point_group,
-                primary=symmetry_tolerance,
-            ),
+            self._symmetry_policy,
             atoms_list=self.atoms_list,
             is_path=is_path_workflow(target=self.target, strategy=self.strategy),
         )
@@ -448,6 +456,10 @@ class Explorer:
             call_kwargs.setdefault("local_optimizer_name", self._get_effective_optimizer())
             call_kwargs.setdefault("verbose", self.verbose)
             call_kwargs.setdefault("calculate_frequencies", calculate_frequencies)
+            if cleanup_frequencies is not None:
+                call_kwargs["cleanup_frequencies"] = cleanup_frequencies
+            else:
+                call_kwargs.setdefault("cleanup_frequencies", self.cleanup_frequencies)
             result = runner(self.atoms_list, **call_kwargs)
             if isinstance(result, dict):
                 return result
@@ -474,7 +486,7 @@ class Explorer:
         cls,
         geom: Atoms | Geometry,
         *,
-        backend: str = "uma",
+        backend: str = BACKEND_UMA,
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
@@ -501,7 +513,7 @@ class Explorer:
     def from_file(
         cls,
         filename: str | Path,
-        backend: str = "uma",
+        backend: str = BACKEND_UMA,
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
@@ -574,13 +586,15 @@ class Explorer:
         """
         geom = read_geometry(str(filename))
         if isinstance(geom, list):
+            if not geom:
+                raise ValueError(f"Loaded geometry file '{filename}' is empty")
             if len(geom) > 1:
                 logger.warning(
-                    "Explorer.from_file(%s) received %d frames; using the first frame only",
+                    "Explorer.from_file(%s) received %d frames; using the last frame only",
                     filename,
                     len(geom),
                 )
-            geom = geom[0]
+            geom = geom[-1]
         return cls._from_geometry(
             geom,
             backend=backend,
@@ -598,7 +612,7 @@ class Explorer:
     def from_smiles(
         cls,
         smiles: str,
-        backend: str = "uma",
+        backend: str = BACKEND_UMA,
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
@@ -673,7 +687,7 @@ class Explorer:
         cls,
         reactants: str | Sequence[str],
         products: str | Sequence[str] | None = None,
-        backend: str = "uma",
+        backend: str = BACKEND_UMA,
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
@@ -722,7 +736,7 @@ class Explorer:
     def from_pubchem(
         cls,
         query: str,
-        backend: str = "uma",
+        backend: str = BACKEND_UMA,
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
@@ -791,7 +805,7 @@ class Explorer:
         Parameters
         ----------
         filename_or_geom : str, Path or Atoms
-            Geometry file (first frame is used) or structure.
+            Geometry file (last frame is used) or structure.
 
         Returns
         -------
@@ -824,13 +838,19 @@ class Explorer:
         if isinstance(geom, list):
             if not geom:
                 raise ValueError("Loaded geometry list is empty")
-            geom = geom[0]
+            geom = geom[-1]
 
         atoms_result: Atoms = geom
 
         if len(atoms_result) == 0:
             raise ValueError("Loaded structure has no atoms")
         self.atoms_list = [atoms_result]
+        self.molecular_symmetry = MolecularSymmetry(
+            self._symmetry_policy,
+            atoms_list=self.atoms_list,
+            is_path=is_path_workflow(target=self.target, strategy=self.strategy),
+        )
+        self.calculator_manager.molecular_symmetry = self.molecular_symmetry
         return atoms_result
 
     def save_structure(
@@ -939,20 +959,19 @@ class Explorer:
     def calculate_frequencies(
         self,
         atoms: Atoms | None = None,
-        delta: float = 0.01,
+        delta: float = DEFAULT_FD_HESSIAN_DELTA,
         method: str = "auto",
         temperature: float = STANDARD_TEMPERATURE_K,
         save_hessian: bool = True,
         indices: list[int] | None = None,
-        **kwargs: Any,
-    ) -> dict[str, list[float] | float | dict[str, Any] | str | int | np.ndarray]:
+    ) -> dict[str, Any]:
         """Calculate vibrational frequencies and thermodynamic properties.
 
         Parameters
         ----------
         atoms : Atoms, optional
             Structure to analyze (uses first in atoms_list if None).
-        delta : float, default 0.01
+        delta : float, default DEFAULT_FD_HESSIAN_DELTA
             Finite-difference step size in Å for the Hessian.
         method : str, default "auto"
             Hessian method passed to
@@ -967,12 +986,10 @@ class Explorer:
             Whether to include the Hessian matrix in the results.
         indices : list[int], optional
             Atom indices to include in the calculation (all if None).
-        **kwargs
-            Not used.
 
         Returns
         -------
-        dict[str, list[float] | float | dict[str, Any] | str | int | list]
+        dict[str, Any]
             Dictionary containing:
 
             - ``frequencies``: Vibrational frequencies in cm⁻¹ (list[float])
@@ -997,6 +1014,7 @@ class Explorer:
         from famex.analysis.frequency import FrequencyAnalysis
         from famex.core.charge_spin import extract_charge_spin_from_atoms
 
+        explicit_atoms = atoms is not None
         if atoms is None:
             if not self.atoms_list:
                 msg = "No structure available for frequency calculation"
@@ -1011,14 +1029,23 @@ class Explorer:
             calculator=atoms.calc,
             delta=delta,
             indices=indices,
+            verbose=self.verbose,
         )
-        if self.force_finite_diff_hessian and method == "auto":
+        method_norm = method.strip().lower()
+        if self.force_finite_diff_hessian and method_norm in {"auto", "autoselect"}:
             method = "finite_differences"
         hessian = freq_analysis.calculate_hessian(method=method)
         frequencies, _ = freq_analysis.diagonalize_hessian()
         vib_frequencies = freq_analysis.get_frequencies()
         vib_normal_modes = freq_analysis.get_normal_modes()
-        sym = self.molecular_symmetry
+        if explicit_atoms and (not self.atoms_list or atoms is not self.atoms_list[0]):
+            sym = MolecularSymmetry(
+                self._symmetry_policy,
+                atoms_list=[atoms],
+                is_path=False,
+            )
+        else:
+            sym = self.molecular_symmetry
         _charge, multiplicity = extract_charge_spin_from_atoms(
             atoms,
             default_charge=self.default_charge,

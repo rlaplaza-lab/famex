@@ -30,7 +30,6 @@ class BackendError(FAMEXError, ImportError):
             )
         message = f"Backend '{backend}' is not available for {operation}."
         FAMEXError.__init__(self, message, suggestion=suggestion)
-        ImportError.__init__(self, message)
         self.backend = backend
         self.available_backends = available
         self.operation = operation
@@ -43,7 +42,6 @@ class DependencyError(FAMEXError, ImportError):
         message = f"Missing dependency '{dependency}' required for {purpose}."
         suggestion = f"Install with: {install_command}"
         FAMEXError.__init__(self, message, suggestion=suggestion)
-        ImportError.__init__(self, message)
         self.dependency = dependency
         self.purpose = purpose
         self.install_command = install_command

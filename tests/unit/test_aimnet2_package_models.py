@@ -234,3 +234,70 @@ class TestAimnet2PackageEvaluation:
         with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
             torch_pot._prepare_evaluation(atoms)
         assert "aimnet2-nse" in caplog.text
+
+
+class TestAimnet2SecurityAndBatchNeighborFixes:
+    """Neighbor list mol_idx isolation, diagonal mask, and path hardening."""
+
+    def test_generate_neighbor_list_isolates_molecules_without_spatial_offset(self) -> None:
+        import numpy as np
+
+        from famex.potentials.aimnet2_potential import generate_neighbor_list_numpy
+
+        # Two identical overlapping H2 molecules at exact same coordinates
+        positions = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.74, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.74, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        mol_idx = np.array([0, 0, 1, 1], dtype=np.int64)
+        nbmat = generate_neighbor_list_numpy(positions, cutoff=float("inf"), mol_idx=mol_idx)
+
+        # Atom 0 only sees atom 1 (not self, not atoms 2 or 3)
+        assert list(nbmat[0]) == [1]
+        assert list(nbmat[1]) == [0]
+        assert list(nbmat[2]) == [3]
+        assert list(nbmat[3]) == [2]
+        # Padding row points to n_atoms (4)
+        assert list(nbmat[4]) == [4]
+
+    def test_generate_neighbor_list_diagonal_mask_allows_close_atoms(self) -> None:
+        import numpy as np
+
+        from famex.potentials.aimnet2_potential import generate_neighbor_list_numpy
+
+        # Two distinct atoms separated by 0.05 A (< old 0.1 A threshold)
+        positions = np.array([[0.0, 0.0, 0.0], [0.05, 0.0, 0.0]], dtype=np.float64)
+        nbmat = generate_neighbor_list_numpy(positions, cutoff=5.0)
+        assert list(nbmat[0]) == [1]
+        assert list(nbmat[1]) == [0]
+
+    def test_get_model_path_rejects_unknown_remote_and_escaping_symlink(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from famex.utils.path_security import PathSecurityError
+
+        with pytest.raises(ValueError, match="Unknown AIMNet2 model"):
+            get_model_path("unknown_remote_model_xyz")
+
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        outside = tmp_path / "secret.jpt"
+        outside.write_bytes(b"data")
+        link = work_dir / "escape.jpt"
+        link.symlink_to(outside)
+
+        monkeypatch.chdir(work_dir)
+        with pytest.raises(PathSecurityError):
+            get_model_path("escape.jpt")
+
+    def test_calculate_batch_raises_type_error_for_non_native_calc(self) -> None:
+        pot = _bare_potential(model_name="aimnet2", uses_package=False)
+        pot._batch_probe_failed = False
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        with pytest.raises(TypeError, match="Expected NativeAIMNet2Calculator"):
+            pot.calculate_batch([atoms])

@@ -63,18 +63,21 @@ class TestConstraintManagerIdentityCache:
 
 class TestExplorerFromFileWarning:
     def test_from_file_warns_on_multi_frame(self, water_molecule, famex_caplog):
-        atoms = water_molecule.copy()
+        first = water_molecule.copy()
+        last = water_molecule.copy()
+        last.positions[0, 0] += 0.5
         with tempfile.NamedTemporaryFile(mode="w", suffix=".xyz", delete=False) as handle:
             temp_path = handle.name
-            atoms.write(temp_path)
+            first.write(temp_path)
         try:
             with (
-                patch("famex.core.explorer.read_geometry", return_value=[atoms, atoms]),
+                patch("famex.core.explorer.read_geometry", return_value=[first, last]),
                 famex_caplog.at_level("WARNING", logger="famex.core.explorer"),
             ):
                 explorer = Explorer.from_file(temp_path, backend="mock")
             assert len(explorer.atoms_list) == 1
-            assert any("using the first frame only" in rec.message for rec in famex_caplog.records)
+            np.testing.assert_allclose(explorer.atoms_list[0].positions, last.positions)
+            assert any("using the last frame only" in rec.message for rec in famex_caplog.records)
         finally:
             Path(temp_path).unlink(missing_ok=True)
 

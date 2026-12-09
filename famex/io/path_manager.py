@@ -12,7 +12,6 @@ from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.interpolation.strategies import get_interpolation_strategy
 from famex.io.geometry import Geometry
 from famex.utils.calculation_errors import CALCULATION_ERRORS
-from famex.utils.hessian_ops import bond_key
 from famex.utils.kabsch import kabsch_rmsd
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import validate_atoms_compatibility
@@ -203,12 +202,17 @@ class PathManager:
         path_coords = interpolator.interpolate(start_coords, end_coords, npoints)
 
         path_geometries = []
+        symbols = list(start.get_chemical_symbols())
+        cell = start.get_cell()
+        pbc = start.get_pbc()
         for coords in path_coords:
             geom = Geometry(
-                atoms=list(start.get_chemical_symbols()),
+                atoms=symbols,
                 positions=coords,
                 charge=start.charge,
                 mult=start.mult,
+                cell=cell,
+                pbc=pbc,
             )
 
             ensure_atoms_charge_spin(geom, start.charge, start.mult, overwrite=False)
@@ -427,22 +431,19 @@ class PathManager:
             try:
                 energy = atoms.get_potential_energy()
                 energies.append(energy)
-            except (RuntimeError, ValueError, AttributeError):
+            except CALCULATION_ERRORS:
                 energies.append(None)
                 logger.debug("Energy unavailable for structure %s", i + 1)
 
         if input_structures is not None and input_structures:
-            input_only = True
-            key_indices = [0, len(structures) - 1] if len(structures) > 1 else [0]
-            for struct_idx in key_indices:
-                struct = structures[struct_idx]
-                for input_struct in input_structures:
-                    rmsd = PathManager.calculate_rmsd(struct, input_struct, align=align_rmsd)
-                    if rmsd > rmsd_threshold:
-                        input_only = False
-                        break
-                if not input_only:
-                    break
+            input_only = all(
+                any(
+                    PathManager.calculate_rmsd(struct, input_struct, align=align_rmsd)
+                    <= rmsd_threshold
+                    for input_struct in input_structures
+                )
+                for struct in structures
+            )
 
             if input_only:
                 warning_messages.append(
@@ -450,55 +451,51 @@ class PathManager:
                     f"No new optimized structures were discovered.",
                 )
 
-        rmsd_cache: dict[tuple[int, int], float] = {}
-
-        def get_cached_rmsd(idx1: int, idx2: int) -> float:
-            key = bond_key(idx1, idx2)
-            if key not in rmsd_cache:
-                rmsd_cache[key] = PathManager.calculate_rmsd(
-                    structures[idx1],
-                    structures[idx2],
-                    align=align_rmsd,
-                )
-            return rmsd_cache[key]
-
         kept_indices: list[int] = []
 
         for i, atoms in enumerate(structures):
             is_redundant = False
             best_match_idx: int | None = None
             best_rmsd: float = float("inf")
-            best_energy_diff: float | None = None
+            best_energy_diff: float = 0.0
+            energy_i = energies[i]
 
-            for filtered_idx in kept_indices:
-                rmsd = get_cached_rmsd(i, filtered_idx)
-                if rmsd >= rmsd_threshold:
-                    continue
+            if energy_i is not None:
+                for filtered_idx in kept_indices:
+                    energy_j = energies[filtered_idx]
+                    if energy_j is None or abs(energy_i - energy_j) >= energy_threshold:
+                        continue
 
-                energy_i = energies[i]
-                energy_j = energies[filtered_idx]
+                    rmsd = PathManager.calculate_rmsd(
+                        atoms,
+                        structures[filtered_idx],
+                        align=align_rmsd,
+                    )
+                    if rmsd >= rmsd_threshold:
+                        continue
 
-                if energy_i is None or energy_j is None:
-                    continue
+                    similarity = PathManager.calculate_structure_similarity(
+                        atoms,
+                        structures[filtered_idx],
+                        rmsd_threshold,
+                        energy_threshold,
+                        energy1=energy_i,
+                        energy2=energy_j,
+                        align=align_rmsd,
+                        rmsd=rmsd,
+                        trust_energies=True,
+                    )
 
-                similarity = PathManager.calculate_structure_similarity(
-                    atoms,
-                    structures[filtered_idx],
-                    rmsd_threshold,
-                    energy_threshold,
-                    energy1=energy_i,
-                    energy2=energy_j,
-                    align=align_rmsd,
-                    rmsd=rmsd,
-                    trust_energies=True,
-                )
-
-                if similarity.is_similar:
-                    is_redundant = True
-                    best_match_idx = filtered_idx
-                    best_rmsd = similarity.rmsd
-                    best_energy_diff = similarity.energy_diff
-                    break
+                    if similarity.is_similar:
+                        is_redundant = True
+                        best_match_idx = filtered_idx
+                        best_rmsd = similarity.rmsd
+                        best_energy_diff = (
+                            similarity.energy_diff
+                            if similarity.energy_diff is not None
+                            else abs(energy_i - energy_j)
+                        )
+                        break
 
             if preserve_path_continuity and not is_redundant and kept_indices:
                 last_kept = kept_indices[-1]
@@ -514,13 +511,9 @@ class PathManager:
 
             if is_redundant and best_match_idx is not None:
                 removed_indices.append(i)
-                energy_str = (
-                    f"ΔE: {best_energy_diff:.3f} eV"
-                    if best_energy_diff is not None
-                    else "energy unavailable"
-                )
                 warning_messages.append(
-                    f"Removed redundant structure {i + 1} (RMSD: {best_rmsd:.3f} Å, {energy_str})",
+                    f"Removed redundant structure {i + 1} "
+                    f"(RMSD: {best_rmsd:.3f} Å, ΔE: {best_energy_diff:.3f} eV)",
                 )
             elif not is_redundant:
                 filtered_structures.append(atoms)

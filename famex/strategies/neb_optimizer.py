@@ -227,7 +227,7 @@ def run_interior_fire_relaxation(
         if max_force < fmax:
             converged = True
             if on_converged is not None:
-                on_converged(step + 1, max_force)
+                on_converged(step, max_force)
             break
 
         flat_forces = np.concatenate([np.asarray(force, dtype=float).ravel() for force in forces])
@@ -252,6 +252,10 @@ class NEBOptimizer:
         spring_constant_lower: float | None = None,
         **kwargs: Any,
     ) -> None:
+        if len(images) < 3:
+            msg = "NEB requires at least 3 images"
+            raise ValueError(msg)
+
         self.images: list[Atoms] = []
         for atoms in images:
             copied = atoms.copy()
@@ -279,15 +283,17 @@ class NEBOptimizer:
         self.supports_batch = StrategyUtils.check_batch_support(self.calculator)
 
         self._fire = _FIREBandStepper(
-            dt=float(kwargs.get("dt", 0.1)),
-            maxstep=float(kwargs.get("maxstep", 0.2)),
-            dtmax=float(kwargs.get("dtmax", 1.0)),
-            nmin=int(kwargs.get("Nmin", 5)),
-            finc=float(kwargs.get("finc", 1.1)),
-            fdec=float(kwargs.get("fdec", 0.5)),
-            astart=float(kwargs.get("astart", 0.1)),
-            fa=float(kwargs.get("fa", 0.99)),
+            dt=float(kwargs.pop("dt", 0.1)),
+            maxstep=float(kwargs.pop("maxstep", 0.2)),
+            dtmax=float(kwargs.pop("dtmax", 1.0)),
+            nmin=int(kwargs.pop("Nmin", 5)),
+            finc=float(kwargs.pop("finc", 1.1)),
+            fdec=float(kwargs.pop("fdec", 0.5)),
+            astart=float(kwargs.pop("astart", 0.1)),
+            fa=float(kwargs.pop("fa", 0.99)),
         )
+        if kwargs:
+            raise TypeError(f"Unknown keyword arguments for NEBOptimizer: {sorted(kwargs)}")
 
         method_name = neb_method_name(climb=self.climb)
         if self.supports_batch:
@@ -321,6 +327,12 @@ class NEBOptimizer:
             k=self.get_spring_constants(energies),
             climb=self.climb,
         )
+        for i in range(1, len(self.images) - 1):
+            img = self.images[i]
+            for constraint in img.constraints:
+                adjust_forces = getattr(constraint, "adjust_forces", None)
+                if callable(adjust_forces):
+                    adjust_forces(img, neb_forces[i])
         self.climbing_image = climbing_image
         return neb_forces
 
@@ -337,9 +349,19 @@ class NEBOptimizer:
 
         converged_step = 0
         converged_max_force = 0.0
+        endpoint_energies: tuple[float, float] | None = None
+        endpoint_forces: tuple[np.ndarray, np.ndarray] | None = None
 
         def _interior_forces() -> list[np.ndarray]:
-            energies, forces_list = self._calculate_energies_forces()
+            nonlocal endpoint_energies, endpoint_forces
+            if endpoint_energies is None or endpoint_forces is None:
+                energies, forces_list = self._calculate_energies_forces(self.images)
+                endpoint_energies = (float(energies[0]), float(energies[-1]))
+                endpoint_forces = (forces_list[0], forces_list[-1])
+            else:
+                int_energies, int_forces = self._calculate_energies_forces(self.images[1:-1])
+                energies = [endpoint_energies[0], *int_energies, endpoint_energies[1]]
+                forces_list = [endpoint_forces[0], *int_forces, endpoint_forces[1]]
             neb_forces = self.compute_forces(energies, forces_list)
             return list(neb_forces[1:-1])
 
@@ -351,7 +373,7 @@ class NEBOptimizer:
             ncoords = 3 * natoms
             for idx, img in enumerate(self.images[1:-1]):
                 start = idx * ncoords
-                img.positions = new_flat[start : start + ncoords].reshape(natoms, 3)
+                img.set_positions(new_flat[start : start + ncoords].reshape(natoms, 3))
 
         def _on_iteration(step: int) -> None:
             self._snapshot_band(step)
@@ -385,9 +407,13 @@ class NEBOptimizer:
             logger.warning("%s did not converge within %d steps", method_name, self.steps)
         return self.images, converged
 
-    def _calculate_energies_forces(self) -> tuple[list[float], list[np.ndarray]]:
+    def _calculate_energies_forces(
+        self,
+        images: list[Atoms] | None = None,
+    ) -> tuple[list[float], list[np.ndarray]]:
+        target = self.images if images is None else images
         energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
-            self.images,
+            target,
             self.calculator,
             self.supports_batch,
         )

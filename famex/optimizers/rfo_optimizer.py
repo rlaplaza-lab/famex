@@ -13,8 +13,13 @@ from ase import Atoms
 from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
+from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
 from famex.optimizers._exceptions import ConvergedError
-from famex.optimizers.constants import DEFAULT_FMAX, resolve_trust_radii
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    resolve_trust_radii,
+    validate_optimizer_path,
+)
 from famex.optimizers.hessian_optimizer_base import (
     ProjectedHessianOptimizerMixin,
     normalize_hessian_update_freq,
@@ -24,6 +29,7 @@ from famex.optimizers.messages import (
     MSG_INITIALIZED_RFO,
     MSG_OPTIMIZATION_CONVERGED,
     MSG_STARTING_RFO,
+    log_converged,
 )
 from famex.optimizers.ts_driver import TSDriverOptions, run_ts_optimization_loop
 from famex.optimizers.ts_step import TSStepResult, compute_restricted_prfo_step
@@ -48,7 +54,7 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         trajectory: str | None = None,
         hessian_update_freq: int | None = 1,
         hessian_method: str = "auto",
-        hessian_delta: float = 0.01,
+        hessian_delta: float = DEFAULT_FD_HESSIAN_DELTA,
         initial_hessian: np.ndarray | None = None,
         trust_radius: float | None = None,
         max_trust_radius: float | None = None,
@@ -56,6 +62,12 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         verbose: int = 1,
         **kwargs: Any,
     ) -> None:
+        if atoms.calc is None:
+            raise ValueError("Atoms object must have a calculator attached")
+
+        validate_optimizer_path(logfile, "logfile")
+        validate_optimizer_path(trajectory, "trajectory")
+
         self.verbose = verbose
         if verbose == 0:
             logfile = None
@@ -70,9 +82,6 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         self.max_trust_radius = max_trust_radius
         self.min_trust_radius = min_trust_radius
 
-        if atoms.calc is None:
-            raise ValueError("Atoms object must have a calculator attached")
-
         self.freq_analysis = FrequencyAnalysis(
             atoms=atoms,
             calculator=atoms.calc,
@@ -80,9 +89,12 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
             verbose=verbose,
         )
 
-        self.hessian = initial_hessian
+        self.hessian = (
+            np.asarray(initial_hessian, dtype=float).copy() if initial_hessian is not None else None
+        )
         self.hessian_calls = 0
-        self._last_full_hessian_step = -1
+        self._last_full_hessian_step = 0 if initial_hessian is not None else -1
+        self._hessian_is_projected = False
         self._transition_mode: np.ndarray | None = None
         self._rfo_alpha = 1.0
         self._previous_energy: float | None = None
@@ -105,13 +117,15 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         self.fmax = float(fmax)
         self.max_steps = int(steps + self.nsteps)
         x = self._positions_to_x()
+        self._previous_energy = float(self.atoms.get_potential_energy())
 
         if self.nsteps == 0:
-            self._previous_energy = self.atoms.get_potential_energy()
             forces = self.atoms.get_forces()
             self.log(forces)
             self.call_observers()
-            self.nsteps += 1
+            if self.converged(forces.ravel()):
+                log_converged(MSG_OPTIMIZATION_CONVERGED)
+                return True
 
         logger.debug(MSG_STARTING_RFO)
         logger.debug(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
@@ -139,7 +153,6 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
                 log_stopped_without_converging=True,
             ),
             max_steps=self.max_steps,
-            verbose=self.verbose,
             trust_radius=self.trust_radius,
             min_trust_radius=self.min_trust_radius,
             max_trust_radius=self.max_trust_radius,

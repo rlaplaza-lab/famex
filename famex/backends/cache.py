@@ -15,13 +15,13 @@ evaluation copies calculators instead of sharing this cache.
 
 import hashlib
 import json
-import shutil
+import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlparse
 from weakref import WeakValueDictionary
-
-import requests
 
 from famex.core.exceptions import DownloadError
 from famex.utils.logging import get_famex_logger
@@ -29,8 +29,11 @@ from famex.utils.path_security import PathSecurityError, sanitize_filename, vali
 
 logger = get_famex_logger(__name__)
 
-_cache_init_lock = threading.Lock()
+_cache_init_lock = threading.RLock()
 BYTES_PER_MB = 1024 * 1024
+DEFAULT_MAX_MODEL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_HTTPS_REDIRECTS = 5
 
 
 class CalculatorCache:
@@ -68,20 +71,14 @@ class CalculatorCache:
         **kwargs: Any,
     ) -> str:
         """Generate a cache key for calculator parameters."""
-        # Create a sorted dictionary of parameters for consistent hashing
         params = {
-            "backend": backend,
+            "backend": backend.lower(),
             "model_name": model_name,
             "device": device,
             **kwargs,
         }
-
-        # Sort parameters for consistent key generation
-        sorted_params = sorted(params.items())
-        param_str = str(sorted_params)
-
-        # Generate hash
-        return hashlib.md5(param_str.encode()).hexdigest()[:16]
+        param_str = json.dumps(params, sort_keys=True, default=repr)
+        return hashlib.sha256(param_str.encode("utf-8")).hexdigest()[:16]
 
     def _prune_access_order(self) -> None:
         """Drop access-order keys whose weak cache entries are gone."""
@@ -118,10 +115,11 @@ class CalculatorCache:
         self._prune_access_order()
         key = self._generate_key(backend, model_name, device, **kwargs)
 
-        if key in self._cache:
+        calc = self._cache.get(key)
+        if calc is not None:
             self._access_order[key] = self._access_counter
             self._access_counter += 1
-            return self._cache[key]
+            return calc
 
         return None
 
@@ -157,6 +155,9 @@ class CalculatorCache:
         self._prune_access_order()
         key = self._generate_key(backend, model_name, device, **kwargs)
 
+        if self.max_size <= 0:
+            return key
+
         while len(self._cache) >= self.max_size and key not in self._cache:
             if not self._evict_oldest():
                 break
@@ -170,13 +171,12 @@ class CalculatorCache:
     def _evict_oldest(self) -> bool:
         """Evict the least recently used live calculator. Return False if empty."""
         self._prune_access_order()
-        if not self._access_order:
-            return False
-
-        oldest_key = min(self._access_order, key=self._access_order.__getitem__)
-        del self._cache[oldest_key]
-        del self._access_order[oldest_key]
-        return True
+        while self._access_order:
+            oldest_key = min(self._access_order, key=self._access_order.__getitem__)
+            self._access_order.pop(oldest_key, None)
+            if self._cache.pop(oldest_key, None) is not None:
+                return True
+        return False
 
     def clear(self) -> None:
         """Clear all cached calculators."""
@@ -207,8 +207,36 @@ class ModelCache:
         self.metadata_file = self.cache_dir / "metadata.json"
         self.metadata = self._load_metadata()
 
+    def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
+        """Atomically write bytes to ``target`` via a sibling temp file."""
+        if target.is_symlink():
+            raise PathSecurityError(f"Refusing to write through symlink: {target}")
+
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.cache_dir,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                tmp_file.write(data)
+                tmp_file.flush()
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
     def _load_metadata(self) -> dict[str, Any]:
         """Load cache metadata from file."""
+        if self.metadata_file.is_symlink():
+            logger.warning("Refusing to load symlinked cache metadata: %s", self.metadata_file)
+            return {}
         if self.metadata_file.exists():
             try:
                 with open(self.metadata_file, encoding="utf-8") as f:
@@ -221,17 +249,49 @@ class ModelCache:
         return {}
 
     def _save_metadata(self) -> None:
-        """Save cache metadata to file."""
+        """Save cache metadata to file atomically."""
+        if self.metadata_file.is_symlink():
+            logger.warning("Refusing to overwrite symlinked cache metadata: %s", self.metadata_file)
+            return
         try:
-            with open(self.metadata_file, "w", encoding="utf-8") as f:
-                json.dump(self.metadata, f, indent=2, default=str)
-        except OSError as e:
+            payload = json.dumps(self.metadata, indent=2, default=str).encode("utf-8")
+            self._atomic_write_bytes(self.metadata_file, payload)
+        except (OSError, PathSecurityError) as e:
             logger.warning("Could not save cache metadata: %s", e)
 
     def _get_model_hash(self, model_name: str, model_url: str) -> str:
         """Generate a hash for model identification."""
         content = f"{model_name}:{model_url}"
         return hashlib.sha256(content.encode()).hexdigest()[:16]
+
+    def _resolve_entry_path(self, raw_filename: Any) -> Path | None:
+        """Validate a metadata filename strictly and return its path within ``cache_dir``."""
+        if not isinstance(raw_filename, str) or not raw_filename:
+            return None
+        if Path(raw_filename).name != raw_filename or raw_filename == self.metadata_file.name:
+            return None
+        try:
+            if sanitize_filename(raw_filename, allow_path_sep=False) != raw_filename:
+                return None
+            candidate = self.cache_dir / raw_filename
+            if candidate.is_symlink():
+                return None
+            resolved = validate_safe_path(
+                candidate,
+                base_dir=self.cache_dir,
+                must_exist=False,
+                allow_absolute=False,
+            )
+        except PathSecurityError:
+            return None
+        if resolved.is_symlink() or resolved.parent != self.cache_dir.resolve():
+            return None
+        return resolved
+
+    def _cached_path_from_entry(self, entry: Any) -> Path | None:
+        if not isinstance(entry, dict):
+            return None
+        return self._resolve_entry_path(entry.get("filename"))
 
     def get_cached_model(self, model_name: str, model_url: str) -> Path | None:
         """Get cached model if available and valid.
@@ -255,22 +315,8 @@ class ModelCache:
             return None
 
         cache_entry = self.metadata[model_hash]
-        raw_filename = cache_entry.get("filename")
-        if not isinstance(raw_filename, str) or not raw_filename:
-            del self.metadata[model_hash]
-            self._save_metadata()
-            return None
-
-        # SECURITY: Do not trust metadata filenames; reject path traversal.
-        try:
-            safe_filename = sanitize_filename(raw_filename, allow_path_sep=False)
-            cached_path = validate_safe_path(
-                self.cache_dir / safe_filename,
-                base_dir=self.cache_dir,
-                must_exist=False,
-                allow_absolute=False,
-            )
-        except PathSecurityError:
+        cached_path = self._cached_path_from_entry(cache_entry)
+        if cached_path is None:
             logger.warning(
                 "Cached model %s has unsafe filename in metadata; removing entry",
                 model_name,
@@ -280,7 +326,7 @@ class ModelCache:
             return None
 
         # Check if file exists and is valid
-        if not cached_path.exists():
+        if not cached_path.is_file():
             # Remove invalid entry
             del self.metadata[model_hash]
             self._save_metadata()
@@ -288,9 +334,11 @@ class ModelCache:
 
         # Verify file integrity if checksum is available
         if "checksum" in cache_entry:
-            if not self._verify_checksum(cached_path, cache_entry["checksum"]):
+            checksum = cache_entry["checksum"]
+            if not isinstance(checksum, str) or not self._verify_checksum(cached_path, checksum):
                 logger.warning("Cached model %s failed checksum verification", model_name)
-                cached_path.unlink()
+                if not cached_path.is_symlink():
+                    cached_path.unlink(missing_ok=True)
                 del self.metadata[model_hash]
                 self._save_metadata()
                 return None
@@ -333,19 +381,15 @@ class ModelCache:
         filename = f"{safe_name}_{model_hash}.jpt"
 
         # SECURITY: Validate final path is within cache directory
-        try:
-            cached_path = validate_safe_path(
-                self.cache_dir / filename,
-                base_dir=self.cache_dir,
-                must_exist=False,
-                allow_absolute=False,
-            )
-        except PathSecurityError as e:
-            raise ValueError(f"Cannot create safe cache path: {e}") from e
+        cached_path = self._resolve_entry_path(filename)
+        if cached_path is None:
+            raise ValueError(f"Cannot create safe cache path for '{filename}'")
 
-        # Save model data (now guaranteed safe)
-        with open(cached_path, "wb") as f:
-            f.write(model_data)
+        # Save model data atomically
+        try:
+            self._atomic_write_bytes(cached_path, model_data)
+        except PathSecurityError as e:
+            raise ValueError(f"Cannot write safe cache path: {e}") from e
 
         # Calculate checksum for integrity verification
         checksum = hashlib.sha256(model_data).hexdigest()
@@ -363,20 +407,90 @@ class ModelCache:
         logger.info("Cached model: %s", cached_path)
         return cached_path
 
-    def _cached_path_from_entry(self, entry: dict[str, Any]) -> Path | None:
-        raw_filename = entry.get("filename")
-        if not isinstance(raw_filename, str) or not raw_filename:
-            return None
-        try:
-            safe_filename = sanitize_filename(raw_filename, allow_path_sep=False)
-            return validate_safe_path(
-                self.cache_dir / safe_filename,
-                base_dir=self.cache_dir,
-                must_exist=False,
-                allow_absolute=False,
+    def verify_entries(self) -> list[dict[str, Any]]:
+        """Verify all metadata entries safely and return structured results."""
+        results: list[dict[str, Any]] = []
+        for model_hash, entry in self.metadata.items():
+            if not isinstance(entry, dict):
+                results.append(
+                    {
+                        "model_hash": model_hash,
+                        "model_name": str(model_hash),
+                        "filename": None,
+                        "valid": False,
+                        "status": "invalid_metadata",
+                        "reason": "invalid metadata entry",
+                    }
+                )
+                continue
+
+            model_name = str(entry.get("model_name") or model_hash)
+            raw_filename = entry.get("filename")
+            cached_path = self._cached_path_from_entry(entry)
+            if cached_path is None:
+                results.append(
+                    {
+                        "model_hash": model_hash,
+                        "model_name": model_name,
+                        "filename": raw_filename,
+                        "valid": False,
+                        "status": "unsafe",
+                        "reason": "unsafe filename",
+                    }
+                )
+                continue
+
+            if not cached_path.is_file():
+                results.append(
+                    {
+                        "model_hash": model_hash,
+                        "model_name": model_name,
+                        "filename": raw_filename,
+                        "valid": False,
+                        "status": "missing",
+                        "reason": "missing file",
+                    }
+                )
+                continue
+
+            checksum = entry.get("checksum")
+            if not isinstance(checksum, str) or not checksum:
+                results.append(
+                    {
+                        "model_hash": model_hash,
+                        "model_name": model_name,
+                        "filename": raw_filename,
+                        "valid": False,
+                        "status": "invalid_metadata",
+                        "reason": "missing checksum",
+                    }
+                )
+                continue
+
+            if not self._verify_checksum(cached_path, checksum):
+                results.append(
+                    {
+                        "model_hash": model_hash,
+                        "model_name": model_name,
+                        "filename": raw_filename,
+                        "valid": False,
+                        "status": "corrupted",
+                        "reason": "checksum mismatch",
+                    }
+                )
+                continue
+
+            results.append(
+                {
+                    "model_hash": model_hash,
+                    "model_name": model_name,
+                    "filename": raw_filename,
+                    "valid": True,
+                    "status": "ok",
+                    "reason": None,
+                }
             )
-        except PathSecurityError:
-            return None
+        return results
 
     def _verify_checksum(self, file_path: Path, expected_checksum: str) -> bool:
         """Verify file checksum."""
@@ -392,52 +506,69 @@ class ModelCache:
         except OSError:
             return False
 
-    def clear_cache(self, model_name: str | None = None) -> None:
+    def clear_cache(self, model_name: str | None = None) -> int:
         """Clear cache, optionally for a specific model.
 
         Parameters
         ----------
         model_name : str, optional
-            Specific model to clear. If None, clears entire cache.
+            Specific model to clear. If None, clears all tracked cached files.
+
+        Returns
+        -------
+        int
+            Number of removed metadata entries.
 
         """
         if model_name is None:
-            # Clear entire cache
-            if self.cache_dir.exists():
-                shutil.rmtree(self.cache_dir)
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            removed = len(self.metadata)
+            for entry in self.metadata.values():
+                cached_path = self._cached_path_from_entry(entry)
+                if (
+                    cached_path is not None
+                    and cached_path.is_file()
+                    and not cached_path.is_symlink()
+                ):
+                    cached_path.unlink(missing_ok=True)
             self.metadata = {}
-            self._save_metadata()
-        else:
-            # Clear specific model
-            to_remove = []
-            for model_hash, entry in self.metadata.items():
-                if entry["model_name"] == model_name:
-                    cached_path = self._cached_path_from_entry(entry)
-                    if cached_path is not None and cached_path.exists():
-                        cached_path.unlink()
-                    to_remove.append(model_hash)
+            if self.metadata_file.exists() and not self.metadata_file.is_symlink():
+                self.metadata_file.unlink(missing_ok=True)
+            return removed
 
-            for model_hash in to_remove:
-                del self.metadata[model_hash]
-            self._save_metadata()
+        to_remove = []
+        for model_hash, entry in self.metadata.items():
+            if isinstance(entry, dict) and entry.get("model_name") == model_name:
+                cached_path = self._cached_path_from_entry(entry)
+                if (
+                    cached_path is not None
+                    and cached_path.is_file()
+                    and not cached_path.is_symlink()
+                ):
+                    cached_path.unlink(missing_ok=True)
+                to_remove.append(model_hash)
 
-    def get_cache_info(self) -> dict:
+        for model_hash in to_remove:
+            del self.metadata[model_hash]
+        if to_remove:
+            self._save_metadata()
+        return len(to_remove)
+
+    def get_cache_info(self) -> dict[str, Any]:
         """Get information about cached models."""
         total_size = 0
-        model_count = 0
+        existing_models: list[dict[str, Any]] = []
 
         for entry in self.metadata.values():
             cached_path = self._cached_path_from_entry(entry)
-            if cached_path is not None and cached_path.exists():
-                total_size += entry.get("size", 0)
-                model_count += 1
+            if cached_path is not None and cached_path.is_file():
+                total_size += int(entry.get("size", 0))
+                existing_models.append(entry)
 
         return {
             "cache_dir": str(self.cache_dir),
-            "model_count": model_count,
+            "model_count": len(existing_models),
             "total_size_mb": total_size / BYTES_PER_MB,
-            "models": list(self.metadata.values()),
+            "models": existing_models,
         }
 
 
@@ -567,7 +698,13 @@ def get_model_cache() -> ModelCache:
     return _get_model_cache()
 
 
-def download_and_cache_model(model_name: str, model_url: str) -> Path:
+def download_and_cache_model(
+    model_name: str,
+    model_url: str,
+    *,
+    expected_sha256: str | None = None,
+    max_bytes: int = DEFAULT_MAX_MODEL_BYTES,
+) -> Path:
     """Download and cache a model, using cache if available.
 
     Parameters
@@ -575,7 +712,11 @@ def download_and_cache_model(model_name: str, model_url: str) -> Path:
     model_name : str
         Name of the model
     model_url : str
-        URL to download the model from
+        HTTPS URL to download the model from
+    expected_sha256 : str, optional
+        Expected SHA-256 hex digest for download verification
+    max_bytes : int, default DEFAULT_MAX_MODEL_BYTES
+        Maximum allowed download size in bytes
 
     Returns
     -------
@@ -583,24 +724,143 @@ def download_and_cache_model(model_name: str, model_url: str) -> Path:
         Path to the model file (cached or newly downloaded)
 
     """
+    parsed = urlparse(model_url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        msg = f"Refusing to download model '{model_name}' from non-HTTPS URL: {model_url}"
+        raise DownloadError(msg)
+
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
+
     cache = _get_model_cache()
+    expected_digest = expected_sha256.lower() if expected_sha256 is not None else None
 
     # Check if model is already cached
     cached_path = cache.get_cached_model(model_name, model_url)
     if cached_path is not None:
-        return cached_path
+        if expected_digest is None or cache._verify_checksum(cached_path, expected_digest):
+            return cached_path
+        logger.warning(
+            "Cached model %s did not match expected SHA-256; re-downloading.",
+            model_name,
+        )
+        if not cached_path.is_symlink():
+            cached_path.unlink(missing_ok=True)
+        model_hash = cache._get_model_hash(model_name, model_url)
+        cache.metadata.pop(model_hash, None)
+        cache._save_metadata()
+
+    import requests
 
     from famex.io.http import get_with_retries  # deferred: avoid loading famex.io at import time
 
     logger.info("Downloading model %s from %s", model_name, model_url)
+    response: Any | None = None
+    current_url = model_url
     try:
-        response = get_with_retries(model_url)
+        for _hop in range(_MAX_HTTPS_REDIRECTS + 1):
+            response = get_with_retries(current_url)
+            status_code = getattr(response, "status_code", None)
+            if isinstance(status_code, int) and status_code in _REDIRECT_STATUS_CODES:
+                headers = getattr(response, "headers", None)
+                location = None
+                if headers is not None and hasattr(headers, "get"):
+                    location = headers.get("Location") or headers.get("location")
+                close = getattr(response, "close", None)
+                if callable(close):
+                    close()
+                response = None
+                if not isinstance(location, str) or not location:
+                    raise DownloadError(
+                        f"Redirect without Location header while downloading model {model_name}"
+                    )
+                next_url = urljoin(current_url, location)
+                next_parsed = urlparse(next_url)
+                if next_parsed.scheme.lower() != "https" or not next_parsed.netloc:
+                    raise DownloadError(
+                        f"Refusing non-HTTPS redirect while downloading model '{model_name}': "
+                        f"{next_url}"
+                    )
+                current_url = next_url
+                continue
+            break
+        else:
+            raise DownloadError(f"Too many redirects while downloading model {model_name}")
+
+        assert response is not None
         response.raise_for_status()
-        model_data = response.content
-    except (DownloadError, requests.RequestException) as e:
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and not (200 <= status_code < 300):
+            raise DownloadError(
+                f"Unexpected HTTP status {status_code} while downloading model {model_name}"
+            )
+
+        headers = getattr(response, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_len = headers.get("Content-Length") or headers.get("content-length")
+            if isinstance(raw_len, (int, str)):
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    content_length = None
+                if content_length is not None and content_length > max_bytes:
+                    raise DownloadError(
+                        f"Model {model_name} size ({content_length} bytes) exceeds limit "
+                        f"({max_bytes} bytes)"
+                    )
+
+        chunks: list[bytes] = []
+        total = 0
+        streamed = False
+        iter_content = getattr(response, "iter_content", None)
+        if callable(iter_content):
+            it = iter_content(chunk_size=BYTES_PER_MB)
+            if hasattr(it, "__iter__"):
+                for chunk in it:
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        break
+                    streamed = True
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise DownloadError(
+                            f"Downloaded model {model_name} exceeds maximum allowed size "
+                            f"({max_bytes} bytes)"
+                        )
+                    chunks.append(bytes(chunk))
+
+        if streamed:
+            model_data = b"".join(chunks)
+        else:
+            raw_content = response.content
+            if not isinstance(raw_content, (bytes, bytearray)):
+                raise DownloadError(f"Failed to download model {model_name}: invalid payload")
+            if len(raw_content) > max_bytes:
+                raise DownloadError(
+                    f"Downloaded model {model_name} exceeds maximum allowed size "
+                    f"({max_bytes} bytes)"
+                )
+            model_data = bytes(raw_content)
+        if not model_data:
+            raise DownloadError(f"Downloaded empty payload for model {model_name}")
+    except DownloadError:
+        raise
+    except requests.RequestException as e:
         logger.error("Failed to download model %s from %s: %s", model_name, model_url, e)
         msg = f"Failed to download model {model_name}: {e}"
         raise DownloadError(msg) from e
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+    if expected_digest is not None:
+        actual_digest = hashlib.sha256(model_data).hexdigest()
+        if actual_digest != expected_digest:
+            msg = (
+                f"Checksum mismatch for model {model_name}: "
+                f"expected {expected_digest}, got {actual_digest}"
+            )
+            raise DownloadError(msg)
 
     # Cache the downloaded model
     return cache.cache_model(model_name, model_url, model_data)

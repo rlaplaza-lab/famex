@@ -82,10 +82,15 @@ class TestUMATaskNameLoad:
         mock_settings_cls.return_value = MagicMock(name="settings")
 
         with (
-            patch("famex.potentials.uma_potential.deps.has", return_value=True),
+            patch(
+                "famex.potentials.uma_potential.deps._check_availability_lazy",
+                return_value=True,
+            ),
             patch(
                 "famex.potentials.uma_potential.deps.get",
                 side_effect=lambda name, default=None: {
+                    "uma": MagicMock(),
+                    "fairchem.core": MagicMock(),
                     "fairchem_pretrained_mlip": mock_pretrained,
                     "fairchem_calculator": mock_fairchem_cls,
                     "fairchem_inference_settings": mock_settings_cls,
@@ -119,10 +124,15 @@ class TestUMATaskNameLoad:
         mock_dftd3_cls = MagicMock(return_value=mock_dftd3_calc)
 
         with (
-            patch("famex.potentials.uma_potential.deps.has", return_value=True),
+            patch(
+                "famex.potentials.uma_potential.deps._check_availability_lazy",
+                return_value=True,
+            ),
             patch(
                 "famex.potentials.uma_potential.deps.get",
                 side_effect=lambda name, default=None: {
+                    "uma": MagicMock(),
+                    "fairchem.core": MagicMock(),
                     "fairchem_pretrained_mlip": mock_pretrained,
                     "fairchem_calculator": mock_fairchem_cls,
                     "fairchem_inference_settings": None,
@@ -250,3 +260,69 @@ class TestUMATaskCacheKeys:
             dftd3_functional="r2scan",
         )
         assert key_bare != key_d3
+
+
+class TestUMAPotentialBehaviorFixes:
+    def test_calculate_defaults_properties_and_uses_stored_atoms(self):
+        from famex.potentials.uma_potential import UMAPotential
+
+        pot = UMAPotential(device="cpu", charge=-1, mult=2)
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        pot.atoms = atoms
+        mock_calc = MagicMock()
+        mock_calc.results = {"energy": -1.5, "forces": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]}
+        pot._calc = mock_calc
+
+        pot.calculate(atoms=None, properties=None)
+        assert pot.results["energy"] == -1.5
+        assert "forces" in pot.results
+        assert atoms.info["charge"] == -1
+        assert atoms.info["spin"] == 2
+
+    def test_dftd3_hessian_does_not_overwrite_d3_energy_forces(self):
+        import numpy as np
+
+        from famex.potentials.uma_potential import UMAPotential
+
+        pot = UMAPotential(device="cpu", dftd3_functional="pbe")
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        pot.atoms = atoms
+        pot.results = {"energy": -10.0, "forces": np.ones((2, 3))}
+        bare_calc = MagicMock()
+        bare_calc.results = {
+            "energy": -9.0,
+            "forces": np.zeros((2, 3)),
+            "hessian": np.eye(6),
+        }
+        pot._calc = MagicMock()
+        pot._fairchem_calc = bare_calc
+
+        hess = pot._hessian_via_fairchem_task()
+        assert hess.shape == (6, 6)
+        assert pot.results["energy"] == -10.0
+        np.testing.assert_array_equal(pot.results["forces"], np.ones((2, 3)))
+
+    def test_reload_for_hessian_releases_torchsim_model(self):
+        from famex.potentials.uma_potential import UMAPotential
+
+        pot = UMAPotential(device="cpu")
+        pot._torchsim_model = MagicMock()
+        pot._supports_batch_evaluation = True
+        with patch.object(UMAPotential, "_load_calculator"):
+            pot._reload_for_hessian()
+        assert pot._torchsim_model is None
+        assert pot._supports_batch_evaluation is False
+
+    def test_cuda_indexed_device_selects_cuda_for_fairchem(self):
+        from famex.potentials.uma_potential import UMAPotential
+
+        pot = UMAPotential.__new__(UMAPotential)
+        pot.device = "cuda:0"
+        pot.dftd3_functional = "pbe"
+        mock_dftd3_cls = MagicMock()
+        with patch(
+            "famex.potentials.uma_potential.deps.get",
+            return_value=mock_dftd3_cls,
+        ):
+            pot._wrap_dftd3(MagicMock())
+        assert mock_dftd3_cls.call_args.kwargs["device"] == "cuda"

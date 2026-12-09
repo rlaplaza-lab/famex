@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from importlib import metadata as importlib_metadata
 
 MACE_BUILT_E3NN_VERSION = "0.4.4"
 E3NN_FAIRCHEM_CONFLICT_PREFIXES = ("0.5", "0.6")
@@ -10,10 +10,8 @@ E3NN_FAIRCHEM_CONFLICT_PREFIXES = ("0.5", "0.6")
 
 def get_e3nn_version() -> str:
     try:
-        import e3nn
-
-        return cast(str, e3nn.__version__)
-    except (ImportError, AttributeError):
+        return importlib_metadata.version("e3nn")
+    except importlib_metadata.PackageNotFoundError:
         return "unknown"
 
 

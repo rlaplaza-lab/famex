@@ -16,6 +16,7 @@ from famex.analysis.physics_constants import (
     HBAR,
     LINEARITY_MOMENT_THRESHOLD_AMU_ANG2,
     MOMENT_OF_INERTIA_FLOOR_KG_M2,
+    ROTATIONAL_TEMPERATURE_FLOOR,
 )
 
 __all__ = [
@@ -77,9 +78,8 @@ def _check_linearity_inertia(atoms: Atoms, indices: list[int]) -> bool:
         positions_centered.T * masses
     ) @ positions_centered
 
-    # Eigenvalues of moment of inertia tensor
-    eigenvalues = np.linalg.eigvals(inertia_tensor)
-    eigenvalues = np.sort(eigenvalues)
+    # Eigenvalues of symmetric moment of inertia tensor (returned sorted ascending)
+    eigenvalues = np.linalg.eigvalsh(inertia_tensor)
 
     return bool(eigenvalues[0] < LINEARITY_MOMENT_THRESHOLD_AMU_ANG2)
 
@@ -103,6 +103,8 @@ def determine_degrees_of_freedom(atoms: Atoms, indices: list[int]) -> int:
         - 6 for non-linear molecules (3 translation + 3 rotation)
 
     """
+    if len(indices) == 0:
+        return 0
     if len(indices) == 1:
         return 3  # Only translation for single atom
     if len(indices) == 2:
@@ -124,7 +126,7 @@ def rotational_temperatures_from_atoms(atoms: Atoms, linear: bool) -> np.ndarray
         thetas = (HBAR**2) / (2 * moments_kg_m2 * BOLTZMANN_CONSTANT)
 
     thetas = np.where(moments_kg_m2 > MOMENT_OF_INERTIA_FLOOR_KG_M2, thetas, 0.0)
-    positive_thetas = thetas[thetas > 1e-6]
+    positive_thetas = thetas[thetas > ROTATIONAL_TEMPERATURE_FLOOR]
 
     if linear:
         if len(positive_thetas) == 0:

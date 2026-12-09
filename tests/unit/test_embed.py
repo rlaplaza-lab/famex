@@ -337,6 +337,54 @@ class TestEmbedMolecules:
         with pytest.raises(ValueError, match="embedder"):
             famex.smiles_to_atoms("O", embedder="obabel")
 
+    def test_parse_rejects_dummy_x_and_caches_are_immutable(self) -> None:
+        with pytest.raises(ValueError, match="Unknown element"):
+            parse_smiles("[X]")
+        graph = parse_smiles("CCO")
+        assert isinstance(graph.bonds, tuple)
+        assert isinstance(graph.neighbor_lists, tuple)
+        assert all(isinstance(nbs, tuple) for nbs in graph.neighbor_lists)
+
+    def test_negative_seed_rejected_and_bonds_copied_per_conformer(self) -> None:
+        with pytest.raises(ValueError, match="seed"):
+            famex.smiles_to_atoms("O", seed=-1)
+        conformers = famex.smiles_to_atoms("CCO", n_conf=2, seed=0)
+        assert isinstance(conformers, list)
+        assert conformers[0].info["bonds"] is not conformers[1].info["bonds"]
+        conformers[0].info["bonds"].append([0, 8])
+        assert [0, 8] not in conformers[1].info["bonds"]
+
+    def test_typing_uses_total_cn_when_add_h_false(self) -> None:
+        amine = parse_smiles("CN", add_h=False)
+        amine_params = assign_parameters(amine)
+        n_idx = amine.elements.index("N")
+        assert amine_params[n_idx].name == "N_3"
+        assert amine_params[n_idx].cn == 3
+
+        isobutane = parse_smiles("CC(C)C", add_h=False)
+        iso_params = assign_parameters(isobutane)
+        central = [i for i, nbs in enumerate(isobutane.neighbor_lists) if len(nbs) == 3][0]
+        assert iso_params[central].name == "C_3"
+        assert iso_params[central].cn == 4
+
+    def test_symmetric_spec_volume_responds_to_fourth_ligand(self) -> None:
+        from famex.embed.dgeom import _reflect_through_plane, _spec_volume
+
+        coords = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [1.0, -1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+            ]
+        )
+        vol_before = _spec_volume(coords, 0, (1, 2, 3, 4))
+        assert vol_before > 0.0
+        _reflect_through_plane(coords, [4], [1, 2, 3])
+        vol_after = _spec_volume(coords, 0, (1, 2, 3, 4))
+        assert vol_after < 0.0
+
 
 class TestEmbedCLI:
     def test_smiles_api_writes_xyz(self, tmp_path) -> None:

@@ -202,3 +202,38 @@ class TestInterpolationPathQuality:
         path = strategy.interpolate(start, end, npoints=5)
         assert len(path) == 5
         assert path[0].shape == (3, 3)
+
+    def test_idpp_180_degree_rotation_produces_finite_path(self):
+        interp = IDPPInterpolation()
+        start = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        end = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
+
+        path = interp.interpolate(start, end, npoints=5)
+        assert len(path) == 5
+        assert np.allclose(path[0], start)
+        assert np.allclose(path[-1], end)
+        for frame in path:
+            assert np.isfinite(frame).all()
+            assert float(np.linalg.norm(frame[1] - frame[0])) > 0.1
+
+    @pytest.mark.parametrize("method", ["linear", "geodesic", "idpp"])
+    def test_interpolation_validates_endpoint_shapes(self, method):
+        strategy = get_interpolation_strategy(method)
+        start = np.zeros((2, 3))
+        end = np.zeros((3, 3))
+        with pytest.raises(ValueError, match="matching shapes"):
+            strategy.interpolate(start, end, npoints=4)
+
+    def test_geodesic_large_system_stays_bounded_and_preserves_endpoints(self):
+        rng = np.random.default_rng(42)
+        start = rng.normal(scale=10.0, size=(300, 3))
+        end = start + rng.normal(scale=0.3, size=(300, 3))
+        interp = GeodesicInterpolation()
+
+        path = interp.interpolate(start, end, npoints=4)
+        assert len(path) == 4
+        assert np.array_equal(path[0], start)
+        assert np.array_equal(path[-1], end)
+        for frame in path:
+            assert np.isfinite(frame).all()
+            assert float(np.max(np.abs(frame - start))) < 5.0

@@ -108,3 +108,189 @@ class TestFrequencyAnalysis:
         hc = HessianCalculator(h2o_molecule_with_mock, h2o_molecule_with_mock.calc, indices=indices)
         hessian = hc.calculate_numerical_hessian()
         StandardTestAssertions.assert_hessian_valid(hessian, expected_shape)
+
+    def test_direct_frequencies_ensure_calculated_and_normal_modes_error(self, h2o_molecule):
+        from famex.utils.validation import FAMEXError
+
+        class _DirectFreqCalc:
+            implemented_properties = ["frequencies"]
+
+            def get_property(self, name, atoms=None):
+                assert name == "frequencies"
+                return np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1595.0, 3657.0, 3756.0])
+
+        atoms = h2o_molecule.copy()
+        fa = FrequencyAnalysis(atoms, _DirectFreqCalc(), verbose=0)
+        freqs = fa.get_frequencies()
+        np.testing.assert_allclose(np.sort(freqs), [1595.0, 3657.0, 3756.0])
+
+        with pytest.raises(FAMEXError, match="Normal modes are unavailable"):
+            fa.get_normal_modes()
+
+    def test_recalculating_hessian_invalidates_all_caches(self, h2o_molecule):
+        class _SwitchableCalc:
+            implemented_properties = ["hessian"]
+
+            def __init__(self, scale: float) -> None:
+                self.scale = scale
+
+            def get_property(self, name, atoms=None):
+                assert name == "hessian"
+                return np.eye(9) * self.scale
+
+        atoms = h2o_molecule.copy()
+        calc = _SwitchableCalc(scale=1.0)
+        fa = FrequencyAnalysis(atoms, calc, verbose=0)
+        zpe_1 = fa.get_zero_point_energy()
+        freqs_1 = fa.get_frequencies().copy()
+
+        calc.scale = 4.0
+        fa.calculate_hessian(method="direct")
+        assert fa._frequencies is None
+        assert fa._normal_modes is None
+        assert fa._zero_point_energy is None
+        assert fa._is_calculated is False
+
+        freqs_2 = fa.get_frequencies()
+        zpe_2 = fa.get_zero_point_energy()
+        np.testing.assert_allclose(freqs_2, freqs_1 * 2.0, rtol=1e-6)
+        assert zpe_2 == pytest.approx(zpe_1 * 2.0, rel=1e-6)
+
+    def test_is_transition_state_and_is_minima_forward_threshold(self, h2o_molecule_with_mock):
+        fa = FrequencyAnalysis(h2o_molecule_with_mock, h2o_molecule_with_mock.calc, verbose=0)
+        # Contaminated rigid modes up to 40 cm-1 plus an imaginary mode at -30 cm-1
+        fa._hessian = np.eye(9)
+        fa._frequencies = np.array([40.0, 38.0, 36.0, 34.0, 32.0, 28.0, -30.0, 1500.0, 3500.0])
+        fa._normal_modes = np.eye(9)
+        fa._is_calculated = True
+
+        # With threshold=20.0, -30.0 must be preserved by select_vibrational_indices
+        ts_res = fa.is_transition_state(threshold=20.0)
+        assert ts_res["is_transition_state"] is True
+        assert ts_res["n_imaginary_frequencies"] == 1
+
+        min_res = fa.is_minima(threshold=20.0)
+        assert min_res["is_minimum"] is False
+        assert min_res["n_significant_imaginary_frequencies"] == 1
+
+        # get_normal_modes(imag_threshold=...) works without relying on _keep_indices side effect
+        fa._keep_indices = None
+        modes_20 = fa.get_normal_modes(imag_threshold=20.0)
+        assert modes_20.shape == (9, 3)
+        # Column corresponding to index 6 (-30 cm^-1) must be present
+        assert np.any(np.isclose(modes_20[6, :], 1.0))
+
+    def test_auto_method_skips_batch_when_richardson_enabled(self, h2o_molecule):
+        from ase.calculators.emt import EMT
+
+        class _BatchEMT(EMT):
+            supports_batch_evaluation = True
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.batch_calls = 0
+
+            def calculate_batch(self, atoms_list, properties=None):
+                self.batch_calls += 1
+                out = []
+                for at in atoms_list:
+                    c = at.copy()
+                    c.calc = EMT()
+                    out.append({"forces": c.get_forces()})
+                return out
+
+        atoms = h2o_molecule.copy()
+        calc = _BatchEMT()
+        fa = FrequencyAnalysis(atoms, calc, delta=0.01, richardson=True, verbose=0)
+        hessian = fa.calculate_hessian(method="auto")
+        assert hessian is not None
+        assert hessian.shape == (9, 9)
+        assert calc.batch_calls == 0
+
+    def test_batch_hessian_requests_forces_only(self, h2o_molecule):
+        from ase.calculators.emt import EMT
+
+        seen_props: list[list[str] | None] = []
+
+        class _BatchForcesOnly(EMT):
+            supports_batch_evaluation = True
+
+            def calculate_batch(self, atoms_list, properties=None):
+                seen_props.append(properties)
+                out = []
+                for at in atoms_list:
+                    c = at.copy()
+                    c.calc = EMT()
+                    out.append({"forces": c.get_forces()})
+                return out
+
+        atoms = h2o_molecule.copy()
+        fa = FrequencyAnalysis(atoms, _BatchForcesOnly(), delta=0.005, verbose=0)
+        hessian = fa.calculate_hessian(method="batch")
+        assert hessian is not None and hessian.shape == (9, 9)
+        assert seen_props == [["forces"]]
+
+    def test_autoselect_caps_energy_fd_above_20_atoms(self):
+        from unittest.mock import patch
+
+        from ase import Atoms
+
+        from tests.test_utils import NoisyCalculator
+
+        positions = np.array([[i * 1.5, (i % 3) * 0.5, 0.0] for i in range(21)])
+        atoms = Atoms("H" * 21, positions=positions)
+        calc = NoisyCalculator(noise_level=0.01)
+        atoms.calc = calc
+        fa = FrequencyAnalysis(atoms, calc, delta=0.01, verbose=0)
+
+        with (
+            patch(
+                "famex.analysis.hessian_energy.EnergyBasedHessianCalculator.calculate_energy_hessian",
+                side_effect=AssertionError(
+                    "EnergyBasedHessianCalculator should not run for >20 atoms"
+                ),
+            ),
+            patch(
+                "famex.analysis.hessian.HessianCalculator.calculate_numerical_hessian",
+                return_value=np.eye(63),
+            ) as mock_force_fd,
+        ):
+            hessian = fa.calculate_hessian(method="autoselect")
+            assert hessian is not None and hessian.shape == (63, 63)
+            mock_force_fd.assert_called_once()
+
+    def test_unsorted_indices_match_sorted_frequencies_and_permuted_modes(self):
+        from ase import Atoms
+        from ase.calculators.emt import EMT
+
+        atoms = Atoms(
+            "OHH",
+            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
+        )
+        fa_sorted = FrequencyAnalysis(atoms.copy(), EMT(), delta=0.005, indices=[0, 2], verbose=0)
+        h_sorted = fa_sorted.calculate_hessian(method="finite_differences")
+        f_sorted, m_sorted = fa_sorted.diagonalize_hessian()
+
+        fa_unsorted = FrequencyAnalysis(atoms.copy(), EMT(), delta=0.005, indices=[2, 0], verbose=0)
+        h_unsorted = fa_unsorted.calculate_hessian(method="finite_differences")
+        f_unsorted, m_unsorted = fa_unsorted.diagonalize_hessian()
+
+        assert h_sorted is not None and h_unsorted is not None
+        perm = [3, 4, 5, 0, 1, 2]
+        np.testing.assert_allclose(h_unsorted, h_sorted[np.ix_(perm, perm)], atol=1e-8)
+        np.testing.assert_allclose(f_unsorted, f_sorted, atol=1e-3)
+        np.testing.assert_allclose(
+            fa_unsorted.get_frequencies(), fa_sorted.get_frequencies(), atol=1e-6
+        )
+        # Mode eigenvectors for unsorted [2, 0] must be the permuted rows of [0, 2]
+        for k in range(len(f_sorted)):
+            if abs(f_sorted[k]) > 100.0:
+                v_unsorted = m_unsorted[:, k]
+                v_sorted = m_sorted[perm, k]
+                cosine = abs(float(np.dot(v_unsorted, v_sorted))) / (
+                    float(np.linalg.norm(v_unsorted)) * float(np.linalg.norm(v_sorted))
+                )
+                assert cosine == pytest.approx(1.0, abs=1e-6)
+                np.testing.assert_allclose(
+                    np.abs(v_unsorted), np.abs(v_sorted), atol=1e-6, rtol=1e-6
+                )

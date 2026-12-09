@@ -9,10 +9,22 @@ from ase import Atoms
 from famex.embed.api import smiles_to_atoms
 from famex.io import pubchem
 from famex.io.geometry import read_geometry
-from famex.io.pubchem import parse_pubchem_query
 from famex.io.reaction_policy import forbid_reaction_smiles_single_loader
 
-_GEOM_SUFFIXES = {".xyz", ".cif", ".pdb", ".vasp", ".json", ".com", ".gjf", ".mol", ".sdf"}
+_GEOM_SUFFIXES = {
+    ".xyz",
+    ".extxyz",
+    ".traj",
+    ".cif",
+    ".pdb",
+    ".vasp",
+    ".json",
+    ".com",
+    ".gjf",
+    ".mol",
+    ".mol2",
+    ".sdf",
+}
 
 
 def _is_pubchem_query(text: str) -> bool:
@@ -20,15 +32,7 @@ def _is_pubchem_query(text: str) -> bool:
     if not stripped:
         return False
     lowered = stripped.lower()
-    if lowered.startswith(("pubchem:", "cid:")):
-        return True
-    if stripped.isdigit():
-        try:
-            parse_pubchem_query(stripped)
-        except ValueError:
-            return False
-        return True
-    return False
+    return lowered.startswith(("pubchem:", "cid:")) or (stripped.isascii() and stripped.isdigit())
 
 
 def load_atoms_from_path(path: str | Path) -> Atoms:
@@ -49,27 +53,30 @@ def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
     ImportError
         When an optional embedder or PubChem dependency is missing.
     """
-    path = Path(text)
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("Structure input cannot be empty")
+    path = Path(stripped)
     try:
         is_existing_file = path.is_file()
     except OSError as exc:
         raise ValueError(f"Cannot read {text!r}: {exc}") from exc
     if is_existing_file:
-        return load_atoms_from_path(text)
+        return load_atoms_from_path(stripped)
 
-    looks_like_file = path.suffix.lower() in _GEOM_SUFFIXES or text.startswith(("/", "./", "../"))
+    looks_like_file = path.suffix.lower() in _GEOM_SUFFIXES or stripped.startswith(
+        ("/", "./", "../")
+    )
     if looks_like_file:
-        raise ValueError(f"File not found: {text}")
+        raise ValueError(f"File not found: {stripped}")
 
-    stripped = text.strip()
-    # Digit-only: always treat as PubChem CID (raises on invalid CID length).
-    if stripped.isdigit() or _is_pubchem_query(stripped):
+    if _is_pubchem_query(stripped):
         return pubchem.fetch_pubchem(stripped, embedder=embedder)
 
-    forbid_reaction_smiles_single_loader(text)
+    forbid_reaction_smiles_single_loader(stripped)
 
     try:
-        return smiles_to_atoms(text, embedder=embedder)
+        return smiles_to_atoms(stripped, embedder=embedder)
     except (ValueError, RuntimeError) as exc:
         raise ValueError(
             f"{text!r} is not an existing file or a valid SMILES string ({exc})"

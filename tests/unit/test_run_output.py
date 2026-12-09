@@ -156,3 +156,68 @@ def test_record_history_local_minima_keeps_more_than_the_final_structure(
     assert isinstance(frames, list)
     assert len(frames) > 1
     assert all(isinstance(frame, Atoms) for frame in frames)
+
+
+def test_path_default_falls_back_to_optimized_when_trajectory_is_none() -> None:
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    result = {"optimized_atoms": atoms, "trajectory": None}
+    assert select_default_frames(result, "path") == [atoms]
+
+
+def test_write_vibrational_modes_security_validation_and_single_constraint_apply(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    import pytest
+
+    from famex.io.modes import write_vibrational_modes
+
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    valid_modes = np.array([[1.0], [0.0], [0.0], [0.0], [0.0], [0.0]])
+    valid_result = {"frequencies": [500.0], "normal_modes": valid_modes}
+
+    for bad_prefix in ("../evil_", "sub/dir_", "sub\\dir_", "bad\x00_"):
+        with pytest.raises(ValueError, match="Unsafe filename_prefix"):
+            write_vibrational_modes(
+                atoms, valid_result, tmp_path, filename_prefix=bad_prefix, nframes=3
+            )
+
+    for bad_amp in (float("nan"), float("inf"), -0.1, 0.0):
+        with pytest.raises(ValueError, match="amplitude"):
+            write_vibrational_modes(atoms, valid_result, tmp_path, amplitude=bad_amp, nframes=3)
+
+    bad_mode_vec = valid_modes.copy()
+    bad_mode_vec[0, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        write_vibrational_modes(
+            atoms,
+            {"frequencies": [500.0], "normal_modes": bad_mode_vec},
+            tmp_path,
+            nframes=3,
+        )
+
+    with pytest.raises(ValueError, match="does not match"):
+        write_vibrational_modes(
+            atoms,
+            {"frequencies": [500.0], "normal_modes": np.zeros((0, 1)), "indices": []},
+            tmp_path,
+            nframes=3,
+        )
+
+    from ase.constraints import FixAtoms
+
+    calls = 0
+
+    class _CountingFixAtoms(FixAtoms):
+        def adjust_positions(self, atoms: Atoms, new: np.ndarray) -> None:
+            nonlocal calls
+            calls += 1
+            super().adjust_positions(atoms, new)
+
+        def copy(self) -> _CountingFixAtoms:
+            return self
+
+    constrained = atoms.copy()
+    constrained.set_constraint(_CountingFixAtoms(indices=[0]))
+    write_vibrational_modes(constrained, valid_result, tmp_path / "once", nframes=4)
+    assert calls == 4

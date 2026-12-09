@@ -219,3 +219,213 @@ class TestGetLocalOptimizerClass:
         """Test that None raises ValueError."""
         with pytest.raises(ValueError, match="Unknown optimizer name"):
             _get_local_optimizer_class(None)  # type: ignore[arg-type]
+
+
+class TestOptimizerKwargsAndFinalization:
+    def test_initial_hessian_only_injected_for_supported_optimizers(self):
+        from unittest.mock import MagicMock
+
+        import numpy as np
+
+        from famex.strategies.frequency_cleanup import prepare_minima_hessian_optimizer_kwargs
+        from famex.strategies.helpers import build_optimizer_kwargs, prepare_ts_optimizer_kwargs
+
+        hess = np.eye(6)
+        explorer = MagicMock()
+        explorer.initial_hessian = hess
+        explorer.optimizer_kwargs = {}
+        explorer.ts_kwargs = {}
+        explorer.force_finite_diff_hessian = False
+
+        for unsupported in ("lbfgs", "bfgs", "fire", "sella", "sella-analytical"):
+            assert "initial_hessian" not in build_optimizer_kwargs(
+                unsupported, explorer, target="minima_local"
+            )
+            assert "initial_hessian" not in prepare_minima_hessian_optimizer_kwargs(
+                unsupported, explorer
+            )
+            assert "initial_hessian" not in prepare_ts_optimizer_kwargs(unsupported, explorer)
+
+        for supported in ("rfo", "trust-krylov", "trust-ncg", "trust-exact"):
+            assert "initial_hessian" in prepare_ts_optimizer_kwargs(supported, explorer)
+        for supported in ("trust-krylov", "trust-ncg", "trust-exact", "newton-cg"):
+            assert "initial_hessian" in prepare_minima_hessian_optimizer_kwargs(supported, explorer)
+            assert "initial_hessian" in build_optimizer_kwargs(
+                supported, explorer, target="minima_local"
+            )
+
+    def test_cleanup_frequency_config_keys_stripped_from_all_builders(self):
+        from unittest.mock import MagicMock
+
+        from famex.strategies.frequency_cleanup import prepare_minima_hessian_optimizer_kwargs
+        from famex.strategies.helpers import build_optimizer_kwargs, prepare_ts_optimizer_kwargs
+
+        cfg = {
+            "cleanup_frequency_optimizer": "rfo",
+            "cleanup_frequency_max_attempts": 4,
+            "cleanup_frequency_steps": 50,
+            "maxstep": 0.1,
+        }
+        explorer = MagicMock()
+        explorer.initial_hessian = None
+        explorer.optimizer_kwargs = dict(cfg)
+        explorer.ts_kwargs = dict(cfg)
+        explorer.force_finite_diff_hessian = False
+
+        for kwargs in (
+            build_optimizer_kwargs("lbfgs", explorer, target="minima_local"),
+            prepare_minima_hessian_optimizer_kwargs("trust-krylov", explorer),
+            prepare_ts_optimizer_kwargs("rfo", explorer),
+        ):
+            assert "cleanup_frequency_optimizer" not in kwargs
+            assert "cleanup_frequency_max_attempts" not in kwargs
+            assert "cleanup_frequency_steps" not in kwargs
+            assert kwargs["maxstep"] == 0.1
+
+    def test_finalize_ts_frequency_result_does_not_publish_validation_stub(self):
+        from ase import Atoms
+
+        from famex.strategies.helpers import finalize_ts_frequency_result
+
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.9]])
+        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
+        result: dict = {}
+        returned = finalize_ts_frequency_result(
+            result,
+            atoms,
+            explorer,
+            validate_ts=True,
+            require_ts=False,
+            publish_frequency_fields=True,
+        )
+        assert returned is None
+        assert "ts_validation" in result
+        assert "frequency_analysis" not in result
+
+    def test_validate_ts_structure_honors_force_finite_diff_hessian(
+        self, mock_backend, water_dissociation_ts_guess, monkeypatch
+    ):
+        atoms = water_dissociation_ts_guess.copy()
+        explorer = Explorer(
+            atoms,
+            backend="mock",
+            target="ts",
+            strategy="local",
+            force_finite_diff_hessian=True,
+        )
+        atoms.calc = mock_backend
+        methods: list[str] = []
+        orig_calc = FrequencyAnalysis.calculate_hessian
+
+        def _spy_calc(self, method="auto", **kw):
+            methods.append(method)
+            return orig_calc(self, method=method, **kw)
+
+        monkeypatch.setattr(FrequencyAnalysis, "calculate_hessian", _spy_calc)
+        validate_ts_structure(atoms, explorer, threshold=50.0)
+        assert methods == ["finite_differences"]
+
+    def test_local_ts_multi_structure_finalizes_each_item(self):
+        from unittest.mock import patch
+
+        from ase import Atoms
+
+        from famex.strategies.ts import LocalTSStrategy
+
+        a1 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.8]])
+        a2 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
+        explorer = Explorer([a1, a2], backend="mock", target="ts", strategy="local")
+        strategy = LocalTSStrategy(explorer)
+        fake_common = {
+            "optimized_atoms": [a1, a2],
+            "converged": [True, True],
+            "steps_taken": [1, 1],
+            "strategy": "ts:local",
+            "frequency_analysis": [
+                {"is_ts": True, "n_imaginary_frequencies": 1},
+                {"is_ts": False, "n_imaginary_frequencies": 0},
+            ],
+        }
+        with (
+            patch("famex.strategies.ts._validate_ts_optimization_setup"),
+            patch("famex.strategies.ts._run_local_optimization_common", return_value=fake_common),
+            pytest.raises(RuntimeError, match="require_ts=True"),
+        ):
+            strategy.run([a1, a2], require_ts=True)
+
+    def test_common_optimization_runs_validation_after_cleanup_and_handles_none_steps(self):
+        from unittest.mock import MagicMock, patch
+
+        from ase import Atoms
+
+        from famex.strategies.helpers import _run_local_optimization_common
+
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.8]])
+        explorer = Explorer(atoms, backend="mock")
+        strategy = MagicMock()
+        strategy.explorer = explorer
+        strategy.profiler = MagicMock()
+        strategy.prepare_result.side_effect = lambda opt_atoms, **kw: {
+            "optimized_atoms": opt_atoms,
+            **kw,
+        }
+        strategy._merge_profiler_results.side_effect = lambda r: r
+
+        events: list[str] = []
+        attach_needs_hessian: list[bool] = []
+        orig_attach = explorer._create_and_attach_calculator
+
+        def _track_attach(a, needs_hessian=False, **kw):
+            attach_needs_hessian.append(bool(needs_hessian))
+            return orig_attach(a, needs_hessian=needs_hessian, **kw)
+
+        explorer._create_and_attach_calculator = _track_attach  # type: ignore[method-assign]
+
+        def _fake_opt_cls(a, **_kw):
+            opt = MagicMock(spec=["run", "converged"])
+            opt.run.return_value = True
+            opt.converged = False
+            return opt
+
+        def _fake_cleanup(a, *_args, **_kw):
+            events.append("cleanup")
+            return (
+                a,
+                {"is_ts": True, "n_imaginary_frequencies": 1},
+                2,
+                {"skipped": False, "is_clean": True, "converged": True},
+            )
+
+        def _val_hook(res):
+            events.append("validate")
+            return [{"is_transition_state": True, "n_imaginary_frequencies": 1} for _ in res]
+
+        with (
+            patch(
+                "famex.strategies.helpers._get_local_optimizer_class", return_value=_fake_opt_cls
+            ),
+            patch(
+                "famex.strategies.frequency_cleanup.run_frequency_cleanup",
+                side_effect=_fake_cleanup,
+            ),
+        ):
+            result = _run_local_optimization_common(
+                strategy=strategy,
+                atoms_list=[atoms],
+                fmax=0.05,
+                steps=5,
+                local_optimizer_name="lbfgs",
+                verbose=0,
+                calculate_frequencies=False,
+                temperature=298.15,
+                prepare_optimizer_kwargs=lambda _n, _e: {},
+                validation_hook=_val_hook,
+                cleanup_frequencies=True,
+                stationary_point_target="ts",
+                prepare_cleanup_optimizer_kwargs=lambda _n, _e: {},
+            )
+
+        assert attach_needs_hessian == [True]
+        assert events == ["cleanup", "validate"]
+        assert result["converged"] is True
+        strategy.profiler.increment_call.assert_not_called()

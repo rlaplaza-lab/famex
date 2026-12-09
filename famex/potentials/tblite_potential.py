@@ -49,6 +49,8 @@ def suppress_tblite_output() -> Any:
         saved_stdout_fd = None
         saved_stderr_fd = None
         try:
+            sys.stdout.flush()
+            sys.stderr.flush()
             saved_stdout_fd = os.dup(stdout_fd)
             saved_stderr_fd = os.dup(stderr_fd)
             os.dup2(devnull_fd, stdout_fd)
@@ -129,7 +131,7 @@ class TBLitePotential(BasePotential):
         self.verbosity = verbosity
         self._calc: Any | None = None
 
-        super().__init__(backend="tblite", model_name=resolved, **kwargs)
+        super().__init__(backend=BACKEND_TBLITE, model_name=resolved, **kwargs)
 
     def _load_calculator(self) -> None:
         """Load the TBLite calculator implementation."""
@@ -175,13 +177,14 @@ class TBLitePotential(BasePotential):
         # Common setup
         super().calculate(atoms, properties, system_changes)
 
+        target = self._require_atoms()
         calc = self._require_calc()
-        charge, mult = self._resolve_charge_mult(self.atoms)
+        charge, mult = self._resolve_charge_mult(target)
         calc.set(charge=charge, multiplicity=mult)
 
         try:
             with suppress_tblite_output():
-                calc.calculate(self.atoms, properties, system_changes)
+                calc.calculate(target, properties, system_changes)
         except (AttributeError, RuntimeError) as e:
             logger.debug("TBLite calculation failed", exc_info=True)
             msg = f"TBLite calculation failed: {e}"
@@ -197,34 +200,65 @@ class TBLitePotential(BasePotential):
                 and prop in calc.results
             ):
                 self.results[prop] = calc.results[prop]
+        self._results_atoms_copy = target.copy()
+
+    def get_potential_energy(
+        self,
+        atoms: Atoms | None = None,
+        force_consistent: bool = False,
+    ) -> float:
+        """Get potential energy on atoms."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        calc = self._require_calc()
+        charge, mult = self._resolve_charge_mult(target)
+        calc.set(charge=charge, multiplicity=mult)
+        if hasattr(calc, "get_potential_energy"):
+            with suppress_tblite_output():
+                energy = float(calc.get_potential_energy(target, force_consistent))
+            self.results["energy"] = energy
+            self._results_atoms_copy = target.copy()
+            return energy
+        self.calculate(target, properties=["energy"], system_changes=None)
+        return float(self.results["energy"])
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces on atoms."""
         if atoms is not None:
             self.atoms = atoms
-        # Ensure calculator is loaded
-        forces = super().get_forces(atoms)
+        target = self._require_atoms()
+        calc = self._require_calc()
+        charge, mult = self._resolve_charge_mult(target)
+        calc.set(charge=charge, multiplicity=mult)
+        forces: Any = None
+        if hasattr(calc, "get_forces"):
+            with suppress_tblite_output():
+                forces = calc.get_forces(target)
         if forces is None:
             # Calculate forces if not already calculated
-            self.calculate(atoms, properties=["forces"], system_changes=None)
+            self.calculate(target, properties=["forces"], system_changes=None)
             forces = self.results.get("forces")
             if forces is None:
                 msg = "Failed to calculate forces"
                 raise RuntimeError(msg)
         # Ensure we return a numpy array
-        if not isinstance(forces, np.ndarray):
-            forces = np.asarray(forces)
-        return forces
+        forces_arr = forces if isinstance(forces, np.ndarray) else np.asarray(forces)
+        self.results["forces"] = forces_arr
+        self._results_atoms_copy = target.copy()
+        return forces_arr
 
     def _get_backend_property(self, name: str, atoms: Atoms | None = None) -> np.ndarray:
         if atoms is not None:
             self.atoms = atoms
+        target = self._require_atoms()
         calc = self._require_calc()
-        charge, mult = self._resolve_charge_mult(self.atoms)
+        charge, mult = self._resolve_charge_mult(target)
         calc.set(charge=charge, multiplicity=mult)
         getter = getattr(calc, name, None)
         if getter is not None:
-            return getter(atoms)  # type: ignore[no-any-return]
+            with suppress_tblite_output():
+                return getter(target)  # type: ignore[no-any-return]
         labels = {
             "get_charges": "Charge",
             "get_dipole_moment": "Dipole moment",
@@ -265,26 +299,33 @@ class TBLitePotential(BasePotential):
         Any
             The requested property
         """
+        if not allow_calculation:
+            if self._results_are_stale(atoms):
+                return None
+            return self.results.get(name)
+
         if atoms is not None:
             self.atoms = atoms
+        target = self._require_atoms()
 
-        # Handle special cases that need their own methods
+        if name == "energy":
+            return self.get_potential_energy(target)
+        if name == "forces":
+            return self.get_forces(target)
         if name == "charges":
-            return self.get_charges(atoms)
-        elif name == "dipole":
-            return self.get_dipole_moment(atoms)
-        elif name == "stress":
-            return self.get_stress(atoms)
+            return self.get_charges(target)
+        if name == "dipole":
+            return self.get_dipole_moment(target)
+        if name == "stress":
+            return self.get_stress(target)
 
-        # For standard properties, check if calculator has it
-        if self._calc is not None:
-            get_property = getattr(self._calc, "get_property", None)
-            if get_property is not None:
-                return get_property(name, atoms, allow_calculation)
-
-        # Fallback: check results
-        if hasattr(self, "results") and name in self.results:
-            return self.results[name]
+        calc = self._require_calc()
+        charge, mult = self._resolve_charge_mult(target)
+        calc.set(charge=charge, multiplicity=mult)
+        get_property = getattr(calc, "get_property", None)
+        if get_property is not None and name in self.implemented_properties:
+            with suppress_tblite_output():
+                return get_property(name, target, allow_calculation)
 
         msg = f"Property '{name}' not available from TBLite calculator"
         raise KeyError(msg)

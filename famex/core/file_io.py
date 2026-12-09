@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from ase import Atoms
@@ -15,6 +16,9 @@ __all__ = [
     "write_atoms_safely",
     "write_trajectory_safely",
 ]
+
+_ASE_WRITE_ERRORS = (ValueError, TypeError, KeyError)
+_ASE_CLEAN_RETRY_ERRORS = (OSError, ValueError, TypeError, KeyError)
 
 
 def _create_clean_atoms(atoms: Atoms) -> Atoms:
@@ -37,7 +41,7 @@ def _write_with_clean_retry(
     format: str | None,
     *,
     entity_label: str,
-    clean_payload: Atoms | list[Atoms],
+    clean_payload_factory: Callable[[], Atoms | list[Atoms]],
 ) -> None:
     path_str = str(output_file)
 
@@ -51,23 +55,27 @@ def _write_with_clean_retry(
         do_write(payload)
     except OSError as e:
         try:
-            do_write(clean_payload)
-        except (OSError, ValueError, TypeError, KeyError) as e2:
+            do_write(clean_payload_factory())
+        except _ASE_CLEAN_RETRY_ERRORS as e2:
             raise RuntimeError(
                 f"Failed to save {entity_label} to {output_file}: {e}. "
                 f"Clean attempt also failed: {e2}"
             ) from e2
-    except (ValueError, TypeError, KeyError) as e:
+    except _ASE_WRITE_ERRORS as e:
         raise RuntimeError(f"Failed to save {entity_label} to {output_file}: {e}") from e
 
 
 def _write_xyz_safely(
     payload: Atoms | list[Atoms],
     output_file: Path,
+    format: str | None,
     *,
     entity_label: str,
 ) -> bool:
-    if not str(output_file).lower().endswith(".xyz"):
+    is_xyz = (format is None and str(output_file).lower().endswith(".xyz")) or (
+        format is not None and format.strip().lower() == "xyz"
+    )
+    if not is_xyz:
         return False
     try:
         write_xyz_with_metadata(payload, output_file)
@@ -89,7 +97,7 @@ def write_atoms_safely(
 ) -> None:
     output_file = _prepare_output_file(output_file)
 
-    if _write_xyz_safely(atoms, output_file, entity_label="structure"):
+    if _write_xyz_safely(atoms, output_file, format, entity_label="structure"):
         return
 
     _write_with_clean_retry(
@@ -97,7 +105,7 @@ def write_atoms_safely(
         output_file,
         format,
         entity_label="structure",
-        clean_payload=_create_clean_atoms(atoms),
+        clean_payload_factory=lambda: _create_clean_atoms(atoms),
     )
 
 
@@ -108,7 +116,7 @@ def write_trajectory_safely(
 ) -> None:
     output_file = _prepare_output_file(output_file)
 
-    if _write_xyz_safely(atoms_list, output_file, entity_label="trajectory"):
+    if _write_xyz_safely(atoms_list, output_file, format, entity_label="trajectory"):
         return
 
     _write_with_clean_retry(
@@ -116,5 +124,5 @@ def write_trajectory_safely(
         output_file,
         format,
         entity_label="trajectory",
-        clean_payload=[_create_clean_atoms(atoms) for atoms in atoms_list],
+        clean_payload_factory=lambda: [_create_clean_atoms(atoms) for atoms in atoms_list],
     )

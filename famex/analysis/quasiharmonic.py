@@ -63,6 +63,10 @@ def calculate_damping_function(
     np.ndarray
         Damping factors (0 to 1)
     """
+    if not math.isfinite(freq_cutoff) or freq_cutoff < 0.0:
+        raise ValueError(f"freq_cutoff must be non-negative and finite, got {freq_cutoff}")
+    if not math.isfinite(alpha) or alpha <= 0.0:
+        raise ValueError(f"alpha must be positive and finite, got {alpha}")
     # Avoid division by zero for zero frequencies
     # Handle complex frequencies by taking real part for comparison
     signed_freqs = normalize_frequencies_cm1(frequencies)
@@ -76,11 +80,15 @@ def _as_frequency_array(frequencies: np.ndarray) -> np.ndarray:
 
 
 def _scale_frequencies(frequencies: np.ndarray, freq_scale_factor: float = 1.0) -> np.ndarray:
+    if not math.isfinite(freq_scale_factor) or freq_scale_factor <= 0.0:
+        raise ValueError(f"freq_scale_factor must be positive and finite, got {freq_scale_factor}")
     return _as_frequency_array(frequencies) * freq_scale_factor
 
 
 def vibrational_thermal_factor(frequencies_cm1: np.ndarray, temperature: float) -> np.ndarray:
     """Return x = hν/kT for frequencies in cm^-1."""
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be positive and finite, got {temperature}")
     return HC_OVER_KB * np.asarray(frequencies_cm1) / temperature
 
 
@@ -157,7 +165,7 @@ def calculate_rrho_energy(
 ) -> np.ndarray:
     """Calculate rigid rotor harmonic oscillator (RRHO) energy per mode.
 
-    Evib = RT [0.5 + 1/(e^(hν/kT)-1)]
+    Evib = RT [0.5 x + x / (e^x - 1)], where x = hν / (kT)
 
     Parameters
     ----------
@@ -204,6 +212,13 @@ def calculate_free_rotor_entropy(
     np.ndarray
         Free rotor entropy in J/(mol·K) for each mode
     """
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be positive and finite, got {temperature}")
+    if not math.isfinite(average_moment_of_inertia) or average_moment_of_inertia <= 0.0:
+        raise ValueError(
+            "average_moment_of_inertia must be positive and finite, "
+            f"got {average_moment_of_inertia}"
+        )
     frequencies_scaled = _scale_frequencies(frequencies, freq_scale_factor)
     mu = PLANCK_CONSTANT / (8 * math.pi**2 * frequencies_scaled * SPEED_OF_LIGHT)
     mu_primed = mu * average_moment_of_inertia / (mu + average_moment_of_inertia)
@@ -238,11 +253,14 @@ def calculate_qRRHO_entropy(  # noqa: N802
     np.ndarray
         Quasi-RRHO entropy in J/(mol·K) for each mode
     """
+    if not math.isfinite(freq_cutoff) or freq_cutoff < 0.0:
+        raise ValueError(f"freq_cutoff must be non-negative and finite, got {freq_cutoff}")
     scaled = _scale_frequencies(frequencies, freq_scale_factor)
     entropy_full = _rrho_entropy_from_x(vibrational_thermal_factor(scaled, temperature))
-    entropy_cutoff = _rrho_entropy_from_x(
-        vibrational_thermal_factor(np.full_like(scaled, freq_cutoff), temperature)
-    )
+    if freq_cutoff == 0.0:
+        return entropy_full
+    x_cutoff = np.array([HC_OVER_KB * freq_cutoff / temperature], dtype=np.float64)
+    entropy_cutoff = float(_rrho_entropy_from_x(x_cutoff)[0])
     return np.where(scaled > freq_cutoff, entropy_full, entropy_cutoff)
 
 
@@ -275,6 +293,19 @@ class QuasiHarmonicHandler:
         if method not in ["rrho", "grimme", "truhlar"]:
             msg = f"Unknown method: {method}. Must be 'rrho', 'grimme', or 'truhlar'"
             raise ValueError(msg)
+        if not math.isfinite(freq_cutoff) or freq_cutoff < 0.0:
+            raise ValueError(f"freq_cutoff must be non-negative and finite, got {freq_cutoff}")
+        if not math.isfinite(freq_scale_factor) or freq_scale_factor <= 0.0:
+            raise ValueError(
+                f"freq_scale_factor must be positive and finite, got {freq_scale_factor}"
+            )
+        if not math.isfinite(alpha) or alpha <= 0.0:
+            raise ValueError(f"alpha must be positive and finite, got {alpha}")
+        if not math.isfinite(average_moment_of_inertia) or average_moment_of_inertia <= 0.0:
+            raise ValueError(
+                "average_moment_of_inertia must be positive and finite, "
+                f"got {average_moment_of_inertia}"
+            )
 
         self.method = method
         self.freq_cutoff = freq_cutoff

@@ -31,7 +31,7 @@ def validate_hessian(
     force_noise_estimate: float | None = None,
     positions: np.ndarray | None = None,
     masses: np.ndarray | None = None,
-) -> dict[str, bool | float | tuple[int, int]]:
+) -> dict[str, bool | float | tuple[int, ...]]:
     """Validate Hessian matrix and warn about potential issues.
 
     Parameters
@@ -72,30 +72,39 @@ def validate_hessian(
         - force_noise_estimate: Estimated force noise (float, optional)
 
     """
-    results: dict[str, bool | float | tuple[int, int]] = {
+    hessian_arr = np.asarray(hessian)
+    results: dict[str, bool | float | tuple[int, ...]] = {
         "is_valid": True,
         "is_symmetric": True,
         "has_nan": False,
         "has_inf": False,
         "condition_number": 0.0,
         "max_asymmetry": 0.0,
-        "shape": hessian.shape,
+        "shape": hessian_arr.shape,
     }
     if estimated_noise is not None:
         results["estimated_noise"] = estimated_noise
     if force_noise_estimate is not None:
         results["force_noise_estimate"] = force_noise_estimate
 
-    if hessian.shape[0] != hessian.shape[1]:
+    if hessian_arr.ndim != 2 or hessian_arr.shape[0] != hessian_arr.shape[1]:
         if warn_on_issues:
             logger.warning(
-                "Hessian is not square: shape %s. Expected square matrix (3N x 3N).", hessian.shape
+                "Hessian must be a 2D square matrix: got shape %s. Expected (3N, 3N).",
+                hessian_arr.shape,
             )
+        results["is_valid"] = False
+        results["is_symmetric"] = False
+        return results
+
+    if hessian_arr.size == 0:
+        if warn_on_issues:
+            logger.warning("Hessian is empty: shape %s.", hessian_arr.shape)
         results["is_valid"] = False
         return results
 
-    has_nan = bool(np.any(np.isnan(hessian)))
-    has_inf = bool(np.any(np.isinf(hessian)))
+    has_nan = bool(np.any(np.isnan(hessian_arr)))
+    has_inf = bool(np.any(np.isinf(hessian_arr)))
     results["has_nan"] = has_nan
     results["has_inf"] = has_inf
 
@@ -107,7 +116,7 @@ def validate_hessian(
     if has_nan or has_inf:
         results["is_valid"] = False
     else:
-        asymmetry = np.abs(hessian - hessian.T)
+        asymmetry = np.abs(hessian_arr - hessian_arr.T)
         max_asymmetry = float(np.max(asymmetry))
         results["max_asymmetry"] = max_asymmetry
         is_symmetric = max_asymmetry < tolerance_symmetry
@@ -120,15 +129,17 @@ def validate_hessian(
             )
 
         condition_number, vibrational, n_null = condition_number_and_vibrational_eigenvalues(
-            hessian, positions=positions, masses=masses
+            hessian_arr, positions=positions, masses=masses
         )
         n_nonzero = int(np.count_nonzero(vibrational)) if len(vibrational) else 0
 
-        if hessian.shape[0] > n_null and n_nonzero == 0:
+        if hessian_arr.shape[0] > n_null and n_nonzero == 0:
             if warn_on_issues:
                 logger.warning(
-                    "Hessian has no finite eigenvalues. This indicates a severe problem."
+                    "Hessian has no non-zero vibrational eigenvalues (all zero). "
+                    "This indicates a flat or degenerate PES."
                 )
+            results["condition_number"] = condition_number
             results["is_valid"] = False
         elif n_nonzero > 0:
             results["condition_number"] = condition_number

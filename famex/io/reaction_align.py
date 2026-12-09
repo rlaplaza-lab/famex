@@ -26,6 +26,33 @@ def _is_dockable(atoms: Atoms) -> bool:
     return "embedder" in info or bool(info.get("assembled_from_fragments"))
 
 
+def _proper_rotation_about_origin(ref_vecs: np.ndarray, mov_vecs: np.ndarray) -> np.ndarray:
+    """Return proper SO(3) rotation ``R`` minimizing ``||mov_vecs @ R - ref_vecs||``."""
+    cov = mov_vecs.T @ ref_vecs
+    u, _s, vt = np.linalg.svd(cov)
+    rot = u @ vt
+    if np.linalg.det(rot) < 0.0:
+        u[:, -1] *= -1.0
+        rot = u @ vt
+    return np.asarray(rot, dtype=float)
+
+
+def _rodrigues_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
+    ux, uy, uz = float(axis[0]), float(axis[1]), float(axis[2])
+    c = float(np.cos(angle))
+    s = float(np.sin(angle))
+    t = 1.0 - c
+    # Matrix for row-vector right-multiplication: v @ R == R^T v
+    return np.array(
+        [
+            [t * ux * ux + c, t * ux * uy + s * uz, t * ux * uz - s * uy],
+            [t * ux * uy - s * uz, t * uy * uy + c, t * uy * uz + s * ux],
+            [t * ux * uz + s * uy, t * uy * uz - s * ux, t * uz * uz + c],
+        ],
+        dtype=float,
+    )
+
+
 def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
     """Rigidly dock each conserved subfragment of ``mobile`` onto ``reference``."""
     out = cast(Atoms, mobile.copy())
@@ -42,11 +69,41 @@ def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
     for comp in pieces:
         idx = np.asarray(comp, dtype=int)
         heavy = np.asarray([i for i in comp if symbols[i] != "H"], dtype=int)
-        fit_idx = heavy if len(heavy) >= 1 else idx
-        rotation, translation, _rmsd = kabsch_transform(ref_pos[fit_idx], mov_pos[fit_idx])
-        new_pos[idx] = mov_pos[idx] @ rotation + translation
-    if len(new_pos):
-        new_pos = new_pos - new_pos.mean(axis=0)
+        if len(heavy) >= 3 or len(heavy) == 0:
+            fit_idx = heavy if len(heavy) >= 3 else idx
+            rotation, translation, _rmsd = kabsch_transform(ref_pos[fit_idx], mov_pos[fit_idx])
+            new_pos[idx] = mov_pos[idx] @ rotation + translation
+        elif len(heavy) == 1:
+            anchor = int(heavy[0])
+            mov_rel = mov_pos[idx] - mov_pos[anchor]
+            ref_rel = ref_pos[idx] - ref_pos[anchor]
+            if len(idx) > 1:
+                rotation = _proper_rotation_about_origin(ref_rel, mov_rel)
+                new_pos[idx] = mov_rel @ rotation + ref_pos[anchor]
+            else:
+                new_pos[idx] = ref_pos[anchor]
+        else:
+            # 2 heavy atoms: align heavy bond axis exactly, then optimize 1D roll
+            # around that axis using all fragment atoms so hydrogens also align.
+            rotation, translation, _rmsd = kabsch_transform(ref_pos[heavy], mov_pos[heavy])
+            placed = mov_pos[idx] @ rotation + translation
+            if len(idx) > 2:
+                axis_vec = ref_pos[int(heavy[1])] - ref_pos[int(heavy[0])]
+                axis_norm = float(np.linalg.norm(axis_vec))
+                if axis_norm > 1e-8:
+                    unit = axis_vec / axis_norm
+                    origin = 0.5 * (ref_pos[int(heavy[0])] + ref_pos[int(heavy[1])])
+                    p_rel = placed - origin
+                    q_rel = ref_pos[idx] - origin
+                    p_perp = p_rel - np.outer(p_rel @ unit, unit)
+                    q_perp = q_rel - np.outer(q_rel @ unit, unit)
+                    a_coeff = float(np.sum(q_perp * p_perp))
+                    b_coeff = float(np.sum(q_perp * np.cross(unit, p_perp)))
+                    if np.hypot(a_coeff, b_coeff) > 1e-12:
+                        theta = float(np.arctan2(b_coeff, a_coeff))
+                        roll = _rodrigues_matrix(unit, theta)
+                        placed = p_rel @ roll + origin
+            new_pos[idx] = placed
     out.set_positions(new_pos)
     return out
 
@@ -69,6 +126,14 @@ def _reconcile_charge_spin(reactant: Atoms, product: Atoms) -> tuple[int, int]:
     if r_sp and p_sp and r_s != p_s:
         raise ValueError(f"Spin mismatch between endpoints: reactant {r_s} vs product {p_s}")
     return (r_c if r_cp else p_c), (r_s if r_sp else p_s)
+
+
+def _sync_charge_spin(atoms: Atoms, charge: int, spin: int) -> None:
+    ensure_atoms_charge_spin(atoms, charge, spin, overwrite=True)
+    if hasattr(atoms, "charge"):
+        atoms.charge = charge
+    if hasattr(atoms, "mult"):
+        atoms.mult = spin
 
 
 def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
@@ -98,11 +163,11 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
             left_label="structure 0",
             right_label=f"structure {idx}",
         )
+        charge, spin = _reconcile_charge_spin(reactant, endpoint)
         mapping = solve_mapping(reactant, endpoint)
         reordered = permute_atoms(endpoint, mapping)
-        charge, spin = _reconcile_charge_spin(reactant, reordered)
-        ensure_atoms_charge_spin(reactant, charge, spin, overwrite=True)
-        ensure_atoms_charge_spin(reordered, charge, spin, overwrite=True)
+        _sync_charge_spin(reactant, charge, spin)
+        _sync_charge_spin(reordered, charge, spin)
         reordered.info["endpoint_map"] = list(mapping)
         if list(reordered.get_chemical_symbols()) != r_symbols:
             raise ValueError(f"Mapping failed to produce matching symbol order for structure {idx}")
@@ -118,16 +183,22 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
     r_comps = len(connected_components(len(reactant), get_bonds(reactant)))
     p_comps = len(connected_components(len(product), get_bonds(product)))
 
-    if p_comps > r_comps and _is_dockable(product):
-        endpoints = [reactant, dock_fragments(product, reactant), *reordered_endpoints[1:]]
-        bond_lists_for_endpoints = [product_bonds, product_bonds, *endpoint_bond_lists[1:]]
+    if _is_dockable(product) and (p_comps > r_comps or not _is_dockable(reactant)):
+        r_out = reactant
+        p_out = dock_fragments(product, reactant)
+    elif _is_dockable(reactant):
+        r_out = dock_fragments(reactant, product)
+        p_out = product
     else:
-        endpoints = (
-            [dock_fragments(reactant, product), *reordered_endpoints]
-            if _is_dockable(reactant)
-            else [reactant, *reordered_endpoints]
-        )
-        bond_lists_for_endpoints = [product_bonds, *endpoint_bond_lists]
+        r_out = reactant
+        p_out = product
+
+    extra_out = [
+        dock_fragments(extra, r_out) if _is_dockable(extra) else extra
+        for extra in reordered_endpoints[1:]
+    ]
+    endpoints = [r_out, p_out, *extra_out]
+    bond_lists_for_endpoints = [product_bonds, *endpoint_bond_lists]
 
     for atoms, (formed_lists, broken_lists) in zip(
         endpoints, bond_lists_for_endpoints, strict=True

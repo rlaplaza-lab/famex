@@ -13,6 +13,7 @@ from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
 from famex.optimizers.sella_utils import SELLA_ANALYTICAL_ALIASES, is_sella_optimizer
+from famex.strategies.kwargs_policy import inject_initial_hessian
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
 
@@ -79,6 +80,28 @@ SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES: frozenset[str] = (
     RFO_OPTIMIZER_ALIASES | TRUST_EXACT_ONLY_OPTIMIZER_ALIASES | SELLA_ANALYTICAL_ALIASES
 )
 
+INITIAL_HESSIAN_OPTIMIZER_ALIASES: frozenset[str] = (
+    TRUST_REGION_TS_OPTIMIZER_ALIASES | TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
+)
+
+CLEANUP_FREQUENCY_CONFIG_KEYS: tuple[str, ...] = (
+    "cleanup_frequency_optimizer",
+    "cleanup_frequency_max_attempts",
+    "cleanup_frequency_steps",
+)
+
+
+def supports_initial_hessian(optimizer_name: str) -> bool:
+    """Return True if ``optimizer_name`` accepts an ``initial_hessian`` kwarg."""
+    return optimizer_name.lower() in INITIAL_HESSIAN_OPTIMIZER_ALIASES
+
+
+def strip_cleanup_frequency_kwargs(opt_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Remove frequency-cleanup configuration keys before constructing an optimizer."""
+    for key in CLEANUP_FREQUENCY_CONFIG_KEYS:
+        opt_kwargs.pop(key, None)
+    return opt_kwargs
+
 
 def neb_method_name(*, climb: bool) -> str:
     """Return the user-facing NEB or CI-NEB method label."""
@@ -124,18 +147,18 @@ def build_optimizer_kwargs(
 
         return prepare_minima_hessian_optimizer_kwargs(optimizer_name, explorer)
     opt_kwargs = dict(getattr(explorer, "optimizer_kwargs", {}) or {})
+    strip_cleanup_frequency_kwargs(opt_kwargs)
     normalized_name = optimizer_name.lower()
     if is_sella_optimizer(normalized_name):
         opt_kwargs.setdefault("internal", True)
         opt_kwargs.setdefault("order", 0)
-    _inject_initial_hessian(opt_kwargs, explorer)
+    inject_initial_hessian(
+        opt_kwargs,
+        explorer,
+        optimizer_name=normalized_name,
+        allowed_optimizers=INITIAL_HESSIAN_OPTIMIZER_ALIASES,
+    )
     return opt_kwargs
-
-
-def _inject_initial_hessian(opt_kwargs: dict[str, Any], explorer: Any) -> None:
-    initial_hessian = getattr(explorer, "initial_hessian", None)
-    if initial_hessian is not None:
-        opt_kwargs.setdefault("initial_hessian", initial_hessian)
 
 
 def prepare_ts_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str, Any]:
@@ -143,6 +166,7 @@ def prepare_ts_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str,
     opt_kwargs = getattr(explorer, "ts_kwargs", {}) or {}
     opt_kwargs = dict(opt_kwargs)
     strip_require_ts_from_optimizer_kwargs(opt_kwargs)
+    strip_cleanup_frequency_kwargs(opt_kwargs)
 
     normalized_name = optimizer_name.lower()
     if is_sella_optimizer(normalized_name):
@@ -176,7 +200,12 @@ def prepare_ts_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str,
         if normalized_name in TRUST_REGION_TS_OPTIMIZER_ALIASES:
             opt_kwargs["hessian_method"] = "finite_differences"
 
-    _inject_initial_hessian(opt_kwargs, explorer)
+    inject_initial_hessian(
+        opt_kwargs,
+        explorer,
+        optimizer_name=normalized_name,
+        allowed_optimizers=INITIAL_HESSIAN_OPTIMIZER_ALIASES,
+    )
     return opt_kwargs
 
 
@@ -242,13 +271,15 @@ def refine_ts_guess_workflow(
     from famex.strategies.ts import LocalTSStrategy
 
     ts_strategy = LocalTSStrategy(strategy.explorer)
+    call_ts_kwargs = {k: v for k, v in ts_run_kwargs.items() if k != "record_history"}
     ts_result = ts_strategy.run(
         [ts_guess],
         fmax=fmax,
         steps=steps,
         local_optimizer_name=local_optimizer_name,
         calculate_frequencies=calculate_frequencies,
-        **ts_run_kwargs,
+        record_history=record_history,
+        **call_ts_kwargs,
     )
 
     optimized_atoms = ts_result["optimized_atoms"]
@@ -368,46 +399,43 @@ def validate_ts_structure(
     explorer: Any,
     threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
     return_hessian: bool = False,
-    verbose: int = 1,
 ) -> dict[str, Any] | tuple[dict[str, Any], Any]:
     from famex.analysis.frequency import FrequencyAnalysis
 
     if getattr(atoms, "calc", None) is None:
         explorer._create_and_attach_calculator(atoms, needs_hessian=True)
 
-    try:
-        freq_analysis = FrequencyAnalysis(atoms=atoms, calculator=atoms.calc, verbose=0)
-        freq_analysis.calculate_hessian(method="auto")
-        freq_analysis.diagonalize_hessian()
+    hessian_method = (
+        "finite_differences" if getattr(explorer, "force_finite_diff_hessian", False) else "auto"
+    )
+    freq_analysis = FrequencyAnalysis(atoms=atoms, calculator=atoms.calc, verbose=0)
+    freq_analysis.calculate_hessian(method=hessian_method)
+    freq_analysis.diagonalize_hessian()
 
-        validation_result = freq_analysis.is_transition_state(threshold=threshold)
-        if not validation_result["is_transition_state"]:
-            n_imaginary = validation_result["n_imaginary_frequencies"]
-            assessment = validation_result["assessment"]
+    validation_result = freq_analysis.is_transition_state(threshold=threshold)
+    if not validation_result["is_transition_state"]:
+        n_imaginary = validation_result["n_imaginary_frequencies"]
+        assessment = validation_result["assessment"]
 
-            logger.warning(
-                "TS validation failed: %s. Expected exactly 1 imaginary frequency, "
-                "found %d imaginary frequencies.",
-                assessment,
-                n_imaginary,
+        logger.warning(
+            "TS validation failed: %s. Expected exactly 1 imaginary frequency, "
+            "found %d imaginary frequencies.",
+            assessment,
+            n_imaginary,
+        )
+
+        imaginary_freqs = validation_result.get("imaginary_frequencies")
+        if imaginary_freqs and isinstance(imaginary_freqs, list | tuple):
+            logger.debug(
+                "Imaginary frequencies (cm^-1): %s",
+                [f"{f:.1f}" for f in imaginary_freqs],
             )
+    else:
+        logger.info("TS validation passed: structure has exactly 1 imaginary frequency")
 
-            imaginary_freqs = validation_result.get("imaginary_frequencies")
-            if imaginary_freqs and isinstance(imaginary_freqs, list | tuple):
-                logger.debug(
-                    "Imaginary frequencies (cm^-1): %s",
-                    [f"{f:.1f}" for f in imaginary_freqs],
-                )
-        else:
-            logger.info("TS validation passed: structure has exactly 1 imaginary frequency")
-
-        if return_hessian:
-            return validation_result, freq_analysis
-        return validation_result
-
-    except Exception as e:
-        logger.warning("Could not validate transition state: %s", e)
-        raise
+    if return_hessian:
+        return validation_result, freq_analysis
+    return validation_result
 
 
 def _validate_ts_optimization_setup(backend: str, optimizer_name: str) -> None:
@@ -501,9 +529,12 @@ def _run_local_optimization_common(
     converged_flags = []
     optimization_trajectory: list[Atoms] = []
 
-    needs_hessian = strategy.explorer._needs_hessian(
-        calculate_frequencies=calculate_frequencies,
-        cleanup_frequencies=cleanup_frequencies,
+    needs_hessian = (
+        strategy.explorer._needs_hessian(
+            calculate_frequencies=calculate_frequencies,
+            cleanup_frequencies=cleanup_frequencies,
+        )
+        or validation_hook is not None
     )
     opt_kwargs_base = prepare_optimizer_kwargs(local_optimizer_name, strategy.explorer)
     opt_kwargs_base.setdefault("verbose", verbose)
@@ -535,7 +566,7 @@ def _run_local_optimization_common(
         if post_optimization_hook is not None:
             post_optimization_hook(opt, atoms_copy, opt_kwargs)
 
-        if strategy.profiler is not None:
+        if strategy.profiler is not None and steps_taken is not None:
             strategy.profiler.increment_call("optimizer_steps", steps_taken)
 
         results.append(atoms_copy)
@@ -560,12 +591,6 @@ def _run_local_optimization_common(
             total_converged,
             total_structures,
         )
-
-    if validation_hook is not None:
-        with profiler_section(strategy.profiler, "validation"):
-            validation_results = validation_hook(results)
-    else:
-        validation_results = [None] * len(results)
 
     frequency_results: list[dict[str, Any] | None] = []
     cleanup_summaries: list[dict[str, Any] | None] = []
@@ -592,6 +617,11 @@ def _run_local_optimization_common(
                 )
             results[idx] = atoms_copy
             step_counts[idx] = (step_counts[idx] or 0) + cleanup_steps
+            if not cleanup_summary.get("skipped", False):
+                if "converged" in cleanup_summary:
+                    converged_flags[idx] = bool(cleanup_summary["converged"])
+                elif "is_clean" in cleanup_summary:
+                    converged_flags[idx] = bool(cleanup_summary["is_clean"])
             frequency_results.append(freq_result)
             cleanup_summaries.append(cleanup_summary)
     elif calculate_frequencies:
@@ -611,6 +641,12 @@ def _run_local_optimization_common(
     else:
         frequency_results = [None] * len(results)
         cleanup_summaries = [None] * len(results)
+
+    if validation_hook is not None:
+        with profiler_section(strategy.profiler, "validation"):
+            validation_results = validation_hook(results)
+    else:
+        validation_results = [None] * len(results)
 
     recorded: dict[str, list[Atoms]] = {}
     if optimization_trajectory:
@@ -759,15 +795,21 @@ def finalize_ts_frequency_result(
             if isinstance(validation, dict):
                 result["ts_validation"] = validation
 
-    freq_analysis = freq_analysis or _freq_analysis_from_ts_validation(result.get("ts_validation"))
-    freq_analysis = enforce_require_ts(
+    validation_stub = (
+        None
+        if freq_analysis is not None
+        else _freq_analysis_from_ts_validation(result.get("ts_validation"))
+    )
+    enforced_freq = enforce_require_ts(
         require_ts=require_ts,
         atoms=atoms,
         explorer=explorer,
-        freq_analysis=freq_analysis,
+        freq_analysis=freq_analysis if freq_analysis is not None else validation_stub,
         check_converged=check_converged,
         temperature=temperature,
     )
+    if freq_analysis is None and enforced_freq is not None and enforced_freq is not validation_stub:
+        freq_analysis = enforced_freq
     if freq_analysis is not None and (publish_frequency_fields or require_ts):
         result["frequency_analysis"] = freq_analysis
         result["is_ts"] = freq_analysis.get("is_ts")

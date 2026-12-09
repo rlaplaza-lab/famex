@@ -11,26 +11,6 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__all__ = [
-    "Geometry",
-    "PathManager",
-    "align_endpoints",
-    "modes_output_dir",
-    "write_vibrational_modes",
-    "default_output_name",
-    "history_output_name",
-    "load_complex",
-    "read_geometry",
-    "select_default_frames",
-    "write_geometry",
-    "write_run_outputs",
-    "format_xyz_comment",
-    "parse_xyz_comment",
-    "read_xyz_with_metadata",
-    "validate_xyz_structure",
-    "write_xyz_with_metadata",
-]
-
 _EXPORTS: dict[str, tuple[str, str]] = {
     "Geometry": ("famex.io.geometry", "Geometry"),
     "read_geometry": ("famex.io.geometry", "read_geometry"),
@@ -50,6 +30,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "validate_xyz_structure": ("famex.io.xyz_io", "validate_xyz_structure"),
     "write_xyz_with_metadata": ("famex.io.xyz_io", "write_xyz_with_metadata"),
 }
+
+__all__ = list(_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:

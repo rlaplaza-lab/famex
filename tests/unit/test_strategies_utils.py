@@ -311,3 +311,44 @@ class TestStrategyUtils:
         assert len(energies) == 2
         assert len(forces_list) == 2
         assert batch_ok is False
+
+    def test_calculate_batch_energies_forces_length_mismatch_falls_back(self, mock_backend):
+        """Mismatched batch length must trigger serial fallback."""
+        atoms1 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        atoms2 = Atoms("H2", positions=[[0, 0, 0], [0.8, 0, 0]])
+        atoms1.calc = mock_backend
+        atoms2.calc = mock_backend
+
+        calculator = MagicMock()
+        calculator.calculate_batch.return_value = [
+            {"energy": 1.0, "forces": np.zeros((2, 3))},
+        ]
+
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
+            [atoms1, atoms2], calculator, True
+        )
+        assert batch_ok is False
+        assert len(energies) == 2
+        assert len(forces_list) == 2
+
+    def test_calculate_batch_energies_forces_serial_calls_forces_before_energy(self):
+        """Serial fallback must request forces before energy to avoid duplicate ML passes."""
+        call_order: list[str] = []
+
+        class _OrderAtoms(Atoms):
+            def get_forces(self, *args, **kwargs):
+                call_order.append("forces")
+                return np.zeros((len(self), 3))
+
+            def get_potential_energy(self, *args, **kwargs):
+                call_order.append("energy")
+                return -1.0
+
+        atoms = _OrderAtoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
+            [atoms], None, False
+        )
+        assert batch_ok is False
+        assert energies == [-1.0]
+        assert len(forces_list) == 1
+        assert call_order == ["forces", "energy"]

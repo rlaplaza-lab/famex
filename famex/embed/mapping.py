@@ -31,7 +31,7 @@ class AtomMapSpec:
         return cls(
             elements=tuple(graph.elements),
             atom_maps=tuple(int(m) for m in graph.atom_maps),
-            neighbors=tuple(tuple(nbs) for nbs in graph.neighbor_lists()),
+            neighbors=tuple(tuple(nbs) for nbs in graph.neighbor_lists),
         )
 
 
@@ -155,11 +155,16 @@ def _heavy_adjacency(spec: AtomMapSpec, heavy: list[int]) -> list[set[int]]:
     return adj
 
 
+_MCS_MAX_NODES = 100_000
+
+
 def _maximum_common_induced_mapping(
     a_labels: list[str],
     a_adj: list[set[int]],
     b_labels: list[str],
     b_adj: list[set[int]],
+    *,
+    max_nodes: int = _MCS_MAX_NODES,
 ) -> tuple[dict[int, int], bool]:
     """Largest induced common subgraph as ``a_local -> b_local``."""
     n_a = len(a_labels)
@@ -178,23 +183,29 @@ def _maximum_common_induced_mapping(
     best: dict[int, int] = {}
     best_key: tuple[tuple[int, int], ...] = ()
     ambiguous = False
+    nodes = 0
 
-    def search(depth: int, mapping: dict[int, int], used_b: set[int]) -> None:
-        nonlocal best, best_key, ambiguous
+    def search(depth: int, mapping: dict[int, int], used_b: set[int]) -> bool:
+        nonlocal best, best_key, ambiguous, nodes
+        nodes += 1
+        if nodes > max_nodes:
+            return True
         if len(mapping) + (n_a - depth) < len(best):
-            return
+            return False
         if depth == n_a:
             key = tuple(sorted(mapping.items()))
-            if len(mapping) > len(best) or (len(mapping) == len(best) and key < best_key):
+            if len(mapping) > len(best):
                 best = dict(mapping)
                 best_key = key
                 ambiguous = False
             elif len(mapping) == len(best) and key != best_key:
                 ambiguous = True
-            return
+                if key < best_key:
+                    best = dict(mapping)
+                    best_key = key
+            return False
 
         a = a_order[depth]
-        search(depth + 1, mapping, used_b)
         for b in b_by_label.get(a_labels[a], []):
             if b in used_b:
                 continue
@@ -202,11 +213,17 @@ def _maximum_common_induced_mapping(
                 continue
             mapping[a] = b
             used_b.add(b)
-            search(depth + 1, mapping, used_b)
+            exceeded = search(depth + 1, mapping, used_b)
             used_b.remove(b)
             del mapping[a]
+            if exceeded:
+                return True
+        if len(mapping) + (n_a - depth - 1) >= len(best):
+            return search(depth + 1, mapping, used_b)
+        return False
 
-    search(0, {}, set())
+    if search(0, {}, set()):
+        ambiguous = True
     return best, ambiguous
 
 
@@ -265,6 +282,7 @@ def shared_atom_orders(
     used; leftover heavies are paired by element, hydrogens by parent when
     counts match, and any remaining hydrogens as a pool (for migrating H).
     """
+    _require_compatible_composition(reactant, product)
     reactant_maps = {m for m in reactant.atom_maps if m > 0}
     product_maps = {m for m in product.atom_maps if m > 0}
     if reactant_maps or product_maps:

@@ -11,7 +11,11 @@ from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import neb_method_name, preflight_band_path
-from famex.strategies.kwargs_policy import NEB_OPTIMIZER_KEYS, pick_pass_through_kwargs
+from famex.strategies.kwargs_policy import (
+    NEB_FILTER_KEYS,
+    NEB_OPTIMIZER_KEYS,
+    take_allowed_kwargs,
+)
 from famex.strategies.neb_optimizer import NEBOptimizer
 from famex.utils.logging import get_famex_logger
 
@@ -74,10 +78,9 @@ class MultiStructureNEBStrategy(BaseStrategy):
             - optimized_atoms: NEB path structures (list[Atoms])
             - strategy: Strategy name (str)
             - converged: Whether NEB optimization converged (bool)
-            - steps_taken: Number of optimization steps (int)
-            - npoints: Number of images in the path (int)
-            - method: Interpolation method used (str)
+            - trajectory: Final NEB path images (list[Atoms])
             - climb: Whether climbing image was used (bool)
+            - optimization_trajectory: Recorded band snapshots when ``record_history=True``
 
         """
         self.validate_inputs(atoms_list)
@@ -92,7 +95,13 @@ class MultiStructureNEBStrategy(BaseStrategy):
 
         preflight_band_path(path, self.explorer, method_name=method_name)
 
-        neb_extra = pick_pass_through_kwargs(kwargs, NEB_OPTIMIZER_KEYS)
+        neb_extra = take_allowed_kwargs(
+            kwargs,
+            NEB_OPTIMIZER_KEYS | NEB_FILTER_KEYS,
+            context=self.metadata.name,
+        )
+        rmsd_threshold = float(neb_extra.pop("rmsd_threshold", 0.1))
+        energy_threshold = float(neb_extra.pop("energy_threshold", 0.001))
         neb_opt = NEBOptimizer(
             images=path,
             spring_constant=spring_constant,
@@ -110,8 +119,8 @@ class MultiStructureNEBStrategy(BaseStrategy):
                 PathManager.filter_redundant_structures(
                     optimized_path,
                     input_structures=atoms_list,
-                    rmsd_threshold=float(neb_extra.get("rmsd_threshold", 0.1)),
-                    energy_threshold=float(neb_extra.get("energy_threshold", 0.001)),
+                    rmsd_threshold=rmsd_threshold,
+                    energy_threshold=energy_threshold,
                     strategy_name=self.metadata.name,
                 )
             )

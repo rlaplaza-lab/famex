@@ -123,7 +123,7 @@ FAMEX assembles each side into one complex, then finds an atom correspondence (O
   - Optimizer kwargs as key=value, repeatable
 * - `--ts-kw`
   - `None`
-  - TS optimizer kwargs as key=value, repeatable
+  - `ts` only. TS optimizer kwargs as key=value, repeatable
 * - `--constraints`
   - `None`
   - Constraints spec string; e.g., `'fix 0,1; harmonic_bond 2,3 k=5.0; fixinternals_bond 4,5 value=1.25'`
@@ -159,7 +159,7 @@ FAMEX assembles each side into one complex, then finds an atom correspondence (O
   - Vibrational mode index to write. Repeatable. Overrides `--modes`
 * - `--mode-frames`
   - `20`
-  - Frames in each mode animation
+  - Frames in each mode animation (minimum 3)
 * - `--mode-amplitude`
   - `0.3`
   - Largest atomic displacement in each animation, in angstroms

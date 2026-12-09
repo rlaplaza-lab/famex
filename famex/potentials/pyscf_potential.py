@@ -100,8 +100,8 @@ class PySCFPotential(BasePotential):
             self._pyscf_dft = dft
             self._calc = dft
 
-    def _run_scf(self, atoms: Atoms, charge: int, mult: int) -> tuple[Any, float, np.ndarray]:
-        """Run SCF; return ``(mf, energy_eV, forces_eV_per_A)``."""
+    def _run_scf(self, atoms: Atoms, charge: int, mult: int) -> tuple[Any, float]:
+        """Run SCF; return ``(mf, energy_eV)`` without computing nuclear gradients."""
         gto = self._pyscf_gto
         dft = self._pyscf_dft
         if gto is None or dft is None:
@@ -109,12 +109,8 @@ class PySCFPotential(BasePotential):
             raise RuntimeError(msg)
 
         key = _atoms_fingerprint(atoms, charge, mult)
-        if (
-            self._last_mf is not None
-            and self._last_forces is not None
-            and self._last_scf_key == key
-        ):
-            return self._last_mf, float(self._last_mf.e_tot) * Hartree, self._last_forces
+        if self._last_mf is not None and self._last_scf_key == key:
+            return self._last_mf, float(self._last_mf.e_tot) * Hartree
 
         spin = mult - 1
         verbose = 4 if self.verbose >= 3 else 0
@@ -142,13 +138,18 @@ class PySCFPotential(BasePotential):
             msg = f"PySCF SCF did not converge (xc={self.xc}, basis={self.basis})"
             raise RuntimeError(msg)
 
-        grad = np.asarray(mf.nuc_grad_method().kernel(), dtype=float)
         energy = energy_ha * Hartree
-        forces = -grad * (Hartree / Bohr)
         self._last_mf = mf
-        self._last_forces = forces
+        self._last_forces = None
         self._last_scf_key = key
-        return mf, energy, forces
+        return mf, energy
+
+    def _compute_forces(self, mf: Any) -> np.ndarray:
+        """Compute nuclear gradients lazily and return a defensive copy of forces."""
+        if self._last_forces is None:
+            grad = np.asarray(mf.nuc_grad_method().kernel(), dtype=float)
+            self._last_forces = -grad * (Hartree / Bohr)
+        return self._last_forces.copy()
 
     def calculate(
         self,
@@ -156,34 +157,35 @@ class PySCFPotential(BasePotential):
         properties: Sequence[str] | None = None,
         system_changes: Any = None,
     ) -> None:
+        if properties is None:
+            properties = ["energy", "forces"]
         super().calculate(atoms, properties, system_changes)
-        if self.atoms is None:
-            msg = "No atoms provided for PySCF calculation"
-            raise ValueError(msg)
+        target = self._require_atoms()
 
         self._require_calc()
-        charge, mult = self._resolve_charge_mult(self.atoms)
-        mf, energy, forces = self._run_scf(self.atoms, charge, mult)
-        self.results["energy"] = energy
-        self.results["forces"] = forces
-        if properties is not None and "hessian" in properties:
-            self.results["hessian"] = self._hessian_from_mf(mf, len(self.atoms))
+        charge, mult = self._resolve_charge_mult(target)
+        mf, energy = self._run_scf(target, charge, mult)
+        if "energy" in properties:
+            self.results["energy"] = energy
+        if "forces" in properties:
+            self.results["forces"] = self._compute_forces(mf)
+        if "hessian" in properties:
+            self.results["hessian"] = self._hessian_from_mf(mf, len(target))
+        self._results_atoms_copy = target.copy()
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical Hessian ``(3N, 3N)`` in eV/Å²."""
         if atoms is not None:
             self.atoms = atoms
-        if self.atoms is None:
-            msg = "No atoms provided for PySCF Hessian"
-            raise ValueError(msg)
+        target = self._require_atoms()
 
         self._require_calc()
-        charge, mult = self._resolve_charge_mult(self.atoms)
-        mf, energy, forces = self._run_scf(self.atoms, charge, mult)
+        charge, mult = self._resolve_charge_mult(target)
+        mf, energy = self._run_scf(target, charge, mult)
         self.results["energy"] = energy
-        self.results["forces"] = forces
-        hessian = self._hessian_from_mf(mf, len(self.atoms))
+        hessian = self._hessian_from_mf(mf, len(target))
         self.results["hessian"] = hessian
+        self._results_atoms_copy = target.copy()
         return hessian
 
     @staticmethod

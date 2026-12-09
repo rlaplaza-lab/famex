@@ -10,9 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from famex.backends.constants import DEFAULT_MACE_MODEL
+from famex.backends.constants import BACKEND_MACE, DEFAULT_MACE_MODEL
 from famex.backends.dependencies import deps
 from famex.backends.mace_compat import format_mace_e3nn_conflict_message, is_mace_e3nn_error
+from famex.core.exceptions import FAMEXError
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
@@ -25,6 +26,73 @@ if TYPE_CHECKING:
     from ase import Atoms
 
 logger = get_famex_logger(__name__)
+
+_MACE_MP_SIZES = frozenset(
+    {
+        "small",
+        "medium",
+        "large",
+        "small-0b",
+        "medium-0b",
+        "small-0b2",
+        "medium-0b2",
+        "large-0b2",
+        "medium-0b3",
+        "medium-mpa-0",
+        "medium-omat-0",
+        "mh-0",
+        "mh-1",
+    }
+)
+_MACE_OFF_SIZES = frozenset({"small", "medium", "large"})
+
+
+def parse_mace_model_name(model_name: str | None) -> tuple[str, str | None]:
+    """Parse a MACE model identifier into ``(family, size)``.
+
+    Supported families:
+    - ``mace-omol`` / ``mace-omol-0`` (and ``mace-omol-*`` variants)
+    - ``mace-mp`` / ``mace-mp-0`` / ``mace-mp-<size>`` / ``mace-mp-0-<size>``
+    - ``mace-off`` / ``mace-off23`` / ``mace-off-<size>`` / ``mace-off23-<size>``
+    """
+    raw = (model_name or DEFAULT_MACE_MODEL).strip()
+    lowered = raw.lower()
+
+    if lowered in {"mace-omol", "mace-omol-0"}:
+        return "omol", None
+    if lowered.startswith("mace-omol-"):
+        variant = lowered.removeprefix("mace-omol-")
+        if variant:
+            return "omol", variant
+
+    if lowered in {"mace-mp", "mace-mp-0"}:
+        return "mp", "medium"
+    if lowered.startswith("mace-mp-0-"):
+        size = lowered.removeprefix("mace-mp-0-")
+        if size in _MACE_MP_SIZES:
+            return "mp", size
+    elif lowered.startswith("mace-mp-"):
+        size = lowered.removeprefix("mace-mp-")
+        if size in _MACE_MP_SIZES:
+            return "mp", size
+
+    if lowered in {"mace-off", "mace-off23", "mace-off-23"}:
+        return "off", "medium"
+    if lowered.startswith("mace-off23-"):
+        size = lowered.removeprefix("mace-off23-")
+        if size in _MACE_OFF_SIZES:
+            return "off", size
+    elif lowered.startswith("mace-off-"):
+        size = lowered.removeprefix("mace-off-")
+        if size in _MACE_OFF_SIZES:
+            return "off", size
+
+    msg = (
+        f"Unknown MACE model '{raw}'. Expected 'mace-omol-0', 'mace-mp-0' "
+        "(or 'mace-mp-{small,medium,large}'), or 'mace-off23' "
+        "(or 'mace-off-{small,medium,large}')."
+    )
+    raise ValueError(msg)
 
 
 class MACEPotential(TorchSimBatchMixin, BasePotential):
@@ -67,14 +135,14 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         self._init_torchsim_batch_state()
 
         super().__init__(
-            backend="mace",
+            backend=BACKEND_MACE,
             model_name=model_name,
             device=device,
             **kwargs,
         )
 
     def _raise_e3nn_conflict(
-        self, error: Exception, *, hessian: bool = False, context: str
+        self, error: BaseException, *, hessian: bool = False, context: str
     ) -> None:
         msg = format_mace_e3nn_conflict_message(error, hessian=hessian)
         logger.debug("MACE %s failed due to e3nn compatibility issues", context)
@@ -89,31 +157,46 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         try:
             deps.require("torch", purpose="MACE backend")
 
+            family, model_size = parse_mace_model_name(self.model_name)
             with quiet_backend_loading(
-                "mace",
+                BACKEND_MACE,
                 self.model_name,
                 None,
                 self.device,
                 show_model_info=False,
             ):
-                if self.model_name and self.model_name.startswith("mace-mp"):
+                if family == "mp":
                     from mace.calculators import mace_mp
 
-                    model_size = self.model_name.replace("mace-mp-", "") or "medium"
-                    self._calc = mace_mp(model=model_size, device=self.device)
-                elif self.model_name and self.model_name.startswith("mace-off"):
+                    self._calc = mace_mp(model=model_size or "medium", device=self.device)
+                elif family == "off":
                     from mace.calculators import mace_off
 
-                    model_size = self.model_name.replace("mace-off-", "") or "medium"
-                    self._calc = mace_off(model=model_size, device=self.device)
+                    self._calc = mace_off(model=model_size or "medium", device=self.device)
                 else:
                     from mace.calculators import mace_omol
 
-                    self._calc = mace_omol(device=self.device)
+                    if model_size is None:
+                        self._calc = mace_omol(device=self.device)
+                    else:
+                        self._calc = mace_omol(model=model_size, device=self.device)
+        except FAMEXError:
+            raise
+        except AttributeError as exc:
+            if is_mace_e3nn_error(exc):
+                self._raise_e3nn_conflict(exc, context="compatibility issue")
+            raise
         except BACKEND_LOAD_EXCEPTIONS as exc:
             if is_mace_e3nn_error(exc):
                 self._raise_e3nn_conflict(exc, context="compatibility issue")
-            raise_backend_load_error("mace", self.model_name, exc)
+            raise_backend_load_error(BACKEND_MACE, self.model_name, exc)
+
+    def _torchsim_batch_allowed(self) -> bool:
+        if self._calc is not None:
+            models = getattr(self._calc, "models", None)
+            if models is not None and len(models) != 1:
+                return False
+        return True
 
     def _build_torchsim_model(self) -> Any:
         import torch
@@ -123,6 +206,11 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         models = getattr(calc, "models", None)
         if not models:
             raise RuntimeError("MACE calculator has no loaded models")
+        if len(models) != 1:
+            raise RuntimeError(
+                f"TorchSim batching does not support multi-model MACE ensembles "
+                f"(got {len(models)} models)"
+            )
         # TorchSim stubs mark ModelInterface.forward abstract; runtime MaceModel is concrete.
         model_cls: Any = MaceModel
         return model_cls(
@@ -164,6 +252,19 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
                 self._raise_e3nn_conflict(e, context="energy calculation")
             logger.debug("Unexpected error during MACE energy calculation", exc_info=True)
             raise
+
+    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+        """Get forces on atoms."""
+        try:
+            forces = super().get_forces(atoms)
+        except (AttributeError, RuntimeError) as e:
+            if is_mace_e3nn_error(e):
+                self._raise_e3nn_conflict(e, context="force calculation")
+            logger.debug("Unexpected error during MACE force calculation", exc_info=True)
+            raise
+        if forces is None:
+            raise RuntimeError("MACE calculator did not return forces")
+        return forces
 
     def get_hessian(self, atoms: Atoms | None = None) -> Any:
         """Get analytical Hessian matrix.

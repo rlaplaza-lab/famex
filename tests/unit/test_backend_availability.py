@@ -244,3 +244,37 @@ class TestConflictChecking:
             mock_deps.has.return_value = False
             result = _check_e3nn_conflict()
             assert result is None
+
+    def test_case_insensitive_availability_and_reason(self, checker):
+        assert checker.is_backend_available("MOCK") is True
+        assert "available" in checker.get_availability_reason("MOCK").lower()
+        assert "available" in get_backend_error_message("MOCK").lower()
+
+    def test_missing_dependencies_reports_only_missing_packages(self, checker):
+        with patch("famex.backends.availability.deps") as mock_deps:
+            mock_deps.has.side_effect = lambda pkg: pkg == "torch"
+            reason = checker.get_availability_reason("uma")
+            assert "fairchem-core" in reason
+            assert "torch" not in reason
+
+    def test_get_available_ml_backends_excludes_pyscf(self):
+        with patch("famex.backends.availability.is_backend_available", return_value=True):
+            ml_backends = get_available_ml_backends(verbose=False)
+        assert BACKEND_PYSCF not in ml_backends
+        assert BACKEND_MOCK not in ml_backends
+
+    def test_get_e3nn_version_uses_importlib_metadata(self):
+        from importlib import metadata as importlib_metadata
+
+        from famex.backends.mace_compat import get_e3nn_version
+
+        with patch.object(importlib_metadata, "version", return_value="0.5.1") as mock_ver:
+            assert get_e3nn_version() == "0.5.1"
+            mock_ver.assert_called_once_with("e3nn")
+
+        with patch.object(
+            importlib_metadata,
+            "version",
+            side_effect=importlib_metadata.PackageNotFoundError("e3nn"),
+        ):
+            assert get_e3nn_version() == "unknown"

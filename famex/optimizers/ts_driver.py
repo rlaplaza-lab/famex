@@ -4,29 +4,29 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
 from famex.optimizers._exceptions import ConvergedError
 from famex.optimizers.messages import (
     MSG_OPTIMIZATION_CONVERGED,
-    log_converged_error_caught,
+    log_converged,
     log_final_max_force,
     log_optimization_stopped,
     log_rejected_poor_ts_step,
     log_step_size_zero,
+    max_atomic_force,
 )
 from famex.optimizers.ts_step import TSStepResult, adjust_trust_radius, compute_step_quality
-from famex.utils.logging import get_famex_logger
 
 if TYPE_CHECKING:
     from ase import Atoms
     from ase.optimize.optimize import Optimizer
 
-logger = get_famex_logger(__name__)
-
 __all__ = ["TSDriverOptions", "run_ts_optimization_loop"]
+
+DEFAULT_MAX_CONSECUTIVE_REJECTIONS = 10
 
 
 @dataclass(frozen=True)
@@ -47,54 +47,72 @@ def run_ts_optimization_loop(
     atoms: Atoms,
     options: TSDriverOptions,
     max_steps: int,
-    verbose: int,
     trust_radius: float,
     min_trust_radius: float,
     max_trust_radius: float,
     previous_energy: float | None,
     update_rfo_alpha: Callable[[float], None] | None = None,
     stop_message_steps: int | None = None,
+    max_consecutive_rejections: int = DEFAULT_MAX_CONSECUTIVE_REJECTIONS,
 ) -> tuple[bool, np.ndarray, float, float | None]:
     """Run the TS trust-region loop; returns (converged, x, trust_radius, previous_energy)."""
     prev_energy = previous_energy
-    current_trust = trust_radius
+    current_trust = float(trust_radius)
+    cast(Any, optimizer).trust_radius = current_trust
     forces: np.ndarray | None = None
+    consecutive_rejections = 0
 
     try:
         while optimizer.nsteps < max_steps:
             step_result = compute_step(x)
 
-            if update_rfo_alpha is not None:
-                update_rfo_alpha(step_result.alpha)
-
             step = step_result.step
             step_norm = float(np.linalg.norm(step))
-            if step_norm < 1e-12:
+            if not np.isfinite(step_norm) or step_norm < 1e-12:
                 log_step_size_zero()
                 break
 
             x_new = x + step
             atoms.set_positions(x_to_positions(x_new))
+            x_actual = np.asarray(atoms.get_positions(), dtype=float).ravel()
             new_energy = float(atoms.get_potential_energy())
-            baseline = prev_energy if prev_energy is not None else new_energy
-            energy_change = new_energy - baseline
-            quality = compute_step_quality(energy_change, step_result.predicted_energy_change)
 
+            if not np.isfinite(new_energy):
+                quality = float("nan")
+            else:
+                baseline = prev_energy if prev_energy is not None else new_energy
+                energy_change = new_energy - baseline
+                quality = compute_step_quality(energy_change, step_result.predicted_energy_change)
+
+            prev_trust = current_trust
+            actual_step_norm = float(np.linalg.norm(x_actual - x))
+            effective_step_norm = actual_step_norm if actual_step_norm > 0.0 else step_norm
             current_trust = adjust_trust_radius(
                 current_trust,
                 quality,
-                step_norm,
+                effective_step_norm,
                 min_trust_radius,
                 max_trust_radius,
             )
+            cast(Any, optimizer).trust_radius = current_trust
 
-            reject = quality < -1.0
-            if not reject:
-                x = x_new
-                prev_energy = new_energy
-            else:
+            reject = (not np.isfinite(quality)) or (quality < -1.0)
+            if reject:
                 atoms.set_positions(x_to_positions(x))
                 log_rejected_poor_ts_step(quality)
+                consecutive_rejections += 1
+                if (
+                    consecutive_rejections >= max_consecutive_rejections
+                    or current_trust >= prev_trust
+                ):
+                    break
+                continue
+
+            consecutive_rejections = 0
+            x = x_actual.copy()
+            prev_energy = new_energy
+            if update_rfo_alpha is not None:
+                update_rfo_alpha(step_result.alpha)
 
             optimizer.nsteps += 1
             forces = atoms.get_forces()
@@ -105,7 +123,7 @@ def run_ts_optimization_loop(
                 raise ConvergedError
 
     except ConvergedError:
-        log_converged_error_caught(options.converged_error_message)
+        log_converged(options.converged_error_message)
         return True, x, current_trust, prev_energy
 
     if forces is None:
@@ -114,12 +132,12 @@ def run_ts_optimization_loop(
 
     if converged:
         if options.log_converged_after_loop:
-            log_converged_error_caught(options.converged_error_message)
+            log_converged(options.converged_error_message)
         return True, x, current_trust, prev_energy
 
     if options.log_stopped_without_converging:
         reported_steps = stop_message_steps if stop_message_steps is not None else max_steps
         log_optimization_stopped(reported_steps)
-        log_final_max_force(float(np.max(np.abs(forces))))
+        log_final_max_force(max_atomic_force(forces))
 
     return converged, x, current_trust, prev_energy

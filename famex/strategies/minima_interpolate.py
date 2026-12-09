@@ -13,7 +13,8 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
-from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, pick_pass_through_kwargs
+from famex.strategies.helpers import force_fd_frequency_kwargs
+from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.minima import LocalMinimaStrategy
 
 
@@ -37,6 +38,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         fmax: float = DEFAULT_FMAX,
         steps: int = DEFAULT_OPT_STEPS,
         calculate_frequencies: bool = False,
+        cleanup_frequencies: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Run multi-structure minima optimization via interpolation.
@@ -76,29 +78,50 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         converged_flags: list[bool] = []
         steps_taken: list[int] = []
         frequency_results: list[dict[str, Any] | None] = []
-        record_history = bool(kwargs.get("record_history", False))
+        cleanup_summaries: list[dict[str, Any] | None] = []
+        run_extra = take_allowed_kwargs(
+            kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:interpolate"
+        )
+        record_history = bool(run_extra.get("record_history", False))
+        local_optimizer_name = str(run_extra.get("local_optimizer_name", "lbfgs"))
+        if cleanup_frequencies is None:
+            cleanup_frequencies = bool(getattr(self.explorer, "cleanup_frequencies", False))
         optimization_trajectory: list[Atoms] = []
-        run_extra = pick_pass_through_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS)
 
         working_path: list[Atoms] = [atoms.copy() for atoms in initial_path]
         if self.explorer is not None:
             PathManager.attach_calculators(self.explorer, working_path)
 
-        batched = self._try_batched_lbfgs(working_path, fmax=fmax, steps=steps)
+        can_batch_lbfgs = self._can_use_batched_lbfgs(
+            working_path,
+            local_optimizer_name=local_optimizer_name,
+            record_history=record_history,
+            cleanup_frequencies=cleanup_frequencies,
+            run_extra=run_extra,
+        )
+        batched = (
+            self._try_batched_lbfgs(working_path, fmax=fmax, steps=steps)
+            if can_batch_lbfgs
+            else None
+        )
         if batched is not None:
             optimized_structures, converged_flags, steps_taken = batched
             if calculate_frequencies and self.explorer is not None:
                 temperature = float(run_extra.get("temperature", STANDARD_TEMPERATURE_K))
+                prepare_freq = force_fd_frequency_kwargs(self.explorer)
                 for structure in optimized_structures:
                     atoms = structure[0] if isinstance(structure, list) else structure
-                    batch_freq = self.explorer.calculate_frequencies(
-                        atoms=atoms,
-                        temperature=temperature,
-                        save_hessian=False,
-                    )
+                    freq_kwargs: dict[str, Any] = {
+                        "atoms": atoms,
+                        "temperature": temperature,
+                        "save_hessian": False,
+                    }
+                    freq_kwargs.update(prepare_freq(atoms))
+                    batch_freq = self.explorer.calculate_frequencies(**freq_kwargs)
                     frequency_results.append(batch_freq if isinstance(batch_freq, dict) else None)
             else:
                 frequency_results = [None] * len(optimized_structures)
+            cleanup_summaries = [None] * len(optimized_structures)
         else:
             for image_index, atoms in enumerate(working_path):
                 run_result = local_minima_strategy.run(
@@ -106,6 +129,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
                     fmax=fmax,
                     steps=steps,
                     calculate_frequencies=calculate_frequencies,
+                    cleanup_frequencies=cleanup_frequencies,
                     **run_extra,
                 )
                 optimized_atoms = run_result["optimized_atoms"]
@@ -141,13 +165,17 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
                             info["image"] = image_index
                             frame.info = info
                             optimization_trajectory.append(frame)
-                if calculate_frequencies and "frequency_analysis" in run_result:
-                    # Local minima may attach a frequency dict after prepare_result;
-                    # treat as Any so we do not fight prepare_result's value union.
+                if (calculate_frequencies or cleanup_frequencies) and (
+                    "frequency_analysis" in run_result
+                ):
                     serial_freq: Any = run_result["frequency_analysis"]
                     frequency_results.append(serial_freq if isinstance(serial_freq, dict) else None)
                 else:
                     frequency_results.append(None)
+                serial_cleanup: Any = run_result.get("frequency_cleanup")
+                cleanup_summaries.append(
+                    serial_cleanup if isinstance(serial_cleanup, dict) else None
+                )
 
         if not optimized_structures:
             raise RuntimeError("Minima interpolate produced no optimized structures")
@@ -164,22 +192,45 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         if optimization_trajectory:
             result["optimization_trajectory"] = optimization_trajectory
 
-        # Add frequency analysis results if available
-        if calculate_frequencies and any(f is not None for f in frequency_results):
-            # prepare_result converts non-standard types to strings, but we want to keep the list
-            # So we'll add it after prepare_result
+        if (calculate_frequencies or cleanup_frequencies) and any(
+            f is not None for f in frequency_results
+        ):
             result["frequency_analysis"] = frequency_results
-            # For multistructure, we'll use the first valid frequency analysis for summary
-            first_valid_freq = next((f for f in frequency_results if f is not None), None)
-            if isinstance(first_valid_freq, dict):
-                is_minimum = first_valid_freq.get("is_minimum")
-                if isinstance(is_minimum, bool):
-                    result["is_minimum"] = is_minimum
-                correction = read_free_energy_correction(first_valid_freq)
-                if correction is not None:
-                    result["free_energy_correction"] = correction
+            result["is_minimum"] = [
+                f.get("is_minimum") if isinstance(f, dict) else None for f in frequency_results
+            ]
+            result["free_energy_correction"] = [
+                read_free_energy_correction(f) if isinstance(f, dict) else None
+                for f in frequency_results
+            ]
+        if any(summary is not None for summary in cleanup_summaries):
+            result["frequency_cleanup"] = cleanup_summaries
 
         return result
+
+    def _can_use_batched_lbfgs(
+        self,
+        path: Sequence[Atoms],
+        *,
+        local_optimizer_name: str,
+        record_history: bool,
+        cleanup_frequencies: bool,
+        run_extra: dict[str, Any],
+    ) -> bool:
+        """Return True only when TorchSim batched LBFGS matches serial semantics."""
+        optimizer_key = local_optimizer_name.lower().replace("-", "").replace("_", "")
+        if optimizer_key != "lbfgs" or record_history or cleanup_frequencies:
+            return False
+        if any(getattr(atoms, "constraints", None) for atoms in path):
+            return False
+        if getattr(self.explorer, "constraints", None):
+            return False
+        if getattr(self.explorer, "optimizer_kwargs", None):
+            return False
+        return (
+            run_extra.get("initial_hessian") is None
+            and getattr(self.explorer, "initial_hessian", None) is None
+        )
 
     def _try_batched_lbfgs(
         self,

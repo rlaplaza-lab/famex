@@ -6,7 +6,6 @@ import gc
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
 from ase.calculators.calculator import all_changes
 
 from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
@@ -17,6 +16,7 @@ from famex.backends.constants import (
     format_install_command,
 )
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.core.exceptions import DependencyError
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
@@ -25,7 +25,7 @@ from famex.utils.hessian_ops import coerce_square_hessian_shape
 from famex.utils.logging import get_famex_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from ase import Atoms
 
@@ -43,6 +43,8 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         self,
         model_name: str = DEFAULT_UMA_MODEL,
         device: str | None = None,
+        charge: int | None = None,
+        mult: int | None = None,
         default_charge: int = 0,
         default_spin: int = 1,
         needs_hessian: bool = False,
@@ -54,6 +56,8 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         self._calc: Any = None
         self._fairchem_calc: Any = None
         self._init_torchsim_batch_state()
+        self.charge = charge
+        self.mult = mult
         self.default_charge = default_charge
         self.default_spin = default_spin
         self.needs_hessian = needs_hessian
@@ -82,9 +86,10 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         return 0
 
     def _prepare_atoms_charge_spin(self, atoms: Atoms) -> None:
-        spin = self._effective_default_spin()
+        default_spin = self._effective_default_spin()
         if (
-            self.task_name != DEFAULT_UMA_TASK
+            self.mult is None
+            and self.task_name != DEFAULT_UMA_TASK
             and self.default_spin == 1
             and "spin" not in atoms.info
         ):
@@ -94,7 +99,18 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                 "explicitly for materials/catalysis heads.",
                 self.task_name,
             )
-        self._set_atoms_charge_spin(atoms, self.default_charge, spin)
+        charge = self.default_charge if self.charge is None else int(self.charge)
+        spin = default_spin if self.mult is None else int(self.mult)
+        overwrite_charge = self.charge is not None
+        overwrite_spin = self.mult is not None
+        if overwrite_charge and overwrite_spin:
+            ensure_atoms_charge_spin(atoms, charge, spin, overwrite=True)
+        else:
+            self._set_atoms_charge_spin(atoms, charge, spin)
+            if overwrite_charge:
+                atoms.info["charge"] = charge
+            if overwrite_spin:
+                atoms.info["spin"] = spin
 
     def _set_model_precision(self, precision: str = "float32") -> None:
         if self.predictor is None:
@@ -139,7 +155,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             raise RuntimeError(
                 f"DFTD3Calculator is unavailable. Install with: {format_install_command(BACKEND_UMA)}"
             )
-        device_param = "cuda" if self.device == "cuda" else "cpu"
+        device_param = "cuda" if str(self.device).lower().startswith("cuda") else "cpu"
         return DFTD3Calculator(
             fairchem_calc,
             functional=self.dftd3_functional,
@@ -165,7 +181,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                 raise RuntimeError("FairChem v2 components not available")
 
             model_name = self.model_name or DEFAULT_UMA_MODEL
-            device_param = "cuda" if self.device == "cuda" else "cpu"
+            device_param = "cuda" if str(self.device).lower().startswith("cuda") else "cpu"
             settings = self._inference_settings_for_load(
                 hessian_capable=self.needs_hessian,
             )
@@ -192,11 +208,15 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         self.predictor = None
         self._calc = None
         self._fairchem_calc = None
+        self._torchsim_model = None
+        self._torchsim_probe_failed = False
+        self._supports_batch_evaluation = False
         self.needs_hessian = True
         self._hessian_capable = False
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        torch_mod = deps.get("torch")
+        if torch_mod is not None and torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
         self._load_calculator()
 
     def _ensure_hessian_capable(self) -> None:
@@ -215,6 +235,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             self._prepare_atoms_charge_spin(atoms)
 
     def _build_torchsim_model(self) -> Any:
+        import torch
         from torch_sim.models.fairchem import FairChemModel
 
         # TorchSim stubs mark ModelInterface.forward abstract; runtime FairChemModel is concrete.
@@ -227,45 +248,68 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             task_name=self.task_name,
         )
 
+    def _run_with_dtype_fallback(self, fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        except RuntimeError as exc:
+            message = str(exc)
+            if "expected scalar type Double but found Float" in message:
+                self._set_model_precision("double")
+                return fn()
+            if "mat1 and mat2 must have the same dtype, but got Double and Float" in message:
+                self._set_model_precision("float32")
+                return fn()
+            logger.debug("Unexpected error during UMA calculation", exc_info=True)
+            raise
+
     def calculate(
         self,
         atoms: Atoms | None = None,
         properties: Sequence[str] | None = None,
         system_changes: Any = all_changes,
     ) -> None:
-        if atoms is None:
-            raise ValueError("atoms cannot be None")
+        if properties is None:
+            properties = ["energy", "forces"]
         super().calculate(atoms, properties, system_changes)
+        target = self._require_atoms()
 
-        self._prepare_atoms_charge_spin(atoms)
+        self._prepare_atoms_charge_spin(target)
         calc = self._require_calc()
 
-        try:
-            calc.calculate(atoms, properties, system_changes)
-        except RuntimeError as exc:
-            message = str(exc)
-            if "expected scalar type Double but found Float" in message:
-                self._set_model_precision("double")
-                calc.calculate(atoms, properties, system_changes)
-            elif "mat1 and mat2 must have the same dtype, but got Double and Float" in message:
-                self._set_model_precision("float32")
-                calc.calculate(atoms, properties, system_changes)
-            else:
-                logger.debug("Unexpected error during UMA calculation", exc_info=True)
-                raise
+        self._run_with_dtype_fallback(lambda: calc.calculate(target, properties, system_changes))
 
-        if properties is not None:
-            if "energy" in properties:
-                self.results["energy"] = calc.results["energy"]
-            if "forces" in properties:
-                self.results["forces"] = calc.results["forces"]
+        if "energy" in properties and "energy" in calc.results:
+            self.results["energy"] = calc.results["energy"]
+        if "forces" in properties and "forces" in calc.results:
+            self.results["forces"] = calc.results["forces"]
+        self._results_atoms_copy = target.copy()
+
+    def get_potential_energy(
+        self,
+        atoms: Atoms | None = None,
+        force_consistent: bool = False,
+    ) -> float:
+        """Get potential energy with charge/spin setup and dtype fallback."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
+        return float(
+            self._run_with_dtype_fallback(
+                lambda: super(UMAPotential, self).get_potential_energy(target, force_consistent)
+            )
+        )
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces as a numpy array (required by HessianCalculator protocol)."""
-        forces = super().get_forces(atoms)
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
+        forces = self._run_with_dtype_fallback(lambda: super(UMAPotential, self).get_forces(target))
         if forces is None:
             raise RuntimeError("UMA calculator did not return forces")
-        return forces
+        return np.asarray(forces)
 
     def get_hessian(
         self,
@@ -329,8 +373,9 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         if "hessian" not in calc.results:
             raise RuntimeError("FairChem calculator did not return a Hessian")
         hessian = np.asarray(calc.results["hessian"], dtype=np.float64)
-        if "energy" in calc.results:
-            self.results["energy"] = calc.results["energy"]
-        if "forces" in calc.results:
-            self.results["forces"] = calc.results["forces"]
+        if self.dftd3_functional is None:
+            if "energy" in calc.results:
+                self.results["energy"] = calc.results["energy"]
+            if "forces" in calc.results:
+                self.results["forces"] = calc.results["forces"]
         return hessian

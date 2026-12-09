@@ -27,7 +27,7 @@ from famex.analysis.finite_differences import (
     ForwardDifferenceScheme,
     SevenPointCentralDifferenceScheme,
 )
-from famex.analysis.symmetry import finalize_assembled_hessian
+from famex.analysis.symmetry import finalize_assembled_hessian, unwrap_symmetry_calculator
 from famex.analysis.utils import (
     COORD_NAMES,
     displaced_atoms,
@@ -127,12 +127,12 @@ class HessianCalculator:
     potential energy and x_i, x_j are atomic coordinates (flattened: atom 0 x,y,z,
     atom 1 x,y,z, ...).
 
-    Available finite difference methods:
+    Available finite difference methods (for N selected atoms):
 
-    - ``forward`` (2-point): Fast, 1st order accuracy, requires N+1 calculations
-    - ``central`` (3-point): Standard choice, 2nd order accuracy, requires 2N+1 calculations
-    - ``5point``: High accuracy, 4th order accuracy, requires 4N+1 calculations
-    - ``7point``: Very high accuracy, 6th order accuracy, requires 6N+1 calculations
+    - ``forward`` (2-point): Fast, 1st order accuracy, requires 3N+1 calculations
+    - ``central`` (3-point): Standard choice, 2nd order accuracy, requires 6N calculations
+    - ``5point``: High accuracy, 4th order accuracy, requires 12N calculations
+    - ``7point``: Very high accuracy, 6th order accuracy, requires 18N calculations
 
     Richardson extrapolation can improve accuracy by combining results from two
     different step sizes, effectively canceling leading error terms.
@@ -152,7 +152,7 @@ class HessianCalculator:
     delta2 : float, optional
         Second displacement for Richardson extrapolation (Å).
         If None and richardson=True, defaults to delta/2.
-        Must be positive and differ from delta.
+        Must be positive and strictly less than delta.
     indices : list[int], optional
         Indices of atoms to include. If None, all atoms included.
         Indices must be unique, within bounds, and valid atom indices.
@@ -236,9 +236,34 @@ class HessianCalculator:
             raise ValueError(msg)
 
         # Validate delta
-        if delta <= 0:
+        if not np.isfinite(delta) or delta <= 0:
             msg = f"delta must be positive, got {delta}"
             raise ValueError(msg)
+
+        if adaptive_delta:
+            min_delta, max_delta = delta_range
+            if (
+                not np.isfinite(min_delta)
+                or not np.isfinite(max_delta)
+                or min_delta <= 0
+                or max_delta <= 0
+                or min_delta >= max_delta
+            ):
+                msg = (
+                    f"Invalid delta_range: require 0 < min_delta < max_delta, "
+                    f"got ({min_delta}, {max_delta})"
+                )
+                raise ValueError(msg)
+            if (
+                isinstance(max_iterations, bool)
+                or not isinstance(max_iterations, (int, np.integer))
+                or int(max_iterations) < 1
+            ):
+                raise ValueError(f"max_iterations must be >= 1, got {max_iterations!r}")
+            if not np.isfinite(target_noise) or target_noise < 0:
+                raise ValueError(
+                    f"target_noise must be non-negative and finite, got {target_noise}"
+                )
 
         self.indices = validate_indices(atoms, indices)
 
@@ -260,6 +285,7 @@ class HessianCalculator:
             msg = f"n_workers must be >= 1, got {n_workers}"
             raise ValueError(msg)
         self.n_workers = n_workers
+        self._in_parallel_execution: bool | None = None
 
         # Cache for reference forces (computed once, reused)
         self._reference_forces: np.ndarray | None = None
@@ -272,16 +298,24 @@ class HessianCalculator:
 
         if len(self.indices) > 1:
             positions = atoms.positions[self.indices]
-            pair_distances = pdist(positions)
-            if pair_distances.size:
-                min_distance = float(np.min(pair_distances))
-                if delta > 0.1 * min_distance:
-                    logger.warning(
-                        "delta (%.4f Å) is large compared to minimum interatomic distance (%.4f Å). Consider using delta < %.4f Å",
-                        delta,
-                        min_distance,
-                        0.1 * min_distance,
-                    )
+            if len(positions) > 50:
+                from scipy.spatial import cKDTree
+
+                tree = cKDTree(positions)
+                dists, _ = tree.query(positions, k=2)
+                min_distance = float(np.min(dists[:, 1]))
+            else:
+                pair_distances = pdist(positions)
+                min_distance = (
+                    float(np.min(pair_distances)) if pair_distances.size else float("inf")
+                )
+            if delta > 0.1 * min_distance:
+                logger.warning(
+                    "delta (%.4f Å) is large compared to minimum interatomic distance (%.4f Å). Consider using delta < %.4f Å",
+                    delta,
+                    min_distance,
+                    0.1 * min_distance,
+                )
         if self.indices and delta < 1e-5:
             logger.warning(
                 "delta (%.4f Å) is very small. Numerical precision may be limited.", delta
@@ -313,21 +347,15 @@ class HessianCalculator:
                 raise ValueError(msg)
             if self.delta2 is None:
                 self.delta2 = self.delta / 2.0
-            if self.delta2 <= 0:
+            if not np.isfinite(self.delta2) or self.delta2 <= 0:
                 msg = f"delta2 must be positive when using Richardson extrapolation, got {self.delta2}"
                 raise ValueError(msg)
-            if np.isclose(self.delta2, self.delta, rtol=1e-10):
+            if np.isclose(self.delta2, self.delta, rtol=1e-10) or self.delta2 >= self.delta:
                 msg = (
-                    f"delta2 ({self.delta2}) must differ from delta ({self.delta}) "
-                    "when using Richardson extrapolation."
+                    f"Richardson requires 0 < delta2 < delta; "
+                    f"got delta={self.delta}, delta2={self.delta2}"
                 )
                 raise ValueError(msg)
-            if self.delta2 >= self.delta:
-                logger.warning(
-                    "For Richardson extrapolation, typically delta2 < delta. Got delta=%s, delta2=%s",
-                    self.delta,
-                    self.delta2,
-                )
         else:
             self._richardson_order = None
             if delta2 is not None:
@@ -531,7 +559,11 @@ class HessianCalculator:
         if self._reference_forces is not None:
             return self._reference_forces
 
-        forces = self.atoms.get_forces()
+        atoms_ref = self.atoms.copy()
+        atoms_ref.calc = unwrap_symmetry_calculator(self.calculator)
+        forces = np.asarray(atoms_ref.get_forces(), dtype=np.float64)
+        if not np.all(np.isfinite(forces)):
+            raise RuntimeError("Calculator returned non-finite reference forces.")
         self._reference_forces = cast(NDArray[np.float64], forces[self.indices].flatten())
         return self._reference_forces
 
@@ -614,21 +646,26 @@ class HessianCalculator:
             self.atoms,
             displacement_set,
             calculator=self.calculator,
-            attach_calc=self._calculator_for_displacement,
+            attach_calc=lambda: self._calculator_for_displacement(in_parallel=False),
         )
 
     def _supports_parallel_workers(self) -> bool:
-        return isinstance(self.calculator, CopyableCalculator)
+        return isinstance(unwrap_symmetry_calculator(self.calculator), CopyableCalculator)
 
-    def _calculator_for_displacement(self) -> CalculatorProtocol:
+    def _calculator_for_displacement(
+        self, *, in_parallel: bool | None = None
+    ) -> CalculatorProtocol:
         """Return a calculator instance safe for one force evaluation."""
-        if (
-            self.n_workers is not None
-            and self.n_workers > 1
-            and isinstance(self.calculator, CopyableCalculator)
-        ):
-            return self.calculator.copy()
-        return self.calculator
+        raw_calculator = unwrap_symmetry_calculator(self.calculator)
+        if in_parallel is not None:
+            clone = in_parallel
+        elif self._in_parallel_execution is not None:
+            clone = self._in_parallel_execution
+        else:
+            clone = self.n_workers is not None and self.n_workers > 1
+        if clone and isinstance(raw_calculator, CopyableCalculator):
+            return raw_calculator.copy()
+        return cast(CalculatorProtocol, raw_calculator)
 
     def _get_forces_displaced(
         self,
@@ -771,8 +808,9 @@ class HessianCalculator:
     def _calculate_hessian_adaptive(self) -> np.ndarray:
         """Calculate Hessian with adaptive delta selection.
 
-        Uses iterative refinement to find optimal delta that balances truncation
-        and roundoff errors based on Richardson extrapolation error.
+        Uses binary search from :func:`~famex.analysis.noise_estimation._search_optimal_delta`
+        to balance truncation and roundoff errors, reusing the best evaluated
+        Hessian directly without recomputing an extra full Hessian.
 
         Returns
         -------
@@ -780,97 +818,39 @@ class HessianCalculator:
             Hessian matrix optimized for low noise
 
         """
-        from famex.analysis.noise_estimation import estimate_richardson_noise
+        from famex.analysis.noise_estimation import _RICHARDSON_ORDERS, _search_optimal_delta
 
-        min_delta, max_delta = self.delta_range
-        current_delta = self.delta
+        if isinstance(self.scheme, SevenPointCentralDifferenceScheme):
+            method = "7point"
+        elif isinstance(self.scheme, FivePointCentralDifferenceScheme):
+            method = "5point"
+        elif isinstance(self.scheme, ForwardDifferenceScheme):
+            method = "forward"
+        else:
+            method = "central"
 
-        # Track best result
-        best_hessian: np.ndarray | None = None
-        best_noise = float("inf")
-        best_delta = current_delta
-
-        for iteration in range(self.max_iterations):
-            logger.info(
-                "Adaptive delta iteration %s: trying δ=%.4f Å", iteration + 1, current_delta
+        best_delta, best_noise, best_hessian, best_hessian_half = _search_optimal_delta(
+            self.atoms,
+            self.calculator,
+            delta_range=self.delta_range,
+            method=method,
+            target_noise=self.target_noise,
+            max_iterations=self.max_iterations,
+            indices=self.indices,
+            verbose=self.verbose,
+            n_workers=self.n_workers,
+        )
+        logger.info("Adaptive delta selected: %.4f Å (noise %.2e eV/Å²)", best_delta, best_noise)
+        if self.richardson:
+            order = self._richardson_order or _RICHARDSON_ORDERS[method]
+            factor = float(2**order)
+            extrapolated = (factor * best_hessian_half - best_hessian) / (factor - 1.0)
+            return finalize_assembled_hessian(
+                self.atoms,
+                extrapolated,
+                calculator=self.calculator,
             )
-
-            # Compute Hessian at current delta
-            try:
-                hessian_current = self._calculate_hessian_at_delta(current_delta)
-            except RuntimeError as e:
-                logger.warning("  Failed at delta=%.4f: %s", current_delta, e)
-                # Try smaller delta
-                current_delta = current_delta / 2.0
-                if current_delta < min_delta:
-                    break
-                continue
-
-            # Also compute at half-delta for noise estimation
-            half_delta = current_delta / 2.0
-            try:
-                hessian_half = self._calculate_hessian_at_delta(half_delta)
-            except RuntimeError as e:
-                logger.warning("  Failed at half-delta=%.4f: %s", half_delta, e)
-                # Use current result
-                return hessian_current
-
-            # Estimate noise level
-            noise_estimate = estimate_richardson_noise(hessian_current, hessian_half)
-
-            logger.info("  Noise estimate: %.2e eV/Å²", noise_estimate)
-
-            # Track best result
-            if noise_estimate < best_noise:
-                best_hessian = hessian_current
-                best_noise = noise_estimate
-                best_delta = current_delta
-
-            # Check convergence
-            if noise_estimate < self.target_noise:
-                logger.info("  Converged! Noise below threshold %.2e", self.target_noise)
-                return hessian_current
-
-            if noise_estimate > self.target_noise * 100:  # Way too noisy
-                # Try smaller delta
-                current_delta = half_delta
-                if current_delta < min_delta:
-                    logger.warning("  Delta %.4f below minimum, using best result.", current_delta)
-                    break
-            else:
-                # Acceptable noise level
-                break
-
-        logger.info("Final delta: %.4f Å, noise: %.2e eV/Å²", best_delta, best_noise)
-
-        if best_hessian is None:
-            msg = "Adaptive delta selection failed to produce any valid Hessian"
-            raise RuntimeError(msg)
-
         return best_hessian
-
-    def _calculate_hessian_at_delta(self, delta: float) -> np.ndarray:
-        """Calculate Hessian using specified delta (temporarily override).
-
-        Parameters
-        ----------
-        delta : float
-            Step size to use
-
-        Returns
-        -------
-        np.ndarray
-            Hessian matrix computed at specified delta
-        """
-        original_delta, original_delta2 = self.delta, self.delta2
-        try:
-            self.delta = delta
-            if self.richardson:
-                self.delta2 = delta / 2.0
-            return self._calculate_hessian_fixed()
-        finally:
-            self.delta = original_delta
-            self.delta2 = original_delta2
 
     def _compute_hessian_column(
         self, j: int, forces_ref: np.ndarray | None
@@ -933,61 +913,67 @@ class HessianCalculator:
         use_progress_bar = self.verbose >= 3 and HAS_TQDM and not use_parallel
         start_time = time.perf_counter()
 
-        if use_parallel:
-            with ThreadPoolExecutor(max_workers=self.n_workers) as executor:
-                # Submit all column computations
-                futures = {
-                    executor.submit(self._compute_hessian_column, j, forces_ref): j
-                    for j in range(n_coords)
-                }
+        self._in_parallel_execution = use_parallel
+        try:
+            if use_parallel:
+                assert self.n_workers is not None
+                effective_workers = max(1, min(self.n_workers, n_coords))
+                with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                    # Submit all column computations
+                    futures = {
+                        executor.submit(self._compute_hessian_column, j, forces_ref): j
+                        for j in range(n_coords)
+                    }
 
-                # Collect results as they complete with progress tracking
-                completed = 0
-                logger.info("Computing %s columns in parallel...", n_coords)
+                    # Collect results as they complete with progress tracking
+                    completed = 0
+                    logger.info("Computing %s columns in parallel...", n_coords)
 
-                for future in as_completed(futures):
-                    j = futures[future]  # Get column index from future mapping
+                    for future in as_completed(futures):
+                        j = futures[future]  # Get column index from future mapping
+                        try:
+                            _, column = future.result()
+                            hessian[:, j] = column
+                            completed += 1
+                            elapsed = time.perf_counter() - (start_time or 0)
+                            rate = completed / elapsed if elapsed > 0 else 0
+                            eta = (n_coords - completed) / rate if rate > 0 else 0
+                            logger.debug(
+                                "Completed %s/%s columns (%.1f cols/s, ETA: %.1fs)",
+                                completed,
+                                n_coords,
+                                rate,
+                                eta,
+                            )
+                        except RuntimeError as e:
+                            msg = hessian_column_failure_message(j, self.indices, n_coords, e)
+                            raise RuntimeError(msg) from e
+            else:
+                # Sequential computation (original approach)
+                coord_iter = tqdm(
+                    range(n_coords), desc="Computing Hessian", disable=not use_progress_bar
+                )
+                for j in coord_iter:
                     try:
-                        _, column = future.result()
+                        _, column = self._compute_hessian_column(j, forces_ref)
                         hessian[:, j] = column
-                        completed += 1
-                        elapsed = time.perf_counter() - (start_time or 0)
-                        rate = completed / elapsed if elapsed > 0 else 0
-                        eta = (n_coords - completed) / rate if rate > 0 else 0
+                    except RuntimeError as e:
+                        msg = hessian_column_failure_message(j, self.indices, n_coords, e)
+                        raise RuntimeError(msg) from e
+
+                    if not use_progress_bar:
+                        elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
+                        rate = (j + 1) / elapsed if elapsed > 0 else 0
+                        eta = (n_coords - j - 1) / rate if rate > 0 else 0
                         logger.debug(
-                            "Completed %s/%s columns (%.1f cols/s, ETA: %.1fs)",
-                            completed,
+                            "Completed coordinate %s/%s (%.2f cols/s, ETA: %.1fs)",
+                            j + 1,
                             n_coords,
                             rate,
                             eta,
                         )
-                    except RuntimeError as e:
-                        msg = hessian_column_failure_message(j, self.indices, n_coords, e)
-                        raise RuntimeError(msg) from e
-        else:
-            # Sequential computation (original approach)
-            coord_iter = tqdm(
-                range(n_coords), desc="Computing Hessian", disable=not use_progress_bar
-            )
-            for j in coord_iter:
-                try:
-                    _, column = self._compute_hessian_column(j, forces_ref)
-                    hessian[:, j] = column
-                except RuntimeError as e:
-                    msg = hessian_column_failure_message(j, self.indices, n_coords, e)
-                    raise RuntimeError(msg) from e
-
-                if not use_progress_bar:
-                    elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
-                    rate = (j + 1) / elapsed if elapsed > 0 else 0
-                    eta = (n_coords - j - 1) / rate if rate > 0 else 0
-                    logger.debug(
-                        "Completed coordinate %s/%s (%.2f cols/s, ETA: %.1fs)",
-                        j + 1,
-                        n_coords,
-                        rate,
-                        eta,
-                    )
+        finally:
+            self._in_parallel_execution = None
 
         symmetrized = finalize_assembled_hessian(
             self.atoms,

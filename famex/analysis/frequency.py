@@ -21,7 +21,7 @@ from famex.analysis.physics_constants import (
     normalize_frequencies_cm1,
 )
 from famex.analysis.quasiharmonic import harmonic_zero_point_energy_ev
-from famex.analysis.symmetry import finalize_assembled_hessian
+from famex.analysis.symmetry import finalize_assembled_hessian, unwrap_symmetry_calculator
 from famex.analysis.thermodynamics import ThermodynamicProperties
 from famex.analysis.utils import (
     displaced_atoms,
@@ -30,6 +30,7 @@ from famex.analysis.utils import (
     validate_indices,
 )
 from famex.analysis.validation import validate_hessian
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import frequencies_from_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import FAMEXError
@@ -125,6 +126,15 @@ class FrequencyAnalysis:
         self._keep_indices: np.ndarray | None = None
         self._hessian_validation_warned = False
 
+    def _reset_cached_results(self) -> None:
+        self._frequencies = None
+        self._normal_modes = None
+        self._zero_point_energy = None
+        self._is_calculated = False
+        self._direct_frequencies = None
+        self._keep_indices = None
+        self._hessian_validation_warned = False
+
     def set_hessian(self, hessian: np.ndarray) -> NDArray[np.float64]:
         """Use a precomputed Cartesian Hessian instead of calculating one.
 
@@ -150,12 +160,7 @@ class FrequencyAnalysis:
             msg = f"Hessian shape {h.shape} does not match expected ({n}, {n})"
             raise ValueError(msg)
         self._hessian = h
-        self._frequencies = None
-        self._normal_modes = None
-        self._zero_point_energy = None
-        self._is_calculated = False
-        self._direct_frequencies = None
-        self._keep_indices = None
+        self._reset_cached_results()
         return h
 
     def require_hessian(self, method: str = "auto") -> np.ndarray:
@@ -199,6 +204,20 @@ class FrequencyAnalysis:
             If ``method`` is unknown.
 
         """
+        valid_methods = {
+            "auto",
+            "autoselect",
+            "direct",
+            "direct_frequencies",
+            "batch",
+            "finite_differences",
+        }
+        if method not in valid_methods:
+            msg = f"Unknown Hessian method: {method}"
+            raise ValueError(msg)
+
+        self._reset_cached_results()
+
         if method == "autoselect":
             self._hessian = self._calculate_hessian_autoselect()
         else:
@@ -208,7 +227,8 @@ class FrequencyAnalysis:
                 elif has_calculator_property(self.calculator, "hessian"):
                     method = "direct"
                 elif (
-                    hasattr(self.calculator, "supports_batch_evaluation")
+                    not self.richardson
+                    and hasattr(self.calculator, "supports_batch_evaluation")
                     and self.calculator.supports_batch_evaluation
                 ):
                     method = "batch"
@@ -218,6 +238,7 @@ class FrequencyAnalysis:
             if method == "direct_frequencies":
                 self._hessian = None
                 self._direct_frequencies = self._calculate_direct_frequencies()
+                self._is_calculated = True
                 return None
 
             if method == "direct":
@@ -240,6 +261,7 @@ class FrequencyAnalysis:
                 msg = f"Unknown Hessian method: {method}"
                 raise ValueError(msg)
 
+        assert self._hessian is not None
         warn = not self._hessian_validation_warned
         kwargs: dict[str, Any] = {"warn_on_issues": warn}
         if len(self.indices) == len(self.atoms) and self._hessian.shape == (
@@ -296,9 +318,10 @@ class FrequencyAnalysis:
 
         displaced_structures = self._generate_displaced_structures()
 
-        batch_results = self.calculator.calculate_batch(
+        raw_calculator = unwrap_symmetry_calculator(self.calculator)
+        batch_results = raw_calculator.calculate_batch(
             displaced_structures,
-            properties=["energy", "forces"],
+            properties=["forces"],
         )
 
         return self._construct_hessian_from_batch(batch_results)
@@ -344,11 +367,14 @@ class FrequencyAnalysis:
                     raise RuntimeError(msg)
                 result_idx += 1
 
+                pos_arr = np.asarray(pos_forces, dtype=np.float64)[selected]
+                neg_arr = np.asarray(neg_forces, dtype=np.float64)[selected]
+                if not (np.all(np.isfinite(pos_arr)) and np.all(np.isfinite(neg_arr))):
+                    msg = f"Non-finite forces in batch results for Hessian row {3 * i + j}"
+                    raise RuntimeError(msg)
+
                 hessian_row = 3 * i + j
-                force_diff = (
-                    np.asarray(neg_forces, dtype=np.float64)[selected]
-                    - np.asarray(pos_forces, dtype=np.float64)[selected]
-                ) / (2 * self.delta)
+                force_diff = (neg_arr - pos_arr) / (2 * self.delta)
                 hessian[hessian_row, :] = force_diff.reshape(-1)
 
         symmetrized = finalize_assembled_hessian(
@@ -415,7 +441,7 @@ class FrequencyAnalysis:
                     else:
                         logger.info("Using analytical Hessian")
                         return analytical_hessian
-            except (AttributeError, RuntimeError) as e:
+            except CALCULATION_ERRORS as e:
                 logger.warning("Analytical Hessian failed: %s, falling back to FD", e)
 
         try:
@@ -425,11 +451,11 @@ class FrequencyAnalysis:
                 self.atoms, self.calculator, n_samples=5, indices=self.indices
             )
             logger.debug("Force noise: %.2e eV/Å", force_noise)
-        except (AttributeError, RuntimeError, TypeError, ValueError) as e:
+        except CALCULATION_ERRORS as e:
             logger.warning("Force noise estimation failed: %s, assuming moderate noise", e)
             force_noise = 1e-5
 
-        if force_noise > FORCE_NOISE_ENERGY_FD_THRESHOLD:
+        if force_noise > FORCE_NOISE_ENERGY_FD_THRESHOLD and len(self.indices) <= 20:
             try:
                 from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
 
@@ -446,8 +472,15 @@ class FrequencyAnalysis:
                 else:
                     logger.info("Using energy-based finite-difference Hessian")
                     return energy_hessian
-            except (RuntimeError, ValueError) as e:
+            except CALCULATION_ERRORS as e:
                 logger.warning("Energy-based FD failed: %s, falling back to force-based FD", e)
+        elif force_noise > FORCE_NOISE_ENERGY_FD_THRESHOLD:
+            logger.warning(
+                "High force noise (%.2e eV/Å) detected, but system has %d selected atoms (> 20); "
+                "skipping O(N²) energy-based FD and using force-based FD.",
+                force_noise,
+                len(self.indices),
+            )
 
         hessian_calc = HessianCalculator(
             self.atoms,
@@ -488,8 +521,11 @@ class FrequencyAnalysis:
     def _ensure_calculated(self) -> None:
         if self._is_calculated:
             return
-        if self._hessian is None:
+        if self._hessian is None and self._direct_frequencies is None:
             self.calculate_hessian()
+        if self._direct_frequencies is not None and self._hessian is None:
+            self._is_calculated = True
+            return
         self.diagonalize_hessian()
 
     def get_frequencies(
@@ -515,11 +551,12 @@ class FrequencyAnalysis:
             modes).
 
         """
+        if self._direct_frequencies is None:
+            self._ensure_calculated()
+
         if self._direct_frequencies is not None:
             freq_all = normalize_frequencies_cm1(self._direct_frequencies)
         else:
-            self._ensure_calculated()
-
             if self._frequencies is None:
                 msg = "Frequencies not calculated"
                 raise FAMEXError(msg)
@@ -532,8 +569,19 @@ class FrequencyAnalysis:
 
         return convert_frequency_unit(frequencies, unit)
 
-    def get_normal_modes(self) -> np.ndarray:
+    def get_normal_modes(
+        self,
+        imag_threshold: float | None = None,
+    ) -> np.ndarray:
         """Get normal mode vectors.
+
+        Parameters
+        ----------
+        imag_threshold : float, optional
+            Frequencies below ``-imag_threshold`` (in cm⁻¹) are never discarded as
+            translational/rotational modes. When omitted, reuses the indices
+            selected by the most recent ``get_frequencies()`` call (or the
+            default threshold if ``get_frequencies()`` has not been called).
 
         Returns
         -------
@@ -550,13 +598,26 @@ class FrequencyAnalysis:
 
         self._ensure_calculated()
 
-        if self._normal_modes is None:
+        if self._direct_frequencies is not None and self._hessian is None:
+            msg = (
+                "Normal modes are unavailable for direct_frequencies "
+                "(calculator provided frequencies without a Hessian)."
+            )
+            raise FAMEXError(msg)
+
+        if self._normal_modes is None or self._frequencies is None:
             msg = "Normal modes not calculated"
             raise FAMEXError(msg)
 
-        # Ensure keep indices exist (computed in get_frequencies)
+        if imag_threshold is not None:
+            keep_idx = select_vibrational_indices(self._frequencies, self.nfree, imag_threshold)
+            return self._normal_modes[:, keep_idx]
+
         if self._keep_indices is None:
-            _ = self.get_frequencies()
+            keep_idx = select_vibrational_indices(
+                self._frequencies, self.nfree, IMAGINARY_MODE_THRESHOLD_CM
+            )
+            return self._normal_modes[:, keep_idx]
 
         return self._normal_modes[:, self._keep_indices]
 
@@ -590,7 +651,7 @@ class FrequencyAnalysis:
             - ``assessment``: Assessment string (str)
 
         """
-        frequencies = self.get_frequencies()
+        frequencies = self.get_frequencies(imag_threshold=threshold)
 
         # Negative frequencies indicate imaginary modes
         imaginary_freqs = frequencies[frequencies < -threshold]
@@ -657,7 +718,7 @@ class FrequencyAnalysis:
             - ``assessment``: Assessment string (str)
 
         """
-        frequencies = self.get_frequencies()
+        frequencies = self.get_frequencies(imag_threshold=threshold)
 
         # Negative frequencies indicate imaginary modes
         significant_imaginary = frequencies[frequencies < -threshold]
@@ -819,10 +880,15 @@ class FrequencyAnalysis:
         complete = thermo_props.calculate_complete_thermodynamics()
         # contributions["zero_point"] is 0 for Grimme (ZPE folded into enthalpy_vib).
         internal_energy = complete["enthalpy_vib"] + complete["contributions"]["zero_point"]
+        zero_point_energy = (
+            complete["zpe"]
+            if thermo_props.qh_handler.method != "grimme"
+            else thermo_props.calculate_zero_point_energy()
+        )
 
         report: dict[str, Any] = {
             "temperature": temperature,
-            "zero_point_energy": thermo_props.calculate_zero_point_energy(),
+            "zero_point_energy": zero_point_energy,
             "internal_energy": internal_energy,
             "heat_capacity": thermo_props.heat_capacity_vibrational(),
             "entropy": complete["entropy_vib"],
@@ -855,4 +921,5 @@ __all__ = [
     "FrequencyAnalysis",
     "HessianCalculator",
     "ThermodynamicProperties",
+    "select_vibrational_indices",
 ]

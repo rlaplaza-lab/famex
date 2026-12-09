@@ -9,14 +9,21 @@ from ase import Atoms
 from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
+from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
 from famex.optimizers._exceptions import ConvergedError
-from famex.optimizers.constants import DEFAULT_FMAX, resolve_trust_radii
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    resolve_trust_radii,
+    validate_optimizer_path,
+)
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_SCIPY_HESSIAN,
     MSG_MAXIMUM_STEPS,
+    MSG_OPTIMIZATION_CONVERGED,
     MSG_STARTING_NAMED_OPTIMIZATION,
     MSG_TS_OPTIMIZATION_CONVERGED,
+    log_converged,
     log_optimization_converged,
     log_scipy_trust_region_not_converged,
 )
@@ -28,6 +35,7 @@ from famex.optimizers.ts_step import (
     make_atoms_hessp,
     prepare_ts_hessian,
 )
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import (
     build_translation_rotation_basis,
     project_gradient,
@@ -62,6 +70,7 @@ class ProjectedHessianOptimizerMixin:
     hessian: np.ndarray | None
     hessian_calls: int
     _last_full_hessian_step: int
+    _hessian_is_projected: bool
     nsteps: int
 
     def _positions_to_x(self, atoms: Atoms | None = None) -> np.ndarray:
@@ -71,13 +80,19 @@ class ProjectedHessianOptimizerMixin:
     def _x_to_positions(self, x: np.ndarray) -> np.ndarray:
         return cast(np.ndarray, x.reshape(-1, 3))
 
-    def _get_ts_gradient(self, x: np.ndarray) -> np.ndarray:
-        self.atoms.set_positions(self._x_to_positions(x))
-        gradient = -self.atoms.get_forces().ravel()
-        basis = build_translation_rotation_basis(
+    def _get_ts_basis(self) -> np.ndarray:
+        """Build TR projection basis, skipping rigid-body projection when constrained."""
+        if self.atoms.constraints:
+            return np.zeros((3 * len(self.atoms), 0), dtype=float)
+        return build_translation_rotation_basis(
             self.atoms.get_positions(),
             self.atoms.get_masses(),
         )
+
+    def _get_ts_gradient(self, x: np.ndarray) -> np.ndarray:
+        self.atoms.set_positions(self._x_to_positions(x))
+        gradient = -self.atoms.get_forces().ravel()
+        basis = self._get_ts_basis()
         return project_gradient(gradient, basis)
 
     def _refresh_projected_hessian(self, x: np.ndarray, *, log_reuse: bool) -> np.ndarray:
@@ -96,13 +111,17 @@ class ProjectedHessianOptimizerMixin:
             )
             self.freq_analysis.atoms = self.atoms
             hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
-            basis = build_translation_rotation_basis(
-                self.atoms.get_positions(),
-                self.atoms.get_masses(),
-            )
+            basis = self._get_ts_basis()
             self.hessian = prepare_ts_hessian(hessian, basis)
-        elif log_reuse:
-            logger.info("Reusing Hessian (computed %s steps ago)", steps_since_full)
+            self._hessian_is_projected = True
+        else:
+            if self.hessian is not None and not self._hessian_is_projected:
+                self.atoms.set_positions(self._x_to_positions(x))
+                basis = self._get_ts_basis()
+                self.hessian = prepare_ts_hessian(self.hessian, basis)
+                self._hessian_is_projected = True
+            if log_reuse:
+                logger.info("Reusing Hessian (computed %s steps ago)", steps_since_full)
 
         if self.hessian is None:
             raise RuntimeError("Hessian is None after update logic")
@@ -129,7 +148,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         trajectory: str | None = None,
         hessian_update_freq: int | None = None,
         hessian_method: str = "auto",
-        hessian_delta: float = 0.01,
+        hessian_delta: float = DEFAULT_FD_HESSIAN_DELTA,
         initial_hessian: np.ndarray | None = None,
         alpha: float = 1.0,
         use_bfgs_update: bool = True,
@@ -143,6 +162,40 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         **kwargs: Any,
     ) -> None:
         """Initialize SciPy Hessian-based optimizer."""
+        if atoms.calc is None:
+            raise ValueError("Atoms object must have a calculator attached")
+
+        valid_methods = ["trust-krylov", "trust-ncg", "trust-exact", "Newton-CG"]
+        if method not in valid_methods:
+            msg = f"Invalid method '{method}'. Valid methods: {valid_methods}"
+            raise ValueError(msg)
+
+        if ts_search and method == "Newton-CG":
+            msg = (
+                "Newton-CG is not supported for transition-state searches. "
+                "Use 'trust-krylov', 'trust-ncg', 'trust-exact', 'rfo', or 'sella' instead."
+            )
+            raise ValueError(msg)
+
+        if (
+            isinstance(alpha, bool)
+            or not isinstance(alpha, (int, float))
+            or not np.isfinite(alpha)
+            or alpha <= 0
+        ):
+            raise ValueError(f"alpha must be a positive finite number, got {alpha!r}")
+
+        validate_optimizer_path(logfile, "logfile")
+        validate_optimizer_path(trajectory, "trajectory")
+
+        if adaptive_hessian:
+            try:
+                _ = float(np.max(np.abs(atoms.get_forces())))
+            except CALCULATION_ERRORS as exc:
+                raise ValueError(
+                    "adaptive_hessian requires a calculator that can evaluate forces at init"
+                ) from exc
+
         trust_radius, max_trust_radius = resolve_trust_radii(
             "default", trust_radius, max_trust_radius
         )
@@ -160,13 +213,10 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         self.method = method
         self.hessian_update_freq = normalize_hessian_update_freq(hessian_update_freq)
         self.hessian_method = hessian_method
-        self.alpha = alpha
+        self.alpha = float(alpha)
         self.use_bfgs_update = use_bfgs_update
         self.adaptive_hessian = adaptive_hessian
         self.force_threshold_ratio = force_threshold_ratio
-
-        if atoms.calc is None:
-            raise ValueError("Atoms object must have a calculator attached")
 
         self.freq_analysis = FrequencyAnalysis(
             atoms=atoms,
@@ -175,36 +225,25 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             verbose=verbose,
         )
 
-        self.hessian = initial_hessian
+        self.hessian = (
+            np.asarray(initial_hessian, dtype=float).copy() if initial_hessian is not None else None
+        )
         self.hessian_calls = 0
-        self._last_full_hessian_step = -1
+        self._last_full_hessian_step = 0 if initial_hessian is not None else -1
+        self._hessian_is_projected = False
         self.bfgs_updates = 0
         self._last_positions: np.ndarray | None = None
         self._last_gradient: np.ndarray | None = None
-        self._previous_fmax = None
+        self._previous_fmax: float | None = None
         self.max_steps: int = 0
-        self._scipy_result = None
+        self._scipy_result: Any = None
         self.trust_radius = trust_radius
         self.max_trust_radius = max_trust_radius
         self.min_trust_radius = min_trust_radius
         existing_fmax = getattr(self, "fmax", None)
         self.fmax: float = DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)  # type: ignore[assignment]
 
-        if adaptive_hessian:
-            try:
-                _ = float(np.max(np.abs(atoms.get_forces())))
-            except (RuntimeError, ValueError, AttributeError, TypeError) as exc:
-                raise ValueError(
-                    "adaptive_hessian requires a calculator that can evaluate forces at init"
-                ) from exc
-
         if ts_search:
-            if method == "Newton-CG":
-                msg = (
-                    "Newton-CG is not supported for transition-state searches. "
-                    "Use 'trust-krylov', 'trust-ncg', 'trust-exact', 'rfo', or 'sella' instead."
-                )
-                raise ValueError(msg)
             self._transition_mode: np.ndarray | None = None
             self._rfo_alpha = 1.0
             self._previous_energy: float | None = None
@@ -216,11 +255,6 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             else:
                 self._ts_step_mode = "matrix_free"
                 self._ts_subproblem = "krylov" if method == "trust-krylov" else "ncg"
-
-        valid_methods = ["trust-krylov", "trust-ncg", "trust-exact", "Newton-CG"]
-        if method not in valid_methods:
-            msg = f"Invalid method '{method}'. Valid methods: {valid_methods}"
-            raise ValueError(msg)
 
         logger.debug(MSG_INITIALIZED_SCIPY_HESSIAN, method)
         if adaptive_hessian:
@@ -252,15 +286,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
 
     def gradient(self, x: np.ndarray) -> np.ndarray:
         """Gradient of objective function (negative forces)."""
-        gradient = self._cartesian_gradient(x)
-
-        if self.use_bfgs_update:
-            if self._last_gradient is None:
-                self._last_gradient = gradient.copy()
-            if self._last_positions is None:
-                self._last_positions = x.copy()
-
-        return gradient / self.alpha
+        return self._cartesian_gradient(x) / self.alpha
 
     def hessian_func(self, x: np.ndarray) -> np.ndarray:
         """Compute Hessian matrix with adaptive updates and BFGS approximation."""
@@ -274,12 +300,17 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             need_full_update = True
             reason = "initial"
         elif self.adaptive_hessian:
+            self.atoms.set_positions(self._x_to_positions(x))
             current_fmax = self._get_current_fmax()
 
-            if current_fmax is not None and self._previous_fmax is not None:
-                if current_fmax > self._previous_fmax * self.force_threshold_ratio:  # type: ignore[unreachable]
-                    need_full_update = True
-                    reason = f"force increase ({current_fmax:.4f} > {self._previous_fmax:.4f} × {self.force_threshold_ratio})"
+            if (
+                current_fmax is not None
+                and self._previous_fmax is not None
+                and self.force_threshold_ratio is not None
+                and current_fmax > self._previous_fmax * self.force_threshold_ratio
+            ):
+                need_full_update = True
+                reason = f"force increase ({current_fmax:.4f} > {self._previous_fmax:.4f} × {self.force_threshold_ratio})"
 
             if (
                 not need_full_update
@@ -312,7 +343,9 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
                 logger.debug("Full Hessian computed (shape: %s)", hessian.shape)
 
             self._last_positions = current_positions.copy()
-            self._last_gradient = None
+            self._last_gradient = (
+                self._cartesian_gradient(x).copy() if self.use_bfgs_update else None
+            )
             self.bfgs_updates = 0
 
         elif (
@@ -350,6 +383,9 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             self._last_positions = current_positions.copy()
             self._last_gradient = current_gradient.copy()
         else:
+            if self.use_bfgs_update:
+                self._last_positions = current_positions.copy()
+                self._last_gradient = self._cartesian_gradient(x).copy()
             logger.info("Reusing Hessian (computed %s steps ago)", steps_since_full)
 
         if self.hessian is None:
@@ -370,7 +406,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             self.nsteps += 1
 
         forces = self.atoms.get_forces()
-        self._previous_fmax = np.max(np.abs(forces))
+        self._previous_fmax = float(np.max(np.abs(forces)))
         self.log(forces)
         self.call_observers()
 
@@ -389,10 +425,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
                 alpha=self._rfo_alpha,
             )
         else:
-            basis = build_translation_rotation_basis(
-                self.atoms.get_positions(),
-                self.atoms.get_masses(),
-            )
+            basis = self._get_ts_basis()
             hessp = make_atoms_hessp(
                 self.atoms,
                 x,
@@ -431,11 +464,10 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             atoms=self.atoms,
             options=TSDriverOptions(
                 converged_error_message=MSG_TS_OPTIMIZATION_CONVERGED,
-                log_converged_after_loop=False,
+                log_converged_after_loop=True,
                 log_stopped_without_converging=True,
             ),
             max_steps=self.max_steps,
-            verbose=self.verbose,
             trust_radius=self.trust_radius,
             min_trust_radius=self.min_trust_radius,
             max_trust_radius=self.max_trust_radius,
@@ -453,9 +485,14 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
 
         if self.nsteps == 0:
             forces = self.atoms.get_forces()
+            self._previous_fmax = float(np.max(np.abs(forces)))
             self.log(forces)
             self.call_observers()
-            self.nsteps += 1
+            if self.converged(forces.ravel()):
+                log_converged(
+                    MSG_TS_OPTIMIZATION_CONVERGED if self.ts_search else MSG_OPTIMIZATION_CONVERGED
+                )
+                return True
 
         if self.ts_search:
             return self._run_ts_search()
@@ -487,7 +524,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             )
 
             if self._scipy_result is not None:
-                self.atoms.set_positions(self._x_to_positions(self._scipy_result.x))  # type: ignore[unreachable]
+                self.atoms.set_positions(self._x_to_positions(self._scipy_result.x))
         except ConvergedError:
             log_optimization_converged()
             return True
@@ -498,9 +535,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         if converged:
             log_optimization_converged()
         else:
-            actual_steps = (
-                self._scipy_result.nit if self._scipy_result is not None else self.nsteps - 1
-            )
+            actual_steps = self._scipy_result.nit if self._scipy_result is not None else self.nsteps
             scipy_message = (
                 str(getattr(self._scipy_result, "message", "unknown reason"))
                 if self._scipy_result is not None

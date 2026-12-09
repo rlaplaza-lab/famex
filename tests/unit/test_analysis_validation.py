@@ -84,15 +84,26 @@ class TestValidateHessian:
         assert results["is_valid"] is True  # Still valid, just ill-conditioned
 
     def test_validate_hessian_no_finite_eigenvalues(self):
-        """All-zero Hessian has no non-zero finite eigenvalues."""
+        """All-zero Hessian has no non-zero vibrational eigenvalues."""
         n = 9
         hessian = np.zeros((n, n))
 
-        results = validate_hessian(hessian, warn_on_issues=False)
+        with patch("famex.analysis.validation.logger") as mock_logger:
+            results = validate_hessian(hessian, warn_on_issues=True)
+            assert mock_logger.warning.called
+            msg = str(mock_logger.warning.call_args[0][0])
+            assert "no non-zero vibrational eigenvalues" in msg
         assert results["is_valid"] is False
         assert results["has_nan"] is False
         assert results["has_inf"] is False
-        assert results["condition_number"] == 0.0
+        assert results["condition_number"] == float("inf")
+
+    def test_validate_hessian_non_2d_and_empty(self):
+        """1D, 3D, and empty Hessians should be marked invalid without raising."""
+        for bad in (np.zeros(9), np.zeros((3, 3, 3)), np.zeros((0, 0))):
+            results = validate_hessian(bad, warn_on_issues=False)
+            assert results["is_valid"] is False
+            assert results["shape"] == bad.shape
 
     def test_validate_hessian_with_noise_estimates(self):
         """Test validate_hessian with noise estimates."""

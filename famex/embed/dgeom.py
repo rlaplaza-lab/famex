@@ -4,13 +4,48 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
 from famex.embed.bounds import distance_bounds
-from famex.embed.cleanup import relax_coordinates
+from famex.embed.cleanup import _UFFModel, relax_coordinates
 from famex.embed.parse import MolGraph
 from famex.embed.typing import AtomParams, bond_length, preferred_angle
+
+
+@dataclass(frozen=True)
+class _ComponentCache:
+    indices: list[int]
+    bounds: tuple[np.ndarray, np.ndarray] | None
+    targets: list[tuple[int, int, float]]
+
+
+@dataclass(frozen=True)
+class EmbedContext:
+    """Precomputed bounds and UFF model shared across conformer trials."""
+
+    components: tuple[_ComponentCache, ...]
+    uff_model: _UFFModel | None
+
+
+def prepare_embed_context(graph: MolGraph, params: Sequence[AtomParams]) -> EmbedContext:
+    """Precompute per-component distance bounds and UFF model for ``graph``."""
+    cached: list[_ComponentCache] = []
+    for component in graph.connected_components():
+        if len(component) == 1:
+            cached.append(_ComponentCache(indices=component, bounds=None, targets=[]))
+            continue
+        bounds = distance_bounds(graph, params, component)
+        g2l = {global_i: local_i for local_i, global_i in enumerate(component)}
+        targets = [
+            (g2l[i], g2l[j], bond_length(params[i], params[j], order))
+            for i, j, order in graph.bonds
+            if i in g2l and j in g2l
+        ]
+        cached.append(_ComponentCache(indices=component, bounds=bounds, targets=targets))
+    uff_model = _UFFModel(graph, params) if graph.n_atoms > 1 else None
+    return EmbedContext(components=tuple(cached), uff_model=uff_model)
 
 
 def _sample_distances(
@@ -43,8 +78,10 @@ def _classical_mds(dist: np.ndarray) -> np.ndarray:
     if n == 2:
         return np.array([[0.0, 0.0, 0.0], [float(dist[0, 1]), 0.0, 0.0]], dtype=float)
     d2 = dist * dist
-    gram = np.eye(n) - np.ones((n, n)) / n
-    b_mat = -0.5 * gram @ d2 @ gram
+    row_mean = d2.mean(axis=1, keepdims=True)
+    col_mean = d2.mean(axis=0, keepdims=True)
+    grand_mean = float(d2.mean())
+    b_mat = -0.5 * (d2 - row_mean - col_mean + grand_mean)
     evals, evecs = np.linalg.eigh(b_mat)
     order = np.argsort(evals)[::-1][:3]
     lam = np.clip(evals[order], 0.0, None)
@@ -148,11 +185,13 @@ def _embed_component(
     rng: np.random.Generator,
     *,
     deterministic: bool,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
+    targets: list[tuple[int, int, float]] | None = None,
 ) -> np.ndarray:
     m = len(indices)
     if m == 1:
         return np.zeros((1, 3), dtype=float)
-    lower, upper = distance_bounds(graph, params, indices)
+    lower, upper = bounds if bounds is not None else distance_bounds(graph, params, indices)
     dist = _sample_distances(lower, upper, rng, deterministic=deterministic)
     try:
         coords = _classical_mds(dist)
@@ -161,11 +200,13 @@ def _embed_component(
     except (np.linalg.LinAlgError, ValueError):
         coords = _line_fallback(indices, graph, params)
 
-    g2l = {global_i: local_i for local_i, global_i in enumerate(indices)}
-    targets: list[tuple[int, int, float]] = []
-    for i, j, order in graph.bonds:
-        if i in g2l and j in g2l:
-            targets.append((g2l[i], g2l[j], bond_length(params[i], params[j], order)))
+    if targets is None:
+        g2l = {global_i: local_i for local_i, global_i in enumerate(indices)}
+        targets = [
+            (g2l[i], g2l[j], bond_length(params[i], params[j], order))
+            for i, j, order in graph.bonds
+            if i in g2l and j in g2l
+        ]
     coords = _polish(coords, targets)
     _separate_clashes(coords)
     return coords
@@ -246,7 +287,7 @@ def _rotate(
         )
 
 
-def _is_bridge(neigh: list[list[int]], a: int, b: int) -> bool:
+def _is_bridge(neigh: Sequence[Sequence[int]], a: int, b: int) -> bool:
     seen = {a}
     stack = [nb for nb in neigh[a] if nb != b]
     while stack:
@@ -262,7 +303,7 @@ def _is_bridge(neigh: list[list[int]], a: int, b: int) -> bool:
     return True
 
 
-def _side(neigh: list[list[int]], origin: int, blocked: int) -> list[int]:
+def _side(neigh: Sequence[Sequence[int]], origin: int, blocked: int) -> list[int]:
     seen = {blocked}
     stack = [origin]
     out: list[int] = []
@@ -281,7 +322,7 @@ def _side(neigh: list[list[int]], origin: int, blocked: int) -> list[int]:
 def _enforce_ez(coords: np.ndarray, graph: MolGraph) -> None:
     if not graph.ez:
         return
-    neigh = graph.neighbor_lists()
+    neigh = graph.neighbor_lists
     for spec in graph.ez:
         if not _is_bridge(neigh, spec.anchor_a, spec.anchor_b):
             continue
@@ -296,15 +337,13 @@ def _enforce_ez(coords: np.ndarray, graph: MolGraph) -> None:
         _rotate(coords, atoms, coords[spec.anchor_a], axis, -delta)
 
 
-def _chiral_volume(coords: np.ndarray, center: int, a: int, b: int, c: int) -> float:
-    v1 = coords[a] - coords[center]
-    v2 = coords[b] - coords[center]
-    v3 = coords[c] - coords[center]
-    return float(np.dot(v1, np.cross(v2, v3)))
-
-
 def _spec_volume(coords: np.ndarray, center: int, neighbors: tuple[int, ...]) -> float:
-    return _chiral_volume(coords, center, neighbors[0], neighbors[1], neighbors[2])
+    _ = center
+    a, b, c, d = neighbors[0], neighbors[1], neighbors[2], neighbors[3]
+    v1 = coords[a] - coords[d]
+    v2 = coords[b] - coords[d]
+    v3 = coords[c] - coords[d]
+    return 0.25 * float(np.dot(v1, np.cross(v2, v3)))
 
 
 def _chiral_violations(coords: np.ndarray, graph: MolGraph) -> int:
@@ -334,9 +373,11 @@ def _reflect_one_center(
     coords: np.ndarray,
     center: int,
     neighbors: tuple[int, int, int, int],
-    neigh: list[list[int]],
+    neigh: Sequence[Sequence[int]],
     centers: set[int],
+    graph: MolGraph,
 ) -> bool:
+    before_violations = _chiral_violations(coords, graph)
     ranked: list[tuple[bool, bool, int, int, list[int]]] = []
     neighbor_set = set(neighbors)
     for neighbor in neighbors:
@@ -351,7 +392,10 @@ def _reflect_one_center(
         plane = [atom for atom in neighbors if atom != neighbor]
         if not _reflect_through_plane(coords, branch, plane):
             continue
-        if _spec_volume(coords, center, neighbors) > 0.02:
+        if (
+            _spec_volume(coords, center, neighbors) > 0.02
+            and _chiral_violations(coords, graph) < before_violations
+        ):
             return True
         coords[branch] = saved
     return False
@@ -367,12 +411,12 @@ def _fix_chirality(coords: np.ndarray, graph: MolGraph) -> bool:
         coords[:, 0] *= -1.0
         return False
     centers = {spec.center for spec in graph.chiral}
-    neigh = graph.neighbor_lists()
+    neigh = graph.neighbor_lists
     reflected = False
     for spec in graph.chiral:
         if _spec_volume(coords, spec.center, spec.neighbors) > 0.02:
             continue
-        if _reflect_one_center(coords, spec.center, spec.neighbors, neigh, centers):
+        if _reflect_one_center(coords, spec.center, spec.neighbors, neigh, centers, graph):
             reflected = True
     return reflected
 
@@ -417,24 +461,34 @@ def embed_coordinates(
     rng: np.random.Generator,
     *,
     deterministic: bool,
+    context: EmbedContext | None = None,
 ) -> np.ndarray:
     """Embed every component, clean up, then enforce annotated stereo."""
     if graph.n_atoms == 0:
         raise ValueError("Cannot embed an empty molecule")
+    active = context if context is not None else prepare_embed_context(graph, params)
     pieces: list[tuple[list[int], np.ndarray]] = []
-    for component in graph.connected_components():
-        local = _embed_component(component, graph, params, rng, deterministic=deterministic)
-        pieces.append((component, local))
+    for comp in active.components:
+        local = _embed_component(
+            comp.indices,
+            graph,
+            params,
+            rng,
+            deterministic=deterministic,
+            bounds=comp.bounds,
+            targets=comp.targets,
+        )
+        pieces.append((comp.indices, local))
     coords = _pack(graph, params, pieces)
     _separate_clashes(coords)
-    coords = relax_coordinates(coords, graph, params)
+    coords = relax_coordinates(coords, graph, params, model=active.uff_model)
     if not np.isfinite(coords).all():
         coords = _pack(graph, params, pieces)
     _enforce_ez(coords, graph)
     for _attempt in range(2):
         if not _fix_chirality(coords, graph):
             break
-        coords = relax_coordinates(coords, graph, params)
+        coords = relax_coordinates(coords, graph, params, model=active.uff_model)
         if not np.isfinite(coords).all():
             coords = _pack(graph, params, pieces)
             break

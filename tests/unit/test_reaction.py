@@ -423,3 +423,104 @@ def test_cli_reaction_dry_run(args: list[str]) -> None:
 def test_get_bonds_perceives_water() -> None:
     bonds = get_bonds(_water())
     assert (0, 1) in bonds and (0, 2) in bonds
+
+
+def test_reconcile_charge_spin_when_one_side_omits_metadata() -> None:
+    reactant = Geometry(
+        atoms=["O", "H", "H"],
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+        charge=1,
+        mult=2,
+    )
+    reactant.info["charge"] = 1
+    reactant.info["spin"] = 2
+    product = _water()
+    assert "charge" not in product.info and "spin" not in product.info
+
+    aligned = align_endpoints([reactant, product])
+    for atoms in aligned:
+        assert int(atoms.info["charge"]) == 1
+        assert int(atoms.info["spin"]) == 2
+        if hasattr(atoms, "charge"):
+            assert atoms.charge == 1
+            assert atoms.mult == 2
+
+
+def test_dock_fragments_preserves_reference_centroid() -> None:
+    from famex.io.reaction_align import dock_fragments
+
+    ref = _water()
+    shift = np.array([10.0, 20.0, 30.0])
+    ref.set_positions(ref.get_positions() + shift)
+    mobile = _water()
+    mobile.set_positions(mobile.get_positions() @ _proper_rotation(4).T)
+
+    docked = dock_fragments(mobile, ref)
+    assert np.allclose(
+        docked.get_positions().mean(axis=0), ref.get_positions().mean(axis=0), atol=0.1
+    )
+
+
+def test_file_reactant_with_smiles_product_docks_product() -> None:
+    reactant = Geometry.from_smiles("CCO")
+    reactant.info.pop("embedder", None)  # simulate file-loaded geometry
+    reactant.set_positions(reactant.get_positions() + np.array([12.0, -5.0, 3.0]))
+    before_r = reactant.get_positions().copy()
+
+    product = Geometry.from_smiles("OCC")
+    aligned = align_endpoints([reactant, product])
+    assert np.allclose(aligned[0].get_positions(), before_r)
+    assert np.linalg.norm(aligned[1].get_positions().mean(axis=0) - before_r.mean(axis=0)) < 1.0
+
+
+def test_hydrogen_counts_ignores_h_h_bonds_and_perceive_bonds_guards_dummy() -> None:
+    from famex.io.reaction_assemble import perceive_bonds
+    from famex.io.reaction_mapping import hydrogen_counts
+
+    assert hydrogen_counts(["H", "H"], [(0, 1)]) == [0, 0]
+    assert hydrogen_counts(["C", "H", "H"], [(0, 1), (1, 2)]) == [1, 0, 0]
+
+    dummy = Atoms("XH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.5]])
+    assert perceive_bonds(dummy) == []
+
+
+def test_solve_mapping_h_shift_tautomerization_not_blocked_by_hcount() -> None:
+    # Reactant: C0(H3)-C1(H1)-O2(H0), C3(H2) detached; heavy bond 0-1, 1-2.
+    # Product:  C0(H2)-C1(H1)-O2(H0), C3(H3) detached; heavy bond 0-1, 1-2,
+    # plus C0-O2 bond in reactant vs C0-C1 in both — specifically construct a
+    # graph where (symbol, hcount) multisets match {(C,3):1, (C,2):1, (O,0):1}
+    # yet preserving the C-O bond requires C0(H3)->C0'(H2) and C2(H2)->C2'(H3).
+    r = Atoms(
+        "CCOHHHHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [1.4, 0.0, 0.0],
+            [-0.5, 0.9, 0.0],
+            [-0.5, -0.9, 0.0],
+            [-0.5, 0.0, 0.9],
+            [4.5, 0.9, 0.0],
+            [4.5, -0.9, 0.0],
+        ],
+    )
+    r.info["bonds"] = [[0, 2], [0, 3], [0, 4], [0, 5], [1, 6], [1, 7]]
+    p = Atoms(
+        "CCOHHHHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [1.4, 0.0, 0.0],
+            [-0.5, 0.9, 0.0],
+            [-0.5, -0.9, 0.0],
+            [4.5, 0.0, 0.9],
+            [4.5, 0.9, 0.0],
+            [4.5, -0.9, 0.0],
+        ],
+    )
+    # In product, C0 has 2 H's and is still bonded to O2; C1 has 3 H's and is detached.
+    p.info["bonds"] = [[0, 2], [0, 3], [0, 4], [1, 5], [1, 6], [1, 7]]
+    # Add an extra broken heavy bond so max_possible_heavy = 1 while hcount-restricted
+    # search maps C0(H3)->C1'(H3) (0 heavy bonds conserved!) whereas element search
+    # maps C0->C0' (1 heavy bond conserved!).
+    mapping = solve_mapping(r, p)
+    assert mapping[0] == 0 and mapping[1] == 1 and mapping[2] == 2

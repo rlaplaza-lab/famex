@@ -23,6 +23,21 @@ def _require_npoints(npoints: int, method_name: str) -> None:
         raise ValueError(msg)
 
 
+def _validate_endpoints(
+    start_coords: np.ndarray,
+    end_coords: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    start = np.asarray(start_coords, dtype=float)
+    end = np.asarray(end_coords, dtype=float)
+    if start.ndim != 2 or end.ndim != 2 or start.shape != end.shape:
+        msg = (
+            "start_coords and end_coords must be 2D arrays with matching shapes, "
+            f"got {start.shape} and {end.shape}"
+        )
+        raise ValueError(msg)
+    return start, end
+
+
 class InterpolationStrategy(ABC):
     """Base class for interpolation strategies."""
 
@@ -63,12 +78,13 @@ class LinearInterpolation(InterpolationStrategy):
     ) -> list[np.ndarray]:
         """Perform linear interpolation between start and end coordinates."""
         _require_npoints(npoints, "Linear")
-        n_atoms, n_dims = start_coords.shape
+        start, end = _validate_endpoints(start_coords, end_coords)
+        n_atoms, n_dims = start.shape
         path_coords_array = np.empty((npoints, n_atoms, n_dims))
 
         for i in range(npoints):
             alpha = i / (npoints - 1)
-            path_coords_array[i] = (1 - alpha) * start_coords + alpha * end_coords
+            path_coords_array[i] = (1 - alpha) * start + alpha * end
 
         return [path_coords_array[i] for i in range(npoints)]
 
@@ -88,21 +104,27 @@ class GeodesicInterpolation(InterpolationStrategy):
     ) -> list[np.ndarray]:
         """Perform geodesic interpolation with bond length preservation."""
         _require_npoints(npoints, "Geodesic")
-        n_atoms, n_dims = start_coords.shape
+        start, end = _validate_endpoints(start_coords, end_coords)
+        n_atoms, n_dims = start.shape
+        if npoints == 2 or n_atoms < 2:
+            return LinearInterpolation().interpolate(start, end, npoints)
+
         path_coords_array = np.empty((npoints, n_atoms, n_dims))
+        path_coords_array[0] = start
+        path_coords_array[npoints - 1] = end
 
         # Get all pairwise distances at start and end
-        start_dists = self._get_distance_matrix(start_coords)
-        end_dists = self._get_distance_matrix(end_coords)
+        start_dists = self._get_distance_matrix(start)
+        end_dists = self._get_distance_matrix(end)
 
-        for i in range(npoints):
+        for i in range(1, npoints - 1):
             alpha = i / (npoints - 1)
 
             # Interpolate distances rather than coordinates
             target_dists = (1 - alpha) * start_dists + alpha * end_dists
 
             # Use linear interpolation as starting guess
-            linear_coords = (1 - alpha) * start_coords + alpha * end_coords
+            linear_coords = (1 - alpha) * start + alpha * end
 
             # Refine coordinates to better match target distances
             refined_coords = self._refine_coordinates(linear_coords, target_dists)
@@ -124,7 +146,12 @@ class GeodesicInterpolation(InterpolationStrategy):
 
         Uses simple iterative coordinate adjustment to improve bond lengths.
         """
-        coords = coords.copy()
+        coords = np.asarray(coords, dtype=float).copy()
+        n_atoms = coords.shape[0]
+        if n_atoms < 2:
+            return coords
+        step_scale = 1.0 / max(n_atoms, 1)
+        max_atom_step = 0.2
 
         for _iteration in range(max_iter):
             diffs = coords[np.newaxis, :, :] - coords[:, np.newaxis, :]
@@ -140,9 +167,15 @@ class GeodesicInterpolation(InterpolationStrategy):
             np.fill_diagonal(force_mag, 0.0)
             pair_forces = force_mag[..., np.newaxis] * direction
             forces = 0.5 * (pair_forces.sum(axis=0) - pair_forces.sum(axis=1))
-            coords += forces * 0.1
+            step = forces * step_scale
+            step_norms = np.linalg.norm(step, axis=1, keepdims=True)
+            clip = np.minimum(1.0, max_atom_step / np.maximum(step_norms, 1e-12))
+            coords += step * clip
 
         return coords
+
+
+_MIN_IDPP_DIST = 1e-6
 
 
 def idpp_energy_and_forces(
@@ -156,7 +189,8 @@ def idpp_energy_and_forces(
     diffs = positions[np.newaxis, :, :] - positions[:, np.newaxis, :]
     dists = np.linalg.norm(diffs, axis=2)
     dd = dists - target
-    dists_safe = dists.copy()
+    np.fill_diagonal(dd, 0.0)
+    dists_safe = np.maximum(dists, _MIN_IDPP_DIST)
     np.fill_diagonal(dists_safe, 1.0)
     energy = 0.5 * float((dd**2 / dists_safe**4).sum())
     # ASE sums over the first pair index: force_j ∝ Σ_i coeff[i,j] * (r_j - r_i)
@@ -197,16 +231,25 @@ class IDPPInterpolation(InterpolationStrategy):
         npoints: int,
     ) -> list[np.ndarray]:
         _require_npoints(npoints, "IDPP")
+        start, end = _validate_endpoints(start_coords, end_coords)
 
         path = [
             np.asarray(c, dtype=float).copy()
-            for c in LinearInterpolation().interpolate(start_coords, end_coords, npoints)
+            for c in LinearInterpolation().interpolate(start, end, npoints)
         ]
-        if npoints == 2:
+        natoms = start.shape[0]
+        if npoints == 2 or natoms < 2:
             return path
 
-        d1 = cdist(start_coords, start_coords, metric="euclidean")
-        d2 = cdist(end_coords, end_coords, metric="euclidean")
+        for idx in range(1, npoints - 1):
+            dmat = cdist(path[idx], path[idx], metric="euclidean")
+            np.fill_diagonal(dmat, np.inf)
+            if float(dmat.min()) < _MIN_IDPP_DIST:
+                rng = np.random.default_rng(1000 + idx)
+                path[idx] = path[idx] + rng.normal(scale=1e-3, size=path[idx].shape)
+
+        d1 = cdist(start, start, metric="euclidean")
+        d2 = cdist(end, end, metric="euclidean")
         d_step = (d2 - d1) / (npoints - 1)
         targets = [d1 + i * d_step for i in range(npoints)]
         self._relax_path(path, targets)
@@ -224,14 +267,17 @@ class IDPPInterpolation(InterpolationStrategy):
         npoints = len(path)
         natoms = path[0].shape[0]
         ncoords = 3 * natoms
+        zero_forces = np.zeros((natoms, 3), dtype=float)
 
         def _interior_forces() -> list[np.ndarray]:
-            energies: list[float] = []
-            true_forces: list[np.ndarray] = []
-            for coords, target in zip(path, targets, strict=True):
-                energy, forces = idpp_energy_and_forces(coords, target)
+            energies: list[float] = [0.0]
+            true_forces: list[np.ndarray] = [zero_forces]
+            for idx in range(1, npoints - 1):
+                energy, forces = idpp_energy_and_forces(path[idx], targets[idx])
                 energies.append(energy)
                 true_forces.append(forces)
+            energies.append(0.0)
+            true_forces.append(zero_forces)
             neb_forces, _ = compute_neb_forces(
                 path,
                 energies,

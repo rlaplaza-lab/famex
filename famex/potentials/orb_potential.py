@@ -45,7 +45,6 @@ def _temporary_torch_dynamo_disable() -> Iterator[None]:
 
 
 _ORB_INSTALL = format_install_command(BACKEND_ORB)
-_TORCH_INSTALL = format_install_command("torch")
 
 # Public model names mapped onto pretrained loaders. orb-models>=0.7.0
 # loaders return (model, atoms_adapter); older releases return the model.
@@ -71,7 +70,9 @@ def _import_orb_calculator() -> Any:
 def _resolve_orb_loader(pretrained: Any, model_name: str) -> tuple[Any, str]:
     """Return the pretrained loader and the canonical model name."""
     if model_name not in _ORB_LOADERS:
-        return pretrained.orb_v3_conservative_omol, "orb-v3-conservative-omol"
+        valid = ", ".join(sorted(_ORB_LOADERS))
+        msg = f"Unknown Orb model '{model_name}'. Valid models: {valid}"
+        raise ValueError(msg)
     attr = _ORB_LOADERS[model_name]
     loader = getattr(pretrained, attr, None)
     if loader is None:
@@ -100,34 +101,52 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         - "orb-v2": Orb v2 model
     device : str, optional
         Device for computations ('cpu', 'cuda'). Auto-detected if None.
-    charge : int, default 0
-        Total charge of the system
-    spin : int, default 1
-        Spin multiplicity (2S + 1)
+    charge : int, optional
+        Explicit total charge of the system (overrides ``atoms.info``)
+    spin : int, optional
+        Explicit spin multiplicity (2S + 1); alias for ``mult``
+    mult : int, optional
+        Explicit spin multiplicity (2S + 1) (overrides ``atoms.info``)
+    default_charge : int, default 0
+        Fallback charge when neither explicit ``charge`` nor ``atoms.info`` is set
+    default_spin : int, default 1
+        Fallback spin multiplicity when neither explicit ``mult``/``spin`` nor ``atoms.info`` is set
     **kwargs
         Additional arguments passed to BasePotential
 
     """
 
+    implemented_properties = ["energy", "forces", "hessian"]
+
     def __init__(
         self,
         model_name: str = DEFAULT_ORB_MODEL,
         device: str | None = None,
-        charge: int = 0,
-        spin: int = 1,
+        charge: int | None = None,
+        spin: int | None = None,
+        mult: int | None = None,
+        default_charge: int = 0,
+        default_spin: int = 1,
         **kwargs: Any,
     ) -> None:
         """Initialize Orb potential calculator."""
+        if spin is not None and mult is not None and spin != mult:
+            msg = f"Conflicting spin values: spin={spin}, mult={mult}"
+            raise ValueError(msg)
+
         deps.require("orb_models", purpose="Orb potentials")
         deps.require("torch", purpose="Orb potentials")
 
         self._calc: Any | None = None
         self._init_torchsim_batch_state()
         self.charge = charge
-        self.spin = spin
+        self.mult = mult if mult is not None else spin
+        self.default_charge = int(default_charge)
+        self.default_spin = int(default_spin)
+        self.spin = self.mult if self.mult is not None else self.default_spin
 
         super().__init__(
-            backend="orb",
+            backend=BACKEND_ORB,
             model_name=model_name,
             device=device,
             implemented_properties=["energy", "forces", "hessian"],
@@ -166,13 +185,25 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                 calc_kwargs["atoms_adapter"] = atoms_adapter
             self._calc = orb_calculator(orbff, **calc_kwargs)
 
-    def _apply_charge_spin(self) -> None:
-        if self.atoms is not None:
-            ensure_atoms_charge_spin(self.atoms, self.charge, self.spin, overwrite=True)
+    def _apply_charge_spin(self, atoms: Atoms | None = None) -> None:
+        target = atoms if atoms is not None else self.atoms
+        if target is None:
+            return
+        charge, mult = self._resolve_charge_mult(target)
+        has_explicit_charge = self.charge is not None
+        has_explicit_spin = self.mult is not None
+        if has_explicit_charge and has_explicit_spin:
+            ensure_atoms_charge_spin(target, charge, mult, overwrite=True)
+        else:
+            ensure_atoms_charge_spin(target, charge, mult, overwrite=False)
+            if has_explicit_charge:
+                target.info["charge"] = int(charge)
+            if has_explicit_spin:
+                target.info["spin"] = int(mult)
 
     def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
         for atoms in atoms_list:
-            ensure_atoms_charge_spin(atoms, self.charge, self.spin, overwrite=False)
+            self._apply_charge_spin(atoms)
 
     def _build_torchsim_model(self) -> Any:
         # OrbModel accepts the pretrained module; force-head checkpoints use

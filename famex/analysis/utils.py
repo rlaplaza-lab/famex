@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+import numpy as np
 from ase import Atoms
 
 COORD_NAMES = ("x", "y", "z")
@@ -34,12 +35,20 @@ def validate_indices(atoms: Atoms, indices: list[int] | None) -> list[int]:
         return list(range(len(atoms)))
     if not isinstance(indices, list) or len(indices) == 0:
         raise ValueError("indices must be a non-empty list")
-    if len(set(indices)) != len(indices):
+    if any(isinstance(idx, bool) or not isinstance(idx, (int, np.integer)) for idx in indices):
+        invalid_types = [
+            idx
+            for idx in indices
+            if isinstance(idx, bool) or not isinstance(idx, (int, np.integer))
+        ]
+        raise ValueError(f"indices must contain integers, got: {invalid_types}")
+    cleaned = [int(idx) for idx in indices]
+    if len(set(cleaned)) != len(cleaned):
         raise ValueError("indices must be unique")
-    if not all(0 <= idx < len(atoms) for idx in indices):
-        invalid = [idx for idx in indices if not (0 <= idx < len(atoms))]
+    if not all(0 <= idx < len(atoms) for idx in cleaned):
+        invalid = [idx for idx in cleaned if not (0 <= idx < len(atoms))]
         raise ValueError(f"indices out of bounds: {invalid} (system has {len(atoms)} atoms)")
-    return indices
+    return cleaned
 
 
 _GET_PROPERTY_RAISE = object()

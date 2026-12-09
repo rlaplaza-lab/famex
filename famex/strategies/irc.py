@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any, cast
 
 import numpy as np
@@ -14,7 +13,12 @@ from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
-from famex.strategies.helpers import _get_local_optimizer_class, validate_ts_structure
+from famex.strategies.helpers import (
+    _get_local_optimizer_class,
+    build_optimizer_kwargs,
+    profiler_section,
+    validate_ts_structure,
+)
 from famex.strategies.kwargs_policy import IRC_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
@@ -54,7 +58,7 @@ class LocalIRCStrategy(BaseStrategy):
 
         run_extra = take_allowed_kwargs(kwargs, IRC_RUN_KEYS, context="path:irc")
         local_optimizer_name = run_extra.get("local_optimizer_name", "bfgs")
-        verbose = run_extra.get("verbose", 1)
+        verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))
         imag_threshold = float(run_extra.get("imag_threshold", IMAGINARY_MODE_THRESHOLD_CM))
 
         if self.profiler is not None:
@@ -70,19 +74,18 @@ class LocalIRCStrategy(BaseStrategy):
 
         ts_atoms = atoms_input.copy()
 
-        with self.profiler.profile_section("calculator_setup") if self.profiler else nullcontext():
-            self.explorer._create_and_attach_calculator(ts_atoms)
+        with profiler_section(self.profiler, "calculator_setup"):
+            self.explorer._create_and_attach_calculator(ts_atoms, needs_hessian=True)
             self.explorer._apply_constraints(ts_atoms)
 
         validated_freq: FrequencyAnalysis | None = None
         if validate_ts:
-            with self.profiler.profile_section("ts_validation") if self.profiler else nullcontext():
+            with profiler_section(self.profiler, "ts_validation"):
                 _validation_result, freq_raw = validate_ts_structure(
                     ts_atoms,
                     self.explorer,
                     threshold=imag_threshold,
                     return_hessian=True,
-                    verbose=verbose,
                 )
                 if isinstance(freq_raw, FrequencyAnalysis):
                     validated_freq = freq_raw
@@ -91,7 +94,6 @@ class LocalIRCStrategy(BaseStrategy):
             ts_atoms,
             freq_analysis=validated_freq,
             imag_threshold=imag_threshold,
-            verbose=verbose,
         )
 
         logger.info("Starting IRC calculation from transition state")
@@ -111,22 +113,21 @@ class LocalIRCStrategy(BaseStrategy):
 
         def displace_along_mode(sign: float) -> Atoms:
             # ASE stubs type Atoms.copy() as Any; cast restores Atoms for mypy.
+            # ts_atoms already carries constraints; Atoms.copy() preserves them.
             displaced = cast(Atoms, ts_atoms.copy())
             mode_3d = transition_mode.reshape((-1, 3))
             new_positions = displaced.get_positions() + sign * step_size * mode_3d
             displaced.set_positions(new_positions)
             self.explorer._create_and_attach_calculator(displaced)
-            self.explorer._apply_constraints(displaced)
             return displaced
 
         def _polish_endpoint(current: Atoms) -> Atoms:
-            opt_class = _get_local_optimizer_class(local_optimizer_name)
-            opt_copy = current.copy()
-            self.explorer._create_and_attach_calculator(opt_copy)
-            self.explorer._apply_constraints(opt_copy)
-            opt = opt_class(opt_copy)
-            opt.run(fmax=fmax, steps=100)
-            return cast(Atoms, opt_copy)
+            return self._polish_irc_endpoints(
+                [current],
+                fmax=fmax,
+                local_optimizer_name=local_optimizer_name,
+                verbose=verbose,
+            )[0]
 
         def _advance_one_step(current: Atoms, forces: np.ndarray) -> Atoms | None:
             masses = current.get_masses()
@@ -139,7 +140,6 @@ class LocalIRCStrategy(BaseStrategy):
             next_atoms = current.copy()
             next_atoms.set_positions(current.get_positions() + displacement)
             self.explorer._create_and_attach_calculator(next_atoms)
-            self.explorer._apply_constraints(next_atoms)
             return cast(Atoms, next_atoms)
 
         def follow_irc_downhill(initial_atoms: Atoms, max_steps: int) -> tuple[list[Atoms], bool]:
@@ -147,7 +147,6 @@ class LocalIRCStrategy(BaseStrategy):
             current = initial_atoms.copy()
             if current.calc is None:
                 self.explorer._create_and_attach_calculator(current)
-                self.explorer._apply_constraints(current)
 
             branch_converged = False
             for _step in range(max_steps):
@@ -186,7 +185,6 @@ class LocalIRCStrategy(BaseStrategy):
             for tip in tips.values():
                 if tip.calc is None:
                     self.explorer._create_and_attach_calculator(tip)
-                    self.explorer._apply_constraints(tip)
 
             calculator = tips["forward"].calc or tips["backward"].calc
             supports_batch = StrategyUtils.check_batch_support(calculator)
@@ -265,6 +263,7 @@ class LocalIRCStrategy(BaseStrategy):
                     [atoms for _label, atoms in pending_polish],
                     fmax=fmax,
                     local_optimizer_name=local_optimizer_name,
+                    verbose=verbose,
                 )
                 for label, polished_atoms in zip(labels, polished, strict=True):
                     polished_energy = float(polished_atoms.get_potential_energy())
@@ -279,7 +278,7 @@ class LocalIRCStrategy(BaseStrategy):
 
         forward_converged = True
         backward_converged = True
-        with self.profiler.profile_section("irc_calculation") if self.profiler else nullcontext():
+        with profiler_section(self.profiler, "irc_calculation"):
             if direction_key == "both":
                 logger.debug("Following IRC in forward and backward directions (batched)")
                 forward_path, forward_converged, backward_path, backward_converged = (
@@ -342,6 +341,7 @@ class LocalIRCStrategy(BaseStrategy):
         *,
         fmax: float,
         local_optimizer_name: str = "lbfgs",
+        verbose: int = 1,
     ) -> list[Atoms]:
         """Polish one or two IRC endpoints; use batched LBFGS when possible."""
         if not tips:
@@ -353,11 +353,20 @@ class LocalIRCStrategy(BaseStrategy):
         for tip in tips:
             opt_copy = tip.copy()
             self.explorer._create_and_attach_calculator(opt_copy)
-            self.explorer._apply_constraints(opt_copy)
             prepared.append(opt_copy)
 
         optimizer_key = str(local_optimizer_name).lower().replace("-", "").replace("_", "")
-        if optimizer_key == "lbfgs":
+        has_constraints = any(getattr(atoms, "constraints", None) for atoms in prepared) or bool(
+            getattr(self.explorer, "constraints", None)
+        )
+        has_custom_opt_kwargs = bool(getattr(self.explorer, "optimizer_kwargs", None))
+        has_initial_hessian = getattr(self.explorer, "initial_hessian", None) is not None
+        if (
+            optimizer_key == "lbfgs"
+            and not has_constraints
+            and not has_custom_opt_kwargs
+            and not has_initial_hessian
+        ):
             batched = try_optimize_independent_lbfgs(
                 prepared[0].calc, prepared, fmax=fmax, max_steps=100
             )
@@ -365,9 +374,16 @@ class LocalIRCStrategy(BaseStrategy):
                 return batched[0]
 
         opt_class = _get_local_optimizer_class(local_optimizer_name)
+        opt_kwargs_base = build_optimizer_kwargs(
+            local_optimizer_name, self.explorer, target="minima_local"
+        )
+        opt_kwargs_base.setdefault("verbose", verbose)
+        if self.profiler is not None:
+            opt_kwargs_base["profiler"] = self.profiler
+
         polished: list[Atoms] = []
         for atoms in prepared:
-            opt = opt_class(atoms)
+            opt = opt_class(atoms, **dict(opt_kwargs_base))
             opt.run(fmax=fmax, steps=100)
             polished.append(atoms)
         return polished
@@ -376,7 +392,6 @@ class LocalIRCStrategy(BaseStrategy):
         self,
         ts_atoms: Atoms,
         imag_threshold: float,
-        verbose: int,
         freq_analysis: FrequencyAnalysis | None = None,
     ) -> tuple[np.ndarray, NDArray[np.float64]]:
         """Return the imaginary-mode eigenvector and the Hessian used for it."""
@@ -387,9 +402,14 @@ class LocalIRCStrategy(BaseStrategy):
             hessian_used = np.asarray(freq._hessian, dtype=np.float64)
         else:
             if ts_atoms.calc is None:
-                self.explorer._create_and_attach_calculator(ts_atoms)
+                self.explorer._create_and_attach_calculator(ts_atoms, needs_hessian=True)
+            hessian_method = (
+                "finite_differences"
+                if getattr(self.explorer, "force_finite_diff_hessian", False)
+                else "auto"
+            )
             freq = FrequencyAnalysis(atoms=ts_atoms, calculator=ts_atoms.calc, verbose=0)
-            hessian_used = np.asarray(freq.require_hessian(method="auto"), dtype=np.float64)
+            hessian_used = np.asarray(freq.require_hessian(method=hessian_method), dtype=np.float64)
             freq.diagonalize_hessian()
 
         frequencies = freq.get_frequencies(unit="cm-1", imag_threshold=imag_threshold)

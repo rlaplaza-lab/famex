@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from ase import Atoms
 from ase.constraints import FixInternals, Hookean
 
 from famex.constraints.constraints import (
@@ -117,19 +118,41 @@ class TestConstraintParsing:
             assert hc["force_constant"] == expected_k
 
     def test_parse_fixinternals_constraints(self, h2o_molecule):
+        four_atom = Atoms(
+            "H2O2",
+            positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.4, 0.0], [2.0, 1.4, 0.5]],
+        )
         test_cases = [
             ("fixinternals_bond 0,1 value=1.2", "bond", [0, 1], 1.2),
             ("fixinternals_angle 1,0,2 value=104.5", "angle", [1, 0, 2], 104.5),
             ("fixinternals_dihedral 0,1,2,3 value=180.0", "dihedral", [0, 1, 2, 3], 180.0),
         ]
         for constraint_string, expected_type, expected_atoms, expected_val in test_cases:
-            cm = parse_constraint_string(constraint_string, h2o_molecule)
+            cm = parse_constraint_string(constraint_string, four_atom)
             info = cm.get_constraint_info()
             assert len(info["fixinternals_constraints"]) == 1
             parsed = info["fixinternals_constraints"][0]
             assert parsed["type"] == expected_type
             assert parsed["atoms"] == expected_atoms
             assert parsed["target_value"] == expected_val
+
+    def test_multiple_fixinternals_combined_into_single_constraint(self, h2o_molecule):
+        cm = parse_constraint_string(
+            "fixinternals_bond 0,1 value=1.0; fixinternals_bond 0,2 value=1.0",
+            h2o_molecule,
+        )
+        atoms = h2o_molecule.copy()
+        applied = cm.apply_constraints(atoms)
+        assert len(applied) == 1
+        assert isinstance(applied[0], FixInternals)
+
+    def test_parse_constraint_string_rejects_bad_tokens_k_and_indices(self, h2o_molecule):
+        with pytest.raises(ValueError, match="Unknown option"):
+            parse_constraint_string("fixinternals_bond 0,1 val=1.5", h2o_molecule)
+        with pytest.raises(ValueError, match="Force constant must be finite and positive"):
+            parse_constraint_string("harmonic_bond 0,1 k=-5.0", h2o_molecule)
+        with pytest.raises(ValueError, match="out of range"):
+            parse_constraint_string("fix 0,5", h2o_molecule)
 
 
 class TestHarmonicConstraintInternals:

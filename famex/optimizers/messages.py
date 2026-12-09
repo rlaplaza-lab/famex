@@ -23,7 +23,7 @@ MSG_STARTING_RFO = "Starting RFO transition state optimization"
 MSG_INITIALIZED_SCIPY_HESSIAN = "Initialized %s optimizer with Hessian support"
 
 
-def log_converged_error_caught(message: str) -> None:
+def log_converged(message: str) -> None:
     logger.info("%s", message)
 
 
@@ -41,6 +41,18 @@ def log_step_size_zero() -> None:
 
 def log_rejected_poor_ts_step(quality: float) -> None:
     logger.warning("Rejected poor TS step (Q=%.4f)", quality)
+
+
+def max_atomic_force(forces: np.ndarray) -> float:
+    """Return ASE-consistent max per-atom Euclidean force norm (eV/Å)."""
+    arr = np.asarray(forces, dtype=float)
+    if arr.size == 0:
+        return 0.0
+    if arr.ndim == 2 and arr.shape[1] == 3:
+        return float(np.max(np.linalg.norm(arr, axis=1)))
+    if arr.ndim == 1 and arr.size % 3 == 0:
+        return float(np.max(np.linalg.norm(arr.reshape(-1, 3), axis=1)))
+    return float(np.max(np.abs(arr)))
 
 
 def log_final_max_force(fmax: float) -> None:
@@ -82,4 +94,4 @@ def log_scipy_trust_region_not_converged(
                 "Failure may indicate inner Krylov solver struggling with the subproblem "
                 "(each step may perform up to ~1000 inner Krylov iterations)."
             )
-    log_final_max_force(float(np.max(np.abs(forces))))
+    log_final_max_force(max_atomic_force(forces))

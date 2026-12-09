@@ -61,7 +61,10 @@ def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) 
         return np.zeros((0, 0))
 
     total_mass = float(np.sum(masses))
-    com = np.sum(positions * masses[:, None], axis=0) / total_mass
+    if total_mass > 0.0:
+        com = np.sum(positions * masses[:, None], axis=0) / total_mass
+    else:
+        com = np.mean(positions, axis=0)
     rel = positions - com
 
     modes: list[np.ndarray] = []
@@ -108,6 +111,44 @@ def project_hessian(hessian: np.ndarray, basis: np.ndarray) -> np.ndarray:
     return cast(np.ndarray, projector @ hessian @ projector)
 
 
+def compute_hessian_metrics(
+    hessian: np.ndarray,
+    positions: np.ndarray | None = None,
+    masses: np.ndarray | None = None,
+) -> dict[str, float | bool]:
+    """Return RMS, asymmetry, condition number, and NaN/Inf flags for a Hessian."""
+    if hessian.size == 0:
+        return {
+            "rms_value": 0.0,
+            "max_asymmetry": 0.0,
+            "condition_number": 0.0,
+            "has_nan": False,
+            "has_inf": False,
+        }
+
+    has_nan = bool(np.any(np.isnan(hessian)))
+    has_inf = bool(np.any(np.isinf(hessian)))
+    if has_nan or has_inf:
+        return {
+            "rms_value": float("nan"),
+            "max_asymmetry": float("nan"),
+            "condition_number": float("inf"),
+            "has_nan": has_nan,
+            "has_inf": has_inf,
+        }
+
+    condition_number, _vibrational, _n_null = condition_number_and_vibrational_eigenvalues(
+        hessian, positions=positions, masses=masses
+    )
+    return {
+        "rms_value": float(np.sqrt(np.mean(np.asarray(hessian, dtype=np.float64) ** 2))),
+        "max_asymmetry": float(np.max(np.abs(hessian - hessian.T))),
+        "condition_number": condition_number,
+        "has_nan": False,
+        "has_inf": False,
+    }
+
+
 def condition_number_and_vibrational_eigenvalues(
     hessian: np.ndarray,
     positions: np.ndarray | None = None,
@@ -144,6 +185,9 @@ def condition_number_and_vibrational_eigenvalues(
         vibrational = eigenvalues[np.argsort(np.abs(eigenvalues))[n_null:]]
     else:
         vibrational = eigenvalues
+
+    if n_null > 0 and np.any(vibrational == 0):
+        return float("inf"), vibrational, n_null
 
     eigenvalues_abs = np.abs(vibrational[vibrational != 0])
     if len(eigenvalues_abs) == 0:

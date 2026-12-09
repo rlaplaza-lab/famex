@@ -62,6 +62,34 @@ class TestSharedAtomOrders:
             shared_atom_orders(_spec("[C:1][O:2]"), _spec("[O:1][C:2]"))
         with pytest.raises(ValueError, match="Element composition differs"):
             shared_atom_orders(_spec("O"), _spec("C"))
+        with pytest.raises(ValueError, match="Element composition differs"):
+            shared_atom_orders(_spec("[O:1]"), _spec("[C:1]"))
+
+    def test_mcs_tied_optimal_mapping_reports_ambiguous_and_respects_budget(self) -> None:
+        from famex.embed.mapping import _maximum_common_induced_mapping
+
+        # Two symmetric edges: both ((0,0),(1,1)) and ((0,1),(1,0)) are optimal.
+        best, ambiguous = _maximum_common_induced_mapping(
+            ["C", "C"],
+            [{1}, {0}],
+            ["C", "C"],
+            [{1}, {0}],
+        )
+        assert len(best) == 2
+        assert ambiguous is True
+
+        # Large disconnected identical graph must terminate quickly within node budget.
+        n = 12
+        empty_adj: list[set[int]] = [set() for _ in range(n)]
+        budget_map, budget_ambiguous = _maximum_common_induced_mapping(
+            ["C"] * n,
+            empty_adj,
+            ["C"] * n,
+            empty_adj,
+            max_nodes=500,
+        )
+        assert len(budget_map) == n
+        assert budget_ambiguous is True
 
     def test_substituted_epoxide_opening(self) -> None:
         mapped = _orders_match(_EPOXIDE_R, _EPOXIDE_P)

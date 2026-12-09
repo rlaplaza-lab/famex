@@ -24,10 +24,10 @@ def mode_atom_indices(
     frequency_result: dict[str, Any],
 ) -> list[int] | None:
     """Map normal-mode rows to atom indices, including partial Hessian analyses."""
-    if normal_modes.shape[0] == 3 * n_atoms:
-        return list(range(n_atoms))
-
     indices = frequency_result.get("indices")
     if indices is not None and normal_modes.shape[0] == 3 * len(indices):
         return [int(index) for index in indices]
+
+    if normal_modes.shape[0] == 3 * n_atoms:
+        return list(range(n_atoms))
     return None

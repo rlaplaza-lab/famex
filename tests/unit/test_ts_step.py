@@ -239,3 +239,88 @@ class TestTSStep:
         projected = project_hessian(hessian, basis)
         assert projected.shape == (n, n)
         assert np.allclose(projected, projected.T, atol=1e-10)
+
+    def test_select_transition_mode_filters_null_modes_when_following_previous(self):
+        eigenvalues = np.array([0.0, 0.0, -0.4, 1.2])
+        eigenvectors = np.eye(4)
+        # Previous mode points exactly along a null mode (index 0) with small overlap on index 2.
+        previous_mode = np.array([0.99, 0.0, 0.14, 0.01])
+        idx, _mode, omega = select_transition_mode(eigenvalues, eigenvectors, previous_mode)
+        assert idx == 2
+        assert omega == pytest.approx(-0.4)
+
+    def test_make_atoms_hessp_normalizes_vec_handles_zero_and_restores_on_error(self):
+        from ase import Atoms
+
+        from famex.potentials.mock_potential import MockCalculator
+
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+        atoms.calc = MockCalculator()
+        x0 = atoms.get_positions().ravel().copy()
+        delta = 1e-3
+
+        displacements: list[float] = []
+        orig_set_positions = atoms.set_positions
+
+        def tracking_set_positions(pos):
+            diff = float(np.linalg.norm(np.asarray(pos).ravel() - x0))
+            if diff > 0:
+                displacements.append(diff)
+            orig_set_positions(pos)
+
+        atoms.set_positions = tracking_set_positions  # type: ignore[method-assign]
+        hessp = make_atoms_hessp(atoms, x0, lambda arr: arr.reshape(-1, 3), delta=delta)
+
+        # Tiny/zero vector returns zeros without perturbing atoms.
+        assert np.allclose(hessp(np.zeros(6)), 0.0)
+        assert displacements == []
+
+        # Large vector must still displace by exactly delta and scale result linearly.
+        unit = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        hv_unit = hessp(unit)
+        hv_scaled = hessp(1e3 * unit)
+        assert all(d == pytest.approx(delta, rel=1e-9) for d in displacements)
+        assert np.allclose(hv_scaled, 1e3 * hv_unit, rtol=1e-9)
+
+        # Restoration on calculator error.
+        atoms.set_positions = orig_set_positions  # type: ignore[method-assign]
+
+        def failing_forces():
+            raise RuntimeError("boom")
+
+        atoms.get_forces = failing_forces  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="boom"):
+            hessp(unit)
+        assert np.allclose(atoms.get_positions().ravel(), x0)
+
+    def test_lowest_eigenpair_diatomic_with_five_null_modes(self):
+        # Diatomic has 5 rigid-body null modes and 1 vibrational mode (n=6 <= 9).
+        hessian = np.diag([0.0, 0.0, 0.0, 0.0, 0.0, -0.35])
+        eigval, mode = lowest_eigenpair(lambda v: hessian @ v, n=6)
+        assert eigval == pytest.approx(-0.35)
+        assert abs(float(mode[5])) == pytest.approx(1.0)
+
+    def test_lowest_eigenpair_recovers_from_arpack_no_convergence(self, monkeypatch):
+        from scipy.sparse.linalg import ArpackNoConvergence
+
+        diag = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.6, 0.5, 1.0, 2.0, 3.0, 4.0])
+        hessian = np.diag(diag)
+
+        def fake_eigsh(*args, **kwargs):
+            raise ArpackNoConvergence("no conv", np.array([]), np.zeros((12, 0)))
+
+        monkeypatch.setattr("famex.optimizers.ts_step.eigsh", fake_eigsh)
+        eigval, mode = lowest_eigenpair(lambda v: hessian @ v, n=12)
+        assert eigval == pytest.approx(-0.6)
+        assert abs(float(mode[6])) == pytest.approx(1.0)
+
+    def test_compute_restricted_prfo_early_exit_inside_trust_sphere(self):
+        # Small gradient -> natural P-RFO step (alpha=1) is already inside trust_radius.
+        hessian = np.diag([0.0, 0.0, -1.0, 2.0, 3.0])
+        gradient = np.array([1e-8, -1e-8, 0.005, 0.01, -0.01])
+        result = compute_restricted_prfo_step(gradient, hessian, trust_radius=0.1, alpha=5.0)
+        assert result.alpha == pytest.approx(1.0)
+        assert np.linalg.norm(result.step) < 0.1
+        # Null mode components must stay zero.
+        assert result.step[0] == pytest.approx(0.0)
+        assert result.step[1] == pytest.approx(0.0)

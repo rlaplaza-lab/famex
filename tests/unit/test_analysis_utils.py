@@ -64,6 +64,19 @@ class TestValidateIndices:
         assert "10" in str(exc_info.value)
         assert "3 atoms" in str(exc_info.value)
 
+    def test_rejects_bool_and_non_integer_indices(self):
+        atoms = Atoms("H2O", positions=[[0, 0, 0], [0, 0, 0.96], [0.82, 0, -0.26]])
+        for bad in ([True], [False, 1], [0.5]):
+            with pytest.raises(ValueError, match="integers"):
+                validate_indices(atoms, bad)  # type: ignore[arg-type]
+
+    def test_returns_defensive_copy(self):
+        atoms = Atoms("H2O", positions=[[0, 0, 0], [0, 0, 0.96], [0.82, 0, -0.26]])
+        raw = [0, 2]
+        result = validate_indices(atoms, raw)
+        raw.append(1)
+        assert result == [0, 2]
+
 
 class TestGetCalculatorProperty:
     """Tests for get_calculator_property function."""

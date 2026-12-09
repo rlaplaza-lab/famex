@@ -23,7 +23,7 @@ from famex.backends.constants import (
 )
 from famex.backends.registry import BACKEND_CLASSES
 from famex.core.exceptions import BackendError
-from famex.potentials._load_utils import raise_backend_load_error
+from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.mock_potential import MockCalculator
 
@@ -46,32 +46,31 @@ _BACKEND_MODULES = {name: spec for name, spec in BACKEND_CLASSES.items() if name
 
 def _get_calculator_generic(backend: str, **kwargs: Any) -> Any:
     """Create a calculator instance for the given backend."""
-    available = get_available_backends()
-    if not is_backend_available(backend):
-        raise BackendError(backend, available, "calculator creation")
-
-    if backend not in _BACKEND_MODULES:
+    backend_key = backend.lower()
+    if backend_key not in _BACKEND_MODULES:
         raise BackendError(
             backend,
             sorted(_BACKEND_MODULES.keys()),
             "calculator creation",
         )
 
-    module_name, class_or_func_name = _BACKEND_MODULES[backend]
+    if not is_backend_available(backend_key):
+        raise BackendError(backend, get_available_backends(), "calculator creation")
+
+    module_name, class_or_func_name = _BACKEND_MODULES[backend_key]
 
     try:
         module = importlib.import_module(module_name)
         class_or_func = getattr(module, class_or_func_name)
+    except BACKEND_LOAD_EXCEPTIONS as exc:
+        raise_backend_load_error(backend, kwargs.get("model_name"), exc)
 
-        if callable(class_or_func):
-            return class_or_func(**kwargs)
+    if not callable(class_or_func):
         raise TypeError(f"Expected callable, got {type(class_or_func)}")
 
-    except ImportError as e:
-        if not is_backend_available(backend):
-            raise BackendError(backend, available, "calculator creation") from e
-        raise_backend_load_error(backend, kwargs.get("model_name"), e)
-    except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+    try:
+        return class_or_func(**kwargs)
+    except BACKEND_LOAD_EXCEPTIONS as exc:
         raise_backend_load_error(backend, kwargs.get("model_name"), exc)
 
 
@@ -91,7 +90,7 @@ def get_aimnet2_calculator(**kwargs: Any) -> Any:
 
 
 def get_mace_calculator(**kwargs: Any) -> Any:
-    """Get MACE (Multiscale Atomic Cluster Expansion) calculator."""
+    """Get MACE calculator."""
     return _get_calculator_generic(BACKEND_MACE, **kwargs)
 
 
@@ -101,15 +100,15 @@ def get_orb_calculator(**kwargs: Any) -> Any:
 
 
 def get_tblite_calculator(**kwargs: Any) -> Any:
-    """Get TBLite calculator."""
+    """Get tblite (xTB) calculator."""
     return _get_calculator_generic(BACKEND_TBLITE, **kwargs)
 
 
 def get_pet_calculator(**kwargs: Any) -> Any:
-    """Get PET (UPET) calculator."""
+    """Get PET-MAD calculator."""
     return _get_calculator_generic(BACKEND_PET, **kwargs)
 
 
 def get_pyscf_calculator(**kwargs: Any) -> Any:
-    """Get PySCF DFT calculator."""
+    """Get PySCF calculator."""
     return _get_calculator_generic(BACKEND_PYSCF, **kwargs)

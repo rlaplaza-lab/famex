@@ -9,6 +9,7 @@ from famex.backends.availability import (
     is_backend_available,
     require_backend,
 )
+from famex.core.exceptions import BackendError, DependencyError, FAMEXError
 from famex.utils.device import (
     get_device_info,
     get_optimal_device,
@@ -16,12 +17,7 @@ from famex.utils.device import (
     resolve_backend_device,
 )
 from famex.utils.profiler import PerformanceProfiler
-from famex.utils.validation import (
-    BackendError,
-    DependencyError,
-    FAMEXError,
-    validate_atoms_compatibility,
-)
+from famex.utils.validation import validate_atoms_compatibility
 
 __all__ = [
     "PerformanceProfiler",

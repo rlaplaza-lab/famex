@@ -112,6 +112,7 @@ def install_package_spec(name: str) -> str:
 
 def format_install_command(name: str) -> str:
     """Format a user-facing install command for a backend or dependency."""
-    if name in BACKEND_FULL_INSTALL_COMMANDS:
-        return BACKEND_FULL_INSTALL_COMMANDS[name]
-    return f"pip install {install_package_spec(name)}"
+    key = name.lower()
+    if key in BACKEND_FULL_INSTALL_COMMANDS:
+        return BACKEND_FULL_INSTALL_COMMANDS[key]
+    return f"pip install {install_package_spec(key)}"

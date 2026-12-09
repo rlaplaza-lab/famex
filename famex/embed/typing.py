@@ -143,6 +143,7 @@ def _type_table() -> dict[str, dict[str, float]]:
     return table
 
 
+@lru_cache(maxsize=1)
 def _constants() -> tuple[float, float]:
     data = _load_uff()
     return float(data["lambda_bo"]), float(data["k_scale"])
@@ -193,18 +194,18 @@ def _synthesize(element: str, z: int, cn: int) -> AtomParams:
 def assign_parameters(graph: MolGraph) -> list[AtomParams]:
     """Assign one :class:`AtomParams` record per atom."""
     table = _type_table()
-    neigh = graph.neighbor_lists()
+    neigh = graph.neighbor_lists
     params: list[AtomParams] = []
     for index, element in enumerate(graph.elements):
         orders = [
             graph.bond_orders[(index, nb) if index < nb else (nb, index)] for nb in neigh[index]
         ]
-        cn = len(orders)
-        name = uff_type_name(element, graph.aromatic[index], orders, cn)
+        total_cn = len(orders) + int(graph.implicit_h[index])
+        name = uff_type_name(element, graph.aromatic[index], orders, total_cn)
         if name is not None and name in table:
-            params.append(_from_row(name, table[name], z=graph.numbers[index], cn=cn))
+            params.append(_from_row(name, table[name], z=graph.numbers[index], cn=total_cn))
         else:
-            params.append(_synthesize(element, graph.numbers[index], cn))
+            params.append(_synthesize(element, graph.numbers[index], total_cn))
     return params
 
 

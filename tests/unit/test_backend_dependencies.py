@@ -204,3 +204,28 @@ class TestDependencyManagerErrorHandling:
         sella3 = manager.get("sella")
         assert sella3 is not None
         assert sella1 == sella3
+
+    def test_get_missing_uses_sentinel_not_first_default(self, manager):
+        """Missing imports cache internal sentinel so subsequent defaults work."""
+        first = manager.get("nonexistent_pkg_sentinel_test", default="first_default")
+        second = manager.get("nonexistent_pkg_sentinel_test", default="second_default")
+        third = manager.get("nonexistent_pkg_sentinel_test")
+        assert first == "first_default"
+        assert second == "second_default"
+        assert third is None
+
+    def test_fairchem_aliases_map_to_fairchem_core_in_has(self, manager):
+        """Special FairChem loader aliases check fairchem.core availability."""
+        manager._availability_cache["fairchem.core"] = True
+        assert manager.has("fairchem_pretrained_mlip") is True
+        assert manager.has("fairchem_calculator") is True
+        assert manager.has("fairchem_dftd3_calculator") is True
+        assert manager.has("fairchem_inference_settings") is True
+
+        manager._availability_cache["fairchem.core"] = False
+        assert manager.has("fairchem_pretrained_mlip") is False
+
+    def test_format_install_command_case_insensitive_so3lr(self):
+        from famex.backends.constants import BACKEND_FULL_INSTALL_COMMANDS, format_install_command
+
+        assert format_install_command("SO3LR") == BACKEND_FULL_INSTALL_COMMANDS["so3lr"]

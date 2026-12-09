@@ -9,6 +9,7 @@ from famex.utils.hessian_ops import (
     MAX_CONDITION_NUMBER,
     bond_key,
     build_translation_rotation_basis,
+    compute_hessian_metrics,
     condition_number_and_vibrational_eigenvalues,
     frequencies_from_hessian,
     optional_int,
@@ -105,4 +106,51 @@ def test_frequencies_from_hessian():
     freqs, modes = frequencies_from_hessian(hessian, atoms, project_tr=True)
     assert freqs.ndim == 1
     assert modes.ndim == 2
-    assert len(freqs) == modes.shape[1] or modes.shape[0] == 6
+    assert len(freqs) == modes.shape[1]
+    assert modes.shape[0] == 6
+
+
+def test_compute_hessian_metrics_empty_and_positional():
+    empty = compute_hessian_metrics(np.zeros((0, 0)))
+    assert empty["rms_value"] == 0.0
+    assert empty["max_asymmetry"] == 0.0
+    assert empty["condition_number"] == 0.0
+    assert empty["has_nan"] is False
+    assert empty["has_inf"] is False
+
+    positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    masses = np.ones(3)
+    hessian = project_hessian(np.eye(9) * 2.0, build_translation_rotation_basis(positions, masses))
+    metrics = compute_hessian_metrics(hessian, positions, masses)
+    assert metrics["condition_number"] < 10.0
+    assert metrics["max_asymmetry"] < 1e-12
+
+
+def test_singular_vibrational_hessian_condition_number_is_inf():
+    positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    masses = np.ones(3)
+    # Zero Hessian has exact zero vibrational eigenvalues -> inf condition number
+    cond_zero, _vib, n_null = condition_number_and_vibrational_eigenvalues(
+        np.zeros((9, 9)), positions=positions, masses=masses
+    )
+    assert n_null == 6
+    assert cond_zero == float("inf")
+
+    # Rank-1 vibrational matrix -> near-singular / infinite condition number
+    basis = build_translation_rotation_basis(positions, masses)
+    projector = np.eye(9) - basis @ basis.T
+    _, vecs = np.linalg.eigh(projector)
+    vib_vec = vecs[:, -1]
+    singular_h = np.outer(vib_vec, vib_vec)
+    cond, _vib2, n_null2 = condition_number_and_vibrational_eigenvalues(
+        singular_h, positions=positions, masses=masses
+    )
+    assert n_null2 == 6
+    assert cond > 1e14
+
+
+def test_translation_rotation_basis_zero_masses_no_nan():
+    positions = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    basis = build_translation_rotation_basis(positions, np.zeros(3))
+    assert basis.shape == (9, 6)
+    assert np.all(np.isfinite(basis))

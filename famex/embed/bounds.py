@@ -149,7 +149,7 @@ def distance_bounds(
         kind[a, b] = kind[b, a] = 1
         bond_windows[(a, b) if a < b else (b, a)] = (lo, hi)
 
-    neigh = graph.neighbor_lists()
+    neigh = graph.neighbor_lists
     for center in indices:
         nbs = [nb for nb in neigh[center] if nb in g2l]
         theta = params[center].theta
@@ -220,28 +220,18 @@ def distance_bounds(
                 upper[a, b] = upper[b, a] = new_hi
                 kind[a, b] = kind[b, a] = 3
 
-    for local_i, global_i in enumerate(indices):
-        for local_j in range(local_i + 1, m):
-            if kind[local_i, local_j] != 0:
-                continue
-            global_j = indices[local_j]
-            x_ij = math.sqrt(max(params[global_i].x * params[global_j].x, 1e-8))
-            lower[local_i, local_j] = lower[local_j, local_i] = 0.8 * x_ij
+    xs = np.asarray([params[global_i].x for global_i in indices], dtype=float)
+    vdw_lower = 0.8 * np.sqrt(np.maximum(np.outer(xs, xs), 1e-8))
+    np.fill_diagonal(vdw_lower, 0.0)
+    unconstrained = kind == 0
+    lower[unconstrained] = vdw_lower[unconstrained]
 
     _smooth(lower, upper)
     for (a, b), (lo, hi) in bond_windows.items():
         lower[a, b] = lower[b, a] = lo
         upper[a, b] = upper[b, a] = hi
 
-    for i in range(m):
-        for j in range(i + 1, m):
-            if float(lower[i, j]) > float(upper[i, j]):
-                if kind[i, j] == 1:
-                    mid = 0.5 * (float(lower[i, j]) + float(upper[i, j]))
-                    lower[i, j] = lower[j, i] = mid
-                    upper[i, j] = upper[j, i] = mid
-                else:
-                    lower[i, j] = lower[j, i] = float(upper[i, j])
+    np.minimum(lower, upper, out=lower)
     np.maximum(lower, 0.0, out=lower)
     np.maximum(upper, 0.0, out=upper)
     np.fill_diagonal(lower, 0.0)

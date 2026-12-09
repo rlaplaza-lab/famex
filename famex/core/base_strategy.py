@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from ase import Atoms
 
 from famex.utils.logging import get_famex_logger
@@ -134,6 +135,8 @@ class BaseStrategy(ABC):
         for key, value in metadata.items():
             if isinstance(value, (Atoms, list, bool, int, float, str)):
                 result[key] = value
+            elif isinstance(value, (np.bool_, np.integer, np.floating)):
+                result[key] = value.item()
             else:
                 logger.warning(
                     "Metadata key '%s' has non-standard type %s. "

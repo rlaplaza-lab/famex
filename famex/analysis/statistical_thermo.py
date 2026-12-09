@@ -23,6 +23,7 @@ from famex.analysis.physics_constants import (
     GHZ_TO_CM1,
     HC_OVER_KB,
     PLANCK_CONSTANT,
+    ROTATIONAL_TEMPERATURE_FLOOR,
 )
 
 __all__ = [
@@ -34,7 +35,17 @@ __all__ = [
     "calculate_electronic_entropy",
 ]
 
-_ROTATIONAL_TEMPERATURE_FLOOR = 1e-8
+_ROTATIONAL_TEMPERATURE_FLOOR = ROTATIONAL_TEMPERATURE_FLOOR
+
+
+def _require_positive_float(name: str, value: float) -> None:
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be positive and finite, got {value}")
+
+
+def _require_positive_int(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
 def calculate_translational_energy(temperature: float) -> float:
@@ -50,6 +61,7 @@ def calculate_translational_energy(temperature: float) -> float:
     float
         Translational energy in J/mol
     """
+    _require_positive_float("temperature", temperature)
     return 1.5 * GAS_CONSTANT * temperature
 
 
@@ -79,6 +91,10 @@ def calculate_translational_entropy(
     float
         Translational entropy in J/(mol·K)
     """
+    _require_positive_float("molecular_mass", molecular_mass)
+    _require_positive_float("temperature", temperature)
+    _require_positive_float("concentration", concentration)
+    _require_positive_float("free_space_ml_per_l", free_space_ml_per_l)
     inverse_thermal_wavelength = (
         math.sqrt(2.0 * math.pi * molecular_mass * AMU_TO_KG * BOLTZMANN_CONSTANT * temperature)
         / PLANCK_CONSTANT
@@ -110,6 +126,7 @@ def calculate_rotational_energy(
     float
         Rotational energy in J/mol
     """
+    _require_positive_float("temperature", temperature)
     if is_atom:
         return 0.0
     if linear:
@@ -155,6 +172,8 @@ def calculate_rotational_entropy(
     near-zero or outlying axis temperature is dropped. A non-linear molecule
     requires three positive rotational temperatures.
     """
+    _require_positive_float("temperature", temperature)
+    _require_positive_int("symmetry_number", symmetry_number)
     rotational_temps = np.asarray(rotational_temperatures, dtype=np.float64).reshape(-1)
     if is_atom or bool(np.allclose(rotational_temps, 0.0)):
         return 0.0
@@ -181,8 +200,10 @@ def calculate_rotational_entropy(
 def _linear_rotational_temperature(rotational_temperatures: np.ndarray) -> float:
     """Return the unique linear-rotor temperature in kelvin.
 
-    Three positive values mean a near-zero axis temperature is still present.
-    That smallest value is dropped and the degenerate pair is averaged.
+    Three positive values mean an outlying axis temperature is still present
+    (either a near-zero value or a huge value from a tiny moment of inertia).
+    The extreme value farthest from the middle value is dropped and the
+    degenerate pair is averaged.
     """
     positive = rotational_temperatures[rotational_temperatures > _ROTATIONAL_TEMPERATURE_FLOOR]
     if positive.size == 0:
@@ -194,7 +215,11 @@ def _linear_rotational_temperature(rotational_temperatures: np.ndarray) -> float
         )
         raise ValueError(msg)
     if positive.size == 3:
-        positive = np.sort(positive)[1:]
+        sorted_vals = np.sort(positive)
+        if (sorted_vals[1] - sorted_vals[0]) <= (sorted_vals[2] - sorted_vals[1]):
+            positive = sorted_vals[:2]
+        else:
+            positive = sorted_vals[1:]
     return float(np.mean(positive))
 
 
@@ -248,9 +273,11 @@ class StatisticalThermodynamics:
         multiplicity : int
             Spin multiplicity 2S+1 (default: 1 for singlet)
         """
+        _require_positive_int("symmetry_number", symmetry_number)
+        _require_positive_int("multiplicity", multiplicity)
         self.atoms = atoms
-        self.multiplicity = multiplicity
-        self.symmetry_number = symmetry_number
+        self.multiplicity = int(multiplicity)
+        self.symmetry_number = int(symmetry_number)
 
         # Determine molecular mass
         self.molecular_mass = np.sum(atoms.get_masses())

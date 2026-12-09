@@ -27,6 +27,12 @@ class TestGeometryInitialization:
         assert len(geom) == 2
         assert list(geom.get_chemical_symbols()) == ["H", "H"]
 
+        helium = Geometry(atoms="He", positions=[[0, 0, 0]])
+        assert list(helium.get_chemical_symbols()) == ["He"]
+
+        water = Geometry(atoms="H2O", positions=[[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]])
+        assert list(water.get_chemical_symbols()) == ["H", "H", "O"]
+
     def test_geometry_from_coords_flat(self):
         atoms = ["H", "H"]
         coords = [0, 0, 0, 0.74, 0, 0]  # Flat array
@@ -228,6 +234,23 @@ class TestGeometryMethods:
         geom_copy._forces[0, 0] = 9.0
         assert geom.charge == 1
         assert geom._forces[0, 0] == pytest.approx(0.1)
+
+    def test_copy_preserves_modified_charge_mult_and_deepcopies_info(self):
+        base = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        base.info["charge"] = 0
+        base.info["spin"] = 1
+        base.info["bonds"] = [[0, 1]]
+
+        geom = Geometry(ase_atoms=base)
+        geom.charge = 2
+        geom.mult = 3
+        copied = geom.copy()
+
+        assert copied.charge == 2
+        assert copied.mult == 3
+        copied.info["bonds"].append([1, 0])
+        assert geom.info["bonds"] == [[0, 1]]
+        assert base.info["bonds"] == [[0, 1]]
 
     def test_reorder_atoms(self):
         geom = Geometry(
@@ -497,3 +520,37 @@ Title
                 read_gaussian_input(temp_path)
         finally:
             Path(temp_path).unlink(missing_ok=True)
+
+    def test_read_gaussian_input_multiline_route_opt_ts_freeze_and_trailing_text(self, tmp_path):
+        content = """#p b3lyp/6-31g(d)
+opt=(ts,calcfc,noeigen)
+
+Transition state with freeze flags
+
+-1 2
+C 0 0.0 0.0 0.0
+H -1 0.0 0.0 1.09
+some trailing four words
+
+"""
+        gjf = tmp_path / "ts.gjf"
+        gjf.write_text(content, encoding="utf-8")
+
+        geom, job_type = read_gaussian_input(gjf)
+        assert job_type == "transition_state"
+        assert geom.charge == -1
+        assert geom.mult == 2
+        assert list(geom.get_chemical_symbols()) == ["C", "H"]
+        assert np.allclose(geom.get_positions(), [[0.0, 0.0, 0.0], [0.0, 0.0, 1.09]])
+
+    def test_structure_load_strips_whitespace_and_extra_suffixes(self, tmp_path):
+        from famex.io.structure_load import load_structure_or_smiles
+
+        xyz = tmp_path / "h2.xyz"
+        xyz.write_text("2\n\nH 0 0 0\nH 0 0 0.74\n", encoding="utf-8")
+        loaded = load_structure_or_smiles(f"  {xyz}  ")
+        assert len(loaded) == 2
+
+        for missing in ("  missing.extxyz  ", "missing.traj", "missing.mol2"):
+            with pytest.raises(ValueError, match="File not found"):
+                load_structure_or_smiles(missing)

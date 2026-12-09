@@ -14,6 +14,7 @@ from famex.backends.constants import (
     BACKEND_MOCK,
     BACKEND_PACKAGE_NAMES,
     BACKEND_REQUIREMENTS,
+    ML_BACKENDS,
     format_install_command,
 )
 from famex.backends.dependencies import deps
@@ -65,16 +66,17 @@ class BackendAvailabilityChecker:
         """Initialize the availability checker with empty caches."""
         self._cache: dict[str, bool] = {}
         self._conflict_cache: dict[str, str | None] = {}
+        self._reason_cache: dict[str, str | None] = {}
 
     def _check_basic_dependencies(self, backend: str) -> bool:
         """Check basic package dependencies for a backend."""
-        required = BACKEND_REQUIREMENTS.get(backend, ())
+        required = BACKEND_REQUIREMENTS.get(backend.lower(), ())
         return all(deps.has(pkg) for pkg in required)
 
     def _check_import_compatibility(self, backend: str) -> str | None:
         """Check if backend modules can be imported without errors."""
         # Only MACE has a complex import chain worth probing here.
-        if backend != BACKEND_MACE:
+        if backend.lower() != BACKEND_MACE:
             return None
 
         try:
@@ -86,38 +88,50 @@ class BackendAvailabilityChecker:
 
     def _check_known_conflicts(self, backend: str) -> str | None:
         """Check for known package version conflicts."""
-        if backend in self._conflict_cache:
-            return self._conflict_cache[backend]
+        backend_key = backend.lower()
+        if backend_key in self._conflict_cache:
+            return self._conflict_cache[backend_key]
 
         conflict = None
 
-        if backend == BACKEND_MACE:
+        if backend_key == BACKEND_MACE:
             conflict = _check_e3nn_conflict()
 
-        self._conflict_cache[backend] = conflict
+        self._conflict_cache[backend_key] = conflict
         return conflict
 
     def _unavailable_reason(self, backend: str) -> str | None:
         """Return an unavailability reason, or ``None`` when the backend is usable."""
-        if backend == BACKEND_MOCK:
-            return None
+        backend_key = backend.lower()
+        if backend_key in self._reason_cache:
+            return self._reason_cache[backend_key]
 
-        if backend not in ALL_BACKENDS:
-            return f"Unknown backend: {backend}"
+        reason: str | None = None
+        if backend_key == BACKEND_MOCK:
+            reason = None
+        elif backend_key not in ALL_BACKENDS:
+            reason = f"Unknown backend: {backend}"
+        elif not self._check_basic_dependencies(backend_key):
+            required = BACKEND_REQUIREMENTS.get(backend_key, ())
+            pkg_names = BACKEND_PACKAGE_NAMES.get(backend_key, required)
+            missing = [
+                pkg_name
+                for req, pkg_name in zip(required, pkg_names, strict=True)
+                if not deps.has(req)
+            ]
+            missing_list = missing or list(pkg_names)
+            reason = f"Missing dependencies: {', '.join(missing_list)}"
+        else:
+            conflict = self._check_known_conflicts(backend_key)
+            if conflict:
+                reason = f"Known conflict: {conflict}"
+            else:
+                import_error = self._check_import_compatibility(backend_key)
+                if import_error:
+                    reason = f"Import issue: {import_error}"
 
-        if not self._check_basic_dependencies(backend):
-            required = BACKEND_PACKAGE_NAMES.get(backend, ())
-            return f"Missing dependencies: {', '.join(required)}"
-
-        conflict = self._check_known_conflicts(backend)
-        if conflict:
-            return f"Known conflict: {conflict}"
-
-        import_error = self._check_import_compatibility(backend)
-        if import_error:
-            return f"Import issue: {import_error}"
-
-        return None
+        self._reason_cache[backend_key] = reason
+        return reason
 
     def is_backend_available(self, backend: str) -> bool:
         """Check if a backend is available using fast dependency and import checks.
@@ -125,19 +139,21 @@ class BackendAvailabilityChecker:
         This avoids expensive calculator instantiation while catching most
         compatibility issues through dependency analysis.
         """
-        if backend in self._cache:
-            return self._cache[backend]
+        backend_key = backend.lower()
+        if backend_key in self._cache:
+            return self._cache[backend_key]
 
-        available = self._unavailable_reason(backend) is None
-        self._cache[backend] = available
+        available = self._unavailable_reason(backend_key) is None
+        self._cache[backend_key] = available
         return available
 
     def get_availability_reason(self, backend: str) -> str:
         """Get detailed reason why a backend is or isn't available."""
-        if backend == BACKEND_MOCK:
+        backend_key = backend.lower()
+        if backend_key == BACKEND_MOCK:
             return "Always available"
 
-        reason = self._unavailable_reason(backend)
+        reason = self._unavailable_reason(backend_key)
         return "Available" if reason is None else reason
 
     def get_available_backends(self, include_mock: bool = True) -> list[str]:
@@ -148,6 +164,7 @@ class BackendAvailabilityChecker:
         """Clear the availability cache (useful for testing)."""
         self._cache.clear()
         self._conflict_cache.clear()
+        self._reason_cache.clear()
 
 
 # Global instance
@@ -228,7 +245,7 @@ def get_backend_error_message(backend: str) -> str:
     """
     reason = get_availability_reason(backend)
 
-    if backend == BACKEND_MOCK:
+    if backend.lower() == BACKEND_MOCK:
         return f"Backend '{backend}': {reason}"
 
     cmd = format_install_command(backend)
@@ -269,11 +286,15 @@ def get_available_backends_with_logging(
 
 
 def get_available_ml_backends(verbose: bool = False) -> list[str]:
-    """Get list of ML backends that are available (excludes mock)."""
-    return get_available_backends_with_logging(
-        include_mock=False,
-        verbose=verbose,
-    )
+    """Get list of ML backends that are available (excludes mock and pyscf)."""
+    available = [b for b in ML_BACKENDS if is_backend_available(b)]
+    if verbose:
+        for backend in ML_BACKENDS:
+            if backend in available:
+                logger.info("  %s", backend)
+            else:
+                logger.info("  %s (%s)", backend, get_availability_reason(backend))
+    return available
 
 
 def filter_available_backends(requested_backends: list[str], verbose: bool = False) -> list[str]:

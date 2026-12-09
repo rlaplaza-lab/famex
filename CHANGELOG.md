@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Hardened path security (`famex/utils/path_security.py`): reject `$` shell-expansion markers anywhere inside path components while allowing mid-filename `~`, block `%2f`/`%5c`/`%00` encoded traversal markers and trailing-newline `is_safe_relative_path` bypasses, sanitize characters under `allow_path_sep=True`, and raise `PathSecurityError` on invalid output path types.
+- Hardened model cache and CLI verification (`famex/backends/cache.py`, `famex/cli/cache_commands.py`): strictly reject traversal/symlink/mismatched metadata filenames, delegate `famex cache verify` to `ModelCache.verify_entries()` with non-zero exit on corruption, use atomic temp-file swaps for model/metadata writes, unlink tracked cache files instead of `shutil.rmtree(cache_dir)`, and enforce HTTPS-only URLs, optional SHA-256 verification, and streamed byte caps on downloads.
+- Added output/input path validation across `save_results_json` (with atomic writes), early CLI `--output` checks (including `--dry-run`), `write_vibrational_modes` `filename_prefix` sanitization, `PETPotential` checkpoint paths, `AIMNet2` local model paths (rejecting escaping symlinks and unpinned non-registry downloads), and optimizer `trajectory`/`logfile` paths.
+- Hardened HTTP/PubChem downloads (`famex/io/http.py`, `famex/io/pubchem.py`) with URL scheme validation, `allow_redirects=False` by default, streamed response size caps, and strict `cid:` / ASCII-digit / dot-segment query validation.
+- Added deterministic node budgets and match-before-skip ordering to MCS backtracking (`famex/embed/mapping.py`) to prevent exponential DoS.
+
+### Changed
+
+- `Explorer.from_file` and `Explorer.load_structure` consistently select the last frame (`geom[-1]`), matching `load_atoms_from_path`, with updated warning/docstring messages and empty-list guards.
+- Multi-structure strategies (`path:neb`, `path:cineb`, `ts:cineb`, `ts:interpolate`, `ts:growing_string`, `minima:interpolate`, and `NEBOptimizer`) now strictly reject unknown keyword arguments (`TypeError`), splitting NEB filter keys (`rmsd_threshold`, `energy_threshold`) from optimizer keys.
+- Scoped `--ts-kw` strictly to `famex ts` and aligned `--mode-frames` minimum (`>= 3`) with `write_vibrational_modes`.
+- Removed unused `parent` field/parameter from `TimingEntry` and `PerformanceProfiler.profile_section`; fixed re-entrant same-name sections.
+- Removed eager `famex.analysis.hessian` import from `famex/core/protocols.py` and cached lazy exports in `famex/__init__.py` and `famex/core/__init__.py`.
+- Performance improvements: precomputed per-molecule distance bounds and `_UFFModel` across conformer trials with `O(N^2)` MDS double-centering and depth-4 topological BFS (`famex/embed`); cached fixed NEB endpoints per band optimization; skipped fixed endpoints in IDPP relaxation; precomputed projected gradients and `subset_by_index=[0, 0]` in restricted P-RFO steps; eliminated 0%-hit RMSD cache and checked energies before Kabsch SVD in `PathManager.filter_redundant_structures`; avoided redundant Hessian recomputation on 0-step frequency cleanup attempt 1; deferred clean-copy creation in `core/file_io.py` to `OSError` retries only; and enabled lazy nuclear gradient evaluation in `PySCFPotential`.
+
+### Fixed
+
+- **Analysis & Thermochemistry**:
+  - Fixed sign inversion (`-H` instead of `+H`) in symmetry-reduced finite-difference Hessians (`famex/analysis/symmetry_fd.py`) by negating ASE forces to energy gradients.
+  - Fixed `EnergyBasedHessianCalculator` halving off-diagonal Hessian elements prior to symmetrization.
+  - Unwrapped `SymmetryCalculatorWrapper` during displaced FD and noise-estimation force evaluations so symmetry-breaking displacements are never projected or crashed.
+  - Fixed `ThermodynamicProperties.calculate_complete_thermodynamics` calling `calc.get_potential_energy()` without `self.atoms` (preventing fresh-calculator crashes and stale displaced-geometry energies).
+  - Corrected six rotational symmetry numbers (`S4=2`, `S6=3`, `S8=4`, `T=12`, `O=24`, `I=60`) and fixed `_linear_rotational_temperature` outlier selection for near-linear molecules.
+  - Fixed `FrequencyAnalysis` direct-frequency `_ensure_calculated` crash, stale cache invalidation on `calculate_hessian`, `threshold` propagation in `is_transition_state`/`is_minima`, unsorted `indices` handling in ASE `VibrationsData`, and adaptive FD delta search failure handling / Richardson order scaling.
+- **Optimizers**:
+  - Fixed dead trust-radius adaptation inside `run_ts_optimization_loop` (syncing `optimizer.trust_radius`), `NaN` step rejection, constrained-position readback, and duplicate Hessian/frame emission on rejected steps.
+  - Fixed `ProfilerCalculatorWrapper` unconditionally advertising `get_hessian`, and fixed `SymmetryCalculatorWrapper` / `ProfilerCalculatorWrapper` ASE contracts (`allow_calculation=False`, `system_changes=None`, `reset()`, `results` sync, property-based Hessian projection) and `VerboseOptimizerWrapper` resource forwarding.
+  - Fixed `HessianOptimizerBase` BFGS skipping the first update after every full Hessian, `initial_hessian` being overwritten on step 1, step-0 convergence check and off-by-one step budget, `make_atoms_hessp` vector normalization & position restoration, `lowest_eigenpair` crashes on diatomics (`n <= 9`), and null-mode filtering in `select_transition_mode`.
+- **Potentials & Backends**:
+  - Fixed AIMNet2 `calculate_batch` `float32` coordinate precision loss (`spatial_offset = 1e3`) and cross-molecule long-range Coulomb leakage by masking neighbor lists per `mol_idx`, plus `.eval()`/`no_grad()`/graph-retention cleanup.
+  - Fixed TorchSim batched LBFGS convergence norm ($L_\infty \to L_2$ per-atom `fmax`), constraint bypass, `_prepare_batch_atoms` propagation, and `step == 0` reporting.
+  - Preserved `FAMEXError`/`DependencyError` in `load_backend_calculator` and `_get_calculator_generic`, fixed `CalculatorRegistry.register()` case normalization, fixed `DependencyManager` cache poisoning and FairChem alias `require()`, fixed `get_available_ml_backends()` excluding `pyscf`, and fixed charge/spin/stale-`results` handling across `TBLite`, `Orb`, `UMA`, `MACE`, `SO3LR`, `PET`, `Mock`, and `BasePotential`.
+- **Core, Constraints, Strategies, IO, Embed & CLI**:
+  - Replaced one-sided ASE `Hookean` in `HarmonicBondConstraint` with a symmetric two-sided `HarmonicBondASEConstraint`, combined multiple `FixInternalsConstraint` entries into one coupled `FixInternals`, deduplicated pre-made ASE constraints in `parse_constraints`, and hardened `parse_constraint_string`.
+  - Refreshed `MolecularSymmetry` in `Explorer.load_structure()` and per-structure `calculate_frequencies(atoms=...)`, and fixed `charge_spin` `None` handling and `atoms.info` sync.
+  - Fixed `ml_warnings.suppress_ml_warnings()` repeated-call no-op and nested-pop restoration bug with thread-safe locking.
+  - Fixed `irc.py` unbounded per-step constraint accumulation, `growing_string.py` `None` handling / right-frontier index / unreachable deactivation check, `inject_initial_hessian` and `cleanup_frequency_*` crashing non-Hessian/Sella optimizers, `ts_cineb`/`ts_interpolate` `record_history` forwarding, `finalize_ts_frequency_result` 3-key stub overwrite, `minima_interpolate` batched LBFGS gating, `ts.py` cleanup/validation ordering, `ts_dhs.py` step stability, and ASE `.set_positions()` constraint enforcement.
+  - Fixed `read_xyz_with_metadata` losing `Geometry.charge`/`mult` on round-trip, `align_endpoints` charge/spin reconciliation order and `dock_fragments` origin re-centering, `solve_mapping` H-shift bond conservation and optimal H assignment, `IDPP` coincident-atom `NaN` crash, `Geodesic` large-molecule divergence, `rdkit_embed` overlapping disconnected fragments and `add_h=False` bracket-H multiplicity, and CLI nested NumPy/`None` JSON serialization and multi-image frequency summaries.
+  - Isolated cache unit tests to `tmp_path` so running `pytest` no longer clears the user's real `~/.famex` model cache.
+
 ## [0.6.3] - 2026-12-08
 
 ### Changed

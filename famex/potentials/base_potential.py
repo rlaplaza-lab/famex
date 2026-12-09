@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+from ase.calculators.calculator import compare_atoms
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,6 +56,8 @@ class BasePotential:
 
     """
 
+    implemented_properties: list[str] = []
+
     def __init__(self, **kwargs: Any) -> None:
         """Initialize the base potential calculator.
 
@@ -77,10 +80,11 @@ class BasePotential:
         # ASE-style state
         self.atoms: Atoms | None = None
         self.results: dict[str, Any] = {}
+        self._results_atoms_copy: Atoms | None = None
 
         # Subclasses define class-level implemented_properties; kwargs may override.
         if "implemented_properties" in kwargs:
-            self.implemented_properties = kwargs["implemented_properties"]
+            self.implemented_properties = list(kwargs["implemented_properties"])
 
         # Batch evaluation support
         self._supports_batch_evaluation: bool = kwargs.get("supports_batch_evaluation", False)
@@ -94,10 +98,12 @@ class BasePotential:
         """Perform minimal setup for calculation.
 
         Subclasses should call this via super().calculate(...) to ensure
-        ``self.atoms`` is set and default properties are applied.
+        ``self.atoms`` is set and stale ``self.results`` are cleared.
         """
         if atoms is not None:
             self.atoms = atoms
+        self.results = {}
+        self._results_atoms_copy = self.atoms.copy() if self.atoms is not None else None
 
     def _prepare_calculation(self, atoms: Atoms | None = None) -> Any | None:
         """Prepare for a calculation by setting atoms and ensuring backend is loaded.
@@ -150,9 +156,7 @@ class BasePotential:
         calc = self.ensure_loaded()
         if calc is None:
             label = self.backend or self.__class__.__name__
-            msg = f"Failed to load {label} calculator"
-            logger.error("Failed to load %s calculator", label)
-            raise RuntimeError(msg)
+            raise RuntimeError(f"Failed to load {label} calculator")
         return calc
 
     @staticmethod
@@ -212,10 +216,18 @@ class BasePotential:
         mult = getattr(self, "mult", None)
         default_charge = int(getattr(self, "default_charge", 0))
         default_spin = int(getattr(self, "default_spin", 1))
+        info_charge = info.get("charge")
+        info_spin = info.get("spin")
+        if info_spin is None:
+            info_spin = info.get("mult")
         resolved_charge = (
-            int(charge) if charge is not None else int(info.get("charge", default_charge))
+            int(charge)
+            if charge is not None
+            else int(default_charge if info_charge is None else info_charge)
         )
-        resolved_mult = int(mult) if mult is not None else int(info.get("spin", default_spin))
+        resolved_mult = (
+            int(mult) if mult is not None else int(default_spin if info_spin is None else info_spin)
+        )
         if resolved_mult == 0:
             resolved_mult = 1
         if resolved_mult < 1:
@@ -223,17 +235,31 @@ class BasePotential:
             raise ValueError(msg)
         return resolved_charge, resolved_mult
 
+    def _results_are_stale(self, atoms: Atoms | None = None) -> bool:
+        """Return True if cached ``self.results`` do not match ``atoms``."""
+        reference = getattr(self, "_results_atoms_copy", None)
+        if atoms is not None:
+            baseline = reference if reference is not None else self.atoms
+            if baseline is None:
+                return True
+            return bool(compare_atoms(baseline, atoms))
+        if reference is not None and self.atoms is not None:
+            return bool(compare_atoms(reference, self.atoms))
+        return False
+
     def get_property(
         self, prop: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
         """Get energy, forces, or hessian via the ASE property protocol."""
-        if atoms is not None:
-            self.atoms = atoms
-
         if not allow_calculation:
+            if self._results_are_stale(atoms):
+                return None
             if prop in self.results:
                 return self.results[prop]
             return None
+
+        if atoms is not None:
+            self.atoms = atoms
 
         if prop == "energy":
             return self.get_potential_energy(atoms)
@@ -300,16 +326,18 @@ class BasePotential:
 
         return results
 
+    def _require_atoms(self) -> Atoms:
+        if self.atoms is None:
+            raise ValueError("No atoms provided for calculation")
+        return self.atoms
+
     def _finalize_hessian(
         self,
         hessian_np: np.ndarray,
         *,
         symmetrize: bool = True,
     ) -> np.ndarray:
-        if self.atoms is None:
-            msg = "No atoms provided for Hessian finalization"
-            raise ValueError(msg)
-        n_atoms = len(self.atoms)
+        n_atoms = len(self._require_atoms())
         hessian_np = coerce_square_hessian_shape(
             np.asarray(hessian_np, dtype=np.float64),
             n_atoms,
@@ -317,6 +345,8 @@ class BasePotential:
         if symmetrize:
             hessian_np = symmetrize_hessian(hessian_np)
         self.results["hessian"] = hessian_np
+        if self.atoms is not None:
+            self._results_atoms_copy = self.atoms.copy()
         return hessian_np
 
     def _hessian_via_finite_differences(
@@ -326,12 +356,9 @@ class BasePotential:
         verbose: int = 0,
     ) -> np.ndarray:
         """Fallback Hessian from central finite differences of forces."""
-        if self.atoms is None:
-            msg = "No atoms provided for Hessian calculation"
-            raise ValueError(msg)
         return np.asarray(
             HessianCalculator(
-                self.atoms,
+                self._require_atoms(),
                 cast("CalculatorProtocol", self),
                 delta=delta,
                 verbose=verbose,

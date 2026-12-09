@@ -41,13 +41,23 @@ class TestDeviceUtilities:
     def test_get_optimal_device_auto_detect_cpu(self, _mock_cuda):
         assert get_optimal_device(None) == "cpu"
 
-    @patch("famex.utils.device.is_cuda_available", return_value=False)
-    def test_get_optimal_device_no_torch(self, _mock_cuda):
-        assert get_optimal_device(None) == "cpu"
+    def test_is_cuda_available_handles_missing_torch_and_runtime_error(self, monkeypatch):
+        from famex.backends.dependencies import deps
+        from famex.utils.device import is_cuda_available
 
-    @patch("famex.utils.device.is_cuda_available", return_value=False)
-    def test_get_optimal_device_import_error(self, _mock_cuda):
-        assert get_optimal_device(None) == "cpu"
+        is_cuda_available.cache_clear()
+        try:
+            monkeypatch.setattr(deps, "has", lambda name: False)
+            assert is_cuda_available() is False
+
+            is_cuda_available.cache_clear()
+            monkeypatch.setattr(deps, "has", lambda name: True)
+            monkeypatch.setattr(
+                deps, "get", lambda name: (_ for _ in ()).throw(RuntimeError("bad driver"))
+            )
+            assert is_cuda_available() is False
+        finally:
+            is_cuda_available.cache_clear()
 
     def test_resolve_backend_device_tblite_defaults_cpu(self):
         assert resolve_backend_device("tblite", None) == "cpu"

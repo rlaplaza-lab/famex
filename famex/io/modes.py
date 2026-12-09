@@ -28,6 +28,20 @@ def modes_output_dir(output_path: str | Path) -> Path:
     return path.with_name(f"{path.stem}_modes")
 
 
+def _validate_filename_prefix(filename_prefix: str) -> str:
+    if not isinstance(filename_prefix, str):
+        raise ValueError("filename_prefix must be a string")
+    if (
+        "/" in filename_prefix
+        or "\\" in filename_prefix
+        or ".." in filename_prefix
+        or "\x00" in filename_prefix
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in filename_prefix)
+    ):
+        raise ValueError(f"Unsafe filename_prefix: {filename_prefix!r}")
+    return filename_prefix
+
+
 def write_vibrational_modes(
     atoms: Atoms,
     frequency_result: dict[str, Any],
@@ -75,8 +89,8 @@ def write_vibrational_modes(
         Paths written, in mode order.
 
     """
-    if amplitude <= 0:
-        msg = "amplitude must be positive"
+    if not np.isfinite(amplitude) or amplitude <= 0:
+        msg = "amplitude must be a positive finite number"
         raise ValueError(msg)
     if nframes < 3:
         msg = "nframes must be at least 3"
@@ -84,11 +98,12 @@ def write_vibrational_modes(
     if which not in ("all", "imaginary"):
         msg = f"which must be 'all' or 'imaginary', got {which!r}"
         raise ValueError(msg)
+    _validate_filename_prefix(filename_prefix)
 
     frequencies, normal_modes = _frequencies_and_modes(frequency_result)
     selected = _select_mode_indices(frequencies, which, mode_indices)
     atom_indices = mode_atom_indices(len(atoms), normal_modes, frequency_result)
-    if atom_indices is None:
+    if not atom_indices:
         msg = (
             f"Normal mode length {normal_modes.shape[0]} does not match "
             f"{len(atoms)} atoms or the frequency result indices"
@@ -97,14 +112,22 @@ def write_vibrational_modes(
 
     destination = validate_output_path(Path(output_dir))
     destination.mkdir(parents=True, exist_ok=True)
+    resolved_destination = destination.resolve()
+    fixed = fixed_atom_indices(atoms)
     written: list[str] = []
     for column in selected:
         frequency = float(frequencies[column])
+        if not np.isfinite(frequency):
+            msg = f"Mode {column} has non-finite frequency {frequency!r}"
+            raise ValueError(msg)
         direction = _scaled_mode(
             normal_modes[:, column], atom_indices, len(atoms), amplitude, column
         )
-        frames = _oscillate(atoms, direction, nframes, column, frequency)
+        frames = _oscillate(atoms, direction, nframes, column, frequency, fixed=fixed)
         filename = destination / f"{filename_prefix}mode_{column:03d}_{frequency:.1f}cm-1.xyz"
+        if filename.resolve().parent != resolved_destination:
+            msg = f"Resolved mode output path escapes output_dir: {filename}"
+            raise ValueError(msg)
         write_xyz_with_metadata(frames, filename)
         written.append(str(filename))
     return written
@@ -171,7 +194,13 @@ def _scaled_mode(
     mode_index: int,
 ) -> np.ndarray:
     """Return an (n_atoms, 3) displacement whose largest atom moves by ``amplitude``."""
+    if not atom_indices:
+        msg = "atom_indices must be non-empty"
+        raise ValueError(msg)
     local = np.asarray(mode_column, dtype=float).reshape(len(atom_indices), 3)
+    if not np.all(np.isfinite(local)):
+        msg = f"Mode {mode_index} contains non-finite displacements"
+        raise ValueError(msg)
     max_length = float(np.linalg.norm(local, axis=1).max())
     if max_length == 0.0:
         msg = f"Mode {mode_index} has zero displacement"
@@ -184,19 +213,20 @@ def _scaled_mode(
     return displacement
 
 
-def _displace(atoms: Atoms, displacement: np.ndarray) -> Atoms:
+def _displace(
+    atoms: Atoms,
+    displacement: np.ndarray,
+    *,
+    fixed: np.ndarray | None = None,
+) -> Atoms:
     """Copy ``atoms`` and apply a Cartesian displacement that honors constraints."""
     frame = cast(Atoms, atoms.copy())
     shift = np.array(displacement, dtype=float, copy=True)
-    fixed = fixed_atom_indices(frame)
-    if fixed.size:
-        shift[fixed] = 0.0
+    fixed_idx = fixed_atom_indices(frame) if fixed is None else fixed
+    if fixed_idx.size:
+        shift[fixed_idx] = 0.0
 
     new_positions = frame.positions + shift
-    for constraint in frame.constraints:
-        adjust_positions = getattr(constraint, "adjust_positions", None)
-        if adjust_positions is not None:
-            adjust_positions(frame, new_positions)
     frame.set_positions(new_positions)
     return frame
 
@@ -207,11 +237,14 @@ def _oscillate(
     nframes: int,
     mode_index: int,
     frequency: float,
+    *,
+    fixed: np.ndarray | None = None,
 ) -> list[Atoms]:
+    fixed_idx = fixed_atom_indices(atoms) if fixed is None else fixed
     frames: list[Atoms] = []
     for step in range(nframes):
         phase = np.sin(2.0 * np.pi * step / nframes)
-        frame = _displace(atoms, phase * direction)
+        frame = _displace(atoms, phase * direction, fixed=fixed_idx)
         frame.info["mode"] = mode_index
         frame.info["frequency"] = frequency
         frames.append(frame)

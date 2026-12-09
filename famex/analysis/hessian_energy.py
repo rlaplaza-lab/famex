@@ -14,7 +14,7 @@ import numpy as np
 from ase import Atoms
 
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, CalculatorProtocol
-from famex.analysis.symmetry import finalize_assembled_hessian
+from famex.analysis.symmetry import finalize_assembled_hessian, unwrap_symmetry_calculator
 from famex.analysis.utils import validate_indices
 from famex.utils.logging import get_famex_logger
 
@@ -100,7 +100,7 @@ class EnergyBasedHessianCalculator:
             raise ValueError(msg)
 
         # Validate delta
-        if delta <= 0:
+        if not np.isfinite(delta) or delta <= 0:
             msg = f"delta must be positive, got {delta}"
             raise ValueError(msg)
 
@@ -171,7 +171,9 @@ class EnergyBasedHessianCalculator:
         for i in range(n_coords):
             for j in range(i, n_coords):
                 try:
-                    hessian[i, j] = self._compute_cross_derivative(i, j)
+                    val = self._compute_cross_derivative(i, j)
+                    hessian[i, j] = val
+                    hessian[j, i] = val
                     completed += 1
 
                     if completed % 10 == 0:
@@ -205,8 +207,12 @@ class EnergyBasedHessianCalculator:
     def _get_reference_energy(self) -> float:
         """Equilibrium energy used for diagonal stencil reuse."""
         atoms = self.atoms.copy()
-        atoms.calc = self.calculator
-        return float(atoms.get_potential_energy())
+        atoms.calc = unwrap_symmetry_calculator(self.calculator)
+        energy = float(atoms.get_potential_energy())
+        if not np.isfinite(energy):
+            msg = "Calculator returned non-finite reference energy"
+            raise RuntimeError(msg)
+        return energy
 
     def _compute_cross_derivative(self, i: int, j: int) -> float:
         """Compute H_ij via 4-point energy stencil; diagonal reuses E0."""
@@ -239,7 +245,7 @@ class EnergyBasedHessianCalculator:
         atoms_displaced = self.atoms.copy()
         atoms_displaced.positions[atom_i, coord_i] += disp_i * self.delta
         atoms_displaced.positions[atom_j, coord_j] += disp_j * self.delta
-        atoms_displaced.calc = self.calculator
+        atoms_displaced.calc = unwrap_symmetry_calculator(self.calculator)
         energy = float(atoms_displaced.get_potential_energy())
         if not np.isfinite(energy):
             msg = "Calculator returned non-finite energy at displacement"

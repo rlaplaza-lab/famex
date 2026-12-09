@@ -12,12 +12,14 @@ from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
 from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
 from famex.optimizers.sella_utils import is_sella_optimizer
 from famex.strategies.helpers import (
+    INITIAL_HESSIAN_OPTIMIZER_ALIASES,
     TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
     TRUST_OPTIMIZER_ALIASES,
     StationaryPointTarget,
     _get_local_optimizer_class,
-    profiler_section,
+    strip_cleanup_frequency_kwargs,
 )
+from famex.strategies.kwargs_policy import inject_initial_hessian
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
 from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
@@ -61,6 +63,7 @@ def target_imaginary_count(target: StationaryPointTarget) -> int:
 
 def prepare_minima_hessian_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str, Any]:
     opt_kwargs = dict(getattr(explorer, "optimizer_kwargs", {}) or {})
+    strip_cleanup_frequency_kwargs(opt_kwargs)
     normalized_name = optimizer_name.lower()
 
     if is_sella_optimizer(normalized_name):
@@ -80,9 +83,12 @@ def prepare_minima_hessian_optimizer_kwargs(optimizer_name: str, explorer: Any) 
         if normalized_name in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES:
             opt_kwargs["hessian_method"] = "finite_differences"
 
-    from famex.strategies.helpers import _inject_initial_hessian  # circular
-
-    _inject_initial_hessian(opt_kwargs, explorer)
+    inject_initial_hessian(
+        opt_kwargs,
+        explorer,
+        optimizer_name=normalized_name,
+        allowed_optimizers=INITIAL_HESSIAN_OPTIMIZER_ALIASES,
+    )
     return opt_kwargs
 
 
@@ -127,11 +133,6 @@ def _apply_constrained_displacement(atoms: Atoms, displacement: np.ndarray) -> N
     _zero_fixed_displacements(displacement, fixed_atom_indices(atoms))
 
     new_positions = atoms.positions + displacement
-    for constraint in atoms.constraints:
-        adjust_positions = getattr(constraint, "adjust_positions", None)
-        if adjust_positions is not None:
-            adjust_positions(atoms, new_positions)
-
     atoms.set_positions(new_positions)
 
 
@@ -198,6 +199,7 @@ def _perturb_along_modes(
         for local_index, atom_index in enumerate(atom_indices):
             displacement[atom_index] += scaled_mode[local_index]
 
+    _zero_fixed_displacements(displacement, fixed_atom_indices(atoms))
     if not np.any(displacement):
         return False
 
@@ -276,6 +278,11 @@ def run_frequency_cleanup(
         desired_count,
     )
 
+    best_positions = atoms.positions.copy()
+    best_freq_result = frequency_result
+    best_distance = abs(relevant_imaginary_count(frequency_result, target) - desired_count)
+    best_converged: bool | None = None
+
     for attempt_idx in range(1, max_attempts + 1):
         n_imaginary_before = relevant_imaginary_count(frequency_result, target)
 
@@ -294,31 +301,58 @@ def run_frequency_cleanup(
 
         opt_class = _get_local_optimizer_class(cleanup_optimizer)
         opt_kwargs = prepare_optimizer_kwargs(cleanup_optimizer, explorer)
+        if attempt_idx > 1:
+            opt_kwargs.pop("initial_hessian", None)
         opt_kwargs.setdefault("verbose", verbose)
         if profiler is not None:
             opt_kwargs["profiler"] = profiler
 
+        positions_before_opt = atoms.positions.copy()
         opt = opt_class(atoms, **opt_kwargs)
-        with profiler_section(profiler, "frequency_cleanup"):
-            opt.run(fmax=fmax, steps=cleanup_steps)
+        opt.run(fmax=fmax, steps=cleanup_steps)
 
         steps_taken = StrategyUtils.get_step_count(opt) or 0
+        attempt_converged = StrategyUtils.get_convergence_status(opt, atoms)
         total_cleanup_steps += steps_taken
 
-        freq_kwargs["atoms"] = atoms
-        frequency_result = cast(dict[str, Any], explorer.calculate_frequencies(**freq_kwargs))
+        if (
+            attempt_idx == 1
+            and steps_taken == 0
+            and np.allclose(atoms.positions, positions_before_opt, atol=1e-12, rtol=0.0)
+        ):
+            logger.debug(
+                "Frequency cleanup attempt 1 took 0 steps with unchanged geometry; "
+                "reusing initial frequency analysis"
+            )
+        else:
+            freq_kwargs["atoms"] = atoms
+            frequency_result = cast(dict[str, Any], explorer.calculate_frequencies(**freq_kwargs))
+
         n_imaginary_after = relevant_imaginary_count(frequency_result, target)
+        is_clean = stationary_point_is_clean(frequency_result, target)
         attempts.append(
             {
                 "attempt": attempt_idx,
                 "optimizer": cleanup_optimizer,
                 "perturbation": perturbation,
                 "steps": steps_taken,
+                "converged": attempt_converged,
                 "n_imaginary_before": n_imaginary_before,
                 "n_imaginary_after": n_imaginary_after,
-                "is_clean": stationary_point_is_clean(frequency_result, target),
+                "is_clean": is_clean,
             }
         )
+
+        attempt_distance = abs(n_imaginary_after - desired_count)
+        if (
+            is_clean
+            or attempt_distance < best_distance
+            or (attempt_distance == best_distance and best_converged is False and attempt_converged)
+        ):
+            best_positions = atoms.positions.copy()
+            best_freq_result = frequency_result
+            best_distance = attempt_distance
+            best_converged = attempt_converged
 
         logger.info(
             "Frequency cleanup attempt %d/%d: %d -> %d relevant imaginary mode(s)",
@@ -328,18 +362,25 @@ def run_frequency_cleanup(
             n_imaginary_after,
         )
 
-        if stationary_point_is_clean(frequency_result, target):
+        if is_clean:
             logger.info("Frequency cleanup succeeded after %d attempt(s)", attempt_idx)
             break
-    final_imaginary_count = relevant_imaginary_count(frequency_result, target)
+
     if not stationary_point_is_clean(frequency_result, target):
+        if best_freq_result is not frequency_result:
+            atoms.set_positions(best_positions)
+            frequency_result = best_freq_result
+        final_imaginary_count = relevant_imaginary_count(frequency_result, target)
         logger.warning(
             "Frequency cleanup finished without reaching target "
             "(%d relevant imaginary mode(s), wanted %d)",
             final_imaginary_count,
             desired_count,
         )
-    cleanup_summary = {
+    else:
+        final_imaginary_count = relevant_imaginary_count(frequency_result, target)
+
+    cleanup_summary: dict[str, Any] = {
         "attempts": attempts,
         "skipped": False,
         "optimizer": cleanup_optimizer,
@@ -348,4 +389,6 @@ def run_frequency_cleanup(
         "final_imaginary_count": final_imaginary_count,
         "is_clean": stationary_point_is_clean(frequency_result, target),
     }
+    if best_converged is not None:
+        cleanup_summary["converged"] = best_converged
     return atoms, frequency_result, total_cleanup_steps, cleanup_summary

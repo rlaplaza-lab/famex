@@ -7,6 +7,15 @@ from typing import Any
 from ase import Atoms
 
 from famex.backends.constants import (
+    BACKEND_AIMNET2,
+    BACKEND_MACE,
+    BACKEND_MOCK,
+    BACKEND_ORB,
+    BACKEND_PET,
+    BACKEND_PYSCF,
+    BACKEND_SO3LR,
+    BACKEND_TBLITE,
+    BACKEND_UMA,
     DEFAULT_MACE_MODEL,
     DEFAULT_ORB_MODEL,
     DEFAULT_PET_MODEL,
@@ -15,7 +24,7 @@ from famex.backends.constants import (
     DEFAULT_TBLITE_MODEL,
     DEFAULT_UMA_MODEL,
 )
-from famex.backends.registry import create_calculator
+from famex.backends.registry import calculator_registry, create_calculator
 from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.utils.device import resolve_backend_device
@@ -38,7 +47,7 @@ class CalculatorManager:
         verbose: int = 1,
         task_name: str | None = None,
         dftd3_functional: str | None = None,
-        molecular_symmetry: Any | None = None,
+        molecular_symmetry: Any = None,
     ) -> None:
         self.backend = backend
         self.model_name = model_name
@@ -58,24 +67,26 @@ class CalculatorManager:
             return self.model_name
 
         backend_lower = self.backend.lower()
-        if backend_lower == "uma":
+        if backend_lower == BACKEND_UMA:
             return DEFAULT_UMA_MODEL
-        if backend_lower == "aimnet2":
-            return "aimnet2"
-        if backend_lower == "mace":
+        if backend_lower == BACKEND_AIMNET2:
+            return BACKEND_AIMNET2
+        if backend_lower == BACKEND_MACE:
             return DEFAULT_MACE_MODEL
-        if backend_lower == "orb":
+        if backend_lower == BACKEND_ORB:
             return DEFAULT_ORB_MODEL
-        if backend_lower == "so3lr":
+        if backend_lower == BACKEND_SO3LR:
             return self.model_path or DEFAULT_SO3LR_MODEL
-        if backend_lower == "pet":
+        if backend_lower == BACKEND_PET:
             return DEFAULT_PET_MODEL
-        if backend_lower == "mock":
+        if backend_lower == BACKEND_MOCK:
             return "mock-model"
-        if backend_lower == "tblite":
+        if backend_lower == BACKEND_TBLITE:
             return DEFAULT_TBLITE_MODEL
-        if backend_lower == "pyscf":
+        if backend_lower == BACKEND_PYSCF:
             return DEFAULT_PYSCF_MODEL
+        if backend_lower in calculator_registry._registry:
+            return self.backend
         raise ValueError(f"Unknown backend: {self.backend!r}")
 
     def create_and_attach_calculator(
@@ -111,18 +122,22 @@ class CalculatorManager:
                 )
             self._warned_about_defaults = True
 
-        ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
+        ensure_atoms_charge_spin(
+            atoms,
+            charge,
+            spin,
+            overwrite=bool(charge_present or spin_present),
+        )
 
-        if not self._model_info_printed:
-            if not is_in_quiet_context():
-                effective_model_name = self.get_effective_model_name()
-                print_model_info(
-                    self.backend,
-                    effective_model_name,
-                    self.model_path,
-                    self.device,
-                    verbose=self.verbose,
-                )
+        if not self._model_info_printed and not is_in_quiet_context():
+            effective_model_name = self.get_effective_model_name()
+            print_model_info(
+                self.backend,
+                effective_model_name,
+                self.model_path,
+                self.device,
+                verbose=self.verbose,
+            )
             self._model_info_printed = True
 
         calc = create_calculator(

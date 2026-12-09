@@ -472,3 +472,87 @@ def test_mace_packed_and_capacity_serial_paths_match(
             atol=atol,
             rtol=0.0,
         )
+
+
+def test_torchsim_convergence_uses_euclidean_l2_norm() -> None:
+    """_max_abs_force_convergence_fn must match ASE Euclidean per-atom fmax."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from famex.potentials.torchsim_batch import _max_abs_force_convergence_fn
+
+    # Force vector [0.04, 0.04, 0.04] has L_inf=0.04 < 0.05 but L2=0.0693 >= 0.05
+    state = SimpleNamespace(
+        forces=torch.tensor(
+            [[0.04, 0.04, 0.04], [0.01, 0.01, 0.01]],
+            dtype=torch.float64,
+        ),
+        system_idx=torch.tensor([0, 1], dtype=torch.int64),
+        n_systems=2,
+        device=torch.device("cpu"),
+    )
+    conv_fn = _max_abs_force_convergence_fn(0.05)
+    flags = conv_fn(state).tolist()
+    assert flags == [False, True]
+
+
+def test_try_optimize_independent_lbfgs_skips_constrained_and_prepares_atoms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ase.constraints import FixAtoms
+
+    from famex.potentials import torchsim_batch as tsb
+
+    prepared: list[int] = []
+
+    class _PrepCalc:
+        def get_torchsim_model(self) -> object:
+            return object()
+
+        def _prepare_batch_atoms(self, atoms_list: list[Atoms]) -> None:
+            prepared.append(len(atoms_list))
+
+    atoms_constrained = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    atoms_constrained.set_constraint(FixAtoms(indices=[0]))
+    assert (
+        tsb.try_optimize_independent_lbfgs(_PrepCalc(), [atoms_constrained], fmax=0.05, max_steps=5)
+        is None
+    )
+    assert prepared == []
+
+    atoms_free = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    monkeypatch.setattr(
+        tsb,
+        "optimize_independent_lbfgs",
+        lambda _model, al, **_kw: (al, [True], [0]),
+    )
+    res = tsb.try_optimize_independent_lbfgs(_PrepCalc(), [atoms_free], fmax=0.05, max_steps=5)
+    assert res is not None
+    assert prepared == [1]
+
+
+def test_split_forces_by_system_contiguous_empty_and_out_of_order() -> None:
+    from famex.potentials.torchsim_batch import _split_forces_by_system
+
+    forces = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.float64)
+    # System 1 has 0 atoms; indices are out of order
+    idx = np.array([2, 0, 0], dtype=np.int64)
+    parts = _split_forces_by_system(forces, idx, 3)
+    assert len(parts) == 3
+    np.testing.assert_array_equal(parts[0], np.array([[4, 5, 6], [7, 8, 9]]))
+    assert parts[1].shape == (0, 3)
+    np.testing.assert_array_equal(parts[2], np.array([[1, 2, 3]]))
+
+
+def test_calculate_batch_via_torchsim_falls_back_for_unsupported_properties(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("torch")
+    from famex.potentials import torchsim_batch as tsb
+
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    pot = _CapacityAwarePotential()
+    monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
+    results = tsb.calculate_batch_via_torchsim(pot, [atoms], properties=["energy", "hessian"])
+    assert len(results) == 1
+    assert pot.single_calls == 1

@@ -33,6 +33,9 @@ _TORCH_SIM_PROBED = False
 _SINGLE_FORWARD_BYTES_CACHE: dict[tuple[Any, ...], int] = {}
 
 
+_TORCHSIM_SUPPORTED_PROPERTIES = frozenset({"energy", "forces"})
+
+
 def _single_forward_bytes_cache_key(model: Any, atoms: Atoms) -> tuple[Any, ...]:
     model_type = type(model)
     device = getattr(model, "device", None)
@@ -41,10 +44,19 @@ def _single_forward_bytes_cache_key(model: Any, atoms: Atoms) -> tuple[Any, ...]
         value = getattr(model, attr, None)
         if isinstance(value, (str, int)):
             identity.append(value)
+    param_count: int | None = None
+    parameters = getattr(model, "parameters", None)
+    if callable(parameters):
+        try:
+            param_count = sum(int(p.numel()) for p in parameters())
+        except (TypeError, AttributeError, RuntimeError):
+            param_count = None
     return (
         model_type.__module__,
         model_type.__qualname__,
         tuple(identity),
+        param_count,
+        id(model),
         str(device),
         len(atoms),
     )
@@ -237,17 +249,26 @@ def atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
 
 
 def _split_forces_by_system(forces: Any, system_idx: Any, n_systems: int) -> list[np.ndarray]:
+    if n_systems <= 0:
+        return []
     forces_np = np.asarray(
         forces.detach().cpu().numpy() if hasattr(forces, "detach") else forces,
         dtype=np.float64,
-    )
+    ).reshape(-1, 3)
     idx_np = np.asarray(
         system_idx.detach().cpu().numpy() if hasattr(system_idx, "detach") else system_idx,
         dtype=np.int64,
-    )
+    ).reshape(-1)
+    if idx_np.size == 0:
+        return [np.empty((0, 3), dtype=np.float64) for _ in range(n_systems)]
+    if idx_np.size > 1 and not bool(np.all(idx_np[1:] >= idx_np[:-1])):
+        order = np.argsort(idx_np, kind="stable")
+        idx_np = idx_np[order]
+        forces_np = forces_np[order]
+    counts = np.bincount(idx_np, minlength=n_systems)[:n_systems]
+    offsets = np.cumsum(counts)[:-1]
     return [
-        np.asarray(forces_np[idx_np == system_i], dtype=np.float64).reshape(-1, 3)
-        for system_i in range(n_systems)
+        np.asarray(part, dtype=np.float64).reshape(-1, 3) for part in np.split(forces_np, offsets)
     ]
 
 
@@ -291,10 +312,10 @@ def _max_abs_force_convergence_fn(force_tol: float) -> Any:
     import torch
 
     def convergence_fn(state: Any, _last_energy: Any = None) -> Any:
-        abs_forces = state.forces.abs().reshape(state.forces.shape[0], -1).max(dim=1).values
+        force_norms = torch.linalg.vector_norm(state.forces, dim=-1)
         per_system = torch.zeros(
-            state.n_systems, device=state.device, dtype=abs_forces.dtype
-        ).scatter_reduce(0, state.system_idx, abs_forces, reduce="amax")
+            state.n_systems, device=state.device, dtype=force_norms.dtype
+        ).scatter_reduce(0, state.system_idx, force_norms, reduce="amax")
         return per_system < force_tol
 
     return convergence_fn
@@ -361,10 +382,11 @@ def optimize_independent_lbfgs(
         if forces_np is None:
             converged_flags = [False] * len(atoms_list)
         else:
-            converged_flags = [
-                bool(np.max(np.abs(forces_np[system_idx == system_i])) < fmax)
-                for system_i in range(len(atoms_list))
-            ]
+            converged_flags = []
+            for system_i in range(len(atoms_list)):
+                f_sys = forces_np[system_idx == system_i]
+                max_norm = float(np.max(np.linalg.norm(f_sys, axis=1))) if len(f_sys) > 0 else 0.0
+                converged_flags.append(max_norm < fmax)
 
     step_attr = getattr(final_state, "step", max_steps)
     if isinstance(step_attr, (list, tuple, np.ndarray)) or (
@@ -372,7 +394,8 @@ def optimize_independent_lbfgs(
     ):
         steps_taken = [int(x) for x in step_attr]
     else:
-        steps_taken = [int(step_attr or max_steps)] * len(atoms_list)
+        step_val = max_steps if step_attr is None else int(step_attr)
+        steps_taken = [step_val] * len(atoms_list)
     if len(converged_flags) != len(atoms_list):
         converged_flags = ([False] * len(atoms_list))[: len(atoms_list)]
     if len(steps_taken) != len(atoms_list):
@@ -390,6 +413,9 @@ def calculate_batch_via_torchsim(
     model = potential.get_torchsim_model() if hasattr(potential, "get_torchsim_model") else None
     if model is None:
         raise NotImplementedError(f"Batch evaluation not supported by {type(potential).__name__}")
+
+    if properties is not None and not set(properties).issubset(_TORCHSIM_SUPPORTED_PROPERTIES):
+        return serial_calculate_batch(potential, atoms, properties)
 
     if not packed_forward_fits(model, atoms):
         return serial_calculate_batch(potential, atoms, properties)
@@ -432,6 +458,19 @@ def get_torchsim_model_from_calculator(calculator: Any) -> Any | None:
     return None
 
 
+def _prepare_calculator_batch_atoms(calculator: Any, atoms_list: Sequence[Atoms]) -> None:
+    """Invoke ``_prepare_batch_atoms`` on ``calculator`` or a wrapped potential."""
+    seen: set[int] = set()
+    current = calculator
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        prepare = getattr(current, "_prepare_batch_atoms", None)
+        if callable(prepare):
+            prepare(atoms_list)
+            return
+        current = getattr(current, "calculator", None)
+
+
 def try_optimize_independent_lbfgs(
     calculator: Any,
     atoms_list: list[Atoms],
@@ -440,11 +479,15 @@ def try_optimize_independent_lbfgs(
     max_steps: int,
 ) -> tuple[list[Atoms], list[bool], list[int]] | None:
     """Run batched LBFGS when a TorchSim model is available; else return ``None``."""
+    atoms_seq = list(atoms_list)
+    if any(getattr(atoms, "constraints", None) for atoms in atoms_seq):
+        return None
     model = get_torchsim_model_from_calculator(calculator)
     if model is None:
         return None
     try:
-        return optimize_independent_lbfgs(model, list(atoms_list), fmax=fmax, max_steps=max_steps)
+        _prepare_calculator_batch_atoms(calculator, atoms_seq)
+        return optimize_independent_lbfgs(model, atoms_seq, fmax=fmax, max_steps=max_steps)
     except _TORCHSIM_PROBE_ERRORS as exc:
         logger.debug("Batched LBFGS unavailable; caller should fall back: %s", exc)
         return None

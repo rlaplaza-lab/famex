@@ -52,7 +52,6 @@ class TimingEntry:
     start_time: float
     end_time: float | None = None
     duration: float | None = None
-    parent: str | None = None
 
     def finish(self) -> float:
         """Mark timing as finished and calculate duration."""
@@ -65,7 +64,7 @@ class PerformanceProfiler:
     """Comprehensive performance profiler for FAMEX operations.
 
     Tracks timing, memory usage, calculator calls, and resource utilization
-    with hierarchical timing contexts and fine-grained metrics.
+    with named timing contexts and fine-grained metrics.
 
     Example:
         profiler = PerformanceProfiler()
@@ -88,7 +87,7 @@ class PerformanceProfiler:
             "hessian": 0,
             "optimizer_steps": 0,
         }
-        self._active_timings: dict[str, TimingEntry] = {}
+        self._active_timings: dict[str, list[TimingEntry]] = {}
         self._start_time = time.perf_counter()
 
         # GPU detection (must be done before memory info)
@@ -100,14 +99,14 @@ class PerformanceProfiler:
     def _get_memory_info(self) -> MemoryInfo:
         """Get current memory usage information."""
         psutil = _get_psutil()
-        if psutil is None:
-            # psutil not available, return minimal info
-            return MemoryInfo(ram_mb=0.0, gpu_mb=None, ram_percent=0.0, gpu_percent=None)
-
-        process = psutil.Process(os.getpid())
-        ram_info = process.memory_info()
-        ram_mb = ram_info.rss / 1024 / 1024  # Convert to MB
-        ram_percent = process.memory_percent()
+        if psutil is not None:
+            process = psutil.Process(os.getpid())
+            ram_info = process.memory_info()
+            ram_mb = ram_info.rss / 1024 / 1024  # Convert to MB
+            ram_percent = process.memory_percent()
+        else:
+            ram_mb = 0.0
+            ram_percent = 0.0
 
         gpu_mb = None
         gpu_percent = None
@@ -117,10 +116,11 @@ class PerformanceProfiler:
                 import torch
 
                 if torch.cuda.is_available():
-                    gpu_mb = torch.cuda.memory_allocated() / 1024 / 1024  # Convert to MB
+                    allocated = torch.cuda.memory_allocated()
+                    gpu_mb = allocated / 1024 / 1024  # Convert to MB
                     max_mem = torch.cuda.max_memory_allocated()
                     if max_mem > 0:
-                        gpu_percent = (torch.cuda.memory_allocated() / max_mem) * 100
+                        gpu_percent = (allocated / max_mem) * 100
             except (ImportError, RuntimeError, AttributeError):
                 pass
 
@@ -146,17 +146,21 @@ class PerformanceProfiler:
             self._calculator_calls[call_type] = count
 
     @contextmanager
-    def profile_section(self, name: str, parent: str | None = None) -> Any:
+    def profile_section(self, name: str) -> Any:
         """Context manager for timing a code section."""
-        timing = TimingEntry(name=name, start_time=time.perf_counter(), parent=parent)
+        timing = TimingEntry(name=name, start_time=time.perf_counter())
 
-        self._active_timings[name] = timing
+        self._active_timings.setdefault(name, []).append(timing)
 
         try:
             yield timing
         finally:
             timing.finish()
-            del self._active_timings[name]
+            stack = self._active_timings.get(name)
+            if stack:
+                stack.pop()
+                if not stack:
+                    del self._active_timings[name]
 
             if name not in self._timings:
                 self._timings[name] = []

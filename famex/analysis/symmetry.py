@@ -31,6 +31,7 @@ __all__ = [
     "is_path_workflow",
     "molecular_symmetry_from_calculator",
     "project_assembled_hessian",
+    "unwrap_symmetry_calculator",
 ]
 
 logger = get_famex_logger(__name__)
@@ -82,17 +83,17 @@ POINT_GROUP_SYMMETRY_NUMBERS = {
     "D6d": 12,
     "D7d": 14,
     "D8d": 16,
-    "S4": 4,
-    "S6": 6,
-    "S8": 8,
-    "T": 6,
+    "S4": 2,
+    "S6": 3,
+    "S8": 4,
+    "T": 12,
     "Th": 12,
     "Td": 12,
-    "O": 12,
+    "O": 24,
     "Oh": 24,
     "Cinfv": 1,
     "Dinfh": 2,
-    "I": 30,
+    "I": 60,
     "Ih": 60,
     "Kh": 1,
 }
@@ -148,9 +149,26 @@ def detect_symmetry_from_atoms(
         if symmetry_number <= 0:
             return 1, "C1"
         return symmetry_number, point_group
-    except (ValueError, TypeError, RuntimeError) as exc:
+    except (RuntimeError, ValueError, TypeError) as exc:
         _warn_assumption("molsymm symmetry detection failed; assuming C1 symmetry", exc)
         return 1, "C1"
+
+
+def _symmetry_number_via_molsymm(
+    atoms: Atoms,
+    point_group: str,
+    *,
+    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
+) -> int | None:
+    """Query molsymm for the rotational symmetry number of ``point_group``."""
+    try:
+        analysis = molsymm.analyze(_atomic_numbers(atoms), _positions(atoms), primary=primary)
+        if str(analysis.point_group) != point_group:
+            analysis.select_subgroup(point_group)
+        sigma = int(analysis.symmetry_number)
+        return sigma if sigma > 0 else None
+    except (RuntimeError, ValueError, TypeError):
+        return None
 
 
 def _principal_axis_lab(atoms: Atoms, analysis: Any) -> NDArray[np.float64] | None:
@@ -183,7 +201,7 @@ def endpoints_share_point_group_axis(
     try:
         analysis_a = molsymm.analyze(_atomic_numbers(atoms_a), _positions(atoms_a), primary=primary)
         analysis_b = molsymm.analyze(_atomic_numbers(atoms_b), _positions(atoms_b), primary=primary)
-    except (ValueError, TypeError, RuntimeError):
+    except (RuntimeError, ValueError, TypeError):
         return False
 
     pg = str(analysis_a.point_group)
@@ -232,19 +250,31 @@ class MolecularSymmetry:
         user_pg = self.policy.point_group
         if user_pg is not None:
             user_pg = user_pg.strip()
-            for atoms in structures:
-                self.apply_user_geometry(atoms, user_pg)
+            if not user_pg:
+                raise ValueError("A point group must be supplied to project the geometry.")
+            symmetrized_positions = [
+                self._compute_symmetrized_positions(atoms, user_pg) for atoms in structures
+            ]
+            for atoms, positions in zip(structures, symmetrized_positions, strict=True):
+                atoms.set_positions(positions)
             try:
                 self.symmetry_number = get_point_group_symmetry_number(user_pg)
                 self.resolved_point_group = user_pg
             except ValueError as exc:
-                _warn_assumption(
-                    f"Could not determine symmetry number from point group "
-                    f"'{user_pg}'. Using C1 symmetry (symmetry_number=1).",
-                    exc,
+                fallback_sigma = _symmetry_number_via_molsymm(
+                    structures[0], user_pg, primary=self.policy.primary
                 )
-                self.resolved_point_group = "C1"
-                self.symmetry_number = 1
+                if fallback_sigma is not None:
+                    self.symmetry_number = fallback_sigma
+                    self.resolved_point_group = user_pg
+                else:
+                    _warn_assumption(
+                        f"Could not determine symmetry number from point group "
+                        f"'{user_pg}'. Using C1 symmetry (symmetry_number=1).",
+                        exc,
+                    )
+                    self.resolved_point_group = "C1"
+                    self.symmetry_number = 1
         else:
             self.symmetry_number, self.resolved_point_group = detect_symmetry_from_atoms(
                 structures[0], primary=self.policy.primary
@@ -275,12 +305,7 @@ class MolecularSymmetry:
     def should_project(self) -> bool:
         return self.policy.enabled and self.active and self.resolved_point_group != "C1"
 
-    def apply_user_geometry(self, atoms: Atoms, point_group: str | None = None) -> None:
-        """Project ``atoms`` onto ``point_group`` in place, or raise ValueError."""
-        pg = (point_group or self.policy.point_group or "").strip()
-        if not pg:
-            raise ValueError("A point group must be supplied to project the geometry.")
-
+    def _compute_symmetrized_positions(self, atoms: Atoms, pg: str) -> NDArray[np.float64]:
         primary = self.policy.primary
         try:
             out = molsymm.symmetrize(
@@ -294,8 +319,15 @@ class MolecularSymmetry:
                 f"Geometry is not compatible with point group '{pg}' "
                 f"within tolerance {primary:g} Å."
             ) from exc
+        return np.asarray(out.positions, dtype=np.float64)
 
-        atoms.set_positions(np.asarray(out.positions, dtype=np.float64))
+    def apply_user_geometry(self, atoms: Atoms, point_group: str | None = None) -> None:
+        """Project ``atoms`` onto ``point_group`` in place, or raise ValueError."""
+        pg = (point_group or self.policy.point_group or "").strip()
+        if not pg:
+            raise ValueError("A point group must be supplied to project the geometry.")
+
+        atoms.set_positions(self._compute_symmetrized_positions(atoms, pg))
         self.resolved_point_group = pg
 
     def project_forces(self, atoms: Atoms, forces: NDArray[np.floating]) -> NDArray[np.float64]:
@@ -372,6 +404,26 @@ def molecular_symmetry_from_calculator(calculator: Any | None) -> MolecularSymme
     return None
 
 
+def unwrap_symmetry_calculator(calculator: Any) -> Any:
+    """Return the underlying calculator with symmetry wrappers stripped.
+
+    Displaced finite-difference and force-noise evaluations intentionally break
+    equilibrium point-group symmetry and must run on the raw underlying
+    calculator rather than a ``SymmetryCalculatorWrapper``.
+    """
+    seen: set[int] = set()
+    current = calculator
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        symmetry = getattr(current, "molecular_symmetry", None)
+        inner = getattr(current, "calculator", None)
+        if isinstance(symmetry, MolecularSymmetry) and inner is not None:
+            current = inner
+            continue
+        break
+    return current
+
+
 def project_assembled_hessian(
     atoms: Atoms,
     hessian: NDArray[np.floating],
@@ -417,17 +469,26 @@ class SymmetryHandler:
         self._point_group = "C1"
 
         if symmetry_number is not None:
-            self._symmetry_number = symmetry_number
-            self._point_group = point_group if point_group is not None else "C1"
+            if (
+                isinstance(symmetry_number, bool)
+                or not isinstance(symmetry_number, (int, np.integer))
+                or int(symmetry_number) <= 0
+            ):
+                raise ValueError(
+                    f"symmetry_number must be a positive integer, got {symmetry_number!r}"
+                )
+            self._symmetry_number = int(symmetry_number)
+            self._point_group = point_group.strip() if point_group is not None else "C1"
         elif point_group is not None:
+            cleaned_pg = point_group.strip()
             try:
-                self._symmetry_number = get_point_group_symmetry_number(point_group)
-                self._point_group = point_group
+                self._symmetry_number = get_point_group_symmetry_number(cleaned_pg)
+                self._point_group = cleaned_pg
             except ValueError as exc:
                 if warn_on_assumptions:
                     _warn_assumption(
                         f"Could not determine symmetry number from point group "
-                        f"'{point_group}'. Using C1 symmetry (symmetry_number=1).",
+                        f"'{cleaned_pg}'. Using C1 symmetry (symmetry_number=1).",
                         exc,
                     )
         elif atoms is not None:

@@ -60,10 +60,15 @@ def parse_constraints(
     elif isinstance(constraint_specs, list):
         # Handle list of pre-made ASE constraints
         if all(hasattr(c, "adjust_positions") for c in constraint_specs):
-            # Already ASE constraints - cast to ensure type safety
+            # Already ASE constraints — append unique ones to any existing constraints
             constraints = cast(list[FixConstraint], constraint_specs)
-            atoms.set_constraint(constraints)
-            return constraints
+            existing = list(getattr(atoms, "constraints", []) or [])
+            combined = list(existing)
+            for c in constraints:
+                if not any(e is c for e in combined):
+                    combined.append(c)
+            atoms.set_constraint(combined)
+            return combined
         # List of constraint specifications to parse
         constraint_strings: list[str] = []
         for spec in constraint_specs:
@@ -78,7 +83,12 @@ def parse_constraints(
     elif isinstance(constraint_specs, dict):
         msg = "Dict constraint specifications not yet implemented"
         raise NotImplementedError(msg)
-    # All cases are covered by the type signature: str | list[str] | list[FixConstraint] | dict[str, Any]
+    else:
+        msg = (  # type: ignore[unreachable]
+            f"Unsupported constraint specification type: {type(constraint_specs).__name__}. "
+            "Expected str, list[str], list[FixConstraint], or dict."
+        )
+        raise TypeError(msg)
 
     # Apply constraints to atoms and get ASE constraint list
     constraint_manager.apply_constraints(atoms)

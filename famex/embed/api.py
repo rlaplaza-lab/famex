@@ -6,9 +6,9 @@ from typing import Literal, overload
 
 import numpy as np
 
-from famex.embed.dgeom import embed_coordinates, geometry_score
+from famex.embed.dgeom import embed_coordinates, geometry_score, prepare_embed_context
 from famex.embed.mapping import AtomMapSpec, shared_atom_orders, split_reaction_smiles
-from famex.embed.parse import parse_smiles
+from famex.embed.parse import MolGraph, parse_smiles
 from famex.embed.typing import assign_parameters
 from famex.io.geometry import Geometry
 from famex.io.reaction_policy import forbid_reaction_smiles_split_sides
@@ -67,8 +67,29 @@ def _to_geometry(
         if any(value is not None for value in atom_map):
             geom.info["atom_map"] = atom_map
     if bonds is not None:
-        geom.info["bonds"] = bonds
+        geom.info["bonds"] = [list(pair) for pair in bonds]
     return geom
+
+
+def _rdkit_to_geometry(
+    text: str,
+    charge: int,
+    mult: int,
+    elements: list[str],
+    coords: np.ndarray,
+    maps: list[int],
+    bonds: list[list[int]] | None = None,
+) -> Geometry:
+    return _to_geometry(
+        text,
+        charge,
+        mult,
+        elements,
+        coords,
+        "rdkit",
+        atom_maps=maps,
+        bonds=bonds,
+    )
 
 
 def _embed_pysmiles(
@@ -77,9 +98,11 @@ def _embed_pysmiles(
     n_conf: int,
     seed: int,
     add_h: bool,
+    graph: MolGraph | None = None,
 ) -> list[Geometry]:
-    graph = parse_smiles(smiles, add_h=add_h)
+    graph = graph if graph is not None else parse_smiles(smiles, add_h=add_h)
     params = assign_parameters(graph)
+    context = prepare_embed_context(graph, params)
     n_trials = max(4, n_conf * 3)
     ranked: list[tuple[float, np.ndarray]] = []
     for attempt in range(n_trials):
@@ -90,6 +113,7 @@ def _embed_pysmiles(
                 params,
                 rng,
                 deterministic=(attempt == 0),
+                context=context,
             )
         except (np.linalg.LinAlgError, ValueError, FloatingPointError) as exc:
             logger.debug("SMILES embed attempt %s failed: %s", attempt, exc)
@@ -130,17 +154,6 @@ def _embed_pysmiles(
     ]
 
 
-def _map_spec_for_smiles(smiles: str, *, add_h: bool, embedder: EmbedderName) -> AtomMapSpec:
-    match embedder:
-        case "pysmiles":
-            return AtomMapSpec.from_mol_graph(parse_smiles(smiles, add_h=add_h))
-        case "rdkit":
-            # RDKit is an optional extra. Import it only when this backend is selected.
-            from famex.embed.rdkit_embed import prepare_rdkit_map_spec
-
-            return prepare_rdkit_map_spec(smiles, add_h=add_h)
-
-
 def embed_smiles(
     smiles: str,
     *,
@@ -178,6 +191,8 @@ def embed_smiles(
     """
     if n_conf < 1:
         raise ValueError(f"n_conf must be >= 1, got {n_conf}")
+    if seed < 0:
+        raise ValueError(f"seed must be >= 0, got {seed}")
     chosen = normalize_embedder(embedder)
     match chosen:
         case "pysmiles":
@@ -191,18 +206,7 @@ def embed_smiles(
                 n_conf=n_conf,
                 seed=seed,
                 add_h=add_h,
-                to_geometry=lambda text, charge, mult, elements, coords, maps, bonds=None: (
-                    _to_geometry(
-                        text,
-                        charge,
-                        mult,
-                        elements,
-                        coords,
-                        "rdkit",
-                        atom_maps=maps,
-                        bonds=bonds,
-                    )
-                ),
+                to_geometry=_rdkit_to_geometry,
             )
 
 
@@ -219,18 +223,53 @@ def embed_smiles_pair(
     Uses explicit OpenSMILES maps when present, otherwise MCS on heavy atoms.
     See :func:`~famex.embed.mapping.shared_atom_orders`.
     """
+    if seed < 0:
+        raise ValueError(f"seed must be >= 0, got {seed}")
     chosen = normalize_embedder(embedder)
     reactant_text = reactant.strip()
     product_text = product.strip()
-    reactant_order, product_order = shared_atom_orders(
-        _map_spec_for_smiles(reactant_text, add_h=add_h, embedder=chosen),
-        _map_spec_for_smiles(product_text, add_h=add_h, embedder=chosen),
-    )
+    if chosen == "pysmiles":
+        reactant_graph = parse_smiles(reactant_text, add_h=add_h)
+        product_graph = parse_smiles(product_text, add_h=add_h)
+        reactant_order, product_order = shared_atom_orders(
+            AtomMapSpec.from_mol_graph(reactant_graph),
+            AtomMapSpec.from_mol_graph(product_graph),
+        )
+        reactant_geom = _embed_pysmiles(
+            reactant_text, n_conf=1, seed=seed, add_h=add_h, graph=reactant_graph
+        )[0]
+        product_geom = _embed_pysmiles(
+            product_text, n_conf=1, seed=seed, add_h=add_h, graph=product_graph
+        )[0]
+    else:
+        from famex.embed.rdkit_embed import (
+            _prepare_rdkit_mol,
+            embed_with_rdkit,
+            map_spec_from_rdkit_mol,
+        )
 
-    reactant_geom = embed_smiles(reactant_text, n_conf=1, seed=seed, add_h=add_h, embedder=chosen)[
-        0
-    ]
-    product_geom = embed_smiles(product_text, n_conf=1, seed=seed, add_h=add_h, embedder=chosen)[0]
+        reactant_mol = _prepare_rdkit_mol(reactant_text, add_h=add_h)
+        product_mol = _prepare_rdkit_mol(product_text, add_h=add_h)
+        reactant_order, product_order = shared_atom_orders(
+            map_spec_from_rdkit_mol(reactant_mol),
+            map_spec_from_rdkit_mol(product_mol),
+        )
+        reactant_geom = embed_with_rdkit(
+            reactant_text,
+            n_conf=1,
+            seed=seed,
+            add_h=add_h,
+            to_geometry=_rdkit_to_geometry,
+            mol=reactant_mol,
+        )[0]
+        product_geom = embed_with_rdkit(
+            product_text,
+            n_conf=1,
+            seed=seed,
+            add_h=add_h,
+            to_geometry=_rdkit_to_geometry,
+            mol=product_mol,
+        )[0]
     return reactant_geom.reorder_atoms(reactant_order), product_geom.reorder_atoms(product_order)
 
 

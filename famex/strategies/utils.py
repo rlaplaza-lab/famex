@@ -75,6 +75,11 @@ class StrategyUtils:
                     energies.append(result["energy"])
                     forces_list.append(result["forces"])
 
+                if len(energies) != len(path):
+                    raise ValueError(
+                        f"Batch result length {len(energies)} != path length {len(path)}"
+                    )
+
             except CALCULATION_ERRORS as e:
                 logger.warning(
                     "Batch evaluation failed, falling back to individual calculations: %s",
@@ -86,7 +91,7 @@ class StrategyUtils:
 
         if not batch_ok:
             for atoms in path:
-                energies.append(atoms.get_potential_energy())
                 forces_list.append(atoms.get_forces())
+                energies.append(atoms.get_potential_energy())
 
         return energies, forces_list, batch_ok

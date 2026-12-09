@@ -56,6 +56,43 @@ class TestRDKitEmbedder:
         with pytest.raises(ValueError, match="Invalid SMILES"):
             famex.smiles_to_atoms("[Ni](C#[O])(C#[O])(C#[O])C#[O]", embedder="rdkit")
 
+    @pytest.mark.parametrize("smiles", ["[Na+].[Cl-]", "C.C", "CC1CO1.O"])
+    def test_disconnected_fragments_are_packed_apart(self, smiles: str) -> None:
+        geom = famex.smiles_to_atoms(smiles, seed=0, embedder="rdkit")
+        assert isinstance(geom, Geometry)
+        assert np.isfinite(geom.positions).all()
+        assert min_geometry_distance(geom) > 0.7
+        # Check inter-fragment separation specifically
+        from rdkit import Chem
+
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        frags = [list(f) for f in Chem.GetMolFrags(mol)]
+        assert len(frags) == 2
+        d_inter = np.linalg.norm(
+            geom.positions[frags[0], None, :] - geom.positions[None, frags[1], :],
+            axis=2,
+        )
+        assert float(d_inter.min()) > 1.5
+
+    def test_add_h_false_radical_multiplicity_and_pair_embedding(self) -> None:
+        from famex.embed.api import embed_smiles_pair
+
+        radical = famex.smiles_to_atoms("[CH3]", add_h=False, seed=0, embedder="rdkit")
+        assert isinstance(radical, Geometry)
+        assert radical.charge == 0
+        assert radical.mult == 2
+
+        ammonium = famex.smiles_to_atoms("[NH4+]", add_h=False, seed=0, embedder="rdkit")
+        assert isinstance(ammonium, Geometry)
+        assert ammonium.charge == 1
+        assert ammonium.mult == 1
+
+        r_geom, p_geom = embed_smiles_pair("CCO", "OCC", seed=0, embedder="rdkit")
+        assert list(r_geom.get_chemical_symbols()) == list(p_geom.get_chemical_symbols())
+
+        with pytest.raises(ValueError, match="seed"):
+            embed_smiles_pair("CCO", "OCC", seed=-1, embedder="rdkit")
+
 
 class TestRDKitCLI:
     def test_minima_accepts_rdkit_embedder(self) -> None:

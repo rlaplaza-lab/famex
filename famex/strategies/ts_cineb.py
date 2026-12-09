@@ -19,6 +19,7 @@ from famex.strategies.kwargs_policy import (
     NEB_OPTIMIZER_KEYS,
     TS_GUESS_RUN_KEYS,
     pick_pass_through_kwargs,
+    reject_unknown_kwargs,
 )
 from famex.strategies.neb_optimizer import NEBOptimizer
 from famex.utils.logging import get_famex_logger
@@ -54,6 +55,7 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
         """Run multi-structure TS search via CI-NEB."""
         self.validate_inputs(atoms_list)
 
+        reject_unknown_kwargs(kwargs, TS_GUESS_RUN_KEYS | NEB_OPTIMIZER_KEYS, context="ts:cineb")
         run_extra = pick_pass_through_kwargs(kwargs, TS_GUESS_RUN_KEYS)
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
         record_history = bool(run_extra.get("record_history", False))
@@ -68,6 +70,7 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
         )
 
         neb_kwargs = pick_pass_through_kwargs(kwargs, NEB_OPTIMIZER_KEYS)
+        neb_kwargs.pop("record_history", None)
         neb_opt = NEBOptimizer(
             images=path,
             spring_constant=spring_constant,

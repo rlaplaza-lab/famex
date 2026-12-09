@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
+from scipy.optimize import linear_sum_assignment
 
 from famex.core.charge_spin import extract_charge_spin_from_atoms
 from famex.io.geometry import Geometry
@@ -21,9 +22,9 @@ def hydrogen_counts(symbols: Sequence[str], bonds: Sequence[tuple[int, int]]) ->
     """Count bonded hydrogens for each atom (0 for H itself)."""
     counts = [0] * len(symbols)
     for i, j in bonds:
-        if symbols[j] == "H":
+        if symbols[i] != "H" and symbols[j] == "H":
             counts[i] += 1
-        if symbols[i] == "H":
+        elif symbols[j] != "H" and symbols[i] == "H":
             counts[j] += 1
     return counts
 
@@ -161,18 +162,19 @@ def _pair_by_distance(
     mapping: list[int],
     used_p: set[int],
 ) -> None:
-    remaining = list(p_idxs)
-    if not r_idxs or not remaining:
+    if not r_idxs or not p_idxs:
         return
-    r_coords = r_pos[list(r_idxs)]
-    for r_local, r_idx in enumerate(r_idxs):
-        p_coords = p_pos[remaining]
-        dists = np.linalg.norm(r_coords[r_local] - p_coords, axis=1)
-        order = np.lexsort((np.asarray(remaining, dtype=np.int64), dists))
-        best_local = int(order[0])
-        best_p = remaining.pop(best_local)
-        mapping[r_idx] = best_p
-        used_p.add(best_p)
+    r_list = list(r_idxs)
+    p_list = list(p_idxs)
+    r_coords = r_pos[r_list]
+    p_coords = p_pos[p_list]
+    cost = np.linalg.norm(r_coords[:, None, :] - p_coords[None, :, :], axis=2)
+    row_ind, col_ind = linear_sum_assignment(cost)
+    for row, col in zip(row_ind, col_ind, strict=True):
+        r_idx = r_list[int(row)]
+        p_idx = p_list[int(col)]
+        mapping[r_idx] = p_idx
+        used_p.add(p_idx)
 
 
 def assign_hydrogens(
@@ -238,10 +240,9 @@ def assign_hydrogens(
     for key in sorted(shared_parents, key=lambda item: (item[0], item[1])):
         r_idxs = r_by_parent[key]
         p_idxs = p_by_parent[key]
-        n_keep = min(len(r_idxs), len(p_idxs))
-        _pair_by_distance(r_idxs[:n_keep], p_idxs[:n_keep], r_pos, p_pos, mapping, used_p)
-        leftover_r.extend(r_idxs[n_keep:])
-        leftover_p.extend(p_idxs[n_keep:])
+        _pair_by_distance(r_idxs, p_idxs, r_pos, p_pos, mapping, used_p)
+        leftover_r.extend(i for i in r_idxs if mapping[i] < 0)
+        leftover_p.extend(j for j in p_idxs if j not in used_p)
 
     for key, r_idxs in r_by_parent.items():
         if key not in shared_parents:
@@ -379,31 +380,11 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
         identity_hmatch = -1
         identity_rmsd = float("inf")
 
-    classes: dict[tuple[str, int], list[int]] = defaultdict(list)
-    p_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for i in heavy_r:
-        classes[(r_symbols[i], r_hcounts[i])].append(i)
-    for i in heavy_p:
-        p_classes[(p_symbols[i], p_hcounts[i])].append(i)
-    if set(classes) != set(p_classes) or any(
-        len(classes[key]) != len(p_classes[key]) for key in classes
-    ):
-        classes = defaultdict(list)
-        p_classes = defaultdict(list)
-        for i in heavy_r:
-            classes[(r_symbols[i], -1)].append(i)
-        for i in heavy_p:
-            p_classes[(p_symbols[i], -1)].append(i)
-
-    order_keys = sorted(classes.keys(), key=lambda key: (-len(classes[key]), key[0], key[1]))
-    r_order = [idx for key in order_keys for idx in classes[key]]
-    key_of = {idx: key for key, vals in classes.items() for idx in vals}
-    candidates_for = [list(p_classes[key_of[r_idx]]) for r_idx in r_order]
-
     heavy_r_set = set(heavy_r)
     heavy_p_set = set(heavy_p)
     heavy_bonds = [(i, j) for i, j in r_bonds if i in heavy_r_set and j in heavy_r_set]
     heavy_p_bond_set = {bond_key(i, j) for i, j in p_bonds if i in heavy_p_set and j in heavy_p_set}
+    max_possible_heavy = min(len(heavy_bonds), len(heavy_p_bond_set))
 
     best_heavy: list[int] | None = None
     best_score = -1
@@ -413,53 +394,117 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     mapping = [-1] * n
     used = [False] * n
 
-    def consider_heavy() -> None:
-        nonlocal best_heavy, best_score, best_hmatch, best_rmsd
-        heavy_map = [mapping[i] for i in heavy_r]
-        score = sum(
-            1 for i, j in heavy_bonds if bond_key(mapping[i], mapping[j]) in heavy_p_bond_set
-        )
-        hmatch = sum(1 for r_idx in heavy_r if r_hcounts[r_idx] == p_hcounts[mapping[r_idx]])
-        rmsd = frag_rmsd(mapping)
-        better = (
-            score > best_score
-            or (score == best_score and hmatch > best_hmatch)
-            or (score == best_score and hmatch == best_hmatch and rmsd < best_rmsd - 1e-9)
-            or (
-                score == best_score
-                and hmatch == best_hmatch
-                and abs(rmsd - best_rmsd) <= 1e-9
-                and (best_heavy is None or tuple(heavy_map) < tuple(best_heavy))
-            )
-        )
-        if better:
-            best_score = score
-            best_hmatch = hmatch
-            best_rmsd = rmsd
-            best_heavy = list(heavy_map)
+    def _run_heavy_search(
+        classes: dict[tuple[str, int], list[int]],
+        p_classes: dict[tuple[str, int], list[int]],
+    ) -> None:
+        nonlocal best_heavy, best_score, best_hmatch, best_rmsd, nodes
 
-    def search(depth: int) -> None:
-        nonlocal nodes
-        nodes += 1
-        if nodes > _MAP_NODE_BUDGET:
-            raise ValueError(
-                "Atom mapping search exceeded its budget; add OpenSMILES atom-map "
-                "numbers like [C:1] to disambiguate the correspondence"
-            )
-        if depth == len(r_order):
-            consider_heavy()
-            return
-        r_idx = r_order[depth]
-        for p_idx in candidates_for[depth]:
-            if used[p_idx]:
-                continue
-            used[p_idx] = True
-            mapping[r_idx] = p_idx
-            search(depth + 1)
-            mapping[r_idx] = -1
-            used[p_idx] = False
+        order_keys = sorted(classes.keys(), key=lambda key: (len(classes[key]), key[0], key[1]))
+        r_order = [idx for key in order_keys for idx in classes[key]]
+        n_heavy = len(r_order)
+        pos_in_order = {r_idx: depth for depth, r_idx in enumerate(r_order)}
+        key_of = {idx: key for key, vals in classes.items() for idx in vals}
+        candidates_for = [list(p_classes[key_of[r_idx]]) for r_idx in r_order]
 
-    search(0)
+        prev_neighbors: list[list[int]] = [[] for _ in range(n_heavy)]
+        for i, j in heavy_bonds:
+            di, dj = pos_in_order[i], pos_in_order[j]
+            if di < dj:
+                prev_neighbors[dj].append(i)
+            else:
+                prev_neighbors[di].append(j)
+
+        rem_bonds = [0] * (n_heavy + 1)
+        for depth in range(n_heavy - 1, -1, -1):
+            rem_bonds[depth] = rem_bonds[depth + 1] + len(prev_neighbors[depth])
+
+        def consider_heavy(score: int, hmatch: int) -> None:
+            nonlocal best_heavy, best_score, best_hmatch, best_rmsd
+            if score < best_score:
+                return
+            if score == best_score and hmatch < best_hmatch:
+                return
+            heavy_map = [mapping[i] for i in heavy_r]
+            rmsd = frag_rmsd(mapping)
+            better = (
+                score > best_score
+                or hmatch > best_hmatch
+                or rmsd < best_rmsd - 1e-9
+                or (
+                    abs(rmsd - best_rmsd) <= 1e-9
+                    and (best_heavy is None or tuple(heavy_map) < tuple(best_heavy))
+                )
+            )
+            if better:
+                best_score = score
+                best_hmatch = hmatch
+                best_rmsd = rmsd
+                best_heavy = heavy_map
+
+        def search(depth: int, cur_score: int, cur_hmatch: int) -> None:
+            nonlocal nodes
+            nodes += 1
+            if nodes > _MAP_NODE_BUDGET:
+                raise ValueError(
+                    "Atom mapping search exceeded its budget; add OpenSMILES atom-map "
+                    "numbers like [C:1] to disambiguate the correspondence"
+                )
+            if depth == n_heavy:
+                consider_heavy(cur_score, cur_hmatch)
+                return
+            r_idx = r_order[depth]
+            prev_nbs = prev_neighbors[depth]
+            rem_after = rem_bonds[depth + 1]
+            rem_heavy_after = n_heavy - (depth + 1)
+            r_h = r_hcounts[r_idx]
+            for p_idx in candidates_for[depth]:
+                if used[p_idx]:
+                    continue
+                added = 0
+                for nb in prev_nbs:
+                    if bond_key(p_idx, mapping[nb]) in heavy_p_bond_set:
+                        added += 1
+                next_score = cur_score + added
+                upper_score = min(next_score + rem_after, max_possible_heavy)
+                if upper_score < best_score:
+                    continue
+                next_hmatch = cur_hmatch + (1 if r_h == p_hcounts[p_idx] else 0)
+                if upper_score == best_score and next_hmatch + rem_heavy_after < best_hmatch:
+                    continue
+                used[p_idx] = True
+                mapping[r_idx] = p_idx
+                search(depth + 1, next_score, next_hmatch)
+                mapping[r_idx] = -1
+                used[p_idx] = False
+
+        search(0, 0, 0)
+
+    h_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
+    h_p_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for i in heavy_r:
+        h_classes[(r_symbols[i], r_hcounts[i])].append(i)
+    for i in heavy_p:
+        h_p_classes[(p_symbols[i], p_hcounts[i])].append(i)
+    h_classes_match = set(h_classes) == set(h_p_classes) and all(
+        len(h_classes[key]) == len(h_p_classes[key]) for key in h_classes
+    )
+
+    if h_classes_match:
+        _run_heavy_search(h_classes, h_p_classes)
+
+    # Fall back to element-only classes if hcount classes didn't match OR if not
+    # all heavy bonds were conserved (e.g., H-shift / tautomerization where two
+    # atoms of the same element exchange H counts).
+    if not h_classes_match or best_score < max_possible_heavy:
+        el_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
+        el_p_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
+        for i in heavy_r:
+            el_classes[(r_symbols[i], -1)].append(i)
+        for i in heavy_p:
+            el_p_classes[(p_symbols[i], -1)].append(i)
+        _run_heavy_search(el_classes, el_p_classes)
+
     if best_heavy is None:
         raise ValueError("Could not find an atom mapping between reactant and product")
 
@@ -474,11 +519,15 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
 
     complete_score = conserved_bonds(complete, r_bonds, p_bond_set)
     complete_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[complete[i]])
-    if (
-        identity_score >= 0
-        and identity_score == complete_score
-        and identity_hmatch == complete_hmatch
-        and abs(identity_rmsd - frag_rmsd(complete)) <= 1e-9
+    complete_rmsd = frag_rmsd(complete)
+    if identity_score >= 0 and (
+        identity_score > complete_score
+        or (identity_score == complete_score and identity_hmatch > complete_hmatch)
+        or (
+            identity_score == complete_score
+            and identity_hmatch == complete_hmatch
+            and identity_rmsd <= complete_rmsd + 1e-9
+        )
     ):
         return identity
     return complete

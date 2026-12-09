@@ -18,6 +18,7 @@ HC_OVER_KB = PLANCK_CONSTANT * SPEED_OF_LIGHT / BOLTZMANN_CONSTANT  # cm⁻¹ �
 AMU_ANGSTROM2_TO_KG_M2 = AMU_TO_KG * 1e-20
 LINEARITY_MOMENT_THRESHOLD_AMU_ANG2 = 1e-4  # amu·Å²; shared with θ filtering
 MOMENT_OF_INERTIA_FLOOR_KG_M2 = LINEARITY_MOMENT_THRESHOLD_AMU_ANG2 * AMU_ANGSTROM2_TO_KG_M2
+ROTATIONAL_TEMPERATURE_FLOOR = 1e-8  # K; floor for positive rotational temperatures
 # Rotational constants: 1 GHz → cm⁻¹
 GHZ_TO_CM1 = 1e9 / SPEED_OF_LIGHT
 # Imaginary-mode cutoff shared by frequency analysis, cleanup, and mode I/O
@@ -42,6 +43,10 @@ def ideal_gas_concentration(temperature: float, pressure: float = ATMOS_PA) -> f
     ``pressure`` is in pascal. Dividing by 1000 converts it to kPa so that
     ``P / (R T)`` has units of mol/L when ``R`` is in J/(mol·K).
     """
+    if not np.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"temperature must be positive and finite, got {temperature}")
+    if not np.isfinite(pressure) or pressure <= 0:
+        raise ValueError(f"pressure must be positive and finite, got {pressure}")
     return (pressure / 1000.0) / (GAS_CONSTANT * temperature)
 
 
@@ -104,10 +109,12 @@ __all__ = [
     "FORCE_NOISE_ENERGY_FD_THRESHOLD",
     "HESSIAN_ASYMMETRY_WARN_THRESHOLD",
     "IMAGINARY_MODE_THRESHOLD_CM",
+    "LINEARITY_MOMENT_THRESHOLD_AMU_ANG2",
     "STANDARD_TEMPERATURE_K",
     "J_PER_MOL_TO_EV",
     "MOMENT_OF_INERTIA_FLOOR_KG_M2",
     "PLANCK_CONSTANT",
+    "ROTATIONAL_TEMPERATURE_FLOOR",
     "SPEED_OF_LIGHT",
     "filter_positive_frequencies",
     "gas_phase_concentration_1atm",

@@ -27,6 +27,16 @@ class TestHasUnsafeComponents:
 
     def test_detects_encoded_traversal(self):
         assert has_unsafe_components("file%2e%2e/etc") is True
+        assert has_unsafe_components("dir%2ffile.txt") is True
+        assert has_unsafe_components("dir%5cfile.txt") is True
+        assert has_unsafe_components("file%00.txt") is True
+
+    def test_detects_shell_expansion_anywhere(self):
+        assert has_unsafe_components("model$PATH.jpt") is True
+        assert has_unsafe_components("out_${USER}.xyz") is True
+        assert has_unsafe_components("file$(id).xyz") is True
+        assert has_unsafe_components("~/secret.xyz") is True
+        assert has_unsafe_components("molecule~backup.xyz") is False
 
     def test_allows_safe_paths(self):
         assert has_unsafe_components("file.txt") is False
@@ -92,10 +102,10 @@ class TestSanitizeFilename:
 
     def test_allow_path_sep(self):
         """Test allow_path_sep parameter."""
-        # When allow_path_sep=True, path separators should be preserved in basename
-        # But since we use os.path.basename first, this mainly affects the character replacement
         result = sanitize_filename("file-name.txt", allow_path_sep=True)
         assert result == "file-name.txt"
+        assert "\x00" not in sanitize_filename("bad\x00name$.txt", allow_path_sep=True)
+        assert "$" not in sanitize_filename("bad\x00name$.txt", allow_path_sep=True)
 
 
 class TestValidateSafePath:
@@ -237,6 +247,7 @@ class TestIsSafeRelativePath:
         assert is_safe_relative_path("file\x00name.txt") is False
         assert is_safe_relative_path("file%2ename.txt") is False
         assert is_safe_relative_path("file\\xname.txt") is False
+        assert is_safe_relative_path("model.jpt\n") is False
 
     def test_rejects_invalid_types(self):
         """Test that non-string inputs return False."""
@@ -263,6 +274,10 @@ class TestValidateOutputPath:
     def test_rejects_traversal(self):
         with pytest.raises(PathSecurityError, match="Unsafe output path"):
             validate_output_path("../out.xyz")
+
+    def test_rejects_invalid_type(self):
+        with pytest.raises(PathSecurityError, match="Invalid output path"):
+            validate_output_path(None)  # type: ignore[arg-type]
 
 
 class TestPathSecurityError:

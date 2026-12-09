@@ -52,8 +52,7 @@ class TestCompareHessianMethods:
         results = compare_hessian_methods(atoms, atoms.calc, methods=None, verbose=0)
 
         # Mock calculator doesn't support analytical, so should get force_fd and adaptive
-        assert len(results["methods"]) >= 1
-        assert "force_fd" in results["methods"] or "adaptive" in results["methods"]
+        assert set(results["methods"]) == {"force_fd", "adaptive"}
 
     def test_error_handling(self, water_molecule_with_mock):
         """Test that errors in one method don't stop others."""
@@ -233,6 +232,38 @@ class TestRecommendations:
         assert len(recommendations) == 1
         assert "method1" in recommendations
 
+    def test_nan_method_does_not_skew_min_time_and_zero_score_is_kept(self):
+        """Fast NaN method must not steal min_time; valid score==0 methods stay recommended."""
+        hessians = {
+            "fast_nan": np.full((9, 9), np.nan),
+            "slow_valid": np.eye(9),
+            "fast_valid": np.eye(9),
+        }
+        timings = {"fast_nan": 0.0001, "fast_valid": 1.0, "slow_valid": 10.0}
+        metrics = {
+            "fast_nan": {
+                "max_asymmetry": float("nan"),
+                "condition_number": float("inf"),
+                "has_nan": True,
+                "has_inf": False,
+            },
+            "fast_valid": {
+                "max_asymmetry": 1e-3,  # +0
+                "condition_number": 1e12,  # +0
+                "has_nan": False,
+                "has_inf": False,
+            },
+            "slow_valid": {
+                "max_asymmetry": 1e-3,  # +0
+                "condition_number": 1e12,  # +0 (total score == 0)
+                "has_nan": False,
+                "has_inf": False,
+            },
+        }
+        recommendations = _generate_recommendations(hessians, timings, metrics, verbose=0)
+        assert "fast_nan" not in recommendations
+        assert recommendations == ["fast_valid", "slow_valid"]
+
 
 class TestHessianComparisonReport:
     """Tests for HessianComparisonReport class."""
@@ -271,9 +302,30 @@ class TestHessianComparisonReport:
         # Should not raise error
         report.compare_frequencies()
 
-    def test_compare_frequencies_with_missing_atoms(self, water_molecule, capsys):
+    def test_report_creation_with_none_atoms(self):
+        """Regression: HessianComparisonReport must not crash when atoms is None."""
+        results = {
+            "methods": ["force_fd"],
+            "hessians": {"force_fd": np.eye(9)},
+            "timings": {"force_fd": 1.0},
+            "metrics": {
+                "force_fd": {
+                    "rms_value": 1.0,
+                    "max_asymmetry": 0.0,
+                    "condition_number": 1.0,
+                    "has_nan": False,
+                    "has_inf": False,
+                }
+            },
+            "recommendations": ["force_fd"],
+            "atoms": None,
+        }
+        report = HessianComparisonReport(results)
+        assert report.atoms is None
+        assert report.indices == []
+
+    def test_compare_frequencies_with_missing_atoms(self, famex_caplog):
         """Test frequency comparison when atoms are missing."""
-        # Create results with empty atoms list to test warning path
         results = {
             "methods": ["force_fd"],
             "hessians": {"force_fd": np.eye(9)},
@@ -287,24 +339,23 @@ class TestHessianComparisonReport:
                 }
             },
             "recommendations": ["force_fd"],
-            "atoms": [],  # Empty list to test warning path
+            "atoms": None,
             "indices": [],
         }
 
         report = HessianComparisonReport(results)
-        report.compare_frequencies()
-        captured = capsys.readouterr()
-        assert (
-            "Frequency" in captured.out or "frequency" in captured.out.lower() or captured.out == ""
-        )
+        with famex_caplog.at_level("WARNING", logger="famex.analysis.hessian_comparison"):
+            report.compare_frequencies()
+        text = "\n".join(record.message for record in famex_caplog.records)
+        assert "atoms not available" in text
 
-    def test_compare_frequencies_insufficient_methods(self, water_molecule_with_mock, capsys):
+    def test_compare_frequencies_insufficient_methods(self, water_molecule_with_mock, famex_caplog):
         """Test frequency comparison with < 2 methods."""
         atoms = water_molecule_with_mock
 
         results = compare_hessian_methods(atoms, atoms.calc, methods=["force_fd"])
         report = HessianComparisonReport(results)
-        report.compare_frequencies()
-
-        assert results["methods"] == ["force_fd"]
-        assert "force_fd" in results["hessians"]
+        with famex_caplog.at_level("WARNING", logger="famex.analysis.hessian_comparison"):
+            report.compare_frequencies()
+        text = "\n".join(record.message for record in famex_caplog.records)
+        assert "Need at least 2 methods" in text

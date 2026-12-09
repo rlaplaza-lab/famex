@@ -46,32 +46,68 @@ def distance_constrained_minimize(
     trust_radius: float = 0.1,
 ) -> bool:
     """Minimize ``atoms`` at fixed Euclidean distance from ``pivot``."""
+    if trust_radius <= 0:
+        msg = f"trust_radius must be positive, got {trust_radius}"
+        raise ValueError(msg)
+
     target_dist = _euclidean_distance(atoms, pivot)
     if target_dist < 1e-8:
         return True
 
     pivot_pos = pivot.positions.copy()
+    step_scale = 0.1
+    min_step_scale = 1e-6
+    max_backtracks = 8
+
+    forces = np.asarray(atoms.get_forces(), dtype=float)
+    energy = float(atoms.get_potential_energy())
+
     for _ in range(max_steps):
-        tangential = _project_orthogonal_to_vector(
-            np.asarray(atoms.get_forces(), dtype=float),
-            atoms.positions - pivot_pos,
-        )
+        tangential = _project_orthogonal_to_vector(forces, atoms.positions - pivot_pos)
         if float(np.max(np.abs(tangential))) < fmax:
             return True
 
-        step = tangential
-        step_norm = float(np.linalg.norm(step))
-        if step_norm > trust_radius:
-            step = step * (trust_radius / step_norm)
+        tangential_norm = float(np.linalg.norm(tangential))
+        if tangential_norm < 1e-12:
+            return True
 
-        new_pos = atoms.positions + step
-        radial = new_pos - pivot_pos
-        radial_norm = float(np.linalg.norm(radial))
-        if radial_norm > 1e-12:
-            new_pos = pivot_pos + radial * (target_dist / radial_norm)
-        atoms.positions = new_pos
+        base_pos = atoms.positions.copy()
+        accepted = False
+        trial_scale = step_scale
 
-    return False
+        for _bt in range(max_backtracks):
+            step = trial_scale * tangential
+            step_norm = float(np.linalg.norm(step))
+            if step_norm > trust_radius:
+                step = step * (trust_radius / step_norm)
+
+            new_pos = base_pos + step
+            radial = new_pos - pivot_pos
+            radial_norm = float(np.linalg.norm(radial))
+            if radial_norm > 1e-12:
+                new_pos = pivot_pos + radial * (target_dist / radial_norm)
+
+            atoms.set_positions(new_pos)
+            trial_forces = np.asarray(atoms.get_forces(), dtype=float)
+            trial_energy = float(atoms.get_potential_energy())
+
+            if np.isfinite(trial_energy) and trial_energy <= energy + 1e-12:
+                energy = trial_energy
+                forces = trial_forces
+                step_scale = min(1.0, trial_scale * 1.5)
+                accepted = True
+                break
+
+            trial_scale *= 0.5
+            if trial_scale < min_step_scale:
+                break
+
+        if not accepted:
+            atoms.set_positions(base_pos)
+            return False
+
+    tangential = _project_orthogonal_to_vector(forces, atoms.positions - pivot_pos)
+    return float(np.max(np.abs(tangential))) < fmax
 
 
 class MultiStructureTSDHSStrategy(BaseStrategy):
@@ -88,14 +124,8 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
 
     @staticmethod
     def _pair_energies(left: Atoms, right: Atoms) -> tuple[float, float]:
-        """Evaluate both bracket energies, preferring one packed batch call."""
-        calculator = left.calc or right.calc
-        supports_batch = StrategyUtils.check_batch_support(calculator)
-        energies, _forces, _ok = StrategyUtils.calculate_batch_energies_forces(
-            [left, right],
-            calculator,
-            supports_batch,
-        )
+        """Evaluate both bracket energies without computing forces."""
+        energies = PathManager.path_energies([left, right], image_label="dhs")
         return float(energies[0]), float(energies[1])
 
     def run(
@@ -105,6 +135,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         steps: int = 200,
         validate_ts: bool = False,
         calculate_frequencies: bool = False,
+        cleanup_frequencies: bool | None = None,
         dist_tol: float = 0.5,
         large_step: float = 0.2,
         small_step: float = 0.05,
@@ -117,6 +148,15 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         self.validate_inputs(atoms_list)
         if len(atoms_list) != 2:
             msg = f"DHS requires exactly 2 structures, got {len(atoms_list)}"
+            raise ValueError(msg)
+        if large_step <= 0 or small_step <= 0:
+            msg = f"DHS step sizes must be positive, got large_step={large_step}, small_step={small_step}"
+            raise ValueError(msg)
+        if trust_radius <= 0:
+            msg = f"trust_radius must be positive, got {trust_radius}"
+            raise ValueError(msg)
+        if dist_tol < 0:
+            msg = f"dist_tol must be non-negative, got {dist_tol}"
             raise ValueError(msg)
 
         left = atoms_list[0].copy()
@@ -162,14 +202,15 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             if direction_norm < 1e-12:
                 converged_bracket = True
                 break
-            moving.positions = moving.positions + direction * (step_size / direction_norm)
+            actual_step = min(step_size, 0.5 * direction_norm)
+            moving.set_positions(moving.positions + direction * (actual_step / direction_norm))
 
             constrained_ok = distance_constrained_minimize(
                 moving,
                 pivot,
                 fmax=constrain_fmax,
                 max_steps=constrain_steps,
-                trust_radius=min(step_size, trust_radius),
+                trust_radius=min(actual_step, trust_radius),
             )
             if not constrained_ok:
                 logger.warning(
@@ -195,10 +236,21 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         ts_guess = left if left_energy >= right_energy else right
 
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
+        resolved_cleanup = (
+            cleanup_frequencies
+            if cleanup_frequencies is not None
+            else run_extra.get("cleanup_frequencies")
+        )
         ts_kwargs = {
             k: v
             for k, v in run_extra.items()
-            if k not in {"local_optimizer_name", "max_macro_steps", "ts_refinement_steps"}
+            if k
+            not in {
+                "local_optimizer_name",
+                "max_macro_steps",
+                "ts_refinement_steps",
+                "cleanup_frequencies",
+            }
         }
         ts_result = LocalTSStrategy(self.explorer).run(
             [ts_guess],
@@ -206,6 +258,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             steps=int(run_extra.get("ts_refinement_steps", 500)),
             local_optimizer_name=local_optimizer_name,
             calculate_frequencies=calculate_frequencies,
+            cleanup_frequencies=resolved_cleanup,
             **ts_kwargs,
         )
 
@@ -213,7 +266,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         result = self.prepare_result(
             optimized_atoms,
             steps_taken=ts_result.get("steps_taken", 0),
-            converged=bool(ts_result.get("converged", False)) and converged_bracket,
+            converged=bool(ts_result.get("converged", False)),
             dhs_distance=_euclidean_distance(left, right),
             dhs_converged=converged_bracket,
         )

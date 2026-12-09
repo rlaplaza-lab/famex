@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, all_changes
 from ase.data import covalent_radii
 
 # Constants for mock potential calculations
@@ -220,8 +220,16 @@ class MockCalculator(Calculator):
         and applies harmonic potential around equilibrium bond lengths.
 
         """
-        if atoms is None:
+        if atoms is None and self.atoms is None:
             raise ValueError("atoms cannot be None")
+        if properties is None:
+            properties = self.implemented_properties
+        if system_changes is None:
+            system_changes = all_changes
+        super().calculate(atoms, properties, system_changes)
+        if self.atoms is None:
+            raise ValueError("atoms cannot be None")
+        atoms = self.atoms
 
         # Pairwise harmonic bond mock: find bonded pairs using covalent radii
         # and apply harmonic potential around equilibrium bond lengths.

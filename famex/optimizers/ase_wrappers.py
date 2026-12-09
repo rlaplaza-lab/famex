@@ -8,19 +8,23 @@ from typing import IO, Any, TextIO, cast
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, all_changes
 from ase.optimize.optimize import Optimizer
 
-from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_OPT_STEPS,
+    validate_optimizer_path,
+)
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
     MSG_INITIALIZED_OPTIMIZER_VERBOSITY,
     MSG_MAXIMUM_STEPS,
     MSG_STARTING_NAMED_OPTIMIZATION,
-    is_max_iteration_message,
     log_final_max_force,
     log_optimization_converged,
     log_optimization_stopped,
+    max_atomic_force,
 )
 from famex.optimizers.sella_utils import SELLA_ANALYTICAL_ALIASES
 from famex.utils.logging import get_famex_logger
@@ -31,7 +35,10 @@ logger = get_famex_logger(__name__)
 class LoggingFile:
     def __init__(self) -> None:
         self.buffer = ""
-        self.should_output = logger.getEffectiveLevel() <= logging.INFO
+
+    @property
+    def should_output(self) -> bool:
+        return bool(logger.isEnabledFor(logging.INFO))
 
     def write(self, text: str) -> int:
         if not text:
@@ -52,7 +59,7 @@ class LoggingFile:
     def flush(self) -> None:
         if self.should_output and self.buffer.strip():
             logger.info("%s", self.buffer.strip())
-            self.buffer = ""
+        self.buffer = ""
 
     def close(self) -> None:
         self.flush()
@@ -70,11 +77,26 @@ class ProfilerCalculatorWrapper(Calculator):
         self.calculator = calculator
         self.profiler = profiler
         self._name = getattr(calculator, "name", "wrapped")
-        self.implemented_properties = getattr(
-            calculator,
-            "implemented_properties",
-            ["energy", "forces"],
-        ).copy()
+        self.implemented_properties = list(
+            getattr(
+                calculator,
+                "implemented_properties",
+                ["energy", "forces"],
+            )
+        )
+        self._sync_state()
+
+    def _sync_state(self) -> None:
+        wrapped_results = getattr(self.calculator, "results", None)
+        if isinstance(wrapped_results, dict):
+            self.results = dict(wrapped_results)
+        wrapped_atoms = getattr(self.calculator, "atoms", None)
+        if wrapped_atoms is not None:
+            self.atoms = wrapped_atoms
+
+    def reset(self) -> None:
+        super().reset()
+        self.calculator.reset()
 
     def calculate(
         self,
@@ -84,6 +106,8 @@ class ProfilerCalculatorWrapper(Calculator):
     ) -> dict[str, Any]:
         if properties is None:
             properties = ["energy"]
+        if system_changes is None:
+            system_changes = list(all_changes)
         if "energy" in properties:
             self.profiler.increment_call("energy")
         if "forces" in properties:
@@ -91,7 +115,9 @@ class ProfilerCalculatorWrapper(Calculator):
         if "hessian" in properties:
             self.profiler.increment_call("hessian")
 
-        return self.calculator.calculate(atoms, properties, system_changes)  # type: ignore[no-any-return]
+        result = self.calculator.calculate(atoms, properties, system_changes)
+        self._sync_state()
+        return result  # type: ignore[no-any-return]
 
     @property
     def name(self) -> str:
@@ -100,11 +126,27 @@ class ProfilerCalculatorWrapper(Calculator):
     def __getattr__(self, name: str) -> Any:
         if name in ("calculator", "profiler", "_name"):
             return object.__getattribute__(self, name)
-        return getattr(self.calculator, name)
+        attr = getattr(self.calculator, name)
+        if name == "get_hessian":
+            if not callable(attr):
+                msg = f"Calculator {type(self.calculator).__name__} does not support Hessian calculation"
+                raise AttributeError(msg)
+
+            def get_hessian(atoms: Atoms | None = None) -> np.ndarray:
+                self.profiler.increment_call("hessian")
+                result = attr(atoms)
+                self._sync_state()
+                return result  # type: ignore[no-any-return]
+
+            return get_hessian
+        return attr
 
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
+        if not allow_calculation:
+            return self.calculator.get_property(name, atoms, allow_calculation=False)
+
         if name == "energy":
             self.profiler.increment_call("energy")
         elif name == "forces":
@@ -112,30 +154,34 @@ class ProfilerCalculatorWrapper(Calculator):
         elif name == "hessian":
             self.profiler.increment_call("hessian")
 
-        return self.calculator.get_property(name, atoms, allow_calculation)
+        value = self.calculator.get_property(name, atoms, allow_calculation)
+        self._sync_state()
+        return value
 
     def get_potential_energy(
         self, atoms: Atoms | None = None, force_consistent: bool = False
     ) -> float:
         self.profiler.increment_call("energy")
-        return self.calculator.get_potential_energy(atoms, force_consistent)  # type: ignore[no-any-return]
+        energy = self.calculator.get_potential_energy(atoms, force_consistent)
+        self._sync_state()
+        return energy  # type: ignore[no-any-return]
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         self.profiler.increment_call("forces")
-        return self.calculator.get_forces(atoms)  # type: ignore[no-any-return]
+        forces = self.calculator.get_forces(atoms)
+        self._sync_state()
+        return forces  # type: ignore[no-any-return]
 
     def get_stress(self, atoms: Atoms | None = None) -> np.ndarray:
-        return self.calculator.get_stress(atoms)  # type: ignore[no-any-return]
+        stress = self.calculator.get_stress(atoms)
+        self._sync_state()
+        return stress  # type: ignore[no-any-return]
 
-    def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
-        self.profiler.increment_call("hessian")
-        if hasattr(self.calculator, "get_hessian"):
-            return self.calculator.get_hessian(atoms)  # type: ignore[no-any-return]
-        msg = f"Calculator {type(self.calculator).__name__} does not support Hessian calculation"
-        raise AttributeError(msg)
+    def calculation_required(self, atoms: Atoms, quantities: list[str]) -> bool:
+        return bool(self.calculator.calculation_required(atoms, quantities))
 
-    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> bool:
-        return self.calculator.check_state(atoms, tol)  # type: ignore[no-any-return]
+    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+        return list(self.calculator.check_state(atoms, tol))
 
 
 class SymmetryCalculatorWrapper(Calculator):
@@ -146,15 +192,46 @@ class SymmetryCalculatorWrapper(Calculator):
         self.calculator = calculator
         self.molecular_symmetry = molecular_symmetry
         self._name = getattr(calculator, "name", "wrapped")
-        self.implemented_properties = getattr(
-            calculator,
-            "implemented_properties",
-            ["energy", "forces"],
-        ).copy()
+        self.implemented_properties = list(
+            getattr(
+                calculator,
+                "implemented_properties",
+                ["energy", "forces"],
+            )
+        )
+        self._sync_state()
 
     @property
     def name(self) -> str:
         return self._name
+
+    def _sync_state(self, atoms: Atoms | None = None) -> None:
+        wrapped_atoms = getattr(self.calculator, "atoms", None)
+        if wrapped_atoms is not None:
+            self.atoms = wrapped_atoms
+        elif atoms is not None:
+            self.atoms = atoms.copy()
+
+        wrapped = getattr(self.calculator, "results", None)
+        if isinstance(wrapped, dict):
+            projected = dict(wrapped)
+            if self.molecular_symmetry.should_project and (
+                projected.get("forces") is not None or projected.get("hessian") is not None
+            ):
+                target = self._atoms_for_projection(atoms)
+                if projected.get("forces") is not None:
+                    projected["forces"] = self.molecular_symmetry.project_forces(
+                        target, projected["forces"]
+                    )
+                if projected.get("hessian") is not None:
+                    projected["hessian"] = self.molecular_symmetry.project_hessian(
+                        target, projected["hessian"]
+                    )
+            self.results = projected
+
+    def reset(self) -> None:
+        super().reset()
+        self.calculator.reset()
 
     def __getattr__(self, name: str) -> Any:
         if name in ("calculator", "molecular_symmetry", "_name"):
@@ -162,10 +239,14 @@ class SymmetryCalculatorWrapper(Calculator):
         attr = getattr(self.calculator, name)
         # Forward get_hessian only when the backend has it, so property probes
         # (hasattr / has_calculator_property) stay accurate for FD fallbacks.
-        if name == "get_hessian" and callable(attr):
+        if name == "get_hessian":
+            if not callable(attr):
+                msg = f"Calculator {type(self.calculator).__name__} does not support Hessian calculation"
+                raise AttributeError(msg)
 
             def get_hessian(atoms: Atoms | None = None) -> np.ndarray:
                 hessian = np.asarray(attr(atoms), dtype=np.float64)
+                self._sync_state(atoms)
                 if not self.molecular_symmetry.should_project:
                     return hessian
                 return np.asarray(
@@ -182,9 +263,11 @@ class SymmetryCalculatorWrapper(Calculator):
         if atoms is not None:
             return atoms
         calc_atoms = getattr(self.calculator, "atoms", None)
-        if calc_atoms is None:
-            raise RuntimeError("No atoms available for point-group projection")
-        return calc_atoms  # type: ignore[no-any-return]
+        if calc_atoms is not None:
+            return cast(Atoms, calc_atoms)
+        if self.atoms is not None:
+            return cast(Atoms, self.atoms)
+        raise RuntimeError("No atoms available for point-group projection")
 
     def calculate(
         self,
@@ -192,36 +275,65 @@ class SymmetryCalculatorWrapper(Calculator):
         properties: list[str] | None = None,
         system_changes: list[str] | None = None,
     ) -> Any:
+        if properties is None:
+            properties = ["energy"]
+        if system_changes is None:
+            system_changes = list(all_changes)
         result = self.calculator.calculate(atoms, properties, system_changes)
-        results = getattr(self.calculator, "results", None)
-        if isinstance(results, dict) and self.molecular_symmetry.should_project:
-            target = self._atoms_for_projection(atoms)
-            if results.get("forces") is not None:
-                results["forces"] = self.molecular_symmetry.project_forces(
-                    target, results["forces"]
-                )
-            if results.get("hessian") is not None:
-                results["hessian"] = self.molecular_symmetry.project_hessian(
-                    target, results["hessian"]
-                )
+        self._sync_state(atoms)
         return result
 
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
+        if not allow_calculation:
+            value = self.calculator.get_property(name, atoms, allow_calculation=False)
+            if value is None:
+                return None
+            if self.molecular_symmetry.should_project:
+                target = self._atoms_for_projection(atoms)
+                if name == "forces":
+                    return np.asarray(
+                        self.molecular_symmetry.project_forces(target, value),
+                        dtype=np.float64,
+                    )
+                if name == "hessian":
+                    return np.asarray(
+                        self.molecular_symmetry.project_hessian(target, value),
+                        dtype=np.float64,
+                    )
+            return value
+
         if name == "forces":
             return self.get_forces(atoms)
-        if name == "hessian" and hasattr(self.calculator, "get_hessian"):
-            return self.get_hessian(atoms)
-        return self.calculator.get_property(name, atoms, allow_calculation)
+        if name == "hessian":
+            if callable(getattr(self.calculator, "get_hessian", None)):
+                return self.get_hessian(atoms)
+            hessian = self.calculator.get_property(name, atoms, allow_calculation=True)
+            self._sync_state(atoms)
+            if hessian is None:
+                return None
+            arr = np.asarray(hessian, dtype=np.float64)
+            if not self.molecular_symmetry.should_project:
+                return arr
+            return np.asarray(
+                self.molecular_symmetry.project_hessian(self._atoms_for_projection(atoms), arr),
+                dtype=np.float64,
+            )
+        value = self.calculator.get_property(name, atoms, allow_calculation)
+        self._sync_state(atoms)
+        return value
 
     def get_potential_energy(
         self, atoms: Atoms | None = None, force_consistent: bool = False
     ) -> float:
-        return self.calculator.get_potential_energy(atoms, force_consistent)  # type: ignore[no-any-return]
+        energy = self.calculator.get_potential_energy(atoms, force_consistent)
+        self._sync_state(atoms)
+        return energy  # type: ignore[no-any-return]
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         forces = np.asarray(self.calculator.get_forces(atoms), dtype=np.float64)
+        self._sync_state(atoms)
         if not self.molecular_symmetry.should_project:
             return forces
         return np.asarray(
@@ -230,10 +342,15 @@ class SymmetryCalculatorWrapper(Calculator):
         )
 
     def get_stress(self, atoms: Atoms | None = None) -> np.ndarray:
-        return self.calculator.get_stress(atoms)  # type: ignore[no-any-return]
+        stress = self.calculator.get_stress(atoms)
+        self._sync_state(atoms)
+        return stress  # type: ignore[no-any-return]
 
-    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> bool:
-        return self.calculator.check_state(atoms, tol)  # type: ignore[no-any-return]
+    def calculation_required(self, atoms: Atoms, quantities: list[str]) -> bool:
+        return bool(self.calculator.calculation_required(atoms, quantities))
+
+    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+        return list(self.calculator.check_state(atoms, tol))
 
     @property
     def supports_batch_evaluation(self) -> bool:
@@ -276,9 +393,12 @@ class VerboseOptimizerWrapper(Optimizer):
         profiler: Any = None,
         **kwargs: Any,
     ) -> None:
+        validate_optimizer_path(logfile, "logfile")
+        validate_optimizer_path(trajectory, "trajectory")
+
         self.verbose = verbose
         self.profiler = profiler
-        self._logging_file = None
+        self._logging_file: LoggingFile | None = None
 
         if verbose == 0:
             logfile = None
@@ -296,14 +416,43 @@ class VerboseOptimizerWrapper(Optimizer):
         )
 
         self.atoms = self.wrapped_optimizer.atoms
-        self.fmax = self.wrapped_optimizer.fmax
-        self.nsteps = self.wrapped_optimizer.nsteps
-        self.max_steps = self.wrapped_optimizer.max_steps
 
         if getattr(atoms, "calc", None) is not None and self.profiler is not None:
-            self.atoms.calc = ProfilerCalculatorWrapper(atoms.calc, self.profiler)
+            current_calc = atoms.calc
+            if isinstance(current_calc, ProfilerCalculatorWrapper):
+                if current_calc.profiler is not self.profiler:
+                    self.atoms.calc = ProfilerCalculatorWrapper(
+                        current_calc.calculator, self.profiler
+                    )
+            else:
+                self.atoms.calc = ProfilerCalculatorWrapper(current_calc, self.profiler)
 
         logger.debug(MSG_INITIALIZED_OPTIMIZER_VERBOSITY, wrapped_optimizer_class.__name__)
+
+    @property
+    def nsteps(self) -> int:
+        return int(self.wrapped_optimizer.nsteps)
+
+    @nsteps.setter
+    def nsteps(self, value: int) -> None:
+        self.wrapped_optimizer.nsteps = value
+
+    @property
+    def fmax(self) -> float | None:
+        val = self.wrapped_optimizer.fmax
+        return None if val is None else float(val)
+
+    @fmax.setter
+    def fmax(self, value: float | None) -> None:
+        self.wrapped_optimizer.fmax = value  # type: ignore[assignment]
+
+    @property
+    def max_steps(self) -> int:
+        return int(self.wrapped_optimizer.max_steps)
+
+    @max_steps.setter
+    def max_steps(self, value: int) -> None:
+        self.wrapped_optimizer.max_steps = value
 
     def run(self, fmax: float = DEFAULT_FMAX, steps: int = DEFAULT_OPT_STEPS) -> bool:
         logger.debug(MSG_STARTING_NAMED_OPTIMIZATION, self.wrapped_optimizer.__class__.__name__)
@@ -320,21 +469,36 @@ class VerboseOptimizerWrapper(Optimizer):
             log_optimization_converged()
         else:
             actual_steps = self.wrapped_optimizer.get_number_of_steps()
-            scipy_reason = ""
-            if (
-                hasattr(self.wrapped_optimizer, "_scipy_result")
-                and self.wrapped_optimizer._scipy_result
-            ):
-                scipy_reason = str(getattr(self.wrapped_optimizer._scipy_result, "message", ""))
-
             log_optimization_stopped(actual_steps)
-            if scipy_reason and not is_max_iteration_message(scipy_reason):
-                logger.warning("  SciPy reason: %s", scipy_reason)
             logger.warning("  (Max outer iterations limit: %s)", steps)
             forces = self.atoms.get_forces()
-            log_final_max_force(float(np.max(np.abs(forces))))
+            log_final_max_force(max_atomic_force(forces))
 
         return result  # type: ignore[no-any-return]
+
+    def attach(self, function: Any, interval: int = 1, *args: Any, **kwargs: Any) -> None:
+        self.wrapped_optimizer.attach(function, interval, *args, **kwargs)
+
+    def close(self) -> None:
+        if hasattr(self.wrapped_optimizer, "close"):
+            self.wrapped_optimizer.close()
+        if self._logging_file is not None:
+            self._logging_file.close()
+
+    def __enter__(self) -> VerboseOptimizerWrapper:
+        if hasattr(self.wrapped_optimizer, "__enter__"):
+            self.wrapped_optimizer.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        try:
+            if hasattr(self.wrapped_optimizer, "__exit__"):
+                return self.wrapped_optimizer.__exit__(exc_type, exc_val, exc_tb)
+            self.close()
+            return None
+        finally:
+            if self._logging_file is not None:
+                self._logging_file.close()
 
     def get_number_of_steps(self) -> int:
         return self.wrapped_optimizer.get_number_of_steps()  # type: ignore[no-any-return]

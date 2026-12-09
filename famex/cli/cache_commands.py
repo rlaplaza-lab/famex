@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import click
 
 from famex.backends.cache import BYTES_PER_MB, get_model_cache
-from famex.utils.logging import MARK_FAIL, MARK_OK
+from famex.utils.logging import MARK_FAIL, MARK_OK, SEPARATOR_LINE
 
 
 @click.group(help="Manage FAMEX model cache")
@@ -19,17 +21,37 @@ def info() -> None:
     model_cache = get_model_cache()
     cache_info = model_cache.get_cache_info()
 
+    cache_dir = cache_info.get("cache_dir", str(getattr(model_cache, "cache_dir", "")))
+    model_count = cache_info.get("model_count", 0)
+    raw_total_mb = cache_info.get("total_size_mb", 0.0)
+    total_size_mb = (
+        float(raw_total_mb)
+        if isinstance(raw_total_mb, int | float) and not isinstance(raw_total_mb, bool)
+        else 0.0
+    )
+    models = cache_info.get("models") or []
+
     click.echo("FAMEX Model Cache Information")
-    click.echo("=" * 40)
-    click.echo(f"Cache directory: {cache_info['cache_dir']}")
-    click.echo(f"Number of models: {cache_info['model_count']}")
-    click.echo(f"Total size: {cache_info['total_size_mb']:.2f} MB")
+    click.echo(SEPARATOR_LINE)
+    click.echo(f"Cache directory: {cache_dir}")
+    click.echo(f"Number of models: {model_count}")
+    click.echo(f"Total size: {total_size_mb:.2f} MB")
     click.echo()
 
-    if cache_info["models"]:
+    if models:
         click.echo("Cached models:")
-        for model in cache_info["models"]:
-            click.echo(f"  - {model['model_name']} ({model['size'] / BYTES_PER_MB:.2f} MB)")
+        for model in models:
+            if not isinstance(model, dict):
+                click.echo("  - <invalid metadata entry>")
+                continue
+            model_name = model.get("model_name") or model.get("filename") or "<unknown>"
+            raw_size = model.get("size", 0)
+            size_bytes = (
+                float(raw_size)
+                if isinstance(raw_size, int | float) and not isinstance(raw_size, bool)
+                else 0.0
+            )
+            click.echo(f"  - {model_name} ({size_bytes / BYTES_PER_MB:.2f} MB)")
     else:
         click.echo("No models cached.")
 
@@ -40,43 +62,52 @@ def info() -> None:
 def clear(model: str | None, yes: bool) -> None:
     """Clear model cache."""
     model_cache = get_model_cache()
-    if model:
-        prompt = f"Clear cache for model '{model}'?"
-        success = f"Cleared cache for model '{model}'."
-    else:
-        prompt = "Clear entire model cache?"
-        success = "Cleared entire model cache."
+    prompt = f"Clear cache for model '{model}'?" if model else "Clear entire model cache?"
 
     if not yes and not click.confirm(prompt):
         click.echo("Cancelled.")
         return
 
-    model_cache.clear_cache(model)
-    click.echo(success)
+    removed = model_cache.clear_cache(model_name=model)
+    if model:
+        if removed == 0:
+            click.echo(f"No cached entries found for model '{model}'.")
+        else:
+            noun = "entry" if removed == 1 else "entries"
+            click.echo(f"Cleared cache for model '{model}' ({removed} {noun}).")
+    else:
+        click.echo("Cleared entire model cache.")
 
 
 @cache.command(help="Verify cache integrity")
-def verify() -> None:
+@click.pass_context
+def verify(ctx: click.Context) -> None:
     """Verify integrity of cached models."""
     model_cache = get_model_cache()
-    cache_info = model_cache.get_cache_info()
+    entries: list[Any] = model_cache.verify_entries()
 
     click.echo("Verifying cache integrity...")
 
     verified = 0
     corrupted = 0
 
-    for model in cache_info["models"]:
-        model_path = model_cache.cache_dir / model["filename"]
-        if model_path.exists():
-            if model_cache._verify_checksum(model_path, model["checksum"]):
-                click.echo(f"  {MARK_OK} {model['model_name']}")
-                verified += 1
-            else:
-                click.echo(f"  {MARK_FAIL} {model['model_name']} (corrupted)")
-                corrupted += 1
+    for entry in entries:
+        if not isinstance(entry, dict):
+            click.echo(f"  {MARK_FAIL} <unknown> (invalid metadata entry)")
+            corrupted += 1
+            continue
+        model_name = (
+            entry.get("model_name")
+            or entry.get("filename")
+            or entry.get("model_hash")
+            or "<unknown>"
+        )
+        if entry.get("valid"):
+            click.echo(f"  {MARK_OK} {model_name}")
+            verified += 1
         else:
-            click.echo(f"  {MARK_FAIL} {model['model_name']} (missing file)")
+            reason = entry.get("reason") or entry.get("status") or "corrupted"
+            click.echo(f"  {MARK_FAIL} {model_name} ({reason})")
             corrupted += 1
 
     click.echo()
@@ -84,6 +115,7 @@ def verify() -> None:
 
     if corrupted > 0:
         click.echo("Run 'famex cache clear' to remove corrupted entries.")
+        ctx.exit(1)
 
 
 if __name__ == "__main__":

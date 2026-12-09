@@ -7,7 +7,9 @@ import patterns across the package with lazy loading.
 from __future__ import annotations
 
 import importlib
+import importlib.machinery
 import importlib.util
+import sys
 from typing import Any
 
 from famex.backends.constants import (
@@ -42,6 +44,17 @@ PACKAGE_NAME_MAP: dict[str, str] = {
     "pyscf_dispersion": "pyscf.dispersion.dftd3",
 }
 
+_FAIRCHEM_ALIASES: frozenset[str] = frozenset(
+    {
+        "fairchem_pretrained_mlip",
+        "fairchem_calculator",
+        "fairchem_dftd3_calculator",
+        "fairchem_inference_settings",
+    }
+)
+
+_MISSING = object()
+
 
 class DependencyManager:
     """Manages optional dependencies with lazy loading and consistent error handling.
@@ -75,8 +88,34 @@ class DependencyManager:
         """
         if package_name not in self._availability_cache:
             try:
-                spec = importlib.util.find_spec(package_name)
-                self._availability_cache[package_name] = spec is not None
+                if not package_name or any(not part for part in package_name.split(".")):
+                    available = False
+                elif package_name in sys.modules:
+                    available = sys.modules[package_name] is not None
+                elif "." in package_name:
+                    parts = package_name.split(".")
+                    top_spec = importlib.util.find_spec(parts[0])
+                    if top_spec is None:
+                        available = False
+                    else:
+                        spec = top_spec
+                        available = True
+                        for part in parts[1:]:
+                            locations = spec.submodule_search_locations
+                            if locations is None:
+                                available = False
+                                break
+                            sub_spec = importlib.machinery.PathFinder.find_spec(part, locations)
+                            if sub_spec is None:
+                                if parts[0] in sys.modules:
+                                    available = importlib.util.find_spec(package_name) is not None
+                                else:
+                                    available = False
+                                break
+                            spec = sub_spec
+                else:
+                    available = importlib.util.find_spec(package_name) is not None
+                self._availability_cache[package_name] = available
             except (ImportError, ValueError, AttributeError):
                 self._availability_cache[package_name] = False
         return self._availability_cache[package_name]
@@ -138,12 +177,20 @@ class DependencyManager:
                     module = importlib.import_module(name)
                     self._cache[name] = module
             except ImportError:
-                self._cache[name] = fallback_value
-        return self._cache[name]
+                self._cache[name] = _MISSING
+        cached = self._cache[name]
+        return fallback_value if cached is _MISSING else cached
 
     @staticmethod
     def _resolve_package_name(name: str) -> str:
         return PACKAGE_NAME_MAP.get(name.lower(), name.lower())
+
+    @classmethod
+    def _resolve_availability_package(cls, name: str) -> str:
+        lowered = name.lower()
+        if lowered in _FAIRCHEM_ALIASES:
+            return PACKAGE_NAME_MAP["fairchem"]
+        return cls._resolve_package_name(lowered)
 
     def get(self, name: str, default: Any = None) -> Any:
         """Get a dependency, loading it lazily if needed."""
@@ -151,16 +198,19 @@ class DependencyManager:
 
     def has(self, name: str) -> bool:
         """Check if a dependency is available without importing it."""
-        return self._check_availability_lazy(self._resolve_package_name(name))
+        return self._check_availability_lazy(self._resolve_availability_package(name))
 
     def require(self, name: str, purpose: str = "this functionality") -> Any:
         """Require a dependency, raising DependencyError if not available."""
-        pkg = self._resolve_package_name(name)
-        if not self._check_availability_lazy(pkg):
-            raise DependencyError(name, purpose, format_install_command(name))
-        value = self.get(pkg)
+        lowered = name.lower()
+        install_key = "fairchem" if lowered in _FAIRCHEM_ALIASES else name
+        load_key = self._resolve_package_name(name)
+        avail_pkg = self._resolve_availability_package(name)
+        if not self._check_availability_lazy(avail_pkg):
+            raise DependencyError(name, purpose, format_install_command(install_key))
+        value = self.get(load_key)
         if value is None:
-            raise DependencyError(name, purpose, format_install_command(name))
+            raise DependencyError(name, purpose, format_install_command(install_key))
         return value
 
 

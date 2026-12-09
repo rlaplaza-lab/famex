@@ -240,11 +240,15 @@ class TestStatisticalThermodynamics:
         near_axis = calculate_rotational_entropy(
             [1.0e-4, theta, theta], 2, _TEMPERATURE, linear=True
         )
+        huge_axis = calculate_rotational_entropy(
+            [theta, theta, 1.0e6], 2, _TEMPERATURE, linear=True
+        )
         expected = GAS_CONSTANT * (math.log((_TEMPERATURE / theta) / 2) + 1.0)
         assert one == pytest.approx(expected)
         assert pair == pytest.approx(one)
         assert with_axis == pytest.approx(one)
         assert near_axis == pytest.approx(one)
+        assert huge_axis == pytest.approx(one)
 
     def test_nonlinear_rotational_entropy_requires_three_temperatures(self):
         temps = np.array([10.0, 20.0, 30.0])
@@ -302,8 +306,15 @@ class TestSymmetry:
     def test_get_point_group_symmetry_number(self):
         assert get_point_group_symmetry_number("C1") == 1
         assert get_point_group_symmetry_number("C2v") == 2
+        assert get_point_group_symmetry_number("S4") == 2
+        assert get_point_group_symmetry_number("S6") == 3
+        assert get_point_group_symmetry_number("S8") == 4
+        assert get_point_group_symmetry_number("T") == 12
         assert get_point_group_symmetry_number("Td") == 12
+        assert get_point_group_symmetry_number("O") == 24
         assert get_point_group_symmetry_number("Oh") == 24
+        assert get_point_group_symmetry_number("I") == 60
+        assert get_point_group_symmetry_number("Ih") == 60
 
         with pytest.raises(ValueError):
             get_point_group_symmetry_number("unknown")
@@ -581,3 +592,71 @@ class TestCompleteThermodynamics:
         assert read_free_energy_correction(
             {"thermodynamic_properties": {"free_energy_correction": 0.25}}
         ) == pytest.approx(0.25)
+
+    def test_complete_thermodynamics_reads_equilibrium_energy_on_fresh_and_reused_calc(
+        self, water_c2v
+    ):
+        """Regression: must pass self.atoms to get_potential_energy() (not stale/no-atoms)."""
+        from ase.calculators.emt import EMT
+
+        atoms = water_c2v.copy()
+        calc = EMT()
+        atoms.calc = calc
+        # Fresh calculator (calc.atoms is None) must not crash
+        thermo = ThermodynamicProperties(
+            np.array([1595.0, 3657.0, 3756.0]),
+            atoms,
+            temperature=_TEMPERATURE,
+            symmetry_number=2,
+        )
+        res_fresh = thermo.calculate_complete_thermodynamics(energy=None)
+        expected_e = float(atoms.get_potential_energy())
+        assert res_fresh["energy"] == pytest.approx(expected_e)
+
+        # Evaluate a displaced geometry on the same calculator; thermochemistry
+        # must still report equilibrium energy of self.atoms, not the displaced one!
+        displaced = atoms.copy()
+        displaced.positions[0, 0] += 0.3
+        displaced.calc = calc
+        displaced_e = float(displaced.get_potential_energy())
+        assert displaced_e != pytest.approx(expected_e)
+
+        res_after_disp = thermo.calculate_complete_thermodynamics(energy=None)
+        assert res_after_disp["energy"] == pytest.approx(expected_e)
+
+    def test_positive_physical_parameter_validation(self, simple_molecule):
+        from famex.analysis.quasiharmonic import (
+            calculate_free_rotor_entropy,
+            calculate_qRRHO_entropy,
+        )
+
+        freqs = np.array([1000.0])
+        with pytest.raises(ValueError, match="temperature"):
+            ThermodynamicProperties(freqs, simple_molecule, temperature=0.0)
+        with pytest.raises(ValueError, match="temperature"):
+            ThermodynamicProperties(freqs, simple_molecule, temperature=-10.0)
+        with pytest.raises(ValueError, match="pressure"):
+            ThermodynamicProperties(freqs, simple_molecule, pressure=0.0)
+        with pytest.raises(ValueError, match="concentration"):
+            ThermodynamicProperties(freqs, simple_molecule, concentration=0.0)
+        with pytest.raises(ValueError, match="symmetry_number"):
+            ThermodynamicProperties(freqs, simple_molecule, symmetry_number=0)
+        with pytest.raises(ValueError, match="freq_scale_factor"):
+            ThermodynamicProperties(freqs, simple_molecule, freq_scale_factor=0.0)
+        with pytest.raises(ValueError, match="freq_cutoff"):
+            ThermodynamicProperties(freqs, simple_molecule, freq_cutoff=-1.0)
+        with pytest.raises(ValueError, match="average_moment_of_inertia"):
+            QuasiHarmonicHandler(average_moment_of_inertia=0.0)
+        with pytest.raises(ValueError, match="average_moment_of_inertia"):
+            calculate_free_rotor_entropy(freqs, _TEMPERATURE, average_moment_of_inertia=-1.0)
+        with pytest.raises(ValueError, match="temperature"):
+            calculate_translational_energy(0.0)
+        with pytest.raises(ValueError, match="concentration"):
+            calculate_translational_entropy(18.0, _TEMPERATURE, concentration=0.0)
+        with pytest.raises(ValueError, match="symmetry_number"):
+            calculate_rotational_entropy([10.0], 0, _TEMPERATURE, linear=True)
+
+        # Scalar cutoff entropy works for empty arrays and zero cutoff
+        assert calculate_qRRHO_entropy(np.array([]), _TEMPERATURE, 100.0).size == 0
+        s_zero = calculate_qRRHO_entropy(freqs, _TEMPERATURE, 0.0)
+        assert s_zero == pytest.approx(calculate_rrho_entropy(freqs, _TEMPERATURE))

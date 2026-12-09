@@ -36,7 +36,7 @@ def is_cuda_available() -> bool:
 
         if deps.has("torch"):
             return bool(deps.get("torch").cuda.is_available())
-    except ImportError:
+    except (ImportError, RuntimeError, AttributeError):
         pass
     return False
 
@@ -81,7 +81,7 @@ def _torch_cuda_info() -> tuple[bool, str | None, int | None]:
             torch.cuda.get_device_name(0),
             torch.cuda.get_device_properties(0).total_memory,
         )
-    except ImportError:
+    except (ImportError, RuntimeError, AttributeError):
         return False, None, None
 
 

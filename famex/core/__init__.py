@@ -27,6 +27,11 @@ def __getattr__(name: str) -> Any:
         import famex.strategies  # noqa: F401
         from famex.core.explorer import Explorer
 
+        globals()[name] = Explorer
         return Explorer
     msg = f"module '{__name__}' has no attribute '{name}'"
     raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

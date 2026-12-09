@@ -12,23 +12,21 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from famex.analysis.hessian import CalculatorProtocol
+from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, CalculatorProtocol
 from famex.analysis.physics_constants import HESSIAN_ASYMMETRY_WARN_THRESHOLD
 from famex.analysis.utils import has_calculator_property, validate_indices
-from famex.utils.hessian_ops import (
-    condition_number_and_vibrational_eigenvalues,
-    frequencies_from_hessian,
-)
+from famex.utils.hessian_ops import compute_hessian_metrics, frequencies_from_hessian
 from famex.utils.logging import MARK_OK, SEPARATOR_LINE, get_famex_logger
 
 logger = get_famex_logger(__name__)
+_compute_quality_metrics = compute_hessian_metrics
 
 
 def compare_hessian_methods(
     atoms: Atoms,
     calculator: CalculatorProtocol,
     methods: list[str] | None = None,
-    delta: float = 0.01,
+    delta: float = DEFAULT_FD_HESSIAN_DELTA,
     indices: list[int] | None = None,
     verbose: int = 1,
 ) -> dict[str, Any]:
@@ -189,57 +187,6 @@ def _compute_hessian_method(
         raise ValueError(msg)
 
 
-def _compute_quality_metrics(
-    hessian: np.ndarray,
-    positions: np.ndarray | None = None,
-    masses: np.ndarray | None = None,
-) -> dict[str, float]:
-    """Compute quality metrics for a Hessian matrix.
-
-    Parameters
-    ----------
-    hessian : np.ndarray
-        Hessian matrix
-    positions : np.ndarray, optional
-        Atomic positions used to project out translations/rotations before
-        computing the condition number.
-    masses : np.ndarray, optional
-        Atomic masses for the center-of-mass used in the rigid-mode basis.
-
-    Returns
-    -------
-    dict[str, float]
-        Quality metrics including RMS value, max asymmetry, etc.
-    """
-    has_nan = bool(np.any(np.isnan(hessian)))
-    has_inf = bool(np.any(np.isinf(hessian)))
-    if has_nan or has_inf:
-        return {
-            "rms_value": float("nan"),
-            "max_asymmetry": float("nan"),
-            "condition_number": float("inf"),
-            "has_nan": has_nan,
-            "has_inf": has_inf,
-        }
-
-    rms_value = float(np.sqrt(np.mean(hessian**2)))
-
-    asymmetry = np.abs(hessian - hessian.T)
-    max_asymmetry = float(np.max(asymmetry))
-
-    condition_number, _vibrational, _n_null = condition_number_and_vibrational_eigenvalues(
-        hessian, positions=positions, masses=masses
-    )
-
-    return {
-        "rms_value": rms_value,
-        "max_asymmetry": max_asymmetry,
-        "condition_number": condition_number,
-        "has_nan": False,
-        "has_inf": False,
-    }
-
-
 def _generate_recommendations(
     hessians: dict[str, np.ndarray],
     timings: dict[str, float],
@@ -291,8 +238,11 @@ def _generate_recommendations(
 
         scores[method] = score
 
-    if timings:
-        min_time = min(timings.values())
+    valid_timings = [
+        timings[method] for method, score in scores.items() if score >= 0 and method in timings
+    ]
+    if valid_timings:
+        min_time = min(valid_timings)
         for method, score in scores.items():
             if score >= 0 and method in timings and timings[method] < min_time * 2:
                 scores[method] = score + 5
@@ -301,7 +251,7 @@ def _generate_recommendations(
     sorted_methods = sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
     # Filter out methods with negative scores
-    valid_methods = [method for method, score in sorted_methods if score > 0]
+    valid_methods = [method for method, score in sorted_methods if score >= 0]
 
     if len(valid_methods) > 0:
         logger.info("\nMethod recommendations (best to worst):")
@@ -328,9 +278,9 @@ class HessianComparisonReport:
         self.metrics = comparison_results["metrics"]
         self.recommendations = comparison_results["recommendations"]
         self.atoms = comparison_results.get("atoms")
-        self.indices = comparison_results.get(
-            "indices", list(range(len(comparison_results.get("atoms", []))))
-        )
+        default_indices = list(range(len(self.atoms))) if self.atoms is not None else []
+        indices = comparison_results.get("indices")
+        self.indices = list(indices) if indices is not None else default_indices
 
     def print_summary(self) -> None:
         """Print formatted summary of comparison."""

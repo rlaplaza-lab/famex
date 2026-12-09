@@ -145,3 +145,92 @@ class TestNEBConvergenceFlag:
             fmax=1e-8,
         )
         assert result["converged"] is False
+
+    def test_neb_optimizer_validates_minimum_images(self):
+        images, _, _ = _make_band(n=3)
+        with pytest.raises(ValueError, match="at least 3 images"):
+            NEBOptimizer(images[:2])
+
+    def test_neb_optimizer_respects_fixed_atom_constraints(self):
+        from ase.calculators.calculator import Calculator, all_changes
+        from ase.constraints import FixAtoms
+
+        class _ConstForceCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                self.results = {
+                    "energy": 0.5,
+                    "forces": np.ones((len(atoms), 3)),
+                }
+
+        images, _, _ = _make_band(n=4, natoms=3)
+        for img in images:
+            img.set_constraint(FixAtoms(indices=[0]))
+            img.calc = _ConstForceCalc()
+        opt = NEBOptimizer(images, fmax=1e-6, steps=2)
+        neb_forces = opt.compute_forces([0.0, 0.5, 0.5, 0.0], [np.ones((3, 3))] * 4)
+        for interior_f in neb_forces[1:-1]:
+            np.testing.assert_allclose(interior_f[0], 0.0)
+
+        initial_atom0 = [img.positions[0].copy() for img in opt.images]
+        optimized, _ = opt.optimize()
+        for img, start_pos in zip(optimized, initial_atom0, strict=True):
+            np.testing.assert_allclose(img.positions[0], start_pos)
+
+    def test_neb_optimizer_evaluates_endpoints_once(self):
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class _CountingSerialCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.eval_positions: list[np.ndarray] = []
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                self.eval_positions.append(atoms.positions.copy())
+                self.results = {
+                    "energy": float(np.sum(atoms.positions**2)),
+                    "forces": -0.5 * atoms.positions,
+                }
+
+        images = [
+            Atoms(
+                "H2",
+                positions=[[0.0, 0.0, 0.0], [0.7 + 0.2 * i, 0.4 if i in (1, 2) else 0.0, 0.0]],
+            )
+            for i in range(4)
+        ]
+        endpoint_calcs = [_CountingSerialCalc(), _CountingSerialCalc()]
+        interior_calcs = [_CountingSerialCalc(), _CountingSerialCalc()]
+        images[0].calc = endpoint_calcs[0]
+        images[1].calc = interior_calcs[0]
+        images[2].calc = interior_calcs[1]
+        images[3].calc = endpoint_calcs[1]
+
+        NEBOptimizer(images, fmax=1e-12, steps=3).optimize()
+        assert len(endpoint_calcs[0].eval_positions) == 1
+        assert len(endpoint_calcs[1].eval_positions) == 1
+        assert len(interior_calcs[0].eval_positions) == 3
+        assert len(interior_calcs[1].eval_positions) == 3
+
+    def test_fire_relaxation_reports_zero_steps_when_already_converged(self):
+        from famex.strategies.neb_optimizer import _FIREBandStepper, run_interior_fire_relaxation
+
+        reported: list[int] = []
+        converged = run_interior_fire_relaxation(
+            _FIREBandStepper(),
+            fmax=0.1,
+            max_steps=5,
+            interior_forces=lambda: [np.zeros((2, 3))],
+            interior_positions_flat=lambda: np.zeros(6),
+            apply_interior_positions_flat=lambda _p: None,
+            on_converged=lambda step, _f: reported.append(step),
+        )
+        assert converged is True
+        assert reported == [0]

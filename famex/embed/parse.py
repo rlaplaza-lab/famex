@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from ase.data import atomic_numbers
 
+from famex.core.charge_spin import multiplicity_from_electron_count
 from famex.core.exceptions import DependencyError
 from famex.utils.hessian_ops import bond_key
 
@@ -56,24 +58,23 @@ class MolGraph:
     def n_atoms(self) -> int:
         return len(self.elements)
 
-    @property
-    def bonds(self) -> list[tuple[int, int, float]]:
-        return [(i, j, order) for (i, j), order in sorted(self.bond_orders.items())]
+    @cached_property
+    def bonds(self) -> tuple[tuple[int, int, float], ...]:
+        return tuple((i, j, order) for (i, j), order in sorted(self.bond_orders.items()))
 
-    def neighbor_lists(self) -> list[list[int]]:
+    @cached_property
+    def neighbor_lists(self) -> tuple[tuple[int, ...], ...]:
         """Sorted neighbor indices for each atom. Zero-order contacts are absent."""
         neigh: list[list[int]] = [[] for _ in range(self.n_atoms)]
         for i, j, _order in self.bonds:
             neigh[i].append(j)
             neigh[j].append(i)
-        for nbs in neigh:
-            nbs.sort()
-        return neigh
+        return tuple(tuple(sorted(nbs)) for nbs in neigh)
 
     def angle_indices(self) -> list[tuple[int, int, int]]:
         """Return (i, j, k) angles with ``j`` as the central atom."""
         angles: list[tuple[int, int, int]] = []
-        for center, nbs in enumerate(self.neighbor_lists()):
+        for center, nbs in enumerate(self.neighbor_lists):
             for left, atom_i in enumerate(nbs):
                 for atom_k in nbs[left + 1 :]:
                     angles.append((atom_i, center, atom_k))
@@ -81,7 +82,7 @@ class MolGraph:
 
     def connected_components(self) -> list[list[int]]:
         """Atom indices of each bonded component, lowest index first."""
-        neigh = self.neighbor_lists()
+        neigh = self.neighbor_lists
         seen = [False] * self.n_atoms
         components: list[list[int]] = []
         for start in range(self.n_atoms):
@@ -159,9 +160,7 @@ def _chiral_neighbors(value: Any) -> tuple[int, int, int, int] | None:
 
 def _guess_multiplicity(numbers: list[int], implicit_h: list[int], charge: int) -> int:
     n_electrons = int(sum(numbers) + sum(implicit_h) - charge)
-    if n_electrons % 2:
-        return 2
-    return 1
+    return multiplicity_from_electron_count(n_electrons)
 
 
 def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
@@ -211,7 +210,7 @@ def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
                 f"SMILES {text!r} contains a wildcard atom; every atom needs an element"
             )
         symbol = str(element)
-        if symbol not in atomic_numbers:
+        if symbol not in atomic_numbers or int(atomic_numbers[symbol]) <= 0:
             raise ValueError(f"Unknown element {symbol!r} in SMILES {text!r}")
         elements.append(symbol)
         numbers.append(int(atomic_numbers[symbol]))

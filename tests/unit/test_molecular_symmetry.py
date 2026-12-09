@@ -8,11 +8,18 @@ import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
 
+from famex.analysis.hessian import HessianCalculator
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
+    SymmetryHandler,
     _principal_axis_lab,
     endpoints_share_point_group_axis,
+    unwrap_symmetry_calculator,
+)
+from famex.analysis.symmetry_fd import (
+    build_symmetry_displacement_set,
+    evaluate_symmetry_reduced_hessian,
 )
 from famex.core.explorer import Explorer
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
@@ -167,3 +174,139 @@ def test_explorer_symmetry_false_skips_wrapper(water_c2v: Atoms) -> None:
     explorer._create_and_attach_calculator(atoms)
     assert not isinstance(atoms.calc, SymmetryCalculatorWrapper)
     assert explorer.molecular_symmetry.should_project is False
+
+
+def test_symmetry_reduced_fd_hessian_has_positive_sign_and_matches_cartesian(
+    water_c2v: Atoms,
+) -> None:
+    """Regression: symmetry-reduced FD Hessian must match +H_fd (not -H_fd)."""
+    atoms_raw = water_c2v.copy()
+    raw_calc = EMT()
+    atoms_raw.calc = raw_calc
+    h_cartesian = HessianCalculator(
+        atoms_raw, raw_calc, delta=0.005, verbose=0
+    ).calculate_numerical_hessian()
+
+    atoms_sym = water_c2v.copy()
+    sym = MolecularSymmetry(
+        MolecularSymmetryPolicy(point_group="C2v", primary=1e-3),
+        atoms_list=[atoms_sym],
+    )
+    wrapped = SymmetryCalculatorWrapper(EMT(), sym)
+    atoms_sym.calc = wrapped
+    h_sym = HessianCalculator(
+        atoms_sym, wrapped, delta=0.005, verbose=0
+    ).calculate_numerical_hessian()
+
+    expected = sym.project_hessian(atoms_raw, h_cartesian)
+    np.testing.assert_allclose(h_sym, expected, atol=1e-2, rtol=1e-2)
+    # Verify sign is definitely +H, not -H (trace/diagonal should match sign)
+    assert float(np.sum(h_sym * expected)) > 0.0
+
+
+def test_fd_hessian_unwraps_symmetry_wrapper_for_displaced_evals(water_c2v: Atoms) -> None:
+    """Regression: explicit point-group wrapper must not crash on 5point/ASE FD displacements."""
+    atoms = water_c2v.copy()
+    sym = MolecularSymmetry(
+        MolecularSymmetryPolicy(point_group="C2v", primary=1e-4),
+        atoms_list=[atoms],
+    )
+    wrapped = SymmetryCalculatorWrapper(EMT(), sym)
+    atoms.calc = wrapped
+
+    # 5-point FD skips symmetry_fd and runs displaced Cartesian evaluations directly
+    h_5pt_wrapped = HessianCalculator(
+        atoms, wrapped, delta=0.005, method="5point", verbose=0
+    ).calculate_numerical_hessian()
+    h_5pt_raw = HessianCalculator(
+        water_c2v.copy(), EMT(), delta=0.005, method="5point", verbose=0
+    ).calculate_numerical_hessian()
+    np.testing.assert_allclose(
+        h_5pt_wrapped,
+        sym.project_hessian(water_c2v, h_5pt_raw),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+
+def test_molecular_symmetry_init_does_not_mutate_first_structure_on_failure(
+    near_c2v_water: Atoms,
+) -> None:
+    first = near_c2v_water.copy()
+    before = first.get_positions().copy()
+    incompatible = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.2, 1.5, 0.0]])
+    with pytest.raises(ValueError, match="not compatible"):
+        MolecularSymmetry(
+            MolecularSymmetryPolicy(point_group="C2v", primary=1e-2),
+            atoms_list=[first, incompatible],
+        )
+    np.testing.assert_allclose(first.get_positions(), before)
+
+
+def test_symmetry_handler_validation_and_strip() -> None:
+    handler = SymmetryHandler(point_group="  C2v  ")
+    assert handler.point_group == "C2v"
+    assert handler.symmetry_number == 2
+
+    for bad_sigma in (0, -2, True, False):
+        with pytest.raises(ValueError, match="positive integer"):
+            SymmetryHandler(symmetry_number=bad_sigma)  # type: ignore[arg-type]
+
+
+def test_unwrap_symmetry_calculator_handles_wrappers_and_mocks(water_c2v: Atoms) -> None:
+    from unittest.mock import MagicMock
+
+    sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
+    raw = EMT()
+    wrapped = SymmetryCalculatorWrapper(raw, sym)
+    assert unwrap_symmetry_calculator(wrapped) is raw
+
+    mock_calc = MagicMock()
+    assert unwrap_symmetry_calculator(mock_calc) is mock_calc
+
+
+def test_build_symmetry_displacement_set_returns_none_when_subgroup_fails(
+    water_c2v: Atoms,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
+    sym.resolved_point_group = "NonExistentGroup"
+    ds = build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym)
+    assert ds is None
+
+
+def test_evaluate_symmetry_reduced_hessian_batch_validation(water_c2v: Atoms) -> None:
+    sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
+    ds = build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym)
+    assert ds is not None
+
+    seen_properties: list[list[str] | None] = []
+
+    class _ShortBatchCalc:
+        def calculate_batch(self, atoms_list, properties=None):
+            seen_properties.append(properties)
+            return [{"forces": np.zeros((len(water_c2v), 3))}]
+
+    with pytest.raises(RuntimeError, match="expected"):
+        evaluate_symmetry_reduced_hessian(
+            water_c2v, ds, calculator=_ShortBatchCalc(), batch=True, molecular_symmetry=sym
+        )
+    assert seen_properties == [["forces"]]
+
+    class _MissingForcesBatchCalc:
+        def calculate_batch(self, atoms_list, properties=None):
+            return [{} for _ in atoms_list]
+
+    with pytest.raises(RuntimeError, match="Missing forces"):
+        evaluate_symmetry_reduced_hessian(
+            water_c2v, ds, calculator=_MissingForcesBatchCalc(), batch=True, molecular_symmetry=sym
+        )
+
+    class _NanForcesBatchCalc:
+        def calculate_batch(self, atoms_list, properties=None):
+            return [{"forces": np.full((len(water_c2v), 3), np.nan)} for _ in atoms_list]
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        evaluate_symmetry_reduced_hessian(
+            water_c2v, ds, calculator=_NanForcesBatchCalc(), batch=True, molecular_symmetry=sym
+        )

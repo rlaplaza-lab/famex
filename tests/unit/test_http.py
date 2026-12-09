@@ -40,3 +40,60 @@ def test_get_with_retries_raises_after_transport_failures(monkeypatch: pytest.Mo
 
     with pytest.raises(DownloadError, match="Failed to GET"):
         get_with_retries("http://example.com/x", session=session, retry_delays=(0.0, 0.0))
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "ftp://example.com/model.pt",
+        "javascript:alert(1)",
+        "https://",
+        "not-a-url",
+    ],
+)
+def test_get_with_retries_rejects_disallowed_url_schemes(bad_url: str) -> None:
+    session = MagicMock()
+    with pytest.raises(ValueError, match="Unsupported URL"):
+        get_with_retries(bad_url, session=session)
+    session.get.assert_not_called()
+
+
+def test_get_with_retries_defaults_allow_redirects_false() -> None:
+    session = MagicMock()
+    session.get.return_value = MagicMock(status_code=200, content=b"ok")
+
+    get_with_retries("https://example.com/x", session=session)
+    _, kwargs = session.get.call_args
+    assert kwargs["allow_redirects"] is False
+
+
+def test_get_with_retries_enforces_streaming_max_bytes() -> None:
+    consumed = 0
+    closed = False
+
+    class _StreamingResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def iter_content(self, chunk_size: int = 65536):
+            _ = chunk_size
+            nonlocal consumed
+            for _ in range(10):
+                consumed += 1
+                yield b"a" * 64
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    session = MagicMock()
+    session.get.return_value = _StreamingResponse()
+
+    with pytest.raises(DownloadError, match="exceeds maximum allowed size"):
+        get_with_retries("https://example.com/big", session=session, max_bytes=100)
+    assert closed is True
+    assert consumed == 2
+
+    with pytest.raises(ValueError, match="max_bytes must be positive"):
+        get_with_retries("https://example.com/x", session=session, max_bytes=0)

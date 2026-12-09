@@ -15,7 +15,7 @@ import numpy as np
 from ase.calculators.calculator import all_changes
 
 from famex.backends.cache import download_and_cache_model
-from famex.backends.constants import format_install_command
+from famex.backends.constants import BACKEND_AIMNET2, format_install_command
 from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
@@ -25,6 +25,7 @@ from famex.utils.path_security import (
     PathSecurityError,
     has_unsafe_components,
     is_safe_relative_path,
+    validate_safe_path,
 )
 
 if TYPE_CHECKING:
@@ -192,11 +193,20 @@ def get_model_path(model_name: str) -> str:
         if os.path.isabs(model_name):
             msg = f"Absolute paths not allowed for model: {model_name}"
             raise PathSecurityError(msg)
+        raise PathSecurityError(f"Unsafe relative model path: {model_name}")
 
-    # Direct file path
-    if os.path.isfile(model_name):
-        logger.info("Found model file: %s", model_name)
-        return model_name
+    # Direct local file path (validated against cwd to reject escaping symlinks)
+    if os.path.exists(model_name) or os.path.islink(model_name):
+        resolved = validate_safe_path(
+            model_name,
+            base_dir=os.getcwd(),
+            must_exist=True,
+            allow_absolute=False,
+        )
+        if resolved.is_file():
+            logger.info("Found model file: %s", resolved)
+            return str(resolved)
+        raise ValueError(f"Model path is not a file: {model_name}")
 
     package_alias = _canonical_package_alias(model_name)
     if package_alias is not None:
@@ -207,12 +217,16 @@ def get_model_path(model_name: str) -> str:
         )
         raise ValueError(msg)
 
-    # Check aliases
-    model_path = MODEL_REGISTRY.get(model_name, model_name)
+    # Restrict remote downloads to known MODEL_REGISTRY entries
+    if model_name not in MODEL_REGISTRY:
+        valid = ", ".join(sorted(MODEL_REGISTRY))
+        msg = (
+            f"Unknown AIMNet2 model '{model_name}'. "
+            f"Valid TorchScript models: {valid} (or provide a local .jpt file)."
+        )
+        raise ValueError(msg)
 
-    if has_unsafe_components(model_path):
-        msg = f"Unsafe model path detected (path traversal attempt): {model_path}"
-        raise PathSecurityError(msg)
+    model_path = MODEL_REGISTRY[model_name]
 
     # Add .jpt extension if needed
     if not model_path.endswith(".jpt"):
@@ -228,7 +242,8 @@ def get_model_path(model_name: str) -> str:
 def maybe_pad_dim0(a: Any, n: int, value: float = 0.0) -> Any:
     """Pad tensor in dimension 0 if needed (from aimnet2calc)."""
     _shape_diff = n - a.shape[0]
-    assert _shape_diff in {0, 1}, "Invalid shape"
+    if _shape_diff not in {0, 1}:
+        raise ValueError(f"Invalid shape difference for pad: {_shape_diff}")
     if _shape_diff == 1:
         a = pad_dim0(a, value=value)
     return a
@@ -243,27 +258,45 @@ def pad_dim0(a: Any, value: float = 0.0) -> Any:
 def maybe_unpad_dim0(a: Any, n: int) -> Any:
     """Unpad tensor in dimension 0 if needed (from aimnet2calc)."""
     _shape_diff = a.shape[0] - n
-    assert _shape_diff in {0, 1}, "Invalid shape"
+    if _shape_diff not in {0, 1}:
+        raise ValueError(f"Invalid shape difference for unpad: {_shape_diff}")
     if _shape_diff == 1:
         a = a[:-1]
     return a
 
 
 def generate_neighbor_list_numpy(
-    positions: np.ndarray, cutoff: float, max_neighbors: int = 128
+    positions: np.ndarray,
+    cutoff: float,
+    max_neighbors: int = 128,
+    mol_idx: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fallback neighbor list generation using numpy."""
     n_atoms = len(positions)
+    if n_atoms == 0:
+        return np.full((1, 0), 0, dtype=np.int64)
 
     # Calculate pairwise distances
     distances = np.linalg.norm(positions[:, np.newaxis, :] - positions[np.newaxis, :, :], axis=2)
 
-    # Find neighbors within cutoff (excluding self-interactions with 0.1 Å threshold)
-    neighbors = (distances < cutoff) & (distances > 0.1)
+    # Find neighbors within cutoff, excluding self-interactions via diagonal mask
+    neighbors = (distances < cutoff) & ~np.eye(n_atoms, dtype=bool)
+    if mol_idx is not None:
+        mol_arr = np.asarray(mol_idx)
+        neighbors &= mol_arr[:, np.newaxis] == mol_arr[np.newaxis, :]
 
     # Count neighbors for each atom
     neighbor_counts = np.sum(neighbors, axis=1)
-    max_nb_actual = np.max(neighbor_counts) if len(neighbor_counts) > 0 else 0
+    max_nb_actual = int(np.max(neighbor_counts)) if len(neighbor_counts) > 0 else 0
+    if max_nb_actual > max_neighbors:
+        logger.warning(
+            "Atom has %d neighbors within cutoff %.2f A (exceeds max_neighbors=%d); "
+            "keeping closest %d neighbors.",
+            max_nb_actual,
+            cutoff,
+            max_neighbors,
+            max_neighbors,
+        )
     max_nb = min(max_neighbors, max_nb_actual)
 
     # Create dense neighbor matrix with padding (N+1 x max_nb)
@@ -271,9 +304,12 @@ def generate_neighbor_list_numpy(
 
     for i in range(n_atoms):
         neighbor_indices = np.where(neighbors[i])[0]
-        n_neighbors = min(len(neighbor_indices), max_nb)
+        if len(neighbor_indices) > max_nb:
+            order = np.argsort(distances[i, neighbor_indices])
+            neighbor_indices = neighbor_indices[order[:max_nb]]
+        n_neighbors = len(neighbor_indices)
         if n_neighbors > 0:
-            nbmat[i, :n_neighbors] = neighbor_indices[:n_neighbors]
+            nbmat[i, :n_neighbors] = neighbor_indices
 
     return nbmat
 
@@ -288,6 +324,9 @@ class NativeAIMNet2Calculator:
 
         self.device = device
         self.model = torch.jit.load(model_path, map_location=device)
+        self.model.eval()
+        for param in self.model.parameters():
+            param.requires_grad_(False)
         self.cutoff = self.model.cutoff
 
         # Check for long-range Coulomb support
@@ -308,8 +347,6 @@ class NativeAIMNet2Calculator:
         }
         self.keys_out = ["energy", "charges", "forces"]
         self.atom_feature_keys = ["coord", "numbers", "charges", "forces"]
-
-        self._padded_coord: Any | None = None
 
     def to_input_tensors(self, data: dict[str, Any]) -> dict[str, Any]:
         """Convert input data to PyTorch tensors."""
@@ -349,10 +386,12 @@ class NativeAIMNet2Calculator:
         # still benefit elsewhere, but we won't require it for correctness.
         if "nbmat" not in data:
             coord_cpu = data["coord"].detach().cpu().numpy()
+            mol_idx_cpu = data["mol_idx"].detach().cpu().numpy() if "mol_idx" in data else None
             nbmat_np = generate_neighbor_list_numpy(
                 coord_cpu,
                 float(self.cutoff),
                 max_neighbors=128,
+                mol_idx=mol_idx_cpu,
             )
             data["nbmat"] = torch.as_tensor(
                 nbmat_np,
@@ -367,6 +406,7 @@ class NativeAIMNet2Calculator:
                         coord_cpu,
                         float(self.cutoff_lr),
                         max_neighbors=1024,
+                        mol_idx=mol_idx_cpu,
                     )
                     data["nbmat_lr"] = torch.as_tensor(
                         nbmat_lr_np,
@@ -392,7 +432,7 @@ class NativeAIMNet2Calculator:
             data["coord"] = maybe_pad_dim0(data["coord"], N)
             data["numbers"] = maybe_pad_dim0(data["numbers"], N)
             # For mol_idx, pad with the last molecule index
-            last_mol_idx = data["mol_idx"][-1] if data["mol_idx"].numel() > 0 else 0
+            last_mol_idx = int(data["mol_idx"][-1].item()) if data["mol_idx"].numel() > 0 else 0
             data["mol_idx"] = maybe_pad_dim0(data["mol_idx"], N, value=last_mol_idx)
 
         return data
@@ -409,7 +449,7 @@ class NativeAIMNet2Calculator:
         data: dict[str, Any],
         forces: bool = False,
         create_graph: bool = False,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], Any | None]:
         """Run the AIMNet2 inference pipeline and optionally compute forces."""
         # Store original number of atoms for unpadding later
         original_n_atoms = len(data["coord"]) if "coord" in data else 0
@@ -419,47 +459,47 @@ class NativeAIMNet2Calculator:
         data = self.make_nbmat(data)
         data = self.pad_input(data)
 
+        padded_coord: Any | None = None
         if forces:
             data["coord"].requires_grad_(True)
-            self._padded_coord = data["coord"]
-
-        with torch.jit.optimized_execution(False):
-            data = self.model(data)
-
-        if forces:
+            padded_coord = data["coord"]
+            with torch.jit.optimized_execution(False):
+                data = self.model(data)
             energy = data["energy"].sum()
-            grad = torch.autograd.grad(energy, data["coord"], create_graph=create_graph)[0]
+            grad = torch.autograd.grad(energy, padded_coord, create_graph=create_graph)[0]
             data["forces"] = -grad
+        else:
+            with torch.no_grad(), torch.jit.optimized_execution(False):
+                data = self.model(data)
 
         data = self.unpad_output(data, original_n_atoms)
-        return data
+        return data, padded_coord
 
     def calculate_hessian(self, data: dict[str, Any]) -> dict[str, Any]:
         """Calculate the analytical Hessian using double-backward autograd.
 
         Returns input dict updated with ``hessian`` (3N x 3N torch Tensor, eV/A^2).
         """
-        data = self._run_model(data, forces=True, create_graph=True)
+        data, padded_coord = self._run_model(data, forces=True, create_graph=True)
 
         forces = data["forces"]
         n = forces.shape[0]
         nf = 3 * n
 
-        padded_coord = self._padded_coord
         forces_flat = forces.reshape(-1)
         rows = []
         for i in range(nf):
             (g,) = torch.autograd.grad(
                 forces_flat[i].sum(),
                 padded_coord,
-                retain_graph=True,
+                retain_graph=(i < nf - 1),
                 allow_unused=True,
             )
             if g is None:
                 g = torch.zeros_like(padded_coord)
-            rows.append((-g[:n]).reshape(-1))
+            rows.append((-g[:n]).detach().reshape(-1))
 
-        data["hessian"] = torch.stack(rows)
+        data["hessian"] = torch.stack(rows).detach()
         return data
 
     def __call__(
@@ -487,9 +527,9 @@ class NativeAIMNet2Calculator:
         if hessian:
             data = self.calculate_hessian(data)
         elif forces:
-            data = self._run_model(data, forces=True, create_graph=False)
+            data, _ = self._run_model(data, forces=True, create_graph=False)
         else:
-            data = self._run_model(data, forces=False, create_graph=False)
+            data, _ = self._run_model(data, forces=False, create_graph=False)
 
         out_keys = list(self.keys_out)
         if hessian:
@@ -498,7 +538,7 @@ class NativeAIMNet2Calculator:
         result: dict[str, Any] = {}
         for k, v in data.items():
             if k in out_keys:
-                result[k] = v
+                result[k] = v.detach() if hasattr(v, "detach") else v
 
         return result
 
@@ -563,7 +603,7 @@ class AIMNet2Potential(BasePotential):
         self.mult = mult
 
         super().__init__(
-            backend="aimnet2",
+            backend=BACKEND_AIMNET2,
             model_name=model_name,
             device=device,
             **kwargs,
@@ -586,7 +626,7 @@ class AIMNet2Potential(BasePotential):
 
     def _validate_system_for_model(self, atoms: Atoms) -> None:
         """Reject systems outside the selected model's scope (e.g. aimnet2-rxn)."""
-        name = self.model_name or "aimnet2"
+        name = self.model_name or BACKEND_AIMNET2
         if is_aimnet2_rxn_model(name):
             validate_aimnet2_rxn_system(self.charge, atoms.numbers)
 
@@ -602,17 +642,17 @@ class AIMNet2Potential(BasePotential):
         if self._uses_aimnet_package:
             self._sync_package_charge_mult()
         else:
-            warn_closed_shell_mult(self.model_name or "aimnet2", self.mult)
+            warn_closed_shell_mult(self.model_name or BACKEND_AIMNET2, self.mult)
         return self.atoms
 
     def _load_calculator(self) -> None:
         """Load TorchScript or official aimnet package calculator."""
         if self.model_name is None:
-            self.model_name = "aimnet2"
+            self.model_name = BACKEND_AIMNET2
 
         kind, identifier = resolve_aimnet2_backend(self.model_name)
         with load_backend_calculator(
-            "aimnet2",
+            BACKEND_AIMNET2,
             self.model_name,
             identifier,
             self.device,
@@ -679,10 +719,10 @@ class AIMNet2Potential(BasePotential):
         atoms_list: list[Atoms],
         properties: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """One native AIMNet2 forward over a stacked band (mol_idx + spatial offset).
+        """One native AIMNet2 forward over a stacked band isolated by ``mol_idx``.
 
         Falls back to the serial ``calculate`` path when GPU capacity is
-        insufficient or a packed forward OOMs.
+        insufficient, a packed forward OOMs, or Hessians are requested.
         """
         from famex.potentials.torchsim_batch import (
             apply_ase_force_constraints,
@@ -698,14 +738,20 @@ class AIMNet2Potential(BasePotential):
         if not atoms_list:
             return []
 
+        props = list(properties) if properties is not None else ["energy", "forces"]
+        if "hessian" in props:
+            return serial_calculate_batch(self, list(atoms_list), props)
+
         if not self._native_pack_fits(list(atoms_list)):
-            return serial_calculate_batch(self, list(atoms_list), properties)
+            return serial_calculate_batch(self, list(atoms_list), props)
 
         calc = self._require_calc()
-        assert isinstance(calc, NativeAIMNet2Calculator)
+        if not isinstance(calc, NativeAIMNet2Calculator):
+            raise TypeError(
+                f"Expected NativeAIMNet2Calculator for batch evaluation, got {type(calc).__name__}"
+            )
 
-        # Offset systems far apart so neighbor lists cannot cross molecules.
-        spatial_offset = 1.0e3
+        forces_needed = "forces" in props
         coords: list[np.ndarray] = []
         numbers: list[np.ndarray] = []
         mol_idx_parts: list[np.ndarray] = []
@@ -717,13 +763,16 @@ class AIMNet2Potential(BasePotential):
             self._validate_system_for_model(atoms)
             n_atoms = len(atoms)
             atom_counts.append(n_atoms)
-            shift = np.array([system_i * spatial_offset, 0.0, 0.0], dtype=np.float64)
-            coords.append(np.asarray(atoms.positions, dtype=np.float64) + shift)
+            coords.append(np.asarray(atoms.positions, dtype=np.float64))
             numbers.append(np.asarray(atoms.numbers, dtype=np.int64))
             mol_idx_parts.append(np.full(n_atoms, system_i, dtype=np.int64))
             info = getattr(atoms, "info", None) or {}
-            charges.append(float(info.get("charge", self.charge)))
-            mults.append(float(info.get("spin", info.get("mult", self.mult))))
+            raw_charge = info.get("charge")
+            raw_spin = info.get("spin")
+            if raw_spin is None:
+                raw_spin = info.get("mult")
+            charges.append(float(self.charge if raw_charge is None else raw_charge))
+            mults.append(float(self.mult if raw_spin is None else raw_spin))
 
         data = {
             "coord": np.concatenate(coords, axis=0),
@@ -734,7 +783,7 @@ class AIMNet2Potential(BasePotential):
         }
 
         try:
-            packed = calc(data, forces=True, hessian=False)
+            packed = calc(data, forces=forces_needed, hessian=False)
         except CALCULATION_ERRORS as exc:
             if is_cuda_oom(exc):
                 import torch
@@ -745,13 +794,13 @@ class AIMNet2Potential(BasePotential):
                     "AIMNet2 packed forward OOM; falling back to serial for %d systems.",
                     len(atoms_list),
                 )
-                return serial_calculate_batch(self, list(atoms_list), properties)
+                return serial_calculate_batch(self, list(atoms_list), props)
             self._batch_probe_failed = True
             raise RuntimeError(f"AIMNet2 packed batch forward failed: {exc}") from exc
 
         energy = packed.get("energy")
         forces = packed.get("forces")
-        if energy is None or forces is None:
+        if energy is None or (forces_needed and forces is None):
             self._batch_probe_failed = True
             raise RuntimeError("AIMNet2 batch result missing energy or forces")
 
@@ -759,10 +808,14 @@ class AIMNet2Potential(BasePotential):
             energy.detach().cpu().numpy() if hasattr(energy, "detach") else energy,
             dtype=np.float64,
         ).reshape(-1)
-        forces_np = np.asarray(
-            forces.detach().cpu().numpy() if hasattr(forces, "detach") else forces,
-            dtype=np.float64,
-        ).reshape(-1, 3)
+        forces_np = (
+            np.asarray(
+                forces.detach().cpu().numpy() if hasattr(forces, "detach") else forces,
+                dtype=np.float64,
+            ).reshape(-1, 3)
+            if forces_needed and forces is not None
+            else None
+        )
 
         n_systems = len(atoms_list)
         if energy_np.size == 1 and n_systems > 1:
@@ -770,7 +823,7 @@ class AIMNet2Potential(BasePotential):
                 "AIMNet2 batch returned a single energy for multiple systems; "
                 "using serial evaluation."
             )
-            return serial_calculate_batch(self, list(atoms_list), properties)
+            return serial_calculate_batch(self, list(atoms_list), props)
         if energy_np.size not in (1, n_systems):
             self._batch_probe_failed = True
             raise RuntimeError(
@@ -780,18 +833,20 @@ class AIMNet2Potential(BasePotential):
         results: list[dict[str, Any]] = []
         start = 0
         for system_i, (atoms, n_atoms) in enumerate(zip(atoms_list, atom_counts, strict=True)):
-            forces_i = forces_np[start : start + n_atoms]
+            entry: dict[str, Any] = {}
+            if "energy" in props:
+                entry["energy"] = float(
+                    energy_np[0] if energy_np.size == 1 else energy_np[system_i]
+                )
+            if forces_needed and forces_np is not None:
+                forces_i = forces_np[start : start + n_atoms]
+                entry["forces"] = apply_ase_force_constraints(atoms, forces_i)
             start += n_atoms
-            energy_i = float(energy_np[0] if energy_np.size == 1 else energy_np[system_i])
-            results.append(
-                {
-                    "energy": energy_i,
-                    "forces": apply_ase_force_constraints(atoms, forces_i),
-                }
-            )
+            results.append(entry)
 
         self.atoms = None
         self.results = {}
+        self._results_atoms_copy = None
         return results
 
     def calculate(

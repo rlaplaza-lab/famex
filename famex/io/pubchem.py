@@ -14,6 +14,7 @@ from urllib.parse import quote
 import requests
 from ase.io import read as ase_read
 
+from famex.core.charge_spin import multiplicity_from_electron_count
 from famex.core.exceptions import DownloadError
 from famex.embed.api import smiles_to_atoms
 from famex.io.geometry import Geometry
@@ -25,6 +26,7 @@ logger = get_famex_logger(__name__)
 _BASE = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
 _MAX_NAME_LENGTH = 1024
 _MAX_CID_DIGITS = 12
+_MAX_PUBCHEM_BYTES = 16 * 1024 * 1024
 _PUBCHEM_RETRY_STATUSES = frozenset(TRANSIENT_STATUS_CODES | {202})
 QueryKind = Literal["cid", "name"]
 
@@ -36,16 +38,22 @@ def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
         text = text.split(":", 1)[1].strip()
     if not text:
         raise ValueError("PubChem query is empty")
+    explicit_cid = False
     if text.lower().startswith("cid:"):
+        explicit_cid = True
         text = text.split(":", 1)[1].strip()
         if not text:
             raise ValueError("PubChem query is empty")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         raise ValueError("PubChem query contains control characters")
-    if text.isdigit():
+    if text.isascii() and text.isdigit():
         if len(text) > _MAX_CID_DIGITS:
             raise ValueError(f"PubChem CID must be at most {_MAX_CID_DIGITS} digits")
         return "cid", text
+    if explicit_cid:
+        raise ValueError(f"PubChem CID must contain only ASCII digits, got {text!r}")
+    if text in {".", ".."}:
+        raise ValueError(f"Invalid PubChem name: {text!r}")
     if len(text) > _MAX_NAME_LENGTH:
         raise ValueError(f"PubChem name exceeds {_MAX_NAME_LENGTH} characters")
     return "name", text
@@ -159,11 +167,16 @@ def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
         loaded = ase_read(StringIO(sdf), format="sdf")
     except (OSError, ValueError, IndexError) as exc:
         raise ValueError(f"Could not read the PubChem 3D record for CID {cid}") from exc
-    atoms = loaded[-1] if isinstance(loaded, list) else loaded
+    if isinstance(loaded, list):
+        if not loaded:
+            raise ValueError(f"PubChem 3D record for CID {cid} is empty")
+        atoms = loaded[-1]
+    else:
+        atoms = loaded
     if atoms is None or len(atoms) == 0:
         raise ValueError(f"PubChem 3D record for CID {cid} is empty")
     numbers = [int(number) for number in atoms.get_atomic_numbers()]
-    mult = 2 if (sum(numbers) - charge) % 2 else 1
+    mult = multiplicity_from_electron_count(sum(numbers) - charge)
     return Geometry(ase_atoms=atoms, charge=charge, mult=mult)
 
 
@@ -183,6 +196,8 @@ def _get(session: requests.Session, url: str) -> requests.Response:
         url,
         session=session,
         retry_status_codes=_PUBCHEM_RETRY_STATUSES,
+        allow_redirects=False,
+        max_bytes=_MAX_PUBCHEM_BYTES,
     )
     if response.status_code == 202:
         raise ValueError("PubChem is still busy (HTTP 202) after retries")

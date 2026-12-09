@@ -13,6 +13,7 @@ from ase.io import read as ase_read
 from ase.io import write as ase_write
 from scipy.spatial.distance import pdist
 
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import optional_int
 from famex.utils.logging import get_famex_logger
 from famex.utils.path_security import validate_output_path
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from famex.io.geometry import Geometry
 
 logger = get_famex_logger(__name__)
+_VALID_SYMBOLS: frozenset[str] = frozenset(atomic_numbers.keys())
 
 
 def _raise_xyz_write_error(filename: Path | str, error: Exception, *, data_error: bool) -> None:
@@ -104,7 +106,7 @@ def format_xyz_comment(atoms: Atoms, energy: float | None = None) -> str:
     if energy is None and getattr(atoms, "calc", None) is not None:
         try:
             energy = float(atoms.get_potential_energy())
-        except (AttributeError, RuntimeError, TypeError, ValueError):
+        except CALCULATION_ERRORS:
             energy = None
     if energy is not None:
         parts.append(f"energy={energy:.6f}")
@@ -153,8 +155,7 @@ def validate_xyz_structure(atoms: Atoms, strict: bool = False) -> list[str]:
         issues.append("Structure has no atoms")
         return issues
 
-    valid_symbols = set(atomic_numbers.keys())
-    invalid_symbols = set(atoms.get_chemical_symbols()) - valid_symbols
+    invalid_symbols = set(atoms.get_chemical_symbols()) - _VALID_SYMBOLS
     if invalid_symbols:
         issues.append(f"Invalid atomic symbols: {sorted(invalid_symbols)}")
 
@@ -174,20 +175,24 @@ def validate_xyz_structure(atoms: Atoms, strict: bool = False) -> list[str]:
             issues.append(f"Very large coordinates detected (max distance: {max_distance:.1f} Å)")
 
         if len(atoms) > 1:
-            pair_distances = pdist(atoms.get_positions())
+            pair_distances = pdist(positions)
             min_distance = float(np.min(pair_distances)) if pair_distances.size else float("inf")
             if min_distance < 0.1:
                 issues.append(f"Atoms very close together (min distance: {min_distance:.3f} Å)")
 
-    if strict:
-        if hasattr(atoms, "info") and atoms.info:
-            charge = atoms.info.get("charge")
-            spin = atoms.info.get("spin")
-            if charge is not None and spin is not None:
-                if spin < 1:
-                    issues.append(f"Invalid spin multiplicity: {spin} (must be >= 1)")
-                elif abs(charge) > 100:
-                    issues.append(f"Unusual charge: {charge}")
+    if strict and hasattr(atoms, "info") and atoms.info:
+        spin_raw = atoms.info.get("spin")
+        if spin_raw is not None:
+            spin = optional_int(spin_raw)
+            if spin is None or spin < 1:
+                issues.append(f"Invalid spin multiplicity: {spin_raw} (must be >= 1)")
+        charge_raw = atoms.info.get("charge")
+        if charge_raw is not None:
+            charge = optional_int(charge_raw)
+            if charge is None:
+                issues.append(f"Invalid charge: {charge_raw}")
+            elif abs(charge) > 100:
+                issues.append(f"Unusual charge: {charge}")
 
     return issues
 
@@ -276,6 +281,14 @@ def read_xyz_with_metadata(
         for key in ("charge", "spin", "iteration", "image", "step", "mode", "frequency"):
             if key in metadata and key not in geom.info:
                 geom.info[key] = metadata[key]
+        if "charge" in metadata:
+            charge_val = optional_int(geom.info.get("charge"))
+            if charge_val is not None:
+                geom.charge = charge_val
+        if "spin" in metadata:
+            spin_val = optional_int(geom.info.get("spin"))
+            if spin_val is not None:
+                geom.mult = spin_val
 
         if validate:
             issues = validate_xyz_structure(geom)
@@ -328,9 +341,8 @@ def write_xyz_with_metadata(
 
     prepared_atoms = []
     for atom in atoms_list:
+        comment = format_xyz_comment(atom, energy)
         atom_copy = atom.copy()
-
-        comment = format_xyz_comment(atom_copy, energy)
 
         if atom_copy.info is None:
             atom_copy.info = {}

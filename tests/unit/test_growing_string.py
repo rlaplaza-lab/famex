@@ -259,3 +259,154 @@ class TestGrowingStringGeometry:
         assert float(left.positions[0, 0]) == pytest.approx(1.0, abs=1e-6)
         assert float(right.positions[0, 0]) == pytest.approx(9.0, abs=1e-6)
         assert float(product.positions[0, 0]) == pytest.approx(10.0)
+
+    def test_none_numeric_kwargs_and_local_keys_preserved(self):
+        from unittest.mock import patch
+
+        from famex.strategies.ts import LocalTSStrategy
+
+        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
+        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+        explorer = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+        )
+        strategy = MultiStructureGrowingStringStrategy(explorer)
+        captured: list[dict] = []
+
+        def _fake_ts_run(_self, atoms_list, **kwargs):
+            captured.append(dict(kwargs))
+            return {
+                "optimized_atoms": atoms_list[0].copy(),
+                "converged": True,
+                "steps_taken": 1,
+                "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
+            }
+
+        init_hess = np.eye(6)
+        with patch.object(LocalTSStrategy, "run", _fake_ts_run):
+            result = strategy.run(
+                [reactant, product],
+                npoints=4,
+                steps=2,
+                fmax=None,
+                distance_threshold=None,
+                step_size=None,
+                optimize_endpoints=False,
+                refine_ts=True,
+                verbose=0,
+                initial_hessian=init_hess,
+                cleanup_frequencies=True,
+            )
+
+        assert result["converged"] is True
+        assert captured
+        assert captured[0]["verbose"] == 0
+        assert captured[0]["cleanup_frequencies"] is True
+        np.testing.assert_array_equal(captured[0]["initial_hessian"], init_hess)
+
+    def test_right_frontier_checks_pre_insertion_force_index(self):
+        gsm = _bare_string()
+        gsm.max_nodes = 8
+        gsm.sk = 1.0 / (gsm.max_nodes - 1)
+        gsm.perp_thresh_relaxed = 0.05
+        gsm.reparam_check = "rms"
+        gsm.reparam_in = 10
+        gsm.perp_forces_list = []
+
+        # 4 images: [left0(0), left_frontier(1), right_frontier(2), right0(3)]
+        nodes = [Atoms("H", positions=[[float(x), 0.0, 0.0]]) for x in (0.0, 1.0, 4.0, 5.0)]
+        gsm.left_string = [nodes[0], nodes[1]]
+        gsm.right_string = [nodes[3], nodes[2]]
+        gsm._set_images_from_strings()
+        # Left frontier (idx 1) has tiny perp force (converged),
+        # right frontier (idx 2) has HUGE perp force (NOT converged),
+        # product (idx 3) has tiny perp force (would falsely trigger if post-insert rf=3 used!).
+        gsm.all_forces = [
+            [
+                np.array([[0.0, 0.0, 0.0]]),
+                np.array([[0.0, 0.001, 0.0]]),
+                np.array([[0.0, 10.0, 0.0]]),
+                np.array([[0.0, 0.0, 0.0]]),
+            ]
+        ]
+        gsm.reparametrize(perp_thresh=0.05, reparam_every=10, reparam_every_full=10)
+        assert gsm.left_size == 3
+        assert gsm.right_size == 2  # Must NOT have grown right frontier!
+
+    def test_perpendicular_deactivates_node_when_step_shrinks_below_min(self):
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class _AlwaysIncreasingEnergyCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                self.calls += 1
+                self.results = {
+                    "energy": float(self.calls),
+                    "forces": np.array([[0.0, 5.0, 0.0]]),
+                }
+
+        gsm = _bare_string()
+        gsm.supports_batch = False
+        gsm._endpoint_eval_cache = {}
+        calc = _AlwaysIncreasingEnergyCalc()
+        imgs = [Atoms("H", positions=[[float(x), 0.0, 0.0]]) for x in (0.0, 1.0, 2.0)]
+        for img in imgs:
+            img.calc = calc
+        gsm.left_string = [imgs[0], imgs[1]]
+        gsm.right_string = [imgs[2]]
+        gsm._set_images_from_strings()
+
+        # Starting step_size is 0.01; halving 7 times drops below 1e-4 -> deactivates early.
+        gsm.optimize_perpendicular(fmax=0.01, max_steps=100)
+        # Seed (1) + at most 7 halving trials + 2 endpoints << 100
+        assert calc.calls < 20
+
+    def test_initial_growth_respects_max_nodes_two(self):
+        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
+        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+        gsm = _bare_string()
+        gsm.max_nodes = 2
+        gsm.sk = 1.0
+        gsm._initialize_growth_strings(reactant, product, reparam_every=2)
+        assert len(gsm.images) == 2
+
+    def test_validate_ts_and_calculate_frequencies_runs_full_frequencies(self):
+        from unittest.mock import MagicMock
+
+        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
+        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+        explorer = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+        )
+        full_freq = {
+            "is_ts": False,
+            "frequencies": [100.0],
+            "thermochemistry": {"gibbs_free_energy": -1.0},
+            "n_imaginary_frequencies": 0,
+        }
+        explorer.calculate_frequencies = MagicMock(return_value=full_freq)  # type: ignore[method-assign]
+        strategy = MultiStructureGrowingStringStrategy(explorer)
+        result = strategy.run(
+            [reactant, product],
+            npoints=4,
+            steps=1,
+            optimize_endpoints=False,
+            refine_ts=False,
+            validate_ts=True,
+            calculate_frequencies=True,
+        )
+        explorer.calculate_frequencies.assert_called_once()
+        assert result["frequency_analysis"] is full_freq
+        assert "ts_validation" in result

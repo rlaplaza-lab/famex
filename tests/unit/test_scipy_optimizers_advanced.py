@@ -115,10 +115,9 @@ class TestBFGSUpdates:
         opt._last_positions = x.copy()
         opt._last_gradient = opt.gradient(x)
 
-        # Modify positions slightly
-        import numpy as np
-
-        x2 = x + 0.01 * np.random.randn(*x.shape)
+        # Modify positions slightly (deterministic seed)
+        rng = np.random.default_rng(42)
+        x2 = x + 0.01 * rng.standard_normal(x.shape)
         atoms.set_positions(opt._x_to_positions(x2))
 
         # Should use BFGS update
@@ -158,6 +157,35 @@ class TestBFGSUpdates:
         secant = gradient_after - gradient_before
         assert opt.bfgs_updates == 1
         assert np.linalg.norm(opt.hessian @ displacement - secant) == pytest.approx(0.0, abs=1e-8)
+
+    def test_bfgs_performs_first_update_immediately_after_full_hessian(self):
+        """SciPy calls grad(x0), hess(x0), grad(x1), hess(x1) — first BFGS must not skip."""
+        from ase import Atoms
+
+        from famex.potentials.mock_potential import MockCalculator
+
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+        atoms.calc = MockCalculator()
+        opt = TrustKrylov(
+            atoms,
+            logfile=None,
+            hessian_update_freq=5,
+            use_bfgs_update=True,
+            verbose=0,
+        )
+        x0 = opt._positions_to_x()
+        opt.gradient(x0)
+        opt.hessian_func(x0)
+        assert opt.hessian_calls == 1
+        assert opt._last_gradient is not None
+
+        opt.nsteps = 1
+        x1 = x0.copy()
+        x1[2] += 0.05
+        opt.gradient(x1)
+        opt.hessian_func(x1)
+        assert opt.hessian_calls == 1
+        assert opt.bfgs_updates == 1
 
     def test_bfgs_update_small_sy(self, h2o_molecule_with_mock):
         atoms = h2o_molecule_with_mock
@@ -276,6 +304,48 @@ class TestInitialHessian:
         # Should use initial hessian (may be updated)
         hessian = opt.hessian_func(x)
         assert hessian is not None
+
+    def test_initial_hessian_preserved_on_step_0_with_freq_1(self, h2o_molecule_with_mock):
+        atoms = h2o_molecule_with_mock
+        n = len(atoms) * 3
+        initial_hess = 2.0 * np.eye(n)
+
+        opt = TrustKrylov(
+            atoms,
+            logfile=None,
+            initial_hessian=initial_hess,
+            hessian_update_freq=1,
+        )
+        x = opt._positions_to_x()
+        hessian = opt.hessian_func(x)
+        assert opt.hessian_calls == 0
+        assert np.allclose(hessian, initial_hess)
+
+    def test_adaptive_hessian_sets_positions_before_fmax_check(self, h2o_molecule_with_mock):
+        atoms = h2o_molecule_with_mock
+        opt = TrustKrylov(
+            atoms,
+            logfile=None,
+            adaptive_hessian=True,
+            hessian_update_freq=10,
+        )
+        x0 = opt._positions_to_x()
+        opt.hessian_func(x0)
+        opt.nsteps = 1
+        opt._previous_fmax = 100.0
+
+        x1 = x0.copy()
+        x1[0] += 0.25
+        seen_positions: list[np.ndarray] = []
+
+        def spy_fmax() -> float:
+            seen_positions.append(atoms.get_positions().ravel().copy())
+            return 0.01
+
+        with patch.object(opt, "_get_current_fmax", side_effect=spy_fmax):
+            opt.hessian_func(x1)
+        assert len(seen_positions) == 1
+        assert np.allclose(seen_positions[0], x1)
 
 
 class TestAlphaScaling:

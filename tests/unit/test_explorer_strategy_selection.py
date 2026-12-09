@@ -125,8 +125,12 @@ class TestExplorerStrategySelection:
         ],
     )
     def test_strategy_aliases(self, alias, expected_target, expected_strategy):
+        from famex.core.registry import REGISTRY
+
+        strategy_cls = REGISTRY.get(alias)
+        assert strategy_cls.metadata.name == f"{expected_target}:{expected_strategy}"
+
         atoms = Atoms("H2")
-        # Create Explorer with the expected target and strategy
         exp = Explorer(atoms, backend="mock", target=expected_target, strategy=expected_strategy)
         explanation = exp.explain_run()
 

@@ -172,3 +172,36 @@ class TestPathManager:
         ts_structure, ts_index = famex.PathManager.find_ts_guess(path)
         assert ts_structure is not None
         assert 0 <= ts_index < len(path)
+
+    def test_filter_redundant_input_only_warning_with_multiple_inputs(self, mock_backend):
+        r = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]])
+        p = Atoms("H2", positions=[[0, 0, 0], [2.0, 0, 0]])
+        mid = Atoms("H2", positions=[[0, 0, 0], [1.35, 0, 0]])
+        for atoms in (r, p, mid):
+            atoms.calc = mock_backend
+
+        _, _, warnings_only = famex.PathManager.filter_redundant_structures(
+            [r.copy(), p.copy()],
+            input_structures=[r, p],
+            rmsd_threshold=0.05,
+            energy_threshold=0.01,
+        )
+        assert any("only found input structures" in w for w in warnings_only)
+
+        _, _, warnings_new = famex.PathManager.filter_redundant_structures(
+            [r.copy(), mid, p.copy()],
+            input_structures=[r, p],
+            rmsd_threshold=0.05,
+            energy_threshold=0.01,
+        )
+        assert not any("only found input structures" in w for w in warnings_new)
+
+    def test_interpolate_propagates_cell_and_pbc(self, mock_backend):
+        cell = np.diag([10.0, 10.0, 10.0])
+        r = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]], cell=cell, pbc=True)
+        p = Atoms("H2", positions=[[0, 0, 0], [1.4, 0, 0]], cell=cell, pbc=True)
+        path_mgr = famex.PathManager([r, p], calculator=mock_backend)
+        path = path_mgr.interpolate(npoints=4, method="linear")
+        for image in path:
+            assert np.allclose(image.get_cell().array, cell)
+            assert bool(np.all(image.get_pbc()))

@@ -453,7 +453,10 @@ class TestCLIMockBackend:
         )
 
         # Click should reject invalid choice
-        assert "Invalid choice" in result.output.lower() or result.exit_code != 0
+        assert result.exit_code != 0
+        lower_output = result.output.lower()
+        assert "invalid value for '--strategy'" in lower_output or "invalid choice" in lower_output
+        assert "is not one of" in lower_output or "invalid choice" in lower_output
 
 
 class TestBackendMinimaIntegration:

@@ -13,6 +13,7 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_SO3LR, DEFAULT_SO3LR_MODEL
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import symmetrize_hessian
@@ -34,42 +35,61 @@ class SO3LRPotential(BasePotential):
 
     def __init__(
         self,
-        model_path: str | None = None,
         model_name: str | None = None,
         device: str | None = None,
+        charge: int | None = None,
+        mult: int | None = None,
+        default_charge: int = 0,
+        default_spin: int = 1,
         **kwargs: Any,
     ) -> None:
         """Initialize SO3LR potential calculator.
 
         Parameters
         ----------
-        model_path : str, optional
-            Stored only. Not passed to ``so3lr.So3lrCalculator``.
-        model_name : str
+        model_name : str, optional
             Label stored on the calculator (default ``"so3lr-small"``).
             Not passed to ``so3lr.So3lrCalculator``, which uses the library default.
         device : str, optional
             ``"cpu"`` or ``"cuda"``. CUDA when available if omitted.
+        charge : int, optional
+            Explicit total charge (overrides ``atoms.info`` when provided).
+        mult : int, optional
+            Explicit spin multiplicity (overrides ``atoms.info`` when provided).
+        default_charge : int, default 0
+            Fallback charge when neither explicit ``charge`` nor ``atoms.info`` is set.
+        default_spin : int, default 1
+            Fallback spin multiplicity when neither explicit ``mult`` nor ``atoms.info`` is set.
 
         """
-        # Store additional SO3LR-specific parameters
-        self.model_path = model_path
+        self.charge = charge
+        self.mult = mult
+        self.default_charge = int(default_charge)
+        self.default_spin = int(default_spin)
 
         # SO3LR-specific attributes
         self._calc: Any | None = None
         self._hessian_calc: Any | None = None
 
         super().__init__(
-            backend="so3lr",
+            backend=BACKEND_SO3LR,
             model_name=model_name or DEFAULT_SO3LR_MODEL,
             device=device,
             **kwargs,
         )
 
-    @staticmethod
-    def _ensure_default_charge(atoms: Atoms) -> None:
-        if "charge" not in atoms.info:
-            atoms.info["charge"] = 0
+    def _prepare_atoms_charge_spin(self, atoms: Atoms) -> None:
+        charge, mult = self._resolve_charge_mult(atoms)
+        overwrite_charge = self.charge is not None
+        overwrite_spin = self.mult is not None
+        if overwrite_charge and overwrite_spin:
+            ensure_atoms_charge_spin(atoms, charge, mult, overwrite=True)
+        else:
+            ensure_atoms_charge_spin(atoms, charge, mult, overwrite=False)
+            if overwrite_charge:
+                atoms.info["charge"] = charge
+            if overwrite_spin:
+                atoms.info["spin"] = mult
 
     def _create_so3lr_calculator(self, *, calculate_hessian: bool, dtype: Any) -> Any:
         deps.require(BACKEND_SO3LR, purpose="SO3LR potentials")
@@ -97,7 +117,7 @@ class SO3LRPotential(BasePotential):
         with load_backend_calculator(
             BACKEND_SO3LR,
             self.model_name,
-            self.model_path,
+            None,
             self.device,
             show_model_info=False,
         ):
@@ -121,39 +141,60 @@ class SO3LRPotential(BasePotential):
         system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using SO3LR potential."""
-        if atoms is None:
-            raise ValueError("atoms cannot be None")
-
-        super().calculate(atoms, properties, system_changes)
-
-        self._ensure_default_charge(atoms)
-        calc = self._require_calc()
         if properties is None:
             properties = ["energy", "forces"]
-        calc.calculate(atoms, properties, system_changes)
+        super().calculate(atoms, properties, system_changes)
+        target = self._require_atoms()
+
+        self._prepare_atoms_charge_spin(target)
+        calc = self._require_calc()
+        calc.calculate(target, properties, system_changes)
 
         results = calc.results
-        if "energy" in properties:
+        if "energy" in properties and "energy" in results:
             self.results["energy"] = results["energy"]
-        if "forces" in properties:
+        if "forces" in properties and "forces" in results:
             self.results["forces"] = results["forces"]
+        self._results_atoms_copy = target.copy()
+
+    def get_potential_energy(
+        self,
+        atoms: Atoms | None = None,
+        force_consistent: bool = False,
+    ) -> float:
+        """Get potential energy with charge/spin prepared."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
+        return float(super().get_potential_energy(target, force_consistent))
+
+    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+        """Get forces with charge/spin prepared."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
+        forces = super().get_forces(target)
+        if forces is None:
+            raise RuntimeError("SO3LR calculator did not return forces")
+        return forces
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Analytical Hessian (3N x 3N, eV/Å²) from SO3LR's JAX second derivatives."""
         if atoms is not None:
             self.atoms = atoms
-        if self.atoms is None:
-            msg = "No atoms provided for Hessian calculation"
-            raise ValueError(msg)
+        target = self._require_atoms()
 
-        self._ensure_default_charge(self.atoms)
+        self._prepare_atoms_charge_spin(target)
 
         hessian_calc = self._ensure_hessian_calculator()
-        hessian_calc.calculate(self.atoms, ["energy", "forces", "hessian"], all_changes)
-        n = 3 * len(self.atoms)
+        hessian_calc.calculate(target, ["energy", "forces", "hessian"], all_changes)
+        n = 3 * len(target)
         hessian = symmetrize_hessian(
             np.asarray(hessian_calc.results["hessian"], dtype=np.float64).reshape(n, n)
         )
 
         self.results["hessian"] = hessian
+        self._results_atoms_copy = target.copy()
         return hessian

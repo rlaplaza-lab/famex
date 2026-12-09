@@ -168,3 +168,8 @@ class TestDetermineDegreesOfFreedom:
         )
         atoms = Atoms("H" * 10, positions=positions)
         assert determine_degrees_of_freedom(atoms, list(range(10))) == 6
+
+    def test_empty_indices(self):
+        """Empty index list has 0 DOF to remove."""
+        atoms = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
+        assert determine_degrees_of_freedom(atoms, []) == 0

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -70,14 +72,12 @@ class Geometry(Atoms):
             if ase_atoms.constraints:
                 self.set_constraint(ase_atoms.constraints)
             if hasattr(ase_atoms, "info") and ase_atoms.info:
-                self.info = dict(ase_atoms.info)
+                self.info = copy.deepcopy(ase_atoms.info)
                 if "charge" in ase_atoms.info:
                     charge = ase_atoms.info["charge"]
                 if "spin" in ase_atoms.info:
                     mult = ase_atoms.info["spin"]
         elif atoms is not None:
-            symbols = list(atoms) if isinstance(atoms, str) else atoms
-
             if coords is not None:
                 coords = np.array(coords)
                 positions = coords.reshape(-1, 3) if coords.ndim == 1 else coords
@@ -86,7 +86,7 @@ class Geometry(Atoms):
             else:
                 raise ValueError("Must provide either 'coords' or 'positions'")
 
-            super().__init__(symbols=symbols, positions=positions, **kwargs)
+            super().__init__(symbols=atoms, positions=positions, **kwargs)
         else:
             super().__init__(**kwargs)
 
@@ -158,6 +158,8 @@ class Geometry(Atoms):
     def copy(self) -> Geometry:
         atoms_copy = super().copy()
         new_geom = Geometry(ase_atoms=atoms_copy, charge=self.charge, mult=self.mult)
+        new_geom.charge = self.charge
+        new_geom.mult = self.mult
         new_geom._energy = self._energy
         new_geom._forces = None if self._forces is None else np.array(self._forces, copy=True)
         return new_geom
@@ -177,7 +179,7 @@ class Geometry(Atoms):
             charge=self.charge,
             mult=self.mult,
         )
-        geom.info.update(dict(self.info))
+        geom.info.update(copy.deepcopy(self.info))
         maps = geom.info.get("atom_maps")
         if maps is not None:
             geom.info["atom_maps"] = [maps[old] for old in order]
@@ -347,32 +349,44 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
         with open(path, encoding="latin-1") as f:
             lines = f.readlines()
 
-    route_line = ""
-    job_type = None
-    charge_mult_line_index = -1
-
+    route_lines: list[str] = []
+    route_start = -1
+    route_end = -1
     for i, line in enumerate(lines):
-        line_lower = line.strip().lower()
-        if line_lower.startswith("#"):
-            route_line = line_lower
-            charge_mult_line_index = i + 3
-            break
+        stripped = line.strip()
+        if route_start == -1:
+            if stripped.startswith("#"):
+                route_start = i
+                route_lines.append(stripped.lower())
+        else:
+            if not stripped:
+                route_end = i
+                break
+            route_lines.append(stripped.lower())
 
-    if not route_line:
+    if route_start == -1:
         msg = "Route section (starting with #) not found in Gaussian input."
         raise ValueError(msg)
 
-    if "opt=ts" in route_line or "opt=saddle" in route_line:
+    if route_end == -1:
+        route_end = route_start + len(route_lines)
+    route_line = " ".join(route_lines)
+
+    if re.search(
+        r"\bopt\s*(?:=\s*\([^)]*\b(?:ts|saddle)\b[^)]*\)|=\s*(?:ts|saddle)\b|\([^)]*\b(?:ts|saddle)\b[^)]*\))",
+        route_line,
+    ):
         job_type = "transition_state"
-    elif "opt" in route_line:
+    elif re.search(r"\bopt\b", route_line):
         job_type = "minimize"
     else:
         msg = "Could not determine job type. Route line must contain 'opt' or 'opt=ts'."
         raise ValueError(msg)
 
+    charge_mult_line_index = route_end + 3
     guessed = lines[charge_mult_line_index] if 0 <= charge_mult_line_index < len(lines) else ""
     if not _is_charge_mult_line(guessed):
-        for i in range(max(0, charge_mult_line_index - 2), len(lines)):
+        for i in range(route_end + 1, len(lines)):
             if _is_charge_mult_line(lines[i]):
                 charge_mult_line_index = i
                 break
@@ -393,14 +407,26 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
     positions = []
     for line in coord_lines:
         parts = line.strip().split()
+        if not parts:
+            break
         if len(parts) == 4:
+            symbol_token = parts[0]
+            coord_tokens = parts[1:4]
+        elif len(parts) == 5:
             try:
-                symbols.append(parts[0])
-                positions.append([float(p) for p in parts[1:]])
+                int(parts[1])
             except ValueError:
                 break
-        elif len(parts) == 0:
+            symbol_token = parts[0]
+            coord_tokens = parts[2:5]
+        else:
             break
+        try:
+            pos = [float(p) for p in coord_tokens]
+        except ValueError:
+            break
+        symbols.append(symbol_token)
+        positions.append(pos)
 
     if not symbols:
         msg = "No atomic coordinates found in the input file."

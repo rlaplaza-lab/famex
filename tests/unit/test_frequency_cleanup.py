@@ -374,3 +374,143 @@ class TestRunFrequencyCleanup:
         assert summary["attempts"][1]["perturbation"] == "mode"
         assert "pos" in positions_before_attempt2
         assert not np.allclose(positions_before_attempt2["pos"], start)
+
+    def test_perturb_along_modes_false_when_only_fixed_atoms_move(self):
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+        atoms.set_constraint(FixAtoms(indices=[0]))
+        # Mode has non-zero amplitude ONLY on fixed atom 0.
+        mode = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0]).reshape(6, 1).tolist()
+        freq_res = {"frequencies": [-250.0], "normal_modes": mode}
+        assert (
+            _perturb_along_modes(
+                atoms, freq_res, "minima", amplitude=0.1, rng=np.random.default_rng(0)
+            )
+            is False
+        )
+        # _apply_perturbation must therefore fall back to random kick on free atom 1.
+        start = atoms.positions.copy()
+        kind = _apply_perturbation(
+            atoms, freq_res, "minima", amplitude=0.1, rng=np.random.default_rng(0)
+        )
+        assert kind == "random"
+        assert np.allclose(atoms.positions[0], start[0])
+        assert not np.allclose(atoms.positions[1], start[1])
+
+    def test_skips_redundant_hessian_on_attempt_1_zero_steps(self, h2_equilibrium_molecule):
+        atoms = h2_equilibrium_molecule.copy()
+        atoms.calc = HarmonicCalculator()
+        explorer = MagicMock()
+        explorer.optimizer_kwargs = {}
+        explorer.ts_kwargs = {
+            "cleanup_frequency_max_attempts": 2,
+            "cleanup_frequency_steps": 2,
+        }
+        explorer.calculate_frequencies.side_effect = [
+            {
+                "is_minimum": False,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 1},
+            },
+            {
+                "is_minimum": True,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 0},
+            },
+        ]
+
+        steps_seq = [0, 2]
+
+        def _fake_opt_factory(_atoms, **_kwargs):
+            opt = MagicMock()
+            opt.run.return_value = True
+            opt.get_number_of_steps.return_value = steps_seq.pop(0)
+            return opt
+
+        with patch(
+            "famex.strategies.frequency_cleanup._get_local_optimizer_class",
+            return_value=_fake_opt_factory,
+        ):
+            _, freq_result, total_steps, summary = run_frequency_cleanup(
+                atoms,
+                explorer,
+                target="minima",
+                fmax=0.05,
+                temperature=298.15,
+                verbose=0,
+                prepare_optimizer_kwargs=lambda _n, _e: {},
+                prepare_frequency_kwargs=None,
+            )
+
+        # Only 2 frequency calls total (initial + after attempt 2), NOT 3.
+        assert explorer.calculate_frequencies.call_count == 2
+        assert total_steps == 2
+        assert freq_result["is_minimum"] is True
+        assert summary["is_clean"] is True
+
+    def test_keeps_best_attempt_and_drops_initial_hessian_on_retry(self, h2_equilibrium_molecule):
+        atoms = h2_equilibrium_molecule.copy()
+        atoms.calc = HarmonicCalculator()
+        explorer = MagicMock()
+        explorer.optimizer_kwargs = {}
+        explorer.ts_kwargs = {
+            "cleanup_frequency_max_attempts": 2,
+            "cleanup_frequency_steps": 2,
+        }
+        # Initial: 3 imag -> attempt 1: 1 imag (best!) -> attempt 2: 2 imag (worse!)
+        explorer.calculate_frequencies.side_effect = [
+            {
+                "is_minimum": False,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 3},
+            },
+            {
+                "is_minimum": False,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 1},
+            },
+            {
+                "is_minimum": False,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 2},
+            },
+        ]
+        seen_init_hess: list[bool] = []
+        attempt1_pos: dict[str, np.ndarray] = {}
+        call_idx = {"n": 0}
+
+        def _fake_opt_factory(target_atoms, **kwargs):
+            seen_init_hess.append("initial_hessian" in kwargs)
+            opt = MagicMock()
+            opt.get_number_of_steps.return_value = 1
+
+            def _run(*_a, **_k):
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    pos = target_atoms.positions.copy()
+                    pos[1, 0] += 0.25
+                    target_atoms.set_positions(pos)
+                    attempt1_pos["pos"] = pos.copy()
+                else:
+                    pos = target_atoms.positions.copy()
+                    pos[1, 0] += 0.75
+                    target_atoms.set_positions(pos)
+                return True
+
+            opt.run.side_effect = _run
+            return opt
+
+        with patch(
+            "famex.strategies.frequency_cleanup._get_local_optimizer_class",
+            return_value=_fake_opt_factory,
+        ):
+            res_atoms, freq_result, _, summary = run_frequency_cleanup(
+                atoms,
+                explorer,
+                target="minima",
+                fmax=0.05,
+                temperature=298.15,
+                verbose=0,
+                prepare_optimizer_kwargs=lambda _n, _e: {"initial_hessian": np.eye(6)},
+                prepare_frequency_kwargs=None,
+            )
+
+        assert res_atoms is atoms
+        assert seen_init_hess == [True, False]
+        assert summary["final_imaginary_count"] == 1
+        assert freq_result["minima_analysis"]["n_significant_imaginary_frequencies"] == 1
+        np.testing.assert_allclose(atoms.positions, attempt1_pos["pos"])

@@ -11,6 +11,7 @@ import contextlib
 import io
 import logging
 import sys
+import threading
 import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TextIO, cast
@@ -61,8 +62,11 @@ class _MLRuntimeSnapshot:
     warning_filters: list[Any] = field(default_factory=list)
     root_filters: list[Any] = field(default_factory=list)
     logger_levels: dict[str, int] = field(default_factory=dict)
+    configured_quiet: bool | None = None
+    pre_quiet_snapshot: _MLRuntimeSnapshot | None = None
 
 
+_runtime_lock = threading.RLock()
 _runtime_restore_stack: list[_MLRuntimeSnapshot] = []
 _pre_quiet_snapshot: _MLRuntimeSnapshot | None = None
 _logger = logging.getLogger(__name__)
@@ -116,40 +120,48 @@ def _capture_ml_runtime() -> _MLRuntimeSnapshot:
         warning_filters=list(cast(Any, warnings.filters)),
         root_filters=list(root_logger.filters),
         logger_levels=levels,
+        configured_quiet=_configured_quiet,
+        pre_quiet_snapshot=_pre_quiet_snapshot,
     )
 
 
 def _apply_ml_runtime(snapshot: _MLRuntimeSnapshot) -> None:
+    global _configured_quiet, _pre_quiet_snapshot
     warnings.showwarning = snapshot.showwarning
     cast(list[Any], warnings.filters)[:] = snapshot.warning_filters
     root_logger = logging.getLogger()
     root_logger.filters[:] = snapshot.root_filters
     for name, level in snapshot.logger_levels.items():
         logging.getLogger(name).setLevel(level)
+    _configured_quiet = snapshot.configured_quiet
+    _pre_quiet_snapshot = snapshot.pre_quiet_snapshot
 
 
 def push_ml_warnings_context() -> _MLRuntimeSnapshot:
     """Snapshot ML warning/logging state for later restoration."""
-    snapshot = _capture_ml_runtime()
-    _runtime_restore_stack.append(snapshot)
-    return snapshot
+    with _runtime_lock:
+        snapshot = _capture_ml_runtime()
+        _runtime_restore_stack.append(snapshot)
+        return snapshot
 
 
 def pop_ml_warnings_context(token: _MLRuntimeSnapshot | None = None) -> None:
-    """Restore ML warning/logging state from a context token."""
-    if not _runtime_restore_stack:
-        _logger.warning("pop_ml_warnings_context called with empty restore stack")
-        return
-    if token is None:
-        token = _runtime_restore_stack[-1]
-    index = next((i for i, item in enumerate(_runtime_restore_stack) if item is token), None)
-    if index is None:
-        _logger.warning("pop_ml_warnings_context called with unknown token")
-        return
-    restored = _runtime_restore_stack.pop(index)
-    if _runtime_restore_stack:
-        _apply_ml_runtime(_runtime_restore_stack[-1])
-    else:
+    """Restore ML warning/logging state from a context token (LIFO only)."""
+    with _runtime_lock:
+        if not _runtime_restore_stack:
+            _logger.warning("pop_ml_warnings_context called with empty restore stack")
+            return
+        if token is None:
+            token = _runtime_restore_stack[-1]
+        elif all(item is not token for item in _runtime_restore_stack):
+            _logger.warning("pop_ml_warnings_context called with unknown token")
+            return
+        elif token is not _runtime_restore_stack[-1]:
+            _logger.warning(
+                "pop_ml_warnings_context called out of order; refusing non-LIFO restore"
+            )
+            return
+        restored = _runtime_restore_stack.pop()
         _apply_ml_runtime(restored)
 
 
@@ -238,35 +250,30 @@ def install_runtime_ml_filters(verbosity: int = 1) -> None:
     """
     global _configured_quiet, _pre_quiet_snapshot
 
-    quiet = verbosity < _ML_NOISE_VERBOSITY_THRESHOLD
-    if _configured_quiet is quiet:
-        return
+    with _runtime_lock:
+        quiet = verbosity < _ML_NOISE_VERBOSITY_THRESHOLD
+        if _configured_quiet is quiet:
+            return
 
-    if quiet:
-        if _pre_quiet_snapshot is None:
-            _pre_quiet_snapshot = _capture_ml_runtime()
-        _install_quiet_ml_state()
-    elif _pre_quiet_snapshot is not None:
-        _apply_ml_runtime(_pre_quiet_snapshot)
-        _pre_quiet_snapshot = None
-    else:
-        warnings.showwarning = _original_showwarning
+        if quiet:
+            if _pre_quiet_snapshot is None:
+                _pre_quiet_snapshot = _capture_ml_runtime()
+            _install_quiet_ml_state()
+        elif _pre_quiet_snapshot is not None:
+            _apply_ml_runtime(_pre_quiet_snapshot)
+            _pre_quiet_snapshot = None
+        else:
+            warnings.showwarning = _original_showwarning
 
-    _configured_quiet = quiet
+        _configured_quiet = quiet
 
 
 @contextlib.contextmanager
 def suppress_ml_warnings() -> Generator[list[str], None, None]:
     """Context manager to suppress verbose warnings and info messages from ML backends."""
     token = push_ml_warnings_context()
-    install_runtime_ml_filters(verbosity=0)
-
-    verbose_filter = VerboseFilter()
+    verbose_filter: VerboseFilter | None = None
     root_logger = logging.getLogger()
-    already_filtered = any(isinstance(f, VerboseFilter) for f in root_logger.filters)
-    if not already_filtered:
-        root_logger.addFilter(verbose_filter)
-
     original_stderr = sys.stderr
     captured_messages: list[str] = []
 
@@ -287,11 +294,15 @@ def suppress_ml_warnings() -> Generator[list[str], None, None]:
             return None
 
     try:
+        install_runtime_ml_filters(verbosity=0)
+        if not any(isinstance(f, VerboseFilter) for f in root_logger.filters):
+            verbose_filter = VerboseFilter()
+            root_logger.addFilter(verbose_filter)
         sys.stderr = FilteredStderr()
         yield captured_messages
     finally:
         sys.stderr = original_stderr
-        if not already_filtered:
+        if verbose_filter is not None:
             root_logger.removeFilter(verbose_filter)
         pop_ml_warnings_context(token)
 

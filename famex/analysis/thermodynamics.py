@@ -118,6 +118,10 @@ class ThermodynamicProperties:
         solvent: str = "none",
         concentration: float | None = None,
     ) -> None:
+        if not np.isfinite(temperature) or temperature <= 0.0:
+            raise ValueError(f"temperature must be positive and finite, got {temperature}")
+        if not np.isfinite(pressure) or pressure <= 0.0:
+            raise ValueError(f"pressure must be positive and finite, got {pressure}")
         self.frequencies = filter_positive_frequencies(frequencies)
         self.atoms = atoms
         self.temperature = temperature
@@ -162,7 +166,8 @@ class ThermodynamicProperties:
         ----------
         energy : float, optional
             Electronic energy in eV; taken from the attached calculator when
-            omitted (0 if there is none).
+            omitted (raises ``ValueError`` if no calculator providing energy is
+            attached).
 
         Returns
         -------
@@ -194,7 +199,7 @@ class ThermodynamicProperties:
                     "pass energy=... or attach a calculator that provides energy."
                 )
             if hasattr(calc, "get_potential_energy"):
-                energy = calc.get_potential_energy()
+                energy = self.atoms.get_potential_energy()
             elif hasattr(calc, "results") and "energy" in calc.results:
                 energy = calc.results["energy"]
             else:
@@ -203,6 +208,7 @@ class ThermodynamicProperties:
                 )
             if energy is None:
                 raise ValueError("Calculator returned no electronic energy for thermochemistry.")
+            energy = float(energy)
 
         energy_J_per_mol = energy / J_PER_MOL_TO_EV
         zpe_harmonic = self.calculate_zero_point_energy()

@@ -17,9 +17,11 @@ from famex.backends.dependencies import deps
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
+from famex.utils.path_security import PathSecurityError, has_unsafe_components
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -105,11 +107,15 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         self._hessian_calc: Any | None = None
         self._exported_atomistic_model: Any | None = None
         self._init_torchsim_batch_state()
+        if model_path is not None and has_unsafe_components(model_path):
+            raise PathSecurityError(f"Unsafe PET model path detected: {model_path}")
         self.model_path = model_path
 
         parsed_model, parsed_version = parse_pet_model_name(model_name)
         if model_name is not None and "@" in model_name:
             version = parsed_version
+        if has_unsafe_components(parsed_model):
+            raise PathSecurityError(f"Unsafe PET model name/path detected: {parsed_model}")
         self.pet_model = parsed_model
         self.pet_version = version
         # A checkpoint path passed as model_name loads locally and skips the
@@ -118,7 +124,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             self.model_path = self.pet_model
 
         super().__init__(
-            backend="pet",
+            backend=BACKEND_PET,
             model_name=model_name or DEFAULT_PET_MODEL,
             device=device,
             **kwargs,
@@ -168,7 +174,16 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             if self.model_path is not None:
                 model = _get_upet_exported_atomistic_model(checkpoint_path=self.model_path)
             else:
+                if "-" not in self.pet_model:
+                    msg = (
+                        f"Cannot infer PET model family and size from '{self.pet_model}' "
+                        "(expected '<family>-<size>', e.g. 'pet-mad-s')."
+                    )
+                    raise ValueError(msg)
                 base_model, size = self.pet_model.rsplit("-", 1)
+                if not base_model or not size:
+                    msg = f"Invalid PET model identifier '{self.pet_model}'"
+                    raise ValueError(msg)
                 model = _get_upet_exported_atomistic_model(
                     model=base_model,
                     size=size,
@@ -240,7 +255,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
 
         try:
             hessian = self._compute_analytical_hessian(self.atoms)
-        except (RuntimeError, ValueError, TypeError) as exc:
+        except (ImportError, *CALCULATION_ERRORS) as exc:
             logger.warning(
                 "PET analytical Hessian failed (%s); falling back to finite differences.",
                 exc,

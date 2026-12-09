@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
 
+from famex.analysis.hessian import HessianCalculator
 from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
 from famex.analysis.symmetry import finalize_assembled_hessian
 from famex.utils.hessian_ops import symmetrize_hessian
@@ -45,3 +47,40 @@ def test_finalize_assembled_hessian_matches_inline_sequence():
     expected = symmetrize_hessian(raw)
     got = finalize_assembled_hessian(atoms, raw, calculator=None)
     np.testing.assert_allclose(got, expected)
+
+
+def test_energy_hessian_off_diagonal_matches_force_fd():
+    """Regression: off-diagonal elements must NOT be halved by symmetrization."""
+    atoms = Atoms(
+        "OHH",
+        positions=[
+            [0.0, 0.0, 0.1173],
+            [0.0, 0.7572, -0.4692],
+            [0.0, -0.7572, -0.4692],
+        ],
+    )
+    h_energy = EnergyBasedHessianCalculator(
+        atoms.copy(), EMT(), delta=0.005, verbose=0
+    ).calculate_energy_hessian()
+    h_force = HessianCalculator(
+        atoms.copy(), EMT(), delta=0.005, verbose=0
+    ).calculate_numerical_hessian()
+
+    # Confirm non-trivial off-diagonal couplings exist and match force FD
+    off_diag = h_force - np.diag(np.diag(h_force))
+    assert float(np.max(np.abs(off_diag))) > 1.0
+    np.testing.assert_allclose(h_energy, h_force, rtol=1e-2, atol=1e-2)
+
+
+def test_energy_hessian_rejects_non_finite_reference_energy():
+    class _NanEnergyCalc:
+        def get_potential_energy(self, atoms=None, force_consistent=False):
+            return float("nan")
+
+        def get_forces(self, atoms=None):
+            return np.zeros((2, 3))
+
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    calc = EnergyBasedHessianCalculator(atoms, _NanEnergyCalc(), delta=0.01, verbose=0)
+    with pytest.raises(RuntimeError, match="non-finite reference energy"):
+        calc.calculate_energy_hessian()

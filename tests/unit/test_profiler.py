@@ -36,7 +36,6 @@ class TestTimingEntry:
         assert entry.start_time == 0.0
         assert entry.end_time is None
         assert entry.duration is None
-        assert entry.parent is None
 
     def test_timing_entry_finish(self):
         entry = TimingEntry(name="test", start_time=time.perf_counter())
@@ -115,15 +114,25 @@ class TestPerformanceProfiler:
 
         with (
             profiler.profile_section("parent"),
-            profiler.profile_section("child", parent="parent"),
+            profiler.profile_section("child"),
         ):
             time.sleep(0.01)
 
         assert "parent" in profiler._timings
         assert "child" in profiler._timings
+        assert profiler._timings["child"][0].duration == pytest.approx(0.01)
 
-        child_timing = profiler._timings["child"][0]
-        assert child_timing.parent == "parent"
+    def test_profile_section_reentrant_same_name(self):
+        profiler = PerformanceProfiler()
+
+        with (
+            profiler.profile_section("outer"),
+            profiler.profile_section("outer"),
+        ):
+            time.sleep(0.01)
+
+        assert len(profiler._timings["outer"]) == 2
+        assert profiler._active_timings == {}
 
     def test_get_summary(self):
         profiler = PerformanceProfiler()

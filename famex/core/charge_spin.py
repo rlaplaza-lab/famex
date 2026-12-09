@@ -10,6 +10,11 @@ from famex.io.xyz_io import parse_xyz_comment
 from famex.utils.hessian_ops import optional_int
 
 
+def multiplicity_from_electron_count(n_electrons: int) -> int:
+    """Odd electron count → 2, else 1."""
+    return 2 if int(n_electrons) % 2 else 1
+
+
 def _apply_source(
     current: int | None,
     present: bool,
@@ -64,7 +69,7 @@ def _read_charge_spin_sources(
             spin, spin_present = _apply_source(
                 spin, spin_present, info.get("spin"), prefer_existing=True
             )
-        elif "mult" in info:
+        if not spin_present and "mult" in info:
             spin, spin_present = _apply_source(
                 spin, spin_present, info.get("mult"), prefer_existing=True
             )
@@ -128,7 +133,7 @@ def ensure_atoms_charge_spin(
         atoms.info = {}
     info: dict[str, Any] = atoms.info
 
-    if overwrite or "charge" not in info:
+    if overwrite or "charge" not in info or info.get("charge") is None:
         info["charge"] = int(charge)
     else:
         parsed = optional_int(info.get("charge"))
@@ -136,7 +141,7 @@ def ensure_atoms_charge_spin(
             raise ValueError(f"Invalid charge value in atoms.info: {info.get('charge')!r}")
         info["charge"] = parsed
 
-    if overwrite or "spin" not in info:
+    if overwrite or "spin" not in info or info.get("spin") is None:
         info["spin"] = int(spin)
     else:
         parsed = optional_int(info.get("spin"))

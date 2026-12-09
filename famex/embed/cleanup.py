@@ -42,7 +42,7 @@ class _AngleTerm:
     cn: int
 
 
-def _topo_distance(neigh: list[list[int]], start: int) -> list[int]:
+def _topo_distance(neigh: Sequence[Sequence[int]], start: int, *, max_depth: int = 4) -> list[int]:
     dist = [-1] * len(neigh)
     dist[start] = 0
     queue = [start]
@@ -50,9 +50,13 @@ def _topo_distance(neigh: list[list[int]], start: int) -> list[int]:
     while cursor < len(queue):
         node = queue[cursor]
         cursor += 1
+        d = dist[node]
+        if d >= max_depth:
+            continue
+        next_d = d + 1
         for nb in neigh[node]:
             if dist[nb] < 0:
-                dist[nb] = dist[node] + 1
+                dist[nb] = next_d
                 queue.append(nb)
     return dist
 
@@ -146,7 +150,7 @@ class _UFFModel:
                 )
             )
 
-        neigh = graph.neighbor_lists()
+        neigh = graph.neighbor_lists
         n = graph.n_atoms
         topo = np.asarray([_topo_distance(neigh, i) for i in range(n)], dtype=int)
         i_idx, j_idx = np.triu_indices(n, k=1)
@@ -226,15 +230,17 @@ def relax_coordinates(
     coords: np.ndarray,
     graph: MolGraph,
     params: Sequence[AtomParams],
+    *,
+    model: _UFFModel | None = None,
 ) -> np.ndarray:
     """Minimize the UFF-like energy. Returns the input if the step is not finite or higher."""
     if graph.n_atoms <= 1:
         return np.array(coords, dtype=float, copy=True)
-    model = _UFFModel(graph, params)
+    active_model = model if model is not None else _UFFModel(graph, params)
     x0 = np.asarray(coords, dtype=float).reshape(-1)
-    e0, _grad0 = model.energy_grad(x0)
+    e0, _grad0 = active_model.energy_grad(x0)
     result = minimize(
-        model.energy_grad,
+        active_model.energy_grad,
         x0,
         method="L-BFGS-B",
         jac=True,

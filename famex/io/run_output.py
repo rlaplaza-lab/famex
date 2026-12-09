@@ -48,7 +48,8 @@ def select_default_frames(result: dict[str, Any], target: str) -> Atoms | list[A
     if target == "ts":
         return _single_structure(optimized)
     if target == "path":
-        return _path_frames(result.get("trajectory", optimized))
+        trajectory = result.get("trajectory")
+        return _path_frames(optimized if trajectory is None else trajectory)
     msg = f"Unknown target: {target}"
     raise ValueError(msg)
 

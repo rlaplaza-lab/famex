@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Protocol
 
-from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
-
 if TYPE_CHECKING:
     from ase import Atoms
 
@@ -19,6 +17,10 @@ class ExplorerProtocol(Protocol):
     default_spin: int
     verbose: int
     atoms_list: list[Atoms]
+    initial_hessian: Any
+    force_finite_diff_hessian: bool
+    cleanup_frequencies: bool
+    molecular_symmetry: Any
 
     def _create_and_attach_calculator(
         self, atoms: Atoms, *, needs_hessian: bool = False
@@ -28,15 +30,21 @@ class ExplorerProtocol(Protocol):
 
     def _get_effective_optimizer(self) -> str: ...
 
+    def _needs_hessian(
+        self,
+        *,
+        calculate_frequencies: bool = False,
+        cleanup_frequencies: bool | None = None,
+    ) -> bool: ...
+
     def calculate_frequencies(
         self,
         atoms: Atoms | None = None,
-        delta: float = 0.01,
+        delta: float = ...,
         method: str = "auto",
-        temperature: float = STANDARD_TEMPERATURE_K,
+        temperature: float = ...,
         save_hessian: bool = True,
         indices: list[int] | None = None,
-        **kwargs: Any,
     ) -> dict[str, Any]: ...
 
 
@@ -45,4 +53,6 @@ class PerformanceProfilerProtocol(Protocol):
 
     def snapshot_memory(self) -> object: ...
 
-    def profile_section(self, name: str, parent: str | None = None) -> Any: ...
+    def increment_call(self, call_type: str, count: int = 1) -> None: ...
+
+    def profile_section(self, name: str) -> Any: ...

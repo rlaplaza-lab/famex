@@ -99,7 +99,13 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(msg)
 
     module = importlib.import_module(mod_name)
-    return module if attr is None else getattr(module, attr)
+    value = module if attr is None else getattr(module, attr)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 __all__ = [

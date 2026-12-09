@@ -11,12 +11,11 @@ class PathSecurityError(ValueError):
     """Raised when an unsafe path is detected."""
 
 
-_ENCODED_TRAVERSAL_MARKERS = ("%2e", "\\x")
-_SUSPICIOUS_PATH_SUBSTRINGS = ("~", "$")
+_ENCODED_TRAVERSAL_MARKERS = ("%2e", "%2f", "%5c", "%00", "\\x")
 
 
 def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) -> bool:
-    """Return True if ``path`` has ``..``, nulls, or other unsafe markers."""
+    """Return True if ``path`` has ``..``, nulls, or shell-expansion markers."""
     try:
         path_obj = Path(path)
     except (TypeError, ValueError):
@@ -35,14 +34,16 @@ def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) 
     lowered = path_str.lower()
     if any(marker in lowered for marker in _ENCODED_TRAVERSAL_MARKERS):
         return True
-    return any(marker in path_str for marker in _SUSPICIOUS_PATH_SUBSTRINGS)
+    if "$" in path_str:
+        return True
+    return bool(re.search(r"(^|[/\\])~", path_str))
 
 
 def sanitize_filename(filename: str, allow_path_sep: bool = False) -> str:
     """Return a basename with only safe filename characters."""
     safe = os.path.basename(filename).strip(". ").replace("..", "_")
-    if not allow_path_sep:
-        safe = re.sub(r"[^\w\-.]", "_", safe)
+    pattern = r"[^\w\-./]" if allow_path_sep else r"[^\w\-.]"
+    safe = re.sub(pattern, "_", safe)
     if not safe or safe.isspace():
         raise PathSecurityError(f"Filename '{filename}' contains no safe characters")
     return safe
@@ -103,17 +104,20 @@ def is_safe_relative_path(path: str) -> bool:
         return False
     if has_unsafe_components(path) or os.path.isabs(path):
         return False
-    return bool(re.match(r"^[\w\-./]+$", path))
+    return bool(re.match(r"^[\w\-./]+\Z", path))
 
 
 def validate_output_path(output_file: str | Path) -> Path:
     """Validate output file path for security and return a normalized ``Path``."""
-    output_file = Path(output_file)
+    try:
+        output_path = Path(output_file)
+    except (TypeError, ValueError) as e:
+        raise PathSecurityError(f"Invalid output path: {e}") from e
 
-    if has_unsafe_components(output_file):
-        raise PathSecurityError(f"Unsafe output path detected: {output_file}")
+    if has_unsafe_components(output_path):
+        raise PathSecurityError(f"Unsafe output path detected: {output_path}")
 
-    return output_file
+    return output_path
 
 
 __all__ = [

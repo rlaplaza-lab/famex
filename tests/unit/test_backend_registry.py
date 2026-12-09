@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from famex.backends import cache as cache_mod
 from famex.backends.availability import (
     BackendAvailabilityChecker,
     clear_availability_cache,
@@ -18,6 +18,15 @@ from famex.backends.cache import CalculatorCache, ModelCache, UnifiedCache
 from famex.backends.constants import BACKEND_MOCK, BACKEND_PET
 from famex.backends.registry import BACKEND_CLASSES, CalculatorRegistry, create_calculator
 from famex.utils.validation import BackendError
+
+
+@pytest.fixture(autouse=True)
+def _isolate_global_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent registry/cache tests from touching or wiping ~/.famex/cache/models."""
+    isolated_dir = tmp_path / "isolated_model_cache"
+    monkeypatch.setattr(cache_mod, "_calculator_cache", None)
+    monkeypatch.setattr(cache_mod, "_model_cache", ModelCache(cache_dir=str(isolated_dir)))
+    monkeypatch.setattr(cache_mod, "_unified_cache", None)
 
 
 @pytest.fixture
@@ -39,11 +48,19 @@ class TestCalculatorRegistry:
         def custom_factory(**kwargs):
             return MagicMock()
 
-        registry.register("custom_backend", custom_factory)
+        registry.register("Custom_Backend", custom_factory)
         assert "custom_backend" in registry._registry
 
-        calc = registry.create_calculator("custom_backend")
+        calc = registry.create_calculator("CUSTOM_BACKEND")
         assert calc is not None
+
+    def test_load_backend_normalizes_case(self, registry):
+        registry._load_backend("MOCK")
+        assert BACKEND_MOCK in registry._registry
+
+    def test_create_calculator_passes_lowercased_backend_to_device_resolver(self, registry):
+        with pytest.raises(ValueError, match="Backend 'tblite' does not support CUDA"):
+            registry.create_calculator("TBLITE", device="cuda")
 
     @pytest.mark.parametrize(
         "params",
@@ -429,90 +446,87 @@ class TestCalculatorCache:
 
 class TestModelCache:
     @pytest.mark.parametrize("custom_dir", [True, False], ids=["custom", "default"])
-    def test_cache_initialization(self, custom_dir):
+    def test_cache_initialization(self, custom_dir, tmp_path, monkeypatch):
         if custom_dir:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                cache = ModelCache(cache_dir=tmpdir)
-                assert cache.cache_dir == Path(tmpdir)
+            cache = ModelCache(cache_dir=str(tmp_path))
+            assert cache.cache_dir == tmp_path
         else:
+            monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
             cache = ModelCache()
             assert cache.cache_dir.exists()
             assert cache.cache_dir.is_dir()
+            assert tmp_path in cache.cache_dir.parents
 
-    def test_get_model_hash(self):
-        cache = ModelCache(cache_dir=tempfile.mkdtemp())
+    def test_get_model_hash(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
 
-        hash1 = cache._get_model_hash("model1", "http://example.com/model")
-        hash2 = cache._get_model_hash("model1", "http://example.com/model")
-        hash3 = cache._get_model_hash("model2", "http://example.com/model")
+        hash1 = cache._get_model_hash("model1", "https://example.com/model")
+        hash2 = cache._get_model_hash("model1", "https://example.com/model")
+        hash3 = cache._get_model_hash("model2", "https://example.com/model")
 
         assert hash1 == hash2
         assert hash1 != hash3
 
-    def test_get_cached_model_not_cached(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
-            result = cache.get_cached_model("test_model", "http://example.com/model")
-            assert result is None
+    def test_get_cached_model_not_cached(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
+        result = cache.get_cached_model("test_model", "https://example.com/model")
+        assert result is None
 
-    def test_cache_model_and_retrieve(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
+    def test_cache_model_and_retrieve(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
 
-            model_data = b"fake model data"
-            cached_path = cache.cache_model("test_model", "http://example.com/model", model_data)
+        model_data = b"fake model data"
+        cached_path = cache.cache_model("test_model", "https://example.com/model", model_data)
 
-            assert cached_path.exists()
-            assert cached_path.read_bytes() == model_data
+        assert cached_path.exists()
+        assert cached_path.read_bytes() == model_data
 
-            retrieved_path = cache.get_cached_model("test_model", "http://example.com/model")
-            assert retrieved_path == cached_path
+        retrieved_path = cache.get_cached_model("test_model", "https://example.com/model")
+        assert retrieved_path == cached_path
 
-    def test_cache_model_checksum_verification(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
+    def test_cache_model_checksum_verification(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
 
-            model_data = b"fake model data"
-            cached_path = cache.cache_model("test_model", "http://example.com/model", model_data)
-            cached_path.write_bytes(b"corrupted data")
+        model_data = b"fake model data"
+        cached_path = cache.cache_model("test_model", "https://example.com/model", model_data)
+        cached_path.write_bytes(b"corrupted data")
 
-            retrieved_path = cache.get_cached_model("test_model", "http://example.com/model")
-            assert retrieved_path is None or not cached_path.exists()
+        retrieved_path = cache.get_cached_model("test_model", "https://example.com/model")
+        assert retrieved_path is None or not cached_path.exists()
 
-    def test_clear_cache_all(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
+    def test_clear_cache_all(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
 
-            cache.cache_model("model1", "http://example.com/m1", b"data1")
-            cache.cache_model("model2", "http://example.com/m2", b"data2")
+        cache.cache_model("model1", "https://example.com/m1", b"data1")
+        cache.cache_model("model2", "https://example.com/m2", b"data2")
 
-            cache.clear_cache()
+        removed = cache.clear_cache()
 
-            assert len(list(cache.cache_dir.glob("*.jpt"))) == 0
-            assert len(cache.metadata) == 0
+        assert removed == 2
+        assert len(list(cache.cache_dir.glob("*.jpt"))) == 0
+        assert len(cache.metadata) == 0
 
-    def test_clear_cache_specific_model(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
+    def test_clear_cache_specific_model(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
 
-            cache.cache_model("model1", "http://example.com/m1", b"data1")
-            cache.cache_model("model2", "http://example.com/m2", b"data2")
+        cache.cache_model("model1", "https://example.com/m1", b"data1")
+        cache.cache_model("model2", "https://example.com/m2", b"data2")
 
-            cache.clear_cache(model_name="model1")
+        removed = cache.clear_cache(model_name="model1")
 
-            assert cache.get_cached_model("model1", "http://example.com/m1") is None
-            assert cache.get_cached_model("model2", "http://example.com/m2") is not None
+        assert removed == 1
+        assert cache.get_cached_model("model1", "https://example.com/m1") is None
+        assert cache.get_cached_model("model2", "https://example.com/m2") is not None
 
-    def test_get_cache_info(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
+    def test_get_cache_info(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
 
-            cache.cache_model("model1", "http://example.com/m1", b"data1")
-            info = cache.get_cache_info()
+        cache.cache_model("model1", "https://example.com/m1", b"data1")
+        info = cache.get_cache_info()
 
-            assert "total_size_mb" in info
-            assert "model_count" in info
-            assert info["model_count"] >= 1
+        assert "total_size_mb" in info
+        assert "model_count" in info
+        assert info["model_count"] >= 1
 
 
 class TestUnifiedCache:

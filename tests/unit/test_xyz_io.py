@@ -127,6 +127,27 @@ class TestValidateXYZStructure:
         issues = validate_xyz_structure(atoms, strict=True)
         assert "Invalid spin multiplicity" in issues[0]
 
+    def test_validate_strict_independent_and_non_int_metadata(self):
+        atoms_spin_only = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+        atoms_spin_only.info = {"spin": 0}
+        assert any(
+            "Invalid spin multiplicity" in msg
+            for msg in validate_xyz_structure(atoms_spin_only, strict=True)
+        )
+
+        atoms_charge_only = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+        atoms_charge_only.info = {"charge": 250}
+        assert any(
+            "Unusual charge" in msg
+            for msg in validate_xyz_structure(atoms_charge_only, strict=True)
+        )
+
+        atoms_non_int = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+        atoms_non_int.info = {"charge": "bad", "spin": "bad"}
+        issues = validate_xyz_structure(atoms_non_int, strict=True)
+        assert any("Invalid spin multiplicity" in msg for msg in issues)
+        assert any("Invalid charge" in msg for msg in issues)
+
 
 class TestReadXYZWithMetadata:
     def test_read_single_frame(self, tmp_path):
@@ -208,6 +229,21 @@ H  0.0  0.0  0.74
         with pytest.raises(FileNotFoundError):
             read_xyz_with_metadata("nonexistent.xyz")
 
+    def test_read_syncs_charge_and_mult_from_comment_metadata(self, tmp_path):
+        xyz_content = """2
+molecule: charge=-2 spin=3 energy=-4.25
+H  0.0  0.0  0.0
+H  0.0  0.0  0.74
+"""
+        temp_file = tmp_path / "comment_meta.xyz"
+        temp_file.write_text(xyz_content)
+
+        geom = read_xyz_with_metadata(temp_file)
+        assert isinstance(geom, Geometry)
+        assert geom.charge == -2
+        assert geom.mult == 3
+        assert geom.energy == pytest.approx(-4.25)
+
     def test_read_invalid_frame_index(self):
         xyz_content = """2
 charge=0 spin=1
@@ -288,6 +324,17 @@ class TestWriteXYZWithMetadata:
             assert "charge=1 spin=2" in lines[5]
         finally:
             Path(temp_file).unlink()
+
+    def test_write_reads_energy_from_attached_calculator_before_copy(self, tmp_path):
+        from ase.calculators.singlepoint import SinglePointCalculator
+
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+        atoms.calc = SinglePointCalculator(atoms, energy=-12.5)
+        out = tmp_path / "calc_energy.xyz"
+
+        write_xyz_with_metadata(atoms, out)
+        comment_line = out.read_text().splitlines()[1]
+        assert "energy=-12.500000" in comment_line
 
     def test_write_no_metadata(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
