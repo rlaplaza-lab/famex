@@ -265,8 +265,6 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         Jacobian of those forces. Direct (non-conservative) Orb models have no
         energy graph and fall back to finite differences.
         """
-        import torch
-
         if atoms is not None:
             self.atoms = atoms
         target = self._require_atoms()
@@ -279,6 +277,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             return self._finalize_hessian(hessian_fd)
 
         import orb_models.forcefield.models.conservative_regressor as orb_regressor
+        import torch
 
         batch = calc.adapter.from_ase_atoms(
             atoms=target,
