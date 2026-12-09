@@ -514,3 +514,26 @@ class TestSciPyTSOptimizers:
         opt = TrustExact(atoms, logfile=None, ts_search=True, hessian_update_freq=1)
         opt.run(fmax=1e-12, steps=1)
         assert opt.nsteps == 1
+
+    def test_hessian_optimizer_wraps_calculator_with_profiler_and_uses_euclidean_fmax(
+        self, h2o_molecule_perturbed_with_mock
+    ):
+        from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
+        from famex.utils.profiler import PerformanceProfiler
+
+        atoms = h2o_molecule_perturbed_with_mock
+        profiler = PerformanceProfiler()
+        opt = TrustKrylov(atoms, logfile=None, ts_search=True, profiler=profiler)
+        assert isinstance(opt.atoms.calc, ProfilerCalculatorWrapper)
+
+        with patch.object(
+            opt.atoms,
+            "get_forces",
+            return_value=np.array([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        ):
+            assert opt._get_current_fmax() == pytest.approx(np.sqrt(3.0))
+
+        opt.run(fmax=0.5, steps=1)
+        summary = profiler.get_summary()
+        assert summary["calculator_calls"]["forces"] >= 1
+        assert summary["calculator_calls"]["energy"] >= 1

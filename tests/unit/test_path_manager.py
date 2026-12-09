@@ -205,3 +205,19 @@ class TestPathManager:
         for image in path:
             assert np.allclose(image.get_cell().array, cell)
             assert bool(np.all(image.get_pbc()))
+
+    @pytest.mark.parametrize("bad_energy", [float("nan"), float("inf"), float("-inf")])
+    def test_find_ts_guess_rejects_non_finite_energy(self, bad_energy):
+        from ase.calculators.singlepoint import SinglePointCalculator
+
+        imgs = [
+            Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]]),
+            Atoms("H2", positions=[[0, 0, 0], [1.2, 0, 0]]),
+            Atoms("H2", positions=[[0, 0, 0], [1.8, 0, 0]]),
+        ]
+        imgs[0].calc = SinglePointCalculator(imgs[0], energy=-1.0)
+        imgs[1].calc = SinglePointCalculator(imgs[1], energy=bad_energy)
+        imgs[2].calc = SinglePointCalculator(imgs[2], energy=-0.5)
+
+        with pytest.raises(RuntimeError, match="Non-finite energy"):
+            famex.PathManager.find_ts_guess(imgs)

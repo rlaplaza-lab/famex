@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.calculators.calculator import all_changes
 from ase.units import Bohr, Hartree
 
 from famex.backends.constants import BACKEND_PYSCF, DEFAULT_PYSCF_MODEL
@@ -155,23 +156,24 @@ class PySCFPotential(BasePotential):
         self,
         atoms: Atoms | None = None,
         properties: Sequence[str] | None = None,
-        system_changes: Any = None,
+        system_changes: Any = all_changes,
     ) -> None:
-        if properties is None:
-            properties = ["energy", "forces"]
-        super().calculate(atoms, properties, system_changes)
+        props = list(properties) if properties is not None else ["energy", "forces"]
+        changes = all_changes if system_changes is None else system_changes
+        super().calculate(atoms, props, changes)
         target = self._require_atoms()
 
         self._require_calc()
         charge, mult = self._resolve_charge_mult(target)
         mf, energy = self._run_scf(target, charge, mult)
-        if "energy" in properties:
-            self.results["energy"] = energy
-        if "forces" in properties:
-            self.results["forces"] = self._compute_forces(mf)
-        if "hessian" in properties:
-            self.results["hessian"] = self._hessian_from_mf(mf, len(target))
-        self._results_atoms_copy = target.copy()
+        recorded: dict[str, Any] = {}
+        if "energy" in props:
+            recorded["energy"] = energy
+        if "forces" in props:
+            recorded["forces"] = self._compute_forces(mf)
+        if "hessian" in props:
+            recorded["hessian"] = self._hessian_from_mf(mf, len(target))
+        self._record_results(target, **recorded)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical Hessian ``(3N, 3N)`` in eV/Å²."""
@@ -182,10 +184,8 @@ class PySCFPotential(BasePotential):
         self._require_calc()
         charge, mult = self._resolve_charge_mult(target)
         mf, energy = self._run_scf(target, charge, mult)
-        self.results["energy"] = energy
         hessian = self._hessian_from_mf(mf, len(target))
-        self.results["hessian"] = hessian
-        self._results_atoms_copy = target.copy()
+        self._record_results(target, energy=energy, hessian=hessian)
         return hessian
 
     @staticmethod

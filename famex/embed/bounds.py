@@ -9,10 +9,7 @@ import numpy as np
 
 from famex.embed.parse import EZBond, MolGraph
 from famex.embed.typing import AtomParams, bond_length
-
-
-def _sorted_pair(i: int, j: int) -> tuple[int, int]:
-    return (i, j) if i < j else (j, i)
+from famex.utils.hessian_ops import bond_key
 
 
 def _pair_distance(r_12: float, r_23: float, angle_deg: float) -> float:
@@ -147,7 +144,7 @@ def distance_bounds(
         lower[a, b] = lower[b, a] = lo
         upper[a, b] = upper[b, a] = hi
         kind[a, b] = kind[b, a] = 1
-        bond_windows[(a, b) if a < b else (b, a)] = (lo, hi)
+        bond_windows[bond_key(a, b)] = (lo, hi)
 
     neigh = graph.neighbor_lists
     for center in indices:
@@ -156,12 +153,12 @@ def distance_bounds(
         cn = params[center].cn
         ang_lo, ang_hi = _angle_window(theta, cn)
         for left, atom_i in enumerate(nbs):
-            key_ic = _sorted_pair(atom_i, center)
+            key_ic = bond_key(atom_i, center)
             if key_ic not in ideal:
                 continue
             r_ic = ideal[key_ic]
             for atom_k in nbs[left + 1 :]:
-                key_ck = _sorted_pair(center, atom_k)
+                key_ck = bond_key(center, atom_k)
                 if key_ck not in ideal:
                     continue
                 a = g2l[atom_i]
@@ -184,18 +181,18 @@ def distance_bounds(
     for j, k, _order in graph.bonds:
         if j not in g2l or k not in g2l:
             continue
-        bond_key = (j, k)
-        r_jk = ideal[bond_key]
+        edge = (j, k)
+        r_jk = ideal[edge]
         for atom_a in neigh[j]:
             if atom_a == k or atom_a not in g2l:
                 continue
-            key_aj = _sorted_pair(atom_a, j)
+            key_aj = bond_key(atom_a, j)
             if key_aj not in ideal:
                 continue
             for atom_b in neigh[k]:
                 if atom_b in {j, atom_a} or atom_b not in g2l:
                     continue
-                key_kb = _sorted_pair(k, atom_b)
+                key_kb = bond_key(k, atom_b)
                 if key_kb not in ideal:
                     continue
                 a = g2l[atom_a]

@@ -13,6 +13,7 @@ import numpy as np
 from ase import Atoms
 
 from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
+from famex.analysis.symmetry import molecular_symmetry_from_calculator
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
@@ -82,8 +83,10 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.sk: float = 0.0  # Desired spacing on normalized arclength
         self.new_image_inds: list[int] = []  # Track indices of newly added images
         self.reparam_check: str = "rms"  # Method for checking convergence: "rms" or "norm"
+        self.perp_thresh_relaxed: float = 1.0
         self.supports_batch: bool = False
         self._endpoint_eval_cache: dict[int, tuple[bytes, float, np.ndarray]] = {}
+        self._growth_steps: int = 0
 
     @property
     def left_size(self) -> int:
@@ -558,7 +561,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
     ) -> tuple[dict[str, Any] | None, Atoms, bool]:
         """Refine TS guesses, trying fallbacks when refinement lands on a minimum."""
         logger.info("Growing String: Refining TS with local optimization...")
-        ts_strategy = LocalTSStrategy(explorer=self.explorer)
+        ts_strategy = LocalTSStrategy(explorer=self.explorer, profiler=self.profiler)
         raw_ref_fmax = kwargs.get("ts_refinement_fmax")
         ts_refinement_fmax = 0.01 if raw_ref_fmax is None else float(raw_ref_fmax)
         raw_ref_steps = kwargs.get("ts_refinement_steps")
@@ -566,8 +569,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         raw_max_cand = kwargs.get("ts_refinement_candidates")
         max_candidates = 3 if raw_max_cand is None else int(raw_max_cand)
         ts_refinement_optimizer = local_optimizer_name
-        if ts_refinement_optimizer.lower() == "sella":
-            ts_refinement_optimizer = "rfo"
 
         ts_call_kwargs = pick_pass_through_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS)
         ts_call_kwargs.pop("local_optimizer_name", None)
@@ -798,26 +799,39 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
 
         calc = reactant.calc or product.calc
+        sym = molecular_symmetry_from_calculator(calc)
+        has_active_symmetry = sym is not None and sym.should_project
         has_constraints = bool(
             getattr(reactant, "constraints", None)
             or getattr(product, "constraints", None)
             or getattr(self.explorer, "constraints", None)
         )
+        has_custom_opt_kwargs = bool(getattr(self.explorer, "optimizer_kwargs", None))
+        has_initial_hessian = getattr(self.explorer, "initial_hessian", None) is not None
+        can_batch = (
+            not has_active_symmetry
+            and not has_constraints
+            and not has_custom_opt_kwargs
+            and not has_initial_hessian
+        )
         batched = (
-            None
-            if has_constraints
-            else try_optimize_independent_lbfgs(calc, [reactant, product], fmax=fmax, max_steps=200)
+            try_optimize_independent_lbfgs(calc, [reactant, product], fmax=fmax, max_steps=200)
+            if can_batch
+            else None
         )
         if batched is not None:
             logger.info("Growing String: Batched LBFGS of reactant and product endpoints...")
             optimized, _converged, _steps = batched
-            return (
-                ensure_atoms(optimized[0], "Batched endpoint optimization"),
-                ensure_atoms(optimized[1], "Batched endpoint optimization"),
-            )
+            reactant_out = ensure_atoms(optimized[0], "Batched endpoint optimization")
+            product_out = ensure_atoms(optimized[1], "Batched endpoint optimization")
+            if reactant_out.calc is None and reactant.calc is not None:
+                reactant_out.calc = reactant.calc
+            if product_out.calc is None and product.calc is not None:
+                product_out.calc = product.calc
+            return reactant_out, product_out
 
         logger.info("Growing String: Optimizing reactant to local minimum...")
-        minima_strategy = LocalMinimaStrategy(explorer=self.explorer)
+        minima_strategy = LocalMinimaStrategy(explorer=self.explorer, profiler=self.profiler)
         r_result = minima_strategy.run(
             [reactant], fmax=fmax, steps=200, local_optimizer_name="lbfgs"
         )
@@ -846,7 +860,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         )
         run_extra = pick_pass_through_kwargs(kwargs, GSM_RUN_KEYS | LOCAL_OPTIMIZATION_RUN_KEYS)
         resolved_require_ts = resolve_require_ts(require_ts, self.explorer)
-        run_extra.pop("require_ts", None)
 
         raw_max_images = run_extra.get("max_images")
         raw_npoints = run_extra.get("npoints")
@@ -873,11 +886,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         raw_opt_endpoints = run_extra.get("optimize_endpoints")
         if True if raw_opt_endpoints is None else bool(raw_opt_endpoints):
             reactant, product = self._optimize_endpoints_lbfgs(reactant, product, fmax=fmax)
-
-            if self.explorer is not None:
-                PathManager.attach_calculators(self.explorer, [reactant, product])
-                StrategyUtils.ensure_charge_spin_info(reactant)
-                StrategyUtils.ensure_charge_spin_info(product)
+            StrategyUtils.ensure_charge_spin_info(reactant)
+            StrategyUtils.ensure_charge_spin_info(product)
 
         raw_steps = run_extra.get("steps")
         raw_perp_thresh = run_extra.get("perp_thresh")
@@ -912,13 +922,22 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.perp_forces_list = []
         self.new_image_inds = []
         self._endpoint_eval_cache = {}
+        self._growth_steps = 0
 
-        self.left_string = [reactant.copy()]
-        self.right_string = [product.copy()]
+        left_endpoint = cast(Atoms, reactant.copy())
+        right_endpoint = cast(Atoms, product.copy())
+        if reactant.calc is not None:
+            left_endpoint.calc = reactant.calc
+        if product.calc is not None:
+            right_endpoint.calc = product.calc
+        self.left_string = [left_endpoint]
+        self.right_string = [right_endpoint]
         self._set_images_from_strings()
 
         if self.explorer is not None:
-            PathManager.attach_calculators(self.explorer, self.images)
+            missing_calc = [img for img in self.images if img.calc is None]
+            if missing_calc:
+                PathManager.attach_calculators(self.explorer, missing_calc)
             for atoms in self.images:
                 StrategyUtils.ensure_charge_spin_info(atoms)
 
@@ -937,11 +956,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 self.right_string.append(right_frontier)
                 self._set_images_from_strings()
 
-            if self.explorer is not None:
-                PathManager.attach_calculators(self.explorer, self.images)
-                for atoms in self.images:
-                    StrategyUtils.ensure_charge_spin_info(atoms)
-
             logger.info(
                 "Growing String: Initial growth complete. Now have %s images", len(self.images)
             )
@@ -955,6 +969,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         distance_threshold = float(growth_settings["distance_threshold"])
 
         strings_met = False
+        logged_full_growth = False
 
         def _check_strings_met() -> bool:
             if len(self.left_string) == 0 or len(self.right_string) == 0:
@@ -976,19 +991,20 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             return False
 
         for iteration in range(max_steps):
-            if self.fully_grown:
+            was_fully_grown = self.fully_grown
+            if was_fully_grown and not logged_full_growth:
                 logger.info(
-                    "Growing String: Reached maximum images (%s). String size: %s+%s=%s",
+                    "Growing String: Reached maximum images (%s). String size: %s+%s=%s; "
+                    "relaxing full string",
                     self.max_nodes,
                     self.left_size,
                     self.right_size,
                     self.string_size,
                 )
-                if _check_strings_met():
-                    strings_met = True
-                break
+                logged_full_growth = True
 
             energies, forces_list = self.optimize_perpendicular(fmax, max_steps=20)
+            self._growth_steps += 1
             self.all_energies.append(energies)
             if len(self.all_energies) > 2:
                 del self.all_energies[:-2]
@@ -999,6 +1015,23 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             if _check_strings_met():
                 strings_met = True
                 break
+
+            if was_fully_grown:
+                max_interior_perp = max(
+                    (
+                        self._perpendicular_force(i, forces_list[i])[1]
+                        for i in range(1, len(self.images) - 1)
+                    ),
+                    default=0.0,
+                )
+                if max_interior_perp < fmax:
+                    logger.info(
+                        "Growing String: Full-string perpendicular forces converged "
+                        "(max_perp=%.6f < fmax=%.6f)",
+                        max_interior_perp,
+                        fmax,
+                    )
+                    break
 
             self.reparametrize(perp_thresh, reparam_every, reparam_every_full)
 
@@ -1070,8 +1103,13 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
         ts_structure = ensure_atoms(ts_structure, "Growing string TS candidate")
 
+        raw_ts_steps = ts_result.get("steps_taken") if ts_result is not None else None
+        ts_steps = int(raw_ts_steps) if isinstance(raw_ts_steps, int | float) else 0
+        total_steps = self._growth_steps + ts_steps
+
         result = self.prepare_result(
             ts_structure,
+            steps_taken=total_steps,
             converged=ts_converged,
             trajectory=full_path,
             forward_string=self.left_string,
@@ -1086,35 +1124,32 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
         raw_temp = growth_settings.get("temperature")
         temperature = STANDARD_TEMPERATURE_K if raw_temp is None else float(raw_temp)
-        freq_analysis = finalize_ts_frequency_result(
-            result,
-            ts_structure,
-            self.explorer,
-            ts_result=ts_result,
-            validate_ts=validate_ts,
-            require_ts=require_ts,
-            check_converged=(False if (refine_ts and not ts_converged) else None),
-            temperature=temperature,
-            publish_frequency_fields=True,
-        )
-        if (
-            not require_ts
-            and calculate_frequencies
-            and freq_analysis is None
-            and self.explorer is not None
-        ):
+        precomputed_freq: dict[str, Any] | None = None
+        if ts_result is None and calculate_frequencies and self.explorer is not None:
             freq_kwargs: dict[str, Any] = {
                 "atoms": ts_structure,
                 "temperature": temperature,
                 "save_hessian": False,
             }
             freq_kwargs.update(force_fd_frequency_kwargs(self.explorer)(ts_structure))
-            freq_analysis = self.explorer.calculate_frequencies(**freq_kwargs)
-            if freq_analysis is not None:
-                result["frequency_analysis"] = freq_analysis
-                result["is_ts"] = freq_analysis.get("is_ts")
+            computed = self.explorer.calculate_frequencies(**freq_kwargs)
+            if isinstance(computed, dict):
+                precomputed_freq = computed
 
-        return result
+        finalize_ts_frequency_result(
+            result,
+            ts_structure,
+            self.explorer,
+            ts_result=ts_result,
+            validate_ts=validate_ts,
+            require_ts=require_ts,
+            freq_analysis=precomputed_freq,
+            check_converged=(False if (refine_ts and not ts_converged) else None),
+            temperature=temperature,
+            publish_frequency_fields=True,
+        )
+
+        return self._merge_profiler_results(result)
 
     def run(
         self,

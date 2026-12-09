@@ -105,17 +105,32 @@ class FrequencyAnalysis:
         indices: list[int] | None = None,
         verbose: int = 1,
     ) -> None:
+        if len(atoms) == 0:
+            msg = "Atoms object must contain at least one atom"
+            raise ValueError(msg)
+        if isinstance(delta, bool) or not np.isfinite(delta) or delta <= 0:
+            msg = f"delta must be positive and finite, got {delta}"
+            raise ValueError(msg)
+
         self.atoms = atoms
         self.calculator = calculator
         self.atoms.calc = calculator
-        self.delta = delta
+        self.delta = float(delta)
         self.richardson = richardson
         self.delta2 = delta2
         self.indices = validate_indices(atoms, indices)
         self.verbose = verbose
-        self.nfree = (
-            nfree if nfree is not None else determine_degrees_of_freedom(atoms, self.indices)
-        )
+        if nfree is not None:
+            if (
+                isinstance(nfree, bool)
+                or not isinstance(nfree, (int, np.integer))
+                or int(nfree) < 0
+            ):
+                msg = f"nfree must be a non-negative integer, got {nfree!r}"
+                raise ValueError(msg)
+            self.nfree = int(nfree)
+        else:
+            self.nfree = determine_degrees_of_freedom(atoms, self.indices)
 
         self._hessian: np.ndarray | None = None
         self._frequencies: np.ndarray | None = None
@@ -245,7 +260,7 @@ class FrequencyAnalysis:
                 self._hessian = self._calculate_direct_hessian()
             elif method == "batch":
                 self._hessian = self._calculate_hessian_batch()
-            elif method == "finite_differences":
+            else:
                 hessian_calc = HessianCalculator(
                     self.atoms,
                     self.calculator,
@@ -257,9 +272,6 @@ class FrequencyAnalysis:
                     verbose=self.verbose,
                 )
                 self._hessian = hessian_calc.calculate_numerical_hessian()
-            else:
-                msg = f"Unknown Hessian method: {method}"
-                raise ValueError(msg)
 
         assert self._hessian is not None
         warn = not self._hessian_validation_warned
@@ -268,8 +280,8 @@ class FrequencyAnalysis:
             3 * len(self.atoms),
             3 * len(self.atoms),
         ):
-            kwargs["positions"] = self.atoms.get_positions()
-            kwargs["masses"] = self.atoms.get_masses()
+            kwargs["positions"] = self.atoms.get_positions()[self.indices]
+            kwargs["masses"] = self.atoms.get_masses()[self.indices]
 
         results = validate_hessian(self._hessian, **kwargs)
         if warn and not results["is_valid"]:
@@ -381,6 +393,7 @@ class FrequencyAnalysis:
             self.atoms,
             hessian,
             calculator=self.calculator,
+            indices=self.indices,
         )
 
         logger.debug("Hessian constructed from batch results")
@@ -402,7 +415,7 @@ class FrequencyAnalysis:
         expected_full = (3 * n_atoms, 3 * n_atoms)
         expected_subset = (3 * len(self.indices), 3 * len(self.indices))
 
-        if hessian.shape == expected_subset:
+        if len(self.indices) < n_atoms and hessian.shape == expected_subset:
             return hessian
         if hessian.size == expected_full[0] * expected_full[1]:
             hessian = hessian.reshape(expected_full)
@@ -589,13 +602,6 @@ class FrequencyAnalysis:
             Normal mode vectors (3N x 3N-6/5 for vibrational modes only)
 
         """
-        if self._direct_frequencies is not None and self._hessian is None:
-            msg = (
-                "Normal modes are unavailable for direct_frequencies "
-                "(calculator provided frequencies without a Hessian)."
-            )
-            raise FAMEXError(msg)
-
         self._ensure_calculated()
 
         if self._direct_frequencies is not None and self._hessian is None:
@@ -703,8 +709,10 @@ class FrequencyAnalysis:
 
             - ``is_minimum``: Whether structure is a minimum (bool)
             - ``n_significant_imaginary_frequencies``: Number of significant imaginary frequencies (int)
+            - ``n_moderate_negative_frequencies``: Number of negative frequencies in ``[-threshold, small_negative_cutoff]`` (int)
             - ``n_small_negative_frequencies``: Number of small negative frequencies (int)
             - ``significant_imaginary_frequencies``: List of significant imaginary frequencies (list[float])
+            - ``moderate_negative_frequencies``: List of negative frequencies in ``[-threshold, small_negative_cutoff]`` (list[float])
             - ``small_negative_frequencies``: List of small negative frequencies (list[float])
             - ``n_near_zero_frequencies``: Number of near-zero frequencies (int)
             - ``all_frequencies``: Vibrational frequencies (list[float])
@@ -720,11 +728,22 @@ class FrequencyAnalysis:
         """
         frequencies = self.get_frequencies(imag_threshold=threshold)
 
-        # Negative frequencies indicate imaginary modes
+        # Partition all negative frequencies exhaustively without gaps or overlap:
+        #   (-inf, -threshold)                         -> significant_imaginary
+        #   [-threshold, max(-threshold, cutoff)] ∩ <0 -> moderate_negative
+        #   (max(-threshold, cutoff), 0)               -> small_negative
         significant_imaginary = frequencies[frequencies < -threshold]
         n_significant_imaginary = len(significant_imaginary)
 
-        small_negative = frequencies[(frequencies < 0) & (frequencies > small_negative_cutoff)]
+        effective_small_cutoff = max(-threshold, small_negative_cutoff)
+        moderate_negative = frequencies[
+            (frequencies < 0)
+            & (frequencies >= -threshold)
+            & (frequencies <= effective_small_cutoff)
+        ]
+        n_moderate_negative = len(moderate_negative)
+
+        small_negative = frequencies[(frequencies < 0) & (frequencies > effective_small_cutoff)]
         n_small_negative = len(small_negative)
 
         near_zero = np.abs(frequencies) < threshold
@@ -735,8 +754,10 @@ class FrequencyAnalysis:
         return {
             "is_minimum": is_minimum,
             "n_significant_imaginary_frequencies": n_significant_imaginary,
+            "n_moderate_negative_frequencies": n_moderate_negative,
             "n_small_negative_frequencies": n_small_negative,
             "significant_imaginary_frequencies": significant_imaginary.tolist(),
+            "moderate_negative_frequencies": moderate_negative.tolist(),
             "small_negative_frequencies": small_negative.tolist(),
             "n_near_zero_frequencies": n_near_zero,
             "all_frequencies": frequencies.tolist(),  # Note: vibrational frequencies (trans/rot removed)
@@ -745,6 +766,7 @@ class FrequencyAnalysis:
             "assessment": self._assess_stationary_point_minima(
                 n_significant_imaginary,
                 n_small_negative,
+                n_moderate_negative,
             ),
         }
 
@@ -752,9 +774,19 @@ class FrequencyAnalysis:
         self,
         n_significant_imaginary: int,
         n_small_negative: int,
+        n_moderate_negative: int = 0,
     ) -> str:
         """Assess type of stationary point for minima validation."""
         if n_significant_imaginary == 0:
+            if n_moderate_negative > 0:
+                mod_noun = "frequency" if n_moderate_negative == 1 else "frequencies"
+                details = [f"{n_moderate_negative} moderate negative {mod_noun} below cutoff"]
+                if n_small_negative > 0:
+                    small_noun = "frequency" if n_small_negative == 1 else "frequencies"
+                    details.append(
+                        f"{n_small_negative} small negative {small_noun} likely numerical noise"
+                    )
+                return f"Minimum (no significant imaginary frequencies, {'; '.join(details)})"
             if n_small_negative > 0:
                 return (
                     f"Minimum (no significant imaginary frequencies, "

@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.data import chemical_symbols
 from ase.io import read
 
 from famex.core.file_io import write_atoms_safely
@@ -166,30 +167,36 @@ class Geometry(Atoms):
 
     def reorder_atoms(self, order: Sequence[int]) -> Geometry:
         """Return a copy with atoms reordered; ``order[new] = old``."""
+        order_list = list(order)
         n_atoms = len(self)
-        if sorted(order) != list(range(n_atoms)):
+        if sorted(order_list) != list(range(n_atoms)):
             raise ValueError(
-                f"Permutation must be a rearrangement of 0..{n_atoms - 1}, got {list(order)!r}"
+                f"Permutation must be a rearrangement of 0..{n_atoms - 1}, got {order_list!r}"
             )
         symbols = list(self.get_chemical_symbols())
         positions = self.get_positions()
         geom = Geometry(
-            atoms=[symbols[old] for old in order],
-            positions=positions[list(order)],
+            atoms=[symbols[old] for old in order_list],
+            positions=positions[order_list],
             charge=self.charge,
             mult=self.mult,
+            cell=self.get_cell(),
+            pbc=self.get_pbc(),
         )
+        for key, value in self.arrays.items():
+            if key not in ("numbers", "positions"):
+                geom.arrays[key] = np.array(value[order_list], copy=True)
         geom.info.update(copy.deepcopy(self.info))
         maps = geom.info.get("atom_maps")
         if maps is not None:
-            geom.info["atom_maps"] = [maps[old] for old in order]
+            geom.info["atom_maps"] = [maps[old] for old in order_list]
         atom_map = geom.info.get("atom_map")
         if atom_map is not None:
-            geom.info["atom_map"] = [atom_map[old] for old in order]
+            geom.info["atom_map"] = [atom_map[old] for old in order_list]
         bonds = geom.info.get("bonds")
         if bonds is not None:
             inverse = [0] * n_atoms
-            for new, old in enumerate(order):
+            for new, old in enumerate(order_list):
                 inverse[old] = new
             remapped: list[list[int]] = []
             for pair in bonds:
@@ -383,24 +390,32 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
         msg = "Could not determine job type. Route line must contain 'opt' or 'opt=ts'."
         raise ValueError(msg)
 
-    charge_mult_line_index = route_end + 3
-    guessed = lines[charge_mult_line_index] if 0 <= charge_mult_line_index < len(lines) else ""
-    if not _is_charge_mult_line(guessed):
-        for i in range(route_end + 1, len(lines)):
+    # Advance past the title section and its terminating blank line before
+    # scanning for charge and multiplicity; fall back to scanning from
+    # route_end + 1 only if no blank line separates title and charge/mult.
+    idx = route_end + 1
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    while idx < len(lines) and lines[idx].strip():
+        idx += 1
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+
+    charge_mult_line_index = -1
+    for scan_start in (idx, route_end + 1):
+        for i in range(scan_start, len(lines)):
             if _is_charge_mult_line(lines[i]):
                 charge_mult_line_index = i
                 break
-        else:
-            msg = "Could not find charge and multiplicity line."
-            raise ValueError(msg)
-
-    try:
-        parts = lines[charge_mult_line_index].strip().split()
-        charge = int(parts[0])
-        multiplicity = int(parts[1])
-    except (ValueError, IndexError):
-        msg = f"Invalid charge/multiplicity line: '{lines[charge_mult_line_index].strip()}'"
+        if charge_mult_line_index != -1:
+            break
+    if charge_mult_line_index == -1:
+        msg = "Could not find charge and multiplicity line."
         raise ValueError(msg)
+
+    parts = lines[charge_mult_line_index].strip().split()
+    charge = int(parts[0])
+    multiplicity = int(parts[1])
 
     coord_lines = lines[charge_mult_line_index + 1 :]
     symbols = []
@@ -421,6 +436,13 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
             coord_tokens = parts[2:5]
         else:
             break
+        if symbol_token.isdigit():
+            atomic_num = int(symbol_token)
+            if 1 <= atomic_num < len(chemical_symbols):
+                symbol_token = chemical_symbols[atomic_num]
+            else:
+                msg = f"Invalid atomic number in Gaussian input: {symbol_token!r}"
+                raise ValueError(msg)
         try:
             pos = [float(p) for p in coord_tokens]
         except ValueError:

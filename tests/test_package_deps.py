@@ -29,3 +29,16 @@ class TestPackageDependencies:
             project_version = tomllib.load(handle)["project"]["version"]
 
         assert famex.__version__ == project_version
+
+    def test_top_level_lazy_exports_resolve(self):
+        import famex
+
+        assert set(famex.__all__) == set(famex._LAZY_IMPORTS)
+        for name in famex.__all__:
+            assert getattr(famex, name) is not None
+
+    def test_core_exports_resolve(self):
+        import famex.core as famex_core
+
+        for name in famex_core.__all__:
+            assert getattr(famex_core, name) is not None

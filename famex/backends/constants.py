@@ -74,16 +74,14 @@ BACKEND_PACKAGE_NAMES: dict[str, tuple[str, ...]] = {
     BACKEND_PYSCF: ("pyscf",),
 }
 
-_FAIRCHEM_PACKAGE = FAIRCHEM_INSTALL.split(">=")[0]
-
 # Pip install argument after ``pip install `` (package fragment).
 INSTALL_COMMANDS: dict[str, str] = {
     "torch": "torch",
     "sella": "sella",
     BACKEND_AIMNET2: "torch",
     "aimnet": "famex[aimnet]",
-    "fairchem": _FAIRCHEM_PACKAGE,
-    BACKEND_UMA: _FAIRCHEM_PACKAGE,
+    "fairchem": f'"{FAIRCHEM_INSTALL}"',
+    BACKEND_UMA: f'"{FAIRCHEM_INSTALL}"',
     BACKEND_MACE: "mace-torch",
     BACKEND_SO3LR: "so3lr",
     "orb_models": "orb-models",

@@ -526,3 +526,16 @@ class TestRFOTransitionState:
             )
         mock_fmax.assert_called_once()
         assert mock_fmax.call_args.args[0] == pytest.approx(np.sqrt(3.0))
+
+    def test_rfo_wraps_calculator_with_profiler(self, water_dissociation_ts_with_mock):
+        from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
+        from famex.utils.profiler import PerformanceProfiler
+
+        atoms = water_dissociation_ts_with_mock
+        profiler = PerformanceProfiler()
+        opt = RFOTransitionState(atoms, logfile=None, profiler=profiler)
+        assert isinstance(opt.atoms.calc, ProfilerCalculatorWrapper)
+        opt.run(fmax=0.5, steps=1)
+        summary = profiler.get_summary()
+        assert summary["calculator_calls"]["forces"] >= 1
+        assert summary["calculator_calls"]["energy"] >= 1

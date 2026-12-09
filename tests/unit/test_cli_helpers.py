@@ -25,15 +25,13 @@ from famex.cli.cli import (
     ts,
 )
 from famex.cli.cli_helpers import (
-    _coerce_to_atoms,
     _is_finite_number,
-    load_atoms_from_xyz,
     parse_kv_pairs,
     print_frequency_summary,
     save_results_json,
     validate_frequency_analysis,
-    write_atoms,
 )
+from famex.io.structure_load import load_atoms_from_path
 
 
 class TestParseKVPairs:
@@ -96,7 +94,7 @@ class TestParseKVPairs:
             parse_kv_pairs([f"step={bad_value}"])
 
 
-class TestLoadAtomsFromXYZ:
+class TestLoadAtomsFromPath:
     def test_load_single_frame_xyz(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
 
@@ -105,7 +103,7 @@ class TestLoadAtomsFromXYZ:
             atoms.write(temp_file)
 
         try:
-            loaded = load_atoms_from_xyz(temp_file)
+            loaded = load_atoms_from_path(temp_file)
             assert len(loaded) == 2
             assert loaded.get_chemical_symbols() == ["H", "H"]
         finally:
@@ -113,75 +111,7 @@ class TestLoadAtomsFromXYZ:
 
     def test_load_nonexistent_file(self):
         with pytest.raises((FileNotFoundError, OSError)):
-            load_atoms_from_xyz("nonexistent.xyz")
-
-
-class TestWriteAtoms:
-    def test_write_single_atoms(self):
-        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".xyz", delete=False) as f:
-            temp_file = f.name
-
-        try:
-            result = write_atoms(atoms, temp_file)
-            assert result == temp_file
-            assert Path(temp_file).exists()
-        finally:
-            if Path(temp_file).exists():
-                Path(temp_file).unlink()
-
-    def test_write_list_of_atoms(self):
-        atoms1 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-        atoms2 = Atoms("H2", positions=[[0, 0, 0], [0.80, 0, 0]])
-        atoms_list = [atoms1, atoms2]
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".xyz", delete=False) as f:
-            temp_file = f.name
-
-        try:
-            result = write_atoms(atoms_list, temp_file)
-            assert result == temp_file
-            assert Path(temp_file).exists()
-        finally:
-            if Path(temp_file).exists():
-                Path(temp_file).unlink()
-
-    def test_write_dict_result(self):
-        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-        result_dict = {"optimized_atoms": atoms, "converged": True}
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".xyz", delete=False) as f:
-            temp_file = f.name
-
-        try:
-            write_atoms(result_dict, temp_file)
-            assert Path(temp_file).exists()
-        finally:
-            if Path(temp_file).exists():
-                Path(temp_file).unlink()
-
-    def test_write_none_path(self):
-        atoms = Atoms("H2")
-        result = write_atoms(atoms, None)
-        assert result is None
-
-    def test_write_nested_path(self, tmp_path):
-        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-        out = tmp_path / "nested" / "out.xyz"
-        result = write_atoms(atoms, out)
-        assert result == str(out)
-        assert out.exists()
-
-    def test_write_atoms_delegates_to_safe_writers(self, tmp_path):
-        from unittest.mock import patch
-
-        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-        out = tmp_path / "delegated.xyz"
-        with patch("famex.cli.cli_helpers.write_atoms_safely") as mock_write:
-            write_atoms(atoms, out)
-            mock_write.assert_called_once()
-            assert mock_write.call_args.args[1] == out
+            load_atoms_from_path("nonexistent.xyz")
 
 
 def _full_thermo_props(**overrides):
@@ -598,7 +528,7 @@ class TestCacheCommands:
         assert "fallback.pt" in result.output
 
 
-class TestLoadAtomsFromXYZExtended:
+class TestLoadAtomsFromPathExtended:
     def test_load_xyz_with_multiple_frames(self, tmp_path):
         xyz_content = """3
 frame 1
@@ -614,50 +544,10 @@ H  0.0  0.0  1.6
         xyz_file = tmp_path / "multi.xyz"
         xyz_file.write_text(xyz_content, encoding="utf-8")
 
-        loaded = load_atoms_from_xyz(xyz_file)
+        loaded = load_atoms_from_path(xyz_file)
         assert len(loaded) == 3
         expected_frame2 = np.array([[0.1, 0.2, 0.3], [0.0, 0.0, 0.8], [0.0, 0.0, 1.6]])
         assert np.allclose(loaded.get_positions(), expected_frame2)
-
-
-class TestCoerceToAtoms:
-    def test_coerce_atoms_tuple(self):
-        atoms1 = Atoms("H2")
-        atoms2 = Atoms("O")
-
-        result = _coerce_to_atoms((atoms1, atoms2))
-        assert result == atoms1  # First one
-
-    def test_coerce_atoms_dict(self):
-        atoms = Atoms("H2O")
-        result = _coerce_to_atoms({"optimized_atoms": atoms})
-        assert result == atoms
-
-    def test_coerce_atoms_dict_with_non_atoms_raises(self):
-        with pytest.raises(TypeError, match="Cannot coerce"):
-            _coerce_to_atoms({"optimized_atoms": "not-atoms"})
-
-    def test_coerce_atoms_path_returns_last_frame(self, tmp_path):
-        frame1 = Atoms("H2", positions=[[0, 0, 0], [0.70, 0, 0]])
-        frame2 = Atoms("H2", positions=[[0, 0, 0], [0.95, 0, 0]])
-        xyz_path = tmp_path / "two.xyz"
-        from ase.io import write as ase_write
-
-        ase_write(str(xyz_path), [frame1, frame2])
-        result = _coerce_to_atoms(str(xyz_path))
-        assert len(result) == 2
-        assert np.allclose(result.get_positions(), frame2.get_positions())
-
-    def test_coerce_atoms_path_empty_list_raises(self, tmp_path, monkeypatch):
-        empty_file = tmp_path / "empty.xyz"
-        empty_file.write_text("", encoding="utf-8")
-        monkeypatch.setattr("famex.cli.cli_helpers.ase_read", lambda _p: [])
-        with pytest.raises(TypeError, match="No Atoms frames"):
-            _coerce_to_atoms(str(empty_file))
-
-    def test_coerce_atoms_invalid(self):
-        with pytest.raises(TypeError):
-            _coerce_to_atoms(123)
 
 
 class TestLoadNonXYZFile:
@@ -669,10 +559,47 @@ class TestLoadNonXYZFile:
             atoms.write(temp_file)
 
         try:
-            loaded = load_atoms_from_xyz(temp_file)
+            loaded = load_atoms_from_path(temp_file)
             assert len(loaded) == 2
         finally:
             Path(temp_file).unlink(missing_ok=True)
+
+
+class TestSaveResultsJSONFilteringAndWarnings:
+    def test_save_results_json_skips_trajectories_and_atoms_values(self, tmp_path):
+        out_xyz = tmp_path / "run.xyz"
+        frame = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        results = {
+            "converged": True,
+            "steps_taken": 3,
+            "optimized_atoms": frame,
+            "optimization_trajectory": [frame, frame.copy()],
+            "search_path": [],
+            "custom_atoms": frame,
+            "custom_atoms_list": [frame, frame.copy()],
+            "energy": -1.5,
+        }
+        save_results_json(results, out_xyz)
+
+        data = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
+        assert data == {"converged": True, "steps_taken": 3, "energy": -1.5}
+
+    def test_handle_frequency_results_does_not_duplicate_warnings(self, tmp_path, capsys):
+        out_xyz = tmp_path / "freq_warn.xyz"
+        results = {
+            "converged": True,
+            "optimized_atoms": Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]),
+            "frequency_analysis": {
+                "frequencies": [],
+                "zero_point_energy": 0.1,
+                "thermodynamic_properties": {"temperature": 298.15},
+            },
+        }
+        _handle_frequency_results(
+            results, str(out_xyz), target="minima", calculate_frequencies=True
+        )
+        err = capsys.readouterr().err
+        assert err.count("Frequencies list is empty") == 1
 
 
 def _ran_with(**kwargs: object) -> dict[str, object]:

@@ -11,11 +11,14 @@ from numpy.typing import NDArray
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
+from famex.analysis.symmetry import molecular_symmetry_from_calculator
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
+from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import (
     _get_local_optimizer_class,
     build_optimizer_kwargs,
+    optimizer_context,
     profiler_section,
     validate_ts_structure,
 )
@@ -151,7 +154,7 @@ class LocalIRCStrategy(BaseStrategy):
             branch_converged = False
             for _step in range(max_steps):
                 current_forces = current.get_forces()
-                max_force = float(np.max(np.abs(current_forces)))
+                max_force = max_atomic_force(current_forces)
                 if max_force < fmax:
                     logger.debug(
                         "IRC converged to minimum (max force: %.6f eV/Å), optimizing endpoint",
@@ -203,21 +206,6 @@ class LocalIRCStrategy(BaseStrategy):
                         supports_batch,
                     )
                 )
-                if len(batch_energies) != len(eval_labels) or len(forces_list) != len(eval_labels):
-                    logger.warning(
-                        "IRC batch size mismatch (energies=%s, forces=%s, tips=%s); "
-                        "falling back to per-tip evaluation",
-                        len(batch_energies),
-                        len(forces_list),
-                        len(eval_labels),
-                    )
-                    batch_energies, forces_list, supports_batch = (
-                        StrategyUtils.calculate_batch_energies_forces(
-                            [tips[label] for label in eval_labels],
-                            calculator,
-                            False,
-                        )
-                    )
                 energy_by_label = dict(zip(eval_labels, batch_energies, strict=False))
                 for label in list(pending_frames):
                     if label not in energy_by_label:
@@ -230,7 +218,7 @@ class LocalIRCStrategy(BaseStrategy):
                     )
                 for label, forces in zip(eval_labels, forces_list, strict=False):
                     force_arr = np.asarray(forces, dtype=float)
-                    if float(np.max(np.abs(force_arr))) < fmax:
+                    if max_atomic_force(force_arr) < fmax:
                         pending_polish.append((label, tips[label]))
                         active[label] = False
                         converged[label] = True
@@ -356,6 +344,8 @@ class LocalIRCStrategy(BaseStrategy):
             prepared.append(opt_copy)
 
         optimizer_key = str(local_optimizer_name).lower().replace("-", "").replace("_", "")
+        sym = molecular_symmetry_from_calculator(prepared[0].calc)
+        has_active_symmetry = sym is not None and sym.should_project
         has_constraints = any(getattr(atoms, "constraints", None) for atoms in prepared) or bool(
             getattr(self.explorer, "constraints", None)
         )
@@ -363,6 +353,7 @@ class LocalIRCStrategy(BaseStrategy):
         has_initial_hessian = getattr(self.explorer, "initial_hessian", None) is not None
         if (
             optimizer_key == "lbfgs"
+            and not has_active_symmetry
             and not has_constraints
             and not has_custom_opt_kwargs
             and not has_initial_hessian
@@ -384,7 +375,8 @@ class LocalIRCStrategy(BaseStrategy):
         polished: list[Atoms] = []
         for atoms in prepared:
             opt = opt_class(atoms, **dict(opt_kwargs_base))
-            opt.run(fmax=fmax, steps=100)
+            with optimizer_context(opt):
+                opt.run(fmax=fmax, steps=100)
             polished.append(atoms)
         return polished
 

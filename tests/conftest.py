@@ -182,6 +182,24 @@ def clear_famex_logger():
     famex_logging._famex_log_level = original_famex_level
 
 
+@pytest.fixture(autouse=True)
+def _isolate_global_caches(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent unit/security tests from touching or clearing the user's real ~/.famex cache."""
+    if request.node.get_closest_marker("integration") or request.node.get_closest_marker("slow"):
+        return
+    import famex.backends.cache as cache_mod
+    from famex.backends.cache import ModelCache
+
+    isolated_model_dir = tmp_path_factory.mktemp("isolated_model_cache")
+    monkeypatch.setattr(cache_mod, "_calculator_cache", None)
+    monkeypatch.setattr(cache_mod, "_model_cache", ModelCache(cache_dir=str(isolated_model_dir)))
+    monkeypatch.setattr(cache_mod, "_unified_cache", None)
+
+
 @pytest.fixture
 def famex_caplog(caplog):
     """Expose FAMEX logs to caplog after ``setup_famex_logging``.

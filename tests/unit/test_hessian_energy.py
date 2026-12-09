@@ -84,3 +84,26 @@ def test_energy_hessian_rejects_non_finite_reference_energy():
     calc = EnergyBasedHessianCalculator(atoms, _NanEnergyCalc(), delta=0.01, verbose=0)
     with pytest.raises(RuntimeError, match="non-finite reference energy"):
         calc.calculate_energy_hessian()
+
+
+def test_energy_hessian_unconstrained_under_fix_atoms_and_exact_eval_count():
+    from ase.constraints import FixAtoms
+
+    atoms_free = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    atoms_fixed = atoms_free.copy()
+    atoms_fixed.set_constraint(FixAtoms(indices=[0]))
+
+    calc_free = _CountingCalc()
+    h_free = EnergyBasedHessianCalculator(
+        atoms_free, calc_free, delta=0.005, verbose=0
+    ).calculate_energy_hessian()
+
+    calc_fixed = _CountingCalc()
+    h_fixed = EnergyBasedHessianCalculator(
+        atoms_fixed, calc_fixed, delta=0.005, verbose=0
+    ).calculate_energy_hessian()
+
+    n_coords = 3 * len(atoms_free)
+    assert calc_free.energy_calls == 2 * n_coords * n_coords + 1
+    assert calc_fixed.energy_calls == 2 * n_coords * n_coords + 1
+    np.testing.assert_allclose(h_fixed, h_free, atol=1e-10, rtol=1e-10)

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL
 from famex.backends.dependencies import deps
@@ -224,14 +225,17 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         self,
         atoms: Atoms | None = None,
         properties: Sequence[str] | None = None,
-        system_changes: Any = None,
+        system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using the UPET calculator."""
-        super().calculate(atoms, properties, system_changes)
+        props = list(properties) if properties is not None else ["energy", "forces"]
+        changes = all_changes if system_changes is None else system_changes
+        super().calculate(atoms, props, changes)
 
+        target = self._require_atoms()
         calc = self._require_calc()
-        calc.calculate(self.atoms, properties, system_changes)
-        self.results = calc.results.copy()
+        calc.calculate(target, props, changes)
+        self._record_results(target, **calc.results)
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces as a numpy array (required by HessianCalculator protocol)."""
@@ -249,21 +253,19 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         """
         if atoms is not None:
             self.atoms = atoms
-        if self.atoms is None:
-            msg = "No atoms provided for Hessian calculation"
-            raise ValueError(msg)
+        target = self._require_atoms()
 
         try:
-            hessian = self._compute_analytical_hessian(self.atoms)
+            hessian = self._compute_analytical_hessian(target)
         except (ImportError, *CALCULATION_ERRORS) as exc:
             logger.warning(
                 "PET analytical Hessian failed (%s); falling back to finite differences.",
                 exc,
             )
             hessian = self._hessian_via_finite_differences()
+            self.atoms = target
 
-        self.results["hessian"] = hessian
-        return hessian
+        return self._finalize_hessian(hessian)
 
     def _compute_analytical_hessian(self, atoms: Atoms) -> np.ndarray:
         import torch

@@ -7,7 +7,7 @@ import pytest
 
 from famex.optimizers.ts_step import (
     NULL_MODE_THRESHOLD,
-    _restricted_prfo_step,
+    _restricted_prfo_step_from_eigen,
     adjust_trust_radius,
     build_translation_rotation_basis,
     compute_matrix_free_ts_step,
@@ -153,7 +153,9 @@ class TestTSStep:
         gradient = np.array([0.05, 2.0, 4.0])
         alpha = 0.25
 
-        step = _restricted_prfo_step(gradient, eigenvalues, eigenvectors, 0, alpha)
+        step = _restricted_prfo_step_from_eigen(
+            eigenvectors.T @ gradient, eigenvalues, eigenvectors, 0, alpha
+        )
 
         def augmented_step(omega: np.ndarray, force: np.ndarray, kind: str) -> np.ndarray:
             size = len(omega)
@@ -324,3 +326,53 @@ class TestTSStep:
         # Null mode components must stay zero.
         assert result.step[0] == pytest.approx(0.0)
         assert result.step[1] == pytest.approx(0.0)
+
+    def test_make_atoms_hessp_unwraps_symmetry_calculator_for_both_evaluations(self):
+        from ase import Atoms
+        from ase.calculators.calculator import Calculator, all_changes
+
+        from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
+        from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
+
+        water = Atoms(
+            "OHH",
+            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
+        )
+        eq_pos = water.get_positions().copy()
+        k_diag = np.arange(1.0, 10.0)
+
+        class _DiagHarmonicCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.force_calls = 0
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                self.force_calls += 1
+                disp = (atoms.get_positions() - eq_pos).ravel()
+                forces = -(k_diag * disp).reshape(-1, 3)
+                energy = float(0.5 * np.dot(disp, k_diag * disp))
+                self.results = {"energy": energy, "forces": forces}
+
+        sym = MolecularSymmetry(
+            MolecularSymmetryPolicy(enabled=True, point_group="C2v"),
+            atoms_list=[water],
+        )
+        assert sym.should_project
+        raw_calc = _DiagHarmonicCalc()
+        sym_calc = SymmetryCalculatorWrapper(raw_calc, sym)
+        water.calc = sym_calc
+
+        # A symmetry-breaking displacement would fail explicit C2v projection if not unwrapped.
+        x0 = eq_pos.ravel()
+        hessp = make_atoms_hessp(water, x0, lambda arr: arr.reshape(-1, 3), delta=1e-4)
+        vec = np.zeros(9)
+        vec[3] = 1.0  # Displace only one H atom in x -> breaks C2v
+        hv = hessp(vec)
+
+        assert water.calc is sym_calc
+        assert raw_calc.force_calls == 2
+        np.testing.assert_allclose(hv, k_diag * vec, atol=1e-6)

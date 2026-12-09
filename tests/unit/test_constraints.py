@@ -154,12 +154,42 @@ class TestConstraintParsing:
         with pytest.raises(ValueError, match="out of range"):
             parse_constraint_string("fix 0,5", h2o_molecule)
 
+    def test_parse_constraint_string_validates_fixinternals_values(self):
+        four_atom = Atoms(
+            "H2O2",
+            positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.4, 0.0], [2.0, 1.4, 0.5]],
+        )
+        with pytest.raises(ValueError, match="must be finite"):
+            parse_constraint_string("fixinternals_bond 0,1 value=nan", four_atom)
+        with pytest.raises(ValueError, match="must be finite"):
+            parse_constraint_string("fixinternals_angle 0,1,2 value=inf", four_atom)
+        with pytest.raises(ValueError, match="must be positive"):
+            parse_constraint_string("fixinternals_bond 0,1 value=0.0", four_atom)
+        with pytest.raises(ValueError, match="must be positive"):
+            parse_constraint_string("fixinternals_bond 0,1 value=-1.2", four_atom)
+
+        # Negative dihedral angles are physically valid.
+        cm = parse_constraint_string("fixinternals_dihedral 0,1,2,3 value=-60.0", four_atom)
+        assert cm.get_constraint_info()["fixinternals_constraints"][0]["target_value"] == -60.0
+
 
 class TestHarmonicConstraintInternals:
     def test_bond_reference_calculation(self, h2o_molecule):
         c = HarmonicBondConstraint([0, 1], h2o_molecule, 5.0)
         expected = np.linalg.norm(h2o_molecule.positions[1] - h2o_molecule.positions[0])
         assert abs(c.reference_value - expected) < 1e-10
+
+    def test_bond_reference_uses_mic_for_periodic_cells(self):
+        periodic = Atoms(
+            "H2",
+            positions=[[0.2, 0.0, 0.0], [9.8, 0.0, 0.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        )
+        c = HarmonicBondConstraint([0, 1], periodic, 10.0)
+        assert c.reference_value == pytest.approx(0.4, abs=1e-12)
+        ase_c = c.to_ase_constraints()[0]
+        assert ase_c.adjust_potential_energy(periodic) == pytest.approx(0.0, abs=1e-12)
 
     def test_angle_reference_validation(self, h2o_molecule):
         with pytest.raises(ValueError):
@@ -296,3 +326,38 @@ class TestParseConstraintsFunction:
         """Test that verbose=0 doesn't log."""
         parse_constraints("fix 0", h2o_molecule, verbose=0)
         assert "Applied constraints" not in caplog.text
+
+    def test_constraint_idempotence_across_multi_structure_strategies(self):
+        from famex.core.explorer import Explorer
+
+        reactant = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.7, 0.0, 0.0]])
+        product = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]])
+
+        minima_exp = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="minima",
+            strategy="interpolate",
+            constraints="harmonic_bond 0,1 k=5.0",
+        )
+        minima_res = minima_exp.run(npoints=3, steps=2, fmax=0.5)
+        for img in minima_res["optimized_atoms"]:
+            assert len(img.constraints) == 1
+
+        gsm_exp = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+            constraints="harmonic_bond 0,1 k=5.0",
+        )
+        gsm_res = gsm_exp.run(
+            npoints=5,
+            steps=3,
+            fmax=0.5,
+            optimize_endpoints=True,
+            refine_ts=False,
+        )
+        for img in gsm_res["trajectory"]:
+            assert len(img.constraints) == 1
+        assert len(gsm_res["optimized_atoms"].constraints) == 1

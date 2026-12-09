@@ -115,25 +115,24 @@ def extract_charge_spin_from_atoms(
     return charge, spin
 
 
-def check_missing_charge_spin(atoms: Atoms) -> tuple[bool, bool]:
-    """Return ``(charge_missing, spin_missing)``, including XYZ comments."""
-    _charge, _spin, charge_present, spin_present = _read_charge_spin_sources(atoms)
-    return (not charge_present, not spin_present)
-
-
 def ensure_atoms_charge_spin(
     atoms: Atoms,
     charge: int = 0,
     spin: int = 1,
     *,
     overwrite: bool = False,
+    overwrite_charge: bool | None = None,
+    overwrite_spin: bool | None = None,
 ) -> None:
     """Ensure integer charge/spin on ``atoms.info``; raise on invalid values."""
     if getattr(atoms, "info", None) is None:
         atoms.info = {}
     info: dict[str, Any] = atoms.info
 
-    if overwrite or "charge" not in info or info.get("charge") is None:
+    should_overwrite_charge = overwrite if overwrite_charge is None else overwrite_charge
+    should_overwrite_spin = overwrite if overwrite_spin is None else overwrite_spin
+
+    if should_overwrite_charge or "charge" not in info or info.get("charge") is None:
         info["charge"] = int(charge)
     else:
         parsed = optional_int(info.get("charge"))
@@ -141,7 +140,7 @@ def ensure_atoms_charge_spin(
             raise ValueError(f"Invalid charge value in atoms.info: {info.get('charge')!r}")
         info["charge"] = parsed
 
-    if overwrite or "spin" not in info or info.get("spin") is None:
+    if should_overwrite_spin or "spin" not in info or info.get("spin") is None:
         info["spin"] = int(spin)
     else:
         parsed = optional_int(info.get("spin"))

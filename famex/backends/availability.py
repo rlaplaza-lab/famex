@@ -23,7 +23,6 @@ from famex.backends.mace_compat import (
     MACE_BUILT_E3NN_VERSION,
     get_e3nn_version,
 )
-from famex.core.exceptions import BackendError
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -253,38 +252,6 @@ def get_backend_error_message(backend: str) -> str:
     return f"Backend '{backend}' is not available.\nReason: {reason}\nInstall with: {cmd}"
 
 
-def get_available_backends_with_logging(
-    include_mock: bool = True,
-    verbose: bool = False,
-) -> list[str]:
-    """Get list of backends that are actually available in the current environment.
-
-    Parameters
-    ----------
-    include_mock : bool, default True
-        Whether to include the mock backend.
-    verbose : bool, default False
-        Whether to log availability status for each backend.
-
-    Returns
-    -------
-    list[str]
-        Available backend names.
-
-    """
-    available = get_available_backends(include_mock=include_mock)
-
-    if verbose:
-        for backend in _candidate_backends(include_mock):
-            is_available = backend in available
-            if is_available:
-                logger.info("  %s", backend)
-            else:
-                logger.info("  %s (%s)", backend, get_availability_reason(backend))
-
-    return available
-
-
 def get_available_ml_backends(verbose: bool = False) -> list[str]:
     """Get list of ML backends that are available (excludes mock and pyscf)."""
     available = [b for b in ML_BACKENDS if is_backend_available(b)]
@@ -329,37 +296,3 @@ def filter_available_backends(requested_backends: list[str], verbose: bool = Fal
         logger.info("Available backends: %s", available)
 
     return available
-
-
-def require_backend(backend: str) -> None:
-    """Skip the current test unless a backend is available.
-
-    Call this inside a test. If the backend is unavailable and pytest is
-    installed, the test is skipped. If pytest is absent, an ImportError is
-    raised instead.
-
-    Parameters
-    ----------
-    backend : str
-        Backend name that the test requires.
-
-    Raises
-    ------
-    ImportError
-        If pytest is not installed and the backend is unavailable.
-
-    """
-    try:
-        import pytest
-    except ImportError:
-        # If pytest not available, just check availability
-        if not is_backend_available(backend):
-            raise BackendError(
-                backend,
-                get_available_backends(),
-                "testing",
-            )
-        return
-
-    if not is_backend_available(backend):
-        pytest.skip(f"Backend '{backend}' is not available in this environment")

@@ -40,10 +40,27 @@ def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) 
 
 
 def sanitize_filename(filename: str, allow_path_sep: bool = False) -> str:
-    """Return a basename with only safe filename characters."""
+    """Return a safe basename, or a sanitized relative path when ``allow_path_sep=True``."""
+    if allow_path_sep:
+        normalized = filename.replace("\\", "/")
+        sanitized_parts: list[str] = []
+        for part in normalized.split("/"):
+            stripped = part.strip()
+            if not stripped or stripped == ".":
+                continue
+            if stripped == "..":
+                raise PathSecurityError(f"Filename '{filename}' contains unsafe traversal")
+            clean_part = stripped.strip(". ").replace("..", "_")
+            clean_part = re.sub(r"[^\w\-.]", "_", clean_part)
+            if not clean_part or clean_part.isspace():
+                raise PathSecurityError(f"Filename '{filename}' contains unsafe path segment")
+            sanitized_parts.append(clean_part)
+        if not sanitized_parts:
+            raise PathSecurityError(f"Filename '{filename}' contains no safe characters")
+        return "/".join(sanitized_parts)
+
     safe = os.path.basename(filename).strip(". ").replace("..", "_")
-    pattern = r"[^\w\-./]" if allow_path_sep else r"[^\w\-.]"
-    safe = re.sub(pattern, "_", safe)
+    safe = re.sub(r"[^\w\-.]", "_", safe)
     if not safe or safe.isspace():
         raise PathSecurityError(f"Filename '{filename}' contains no safe characters")
     return safe

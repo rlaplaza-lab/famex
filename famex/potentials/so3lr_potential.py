@@ -16,7 +16,6 @@ from famex.backends.dependencies import deps
 from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
-from famex.utils.hessian_ops import symmetrize_hessian
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -92,12 +91,7 @@ class SO3LRPotential(BasePotential):
                 atoms.info["spin"] = mult
 
     def _create_so3lr_calculator(self, *, calculate_hessian: bool, dtype: Any) -> Any:
-        deps.require(BACKEND_SO3LR, purpose="SO3LR potentials")
-
-        so3lr = deps.get("so3lr")
-        if so3lr is None:
-            msg = "SO3LR module not available"
-            raise RuntimeError(msg)
+        so3lr = deps.require(BACKEND_SO3LR, purpose="SO3LR potentials")
 
         # lr_cutoff=1000 Å is the SO3LR recommendation for gas-phase systems.
         return so3lr.So3lrCalculator(
@@ -128,10 +122,17 @@ class SO3LRPotential(BasePotential):
 
     def _ensure_hessian_calculator(self) -> Any:
         if self._hessian_calc is None:
-            self._hessian_calc = self._create_so3lr_calculator(
-                calculate_hessian=True,
-                dtype=np.float64,
-            )
+            with load_backend_calculator(
+                BACKEND_SO3LR,
+                self.model_name,
+                None,
+                self.device,
+                show_model_info=False,
+            ):
+                self._hessian_calc = self._create_so3lr_calculator(
+                    calculate_hessian=True,
+                    dtype=np.float64,
+                )
         return self._hessian_calc
 
     def calculate(
@@ -141,21 +142,22 @@ class SO3LRPotential(BasePotential):
         system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using SO3LR potential."""
-        if properties is None:
-            properties = ["energy", "forces"]
-        super().calculate(atoms, properties, system_changes)
+        props = list(properties) if properties is not None else ["energy", "forces"]
+        changes = all_changes if system_changes is None else system_changes
+        super().calculate(atoms, props, changes)
         target = self._require_atoms()
 
         self._prepare_atoms_charge_spin(target)
         calc = self._require_calc()
-        calc.calculate(target, properties, system_changes)
+        calc.calculate(target, props, changes)
 
         results = calc.results
-        if "energy" in properties and "energy" in results:
-            self.results["energy"] = results["energy"]
-        if "forces" in properties and "forces" in results:
-            self.results["forces"] = results["forces"]
-        self._results_atoms_copy = target.copy()
+        recorded: dict[str, Any] = {}
+        if "energy" in props and "energy" in results:
+            recorded["energy"] = results["energy"]
+        if "forces" in props and "forces" in results:
+            recorded["forces"] = results["forces"]
+        self._record_results(target, **recorded)
 
     def get_potential_energy(
         self,
@@ -190,11 +192,4 @@ class SO3LRPotential(BasePotential):
 
         hessian_calc = self._ensure_hessian_calculator()
         hessian_calc.calculate(target, ["energy", "forces", "hessian"], all_changes)
-        n = 3 * len(target)
-        hessian = symmetrize_hessian(
-            np.asarray(hessian_calc.results["hessian"], dtype=np.float64).reshape(n, n)
-        )
-
-        self.results["hessian"] = hessian
-        self._results_atoms_copy = target.copy()
-        return hessian
+        return self._finalize_hessian(np.asarray(hessian_calc.results["hessian"], dtype=np.float64))

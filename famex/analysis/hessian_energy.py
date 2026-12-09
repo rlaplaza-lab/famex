@@ -40,7 +40,7 @@ class EnergyBasedHessianCalculator:
     Energy-based FD is **much slower** than force-based FD for large systems.
     For a system with N atoms (n=3N coordinates):
     - Force-based: O(6N) force evaluations
-    - Energy-based: ~2n(n+1) energy evaluations (upper triangle; diagonal
+    - Energy-based: 2n² + 1 energy evaluations (upper triangle; diagonal
       reuses one cached equilibrium energy)
 
     Use only when force-based methods fail or produce inaccurate results.
@@ -134,7 +134,7 @@ class EnergyBasedHessianCalculator:
 
         Notes
         -----
-        - For n=3N coordinates: ~2n(n+1) energy calculations (diagonal reuses E0)
+        - For n=3N coordinates: 2n² + 1 energy calculations (diagonal reuses E0)
         - Progress information is logged if verbose >= 2
         - The final Hessian is symmetrized to ensure H = H^T
 
@@ -150,8 +150,8 @@ class EnergyBasedHessianCalculator:
         n_atoms = len(self.indices)
         n_coords = 3 * n_atoms
         hessian = np.zeros((n_coords, n_coords))
-        # Off-diagonal: 4 evals each; diagonal: 2 evals + 1 shared E0.
-        expected_evals = 4 * (n_coords * (n_coords + 1) // 2) - n_coords
+        # Off-diagonal: 4 * n*(n-1)/2 = 2n² - 2n; diagonal: 2n; plus 1 shared E0 => 2n² + 1.
+        expected_evals = 2 * n_coords * n_coords + 1
         self._reference_energy = self._get_reference_energy()
 
         if n_atoms > 20:
@@ -161,8 +161,12 @@ class EnergyBasedHessianCalculator:
                 expected_evals,
             )
 
-        logger.debug("Calculating energy-based Hessian for %s atoms", n_atoms)
-        logger.debug("Total energy calculations: %s", expected_evals)
+        if self.verbose >= 1:
+            logger.info(
+                "Calculating energy-based Hessian for %s atoms (%s energy evaluations)",
+                n_atoms,
+                expected_evals,
+            )
 
         # Compute upper triangle (Hessian is symmetric)
         total_elements = n_coords * (n_coords + 1) // 2
@@ -176,7 +180,7 @@ class EnergyBasedHessianCalculator:
                     hessian[j, i] = val
                     completed += 1
 
-                    if completed % 10 == 0:
+                    if self.verbose >= 2 and completed % 10 == 0:
                         logger.debug("Completed %s/%s elements", completed, total_elements)
 
                 except (
@@ -198,15 +202,18 @@ class EnergyBasedHessianCalculator:
             self.atoms,
             hessian,
             calculator=self.calculator,
+            indices=self.indices,
         )
 
-        logger.debug("Energy-based Hessian calculation completed")
+        if self.verbose >= 1:
+            logger.info("Energy-based Hessian calculation completed")
 
         return symmetrized
 
     def _get_reference_energy(self) -> float:
         """Equilibrium energy used for diagonal stencil reuse."""
         atoms = self.atoms.copy()
+        atoms.set_constraint()
         atoms.calc = unwrap_symmetry_calculator(self.calculator)
         energy = float(atoms.get_potential_energy())
         if not np.isfinite(energy):
@@ -243,6 +250,7 @@ class EnergyBasedHessianCalculator:
     ) -> float:
         """Energy at ±δ displacements along coordinates i and j."""
         atoms_displaced = self.atoms.copy()
+        atoms_displaced.set_constraint()
         atoms_displaced.positions[atom_i, coord_i] += disp_i * self.delta
         atoms_displaced.positions[atom_j, coord_j] += disp_j * self.delta
         atoms_displaced.calc = unwrap_symmetry_calculator(self.calculator)

@@ -121,13 +121,22 @@ class TestNEBForcesMatchASE:
 
 class TestNEBConvergenceFlag:
     def test_optimize_reports_exhausted_steps(self):
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class _ConstForceCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                self.results = {
+                    "energy": 0.0,
+                    "forces": np.ones((len(atoms), 3)),
+                }
+
         images, _, _ = _make_band()
         for atoms in images:
-            atoms.calc = SinglePointCalculator(
-                atoms,
-                energy=0.0,
-                forces=np.ones((len(atoms), 3)),
-            )
+            atoms.calc = _ConstForceCalc()
         _optimized, converged = NEBOptimizer(images, fmax=1e-8, steps=1).optimize()
         assert converged is False
 
@@ -216,8 +225,9 @@ class TestNEBConvergenceFlag:
         NEBOptimizer(images, fmax=1e-12, steps=3).optimize()
         assert len(endpoint_calcs[0].eval_positions) == 1
         assert len(endpoint_calcs[1].eval_positions) == 1
-        assert len(interior_calcs[0].eval_positions) == 3
-        assert len(interior_calcs[1].eval_positions) == 3
+        # 3 evaluations before each FIRE step + 1 final evaluation after the last step.
+        assert len(interior_calcs[0].eval_positions) == 4
+        assert len(interior_calcs[1].eval_positions) == 4
 
     def test_fire_relaxation_reports_zero_steps_when_already_converged(self):
         from famex.strategies.neb_optimizer import _FIREBandStepper, run_interior_fire_relaxation
@@ -234,3 +244,59 @@ class TestNEBConvergenceFlag:
         )
         assert converged is True
         assert reported == [0]
+
+    def test_neb_optimizer_does_not_double_apply_additive_restraints(self):
+        from ase.constraints import FixAtoms, Hookean
+
+        from famex.constraints.constraints import HarmonicBondASEConstraint
+
+        images, energies, true_forces = _make_band(n=4, natoms=3, seed=7)
+        for img in images:
+            img.set_constraint(
+                [
+                    FixAtoms(indices=[0]),
+                    HarmonicBondASEConstraint([1, 2], r0=0.5, k=20.0),
+                    Hookean(a1=2, a2=(0.0, 0.0, 0.0), k=15.0, rt=0.0),
+                ]
+            )
+
+        opt = NEBOptimizer(images, spring_constant=1.0, climb=False, fmax=0.05, steps=1)
+        expected_forces, _ = compute_neb_forces(
+            [img.positions for img in opt.images],
+            energies,
+            true_forces,
+            k=opt.get_spring_constants(energies),
+            climb=False,
+        )
+        # Only holonomic FixAtoms should be re-applied after NEB projection.
+        for i in range(1, len(expected_forces) - 1):
+            expected_forces[i][0] = 0.0
+
+        actual_forces = opt.compute_forces(energies, true_forces)
+        for i in range(1, len(actual_forces) - 1):
+            np.testing.assert_allclose(actual_forces[i], expected_forces[i], atol=1e-12)
+
+    def test_neb_optimizer_evaluates_after_final_step_for_convergence(self):
+        from famex.strategies.neb_optimizer import _FIREBandStepper, run_interior_fire_relaxation
+
+        evals = {"n": 0}
+        reported: list[tuple[int, float]] = []
+
+        def _forces() -> list[np.ndarray]:
+            evals["n"] += 1
+            if evals["n"] == 1:
+                return [np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])]
+            return [np.array([[0.01, 0.0, 0.0], [0.0, 0.0, 0.0]])]
+
+        converged = run_interior_fire_relaxation(
+            _FIREBandStepper(),
+            fmax=0.05,
+            max_steps=1,
+            interior_forces=_forces,
+            interior_positions_flat=lambda: np.zeros(6),
+            apply_interior_positions_flat=lambda _p: None,
+            on_converged=lambda step, fmax_val: reported.append((step, fmax_val)),
+        )
+        assert converged is True
+        assert evals["n"] == 2
+        assert reported == [(1, pytest.approx(0.01))]

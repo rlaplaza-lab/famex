@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_TBLITE, DEFAULT_TBLITE_MODEL
 from famex.backends.dependencies import deps
@@ -171,11 +172,13 @@ class TBLitePotential(BasePotential):
         self,
         atoms: Atoms | None = None,
         properties: Sequence[str] | None = None,
-        system_changes: Any = None,
+        system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using the TBLite calculator."""
+        props = list(properties) if properties is not None else list(self.implemented_properties)
+        changes = all_changes if system_changes is None else system_changes
         # Common setup
-        super().calculate(atoms, properties, system_changes)
+        super().calculate(atoms, props, changes)
 
         target = self._require_atoms()
         calc = self._require_calc()
@@ -184,23 +187,21 @@ class TBLitePotential(BasePotential):
 
         try:
             with suppress_tblite_output():
-                calc.calculate(target, properties, system_changes)
+                calc.calculate(target, props, changes)
         except (AttributeError, RuntimeError) as e:
             logger.debug("TBLite calculation failed", exc_info=True)
             msg = f"TBLite calculation failed: {e}"
             raise RuntimeError(msg) from e
 
-        if properties is None:
-            properties = self.implemented_properties
-
-        for prop in properties:
+        recorded: dict[str, Any] = {}
+        for prop in props:
             if (
                 prop in self.implemented_properties
                 and hasattr(calc, "results")
                 and prop in calc.results
             ):
-                self.results[prop] = calc.results[prop]
-        self._results_atoms_copy = target.copy()
+                recorded[prop] = calc.results[prop]
+        self._record_results(target, **recorded)
 
     def get_potential_energy(
         self,
@@ -217,10 +218,9 @@ class TBLitePotential(BasePotential):
         if hasattr(calc, "get_potential_energy"):
             with suppress_tblite_output():
                 energy = float(calc.get_potential_energy(target, force_consistent))
-            self.results["energy"] = energy
-            self._results_atoms_copy = target.copy()
+            self._record_results(target, energy=energy)
             return energy
-        self.calculate(target, properties=["energy"], system_changes=None)
+        self.calculate(target, properties=["energy"], system_changes=all_changes)
         return float(self.results["energy"])
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
@@ -237,15 +237,14 @@ class TBLitePotential(BasePotential):
                 forces = calc.get_forces(target)
         if forces is None:
             # Calculate forces if not already calculated
-            self.calculate(target, properties=["forces"], system_changes=None)
+            self.calculate(target, properties=["forces"], system_changes=all_changes)
             forces = self.results.get("forces")
             if forces is None:
                 msg = "Failed to calculate forces"
                 raise RuntimeError(msg)
         # Ensure we return a numpy array
         forces_arr = forces if isinstance(forces, np.ndarray) else np.asarray(forces)
-        self.results["forces"] = forces_arr
-        self._results_atoms_copy = target.copy()
+        self._record_results(target, forces=forces_arr)
         return forces_arr
 
     def _get_backend_property(self, name: str, atoms: Atoms | None = None) -> np.ndarray:
@@ -255,10 +254,19 @@ class TBLitePotential(BasePotential):
         calc = self._require_calc()
         charge, mult = self._resolve_charge_mult(target)
         calc.set(charge=charge, multiplicity=mult)
+        result_keys = {
+            "get_charges": "charges",
+            "get_dipole_moment": "dipole",
+            "get_stress": "stress",
+        }
         getter = getattr(calc, name, None)
         if getter is not None:
             with suppress_tblite_output():
-                return getter(target)  # type: ignore[no-any-return]
+                value = getter(target)
+            result_key = result_keys.get(name)
+            if result_key is not None:
+                self._record_results(target, **{result_key: value})
+            return value  # type: ignore[no-any-return]
         labels = {
             "get_charges": "Charge",
             "get_dipole_moment": "Dipole moment",
@@ -306,6 +314,9 @@ class TBLitePotential(BasePotential):
 
         if atoms is not None:
             self.atoms = atoms
+        if name not in self.implemented_properties:
+            msg = f"Property '{name}' not available from TBLite calculator"
+            raise KeyError(msg)
         target = self._require_atoms()
 
         if name == "energy":
@@ -323,9 +334,11 @@ class TBLitePotential(BasePotential):
         charge, mult = self._resolve_charge_mult(target)
         calc.set(charge=charge, multiplicity=mult)
         get_property = getattr(calc, "get_property", None)
-        if get_property is not None and name in self.implemented_properties:
+        if get_property is not None:
             with suppress_tblite_output():
-                return get_property(name, target, allow_calculation)
+                value = get_property(name, target, allow_calculation)
+            self._record_results(target, **{name: value})
+            return value
 
         msg = f"Property '{name}' not available from TBLite calculator"
         raise KeyError(msg)

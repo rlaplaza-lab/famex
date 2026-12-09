@@ -40,6 +40,8 @@ BACKEND_CLASSES: dict[str, tuple[str, str]] = {
     BACKEND_MOCK: ("famex.potentials.mock_potential", "MockCalculator"),
 }
 
+_MODEL_PATH_BACKENDS: frozenset[str] = frozenset({BACKEND_AIMNET2, BACKEND_PET})
+
 
 class CalculatorRegistry:
     """Registry for calculator creation with lazy backend loading."""
@@ -90,6 +92,13 @@ class CalculatorRegistry:
         """
         self._registry[backend_name.lower()] = factory_func
 
+    def is_registered(self, name: str) -> bool:
+        """Return True if a calculator factory is registered for ``name``."""
+        return name.lower() in self._registry
+
+    def __contains__(self, name: str) -> bool:
+        return self.is_registered(name)
+
     def create_calculator(
         self,
         backend: str,
@@ -139,7 +148,15 @@ class CalculatorRegistry:
             factory_kwargs["model_name"] = model_name
 
         if model_path is not None:
-            factory_kwargs["model_path"] = model_path
+            if backend_key in _MODEL_PATH_BACKENDS or backend_key not in BACKEND_CLASSES:
+                factory_kwargs["model_path"] = model_path
+            else:
+                logger.warning(
+                    "Ignoring model_path=%r for backend=%r (only supported by: %s)",
+                    model_path,
+                    backend,
+                    ", ".join(sorted(_MODEL_PATH_BACKENDS)),
+                )
         # Always resolve: MLIP → CUDA if available; tblite → CPU (error if CUDA).
         factory_kwargs["device"] = resolve_backend_device(backend_key, device)
 
@@ -246,14 +263,30 @@ def create_calculator(
             backend,
         )
 
+    effective_model_path = model_path
+    if (
+        model_path is not None
+        and backend_lower in BACKEND_CLASSES
+        and backend_lower not in _MODEL_PATH_BACKENDS
+    ):
+        logger.warning(
+            "Ignoring model_path=%r for backend=%r (only supported by: %s)",
+            model_path,
+            backend,
+            ", ".join(sorted(_MODEL_PATH_BACKENDS)),
+        )
+        effective_model_path = None
+
     resolved_device = resolve_backend_device(backend_lower, device)
     cache_kwargs = dict(factory_kwargs)
+    if backend_lower == BACKEND_PYSCF:
+        cache_kwargs["verbose"] = verbose
 
     if use_cache and backend_lower != BACKEND_SO3LR:
         cached_calc = cache.get_cached_calculator(
             backend=backend_lower,
             model_name=model_name,
-            model_path=model_path,
+            model_path=effective_model_path,
             device=resolved_device,
             **cache_kwargs,
         )
@@ -263,7 +296,7 @@ def create_calculator(
     calculator = calculator_registry.create_calculator(
         backend=backend_lower,
         model_name=model_name,
-        model_path=model_path,
+        model_path=effective_model_path,
         device=resolved_device,
         verbose=verbose,
         **factory_kwargs,
@@ -274,7 +307,7 @@ def create_calculator(
             calculator=calculator,
             backend=backend_lower,
             model_name=model_name,
-            model_path=model_path,
+            model_path=effective_model_path,
             device=resolved_device,
             **cache_kwargs,
         )

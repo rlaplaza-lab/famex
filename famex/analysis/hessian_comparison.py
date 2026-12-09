@@ -120,7 +120,7 @@ def compare_hessian_methods(
             continue
 
     # Generate recommendations
-    recommendations = _generate_recommendations(hessians, timings, metrics, verbose)
+    recommendations = _generate_recommendations(hessians, timings, metrics)
 
     return {
         "methods": list(hessians.keys()),
@@ -191,7 +191,6 @@ def _generate_recommendations(
     hessians: dict[str, np.ndarray],
     timings: dict[str, float],
     metrics: dict[str, dict[str, float]],
-    verbose: int,
 ) -> list[str]:
     """Generate recommendations based on comparison results.
 
@@ -203,8 +202,6 @@ def _generate_recommendations(
         Computation times by method
     metrics : dict[str, dict[str, float]]
         Quality metrics by method
-    verbose : int
-        Verbosity level
 
     Returns
     -------

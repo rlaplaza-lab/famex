@@ -74,6 +74,7 @@ class TestLogging:
     @patch("famex.utils.logging.logger")
     def test_print_model_info_quiet(self, mock_logger):
         print_model_info("test_backend", verbose=0)
+        print_model_info("test_backend", verbose=-1)
         mock_logger.info.assert_not_called()
 
 
@@ -243,6 +244,19 @@ class TestMLWarnings:
 
         # Should have captured messages
         assert isinstance(captured, list)
+        assert captured == ["Normal message\n"]
+
+    def test_filtered_stderr_preserves_newlines_for_print(self, monkeypatch):
+        import io
+
+        sink = io.StringIO()
+        monkeypatch.setattr(sys, "stderr", sink)
+        with suppress_ml_warnings() as captured:
+            print("first line", file=sys.stderr)
+            print("cuequivariance noisy line", file=sys.stderr)
+            print("second line", file=sys.stderr)
+        assert sink.getvalue() == "first line\nsecond line\n"
+        assert captured == ["first line\n", "second line\n"]
 
     def test_suppress_ml_warnings_restores_stderr(self):
         original_stderr = sys.stderr
@@ -352,3 +366,144 @@ class TestFAMEXInitModule:
     def test_invalid_attribute_error(self):
         with pytest.raises(AttributeError, match="has no attribute 'invalid_attr_xyz'"):
             _ = famex.invalid_attr_xyz  # noqa: F841
+
+    def test_core_exports_download_error_and_top_level_lazy_potentials(self):
+        import famex.core
+
+        assert hasattr(famex.core, "DownloadError")
+        assert famex._LAZY_IMPORTS["Explorer"] == ("famex.core", "Explorer")
+        for export_name in (
+            "OrbPotential",
+            "get_orb_calculator",
+            "TBLitePotential",
+            "get_tblite_calculator",
+            "PySCFPotential",
+            "get_pyscf_calculator",
+        ):
+            assert export_name in famex.__all__
+            assert export_name in famex._LAZY_IMPORTS
+
+
+class TestExampleUtilsRegressions:
+    def test_benchmark_build_frequency_results_handles_numpy_arrays(self):
+        import numpy as np
+
+        from famex.example_utils import _benchmark_build_frequency_results
+
+        freqs = np.array([-250.0, 120.0, 450.0, 800.0])
+        all_freqs = np.array([-250.0, 0.0, 0.0, 120.0, 450.0, 800.0])
+
+        ts_res = _benchmark_build_frequency_results(
+            test_ts=True,
+            calculate_frequencies=True,
+            freq_results={
+                "frequencies": freqs,
+                "all_frequencies": all_freqs,
+                "zero_point_energy": 0.15,
+                "is_ts": True,
+                "ts_analysis": {"n_imaginary_frequencies": 1},
+                "method_used": "finite_differences",
+            },
+        )
+        assert ts_res["n_frequencies"] == 4
+        assert ts_res["frequencies"] == freqs.tolist()
+        assert ts_res["all_frequencies"] == all_freqs.tolist()
+
+        min_res = _benchmark_build_frequency_results(
+            test_ts=False,
+            calculate_frequencies=True,
+            freq_results={
+                "frequencies": freqs[1:],
+                "zero_point_energy": 0.12,
+                "is_minimum": True,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 0},
+                "method_used": "auto",
+            },
+        )
+        assert min_res["n_frequencies"] == 3
+        assert min_res["frequencies"] == freqs[1:].tolist()
+
+        # String/bytes must not be treated as numeric frequency sequences.
+        bad_res = _benchmark_build_frequency_results(
+            test_ts=False,
+            calculate_frequencies=True,
+            freq_results={"frequencies": "not-a-list"},
+        )
+        assert bad_res["n_frequencies"] == 0
+        assert bad_res["frequencies"] == []
+
+    def test_benchmark_optimization_total_timing_no_double_counting(self):
+        from famex.example_utils import (
+            _BENCHMARK_PHASE_TIMING_KEYS,
+            benchmark_optimization,
+            create_water_molecule,
+        )
+
+        res = benchmark_optimization(
+            backend="mock",
+            optimizer="lbfgs",
+            device="cpu",
+            verbose=0,
+            test_ts=False,
+            create_structure_func=create_water_molecule,
+            calculate_frequencies=False,
+        )
+        assert res["error"] is None
+        timings = res["timings"]
+        expected_total = sum(
+            timings[k] for k in _BENCHMARK_PHASE_TIMING_KEYS if timings.get(k) is not None
+        )
+        assert timings["total"] == pytest.approx(expected_total)
+
+    def test_select_backend_with_fallback_respects_required_backends(self):
+        from famex.example_utils import FAMEXExampleInterface, select_backend_with_fallback
+
+        iface = FAMEXExampleInterface("test", "desc")
+        with (
+            patch.object(iface, "get_available_ml_backends", return_value=["uma", "mace"]),
+            patch.object(
+                iface,
+                "filter_available_backends",
+                side_effect=lambda req, verbose=0: [b for b in req if b in ("uma", "mace")],
+            ),
+        ):
+            # Required backend missing when no requested_backends -> must return None.
+            selected, avail = select_backend_with_fallback(
+                iface, requested_backends=None, required_backends=["aimnet2"]
+            )
+            assert selected is None
+            assert avail == ["uma", "mace"]
+
+            # Required backend present -> preferred non-required must not bypass it.
+            selected, filtered = select_backend_with_fallback(
+                iface,
+                requested_backends=None,
+                preferred_backends=["uma", "mace"],
+                required_backends=["mace"],
+            )
+            assert selected == "mace"
+            assert filtered == ["mace"]
+
+            # Requested includes both required and non-required -> must select required.
+            selected, filtered = select_backend_with_fallback(
+                iface,
+                requested_backends=["uma", "mace"],
+                required_backends=["mace"],
+            )
+            assert selected == "mace"
+            assert filtered == ["mace"]
+
+    def test_setup_example_environment_snapshots_per_invocation(self, monkeypatch):
+        import os
+
+        from famex.example_utils import setup_example_environment
+
+        monkeypatch.setenv("DISPLAY", ":0")
+
+        @setup_example_environment
+        def inner() -> str:
+            return os.environ["DISPLAY"]
+
+        monkeypatch.setenv("DISPLAY", ":99")
+        assert inner() == ""
+        assert os.environ["DISPLAY"] == ":99"

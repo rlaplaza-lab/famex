@@ -226,7 +226,6 @@ coverage.xml
 .env.*.local
 
 # Internal development directories
-hessian_issues/
 figures/
 manuscript/
 manuscript

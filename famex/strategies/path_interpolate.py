@@ -9,7 +9,7 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
-from famex.strategies.kwargs_policy import PATH_INTERPOLATE_RUN_KEYS, reject_unknown_kwargs
+from famex.strategies.kwargs_policy import reject_unknown_kwargs
 
 
 class PathInterpolateStrategy(BaseStrategy):
@@ -33,7 +33,7 @@ class PathInterpolateStrategy(BaseStrategy):
     ) -> dict[str, Any]:
         """Generate interpolated path using PathManager without optimization."""
         self.validate_inputs(atoms_list)
-        reject_unknown_kwargs(kwargs, PATH_INTERPOLATE_RUN_KEYS, context="path:interpolate")
+        reject_unknown_kwargs(kwargs, frozenset(), context="path:interpolate")
 
         path_mgr = PathManager(atoms_list)
         path = path_mgr.interpolate(npoints=npoints, method=method)

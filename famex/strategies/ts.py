@@ -8,6 +8,7 @@ from typing import Any, cast
 from ase import Atoms
 
 from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
+from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
@@ -106,6 +107,7 @@ class LocalTSStrategy(BaseStrategy):
             stationary_point_target="ts",
             prepare_cleanup_optimizer_kwargs=_prepare,
             record_history=bool(run_extra.get("record_history", False)),
+            require_ts=require_ts,
         )
 
         optimized_atoms = result.get("optimized_atoms")
@@ -160,6 +162,9 @@ class LocalTSStrategy(BaseStrategy):
             if any(f is not None for f in final_freqs):
                 result["frequency_analysis"] = final_freqs
                 result["is_ts"] = final_is_ts
+                result["free_energy_correction"] = [
+                    read_free_energy_correction(f) for f in final_freqs
+                ]
         else:
             freq_val = result.get("frequency_analysis")
             freq_analysis = freq_val if isinstance(freq_val, dict) else None

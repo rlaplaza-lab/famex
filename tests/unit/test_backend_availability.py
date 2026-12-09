@@ -10,7 +10,6 @@ from famex.backends.availability import (
     clear_availability_cache,
     get_availability_reason,
     get_available_backends,
-    get_available_backends_with_logging,
     get_available_ml_backends,
     get_backend_error_message,
     is_backend_available,
@@ -215,19 +214,6 @@ class TestConvenienceFunctions:
 
             assert "nonexistent" in message
             assert "not available" in message.lower() or "missing" in message.lower()
-
-    def test_get_available_backends_with_logging(self, checker):
-        backends = get_available_backends_with_logging(include_mock=True, verbose=False)
-
-        assert isinstance(backends, list)
-        assert BACKEND_MOCK in backends
-
-    def test_get_available_backends_with_logging_verbose(self, checker):
-        with patch("famex.backends.availability.logger") as mock_log:
-            backends = get_available_backends_with_logging(include_mock=True, verbose=True)
-
-            assert isinstance(backends, list)
-            assert mock_log.info.called
 
     def test_get_available_ml_backends(self, checker):
         backends = get_available_ml_backends(verbose=False)

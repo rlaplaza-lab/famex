@@ -11,12 +11,27 @@ from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import Hookean
 
+from famex.constraints.constraints import HarmonicAngleASEConstraint, HarmonicBondASEConstraint
+from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import copy_labeled_frame, neb_method_name
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
+
+
+def _is_additive_restraint(constraint: Any) -> bool:
+    """Return True for additive potential restraints whose forces add ``-dE/dr``.
+
+    Such restraints already contribute to ``true_forces`` during force
+    evaluation; re-applying ``adjust_forces`` after NEB projection would
+    double-count the restraint force and reintroduce tangential components.
+    """
+    if isinstance(constraint, (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)):
+        return True
+    return callable(getattr(constraint, "adjust_potential_energy", None))
 
 
 def normalize_flat_tangent(tangent: np.ndarray, *, eps: float = 1e-10) -> np.ndarray:
@@ -218,23 +233,34 @@ def run_interior_fire_relaxation(
 ) -> bool:
     """FIRE relaxation of band interior images until force convergence."""
     converged = False
+    took_step = False
     for step in range(max_steps):
         forces = list(interior_forces())
         if not forces:
-            break
+            return False
 
-        max_force = max(float(np.max(np.abs(force))) for force in forces)
+        max_force = max(max_atomic_force(force) for force in forces)
         if max_force < fmax:
             converged = True
             if on_converged is not None:
                 on_converged(step, max_force)
-            break
+            return True
 
         flat_forces = np.concatenate([np.asarray(force, dtype=float).ravel() for force in forces])
         new_flat_pos = fire.step(interior_positions_flat(), flat_forces)
         apply_interior_positions_flat(new_flat_pos)
+        took_step = True
         if on_iteration is not None:
             on_iteration(step + 1)
+
+    if took_step:
+        forces = list(interior_forces())
+        if forces:
+            max_force = max(max_atomic_force(force) for force in forces)
+            if max_force < fmax:
+                converged = True
+                if on_converged is not None:
+                    on_converged(max_steps, max_force)
 
     return converged
 
@@ -273,6 +299,7 @@ class NEBOptimizer:
         self.fmax = fmax
         self.steps = steps
         self.climbing_image: int | None = None
+        self.steps_taken: int = 0
         self.record_history = bool(kwargs.pop("record_history", False))
         self.iteration_frames: list[Atoms] = []
 
@@ -330,6 +357,8 @@ class NEBOptimizer:
         for i in range(1, len(self.images) - 1):
             img = self.images[i]
             for constraint in img.constraints:
+                if _is_additive_restraint(constraint):
+                    continue
                 adjust_forces = getattr(constraint, "adjust_forces", None)
                 if callable(adjust_forces):
                     adjust_forces(img, neb_forces[i])
@@ -349,6 +378,7 @@ class NEBOptimizer:
 
         converged_step = 0
         converged_max_force = 0.0
+        steps_taken = 0
         endpoint_energies: tuple[float, float] | None = None
         endpoint_forces: tuple[np.ndarray, np.ndarray] | None = None
 
@@ -376,6 +406,8 @@ class NEBOptimizer:
                 img.set_positions(new_flat[start : start + ncoords].reshape(natoms, 3))
 
         def _on_iteration(step: int) -> None:
+            nonlocal steps_taken
+            steps_taken = step
             self._snapshot_band(step)
 
         def _on_converged(step: int, max_force: float) -> None:
@@ -393,6 +425,7 @@ class NEBOptimizer:
             on_iteration=_on_iteration,
             on_converged=_on_converged,
         )
+        self.steps_taken = steps_taken
 
         if converged:
             logger.info(

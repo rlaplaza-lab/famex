@@ -14,8 +14,12 @@ _TR_BASIS_RANK_TOL = 1e-12
 
 def optional_int(value: Any) -> int | None:
     """Coerce ``value`` to ``int``, or return ``None`` if that fails."""
-    if value is None:
+    if value is None or isinstance(value, (bool, np.bool_)):
         return None
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or not float(value).is_integer():
+            return None
+        return int(value)
     try:
         return int(value)
     except (ValueError, TypeError):
@@ -206,7 +210,6 @@ def frequencies_from_hessian(
     """Project (optional) and diagonalize a Hessian into frequencies and modes."""
     # Deferred to avoid analysis ↔ utils import cycles at module load.
     from famex.analysis.normal_modes import diagonalize_mass_weighted_hessian
-    from famex.analysis.physics_constants import normalize_frequencies_cm1
 
     if indices is None:
         indices = list(range(len(atoms)))
@@ -216,7 +219,16 @@ def frequencies_from_hessian(
         positions = atoms.get_positions()[indices]
         masses = atoms.get_masses()[indices]
         basis = build_translation_rotation_basis(positions, masses)
-        working = project_hessian(working, basis)
+        if basis.size > 0:
+            if np.all(masses > 0.0):
+                sqrt_m = np.repeat(np.sqrt(masses), 3)
+                inv_sqrt_m = 1.0 / sqrt_m
+                q, r = np.linalg.qr(sqrt_m[:, None] * basis)
+                mw_basis = q[:, np.abs(np.diag(r)) > _TR_BASIS_RANK_TOL]
+                mw_hessian = (working * inv_sqrt_m[:, None]) * inv_sqrt_m[None, :]
+                mw_projected = project_hessian(mw_hessian, mw_basis)
+                working = symmetrize_hessian((mw_projected * sqrt_m[:, None]) * sqrt_m[None, :])
+            else:
+                working = project_hessian(working, basis)
 
-    frequencies, eigenvectors = diagonalize_mass_weighted_hessian(working, atoms, indices)
-    return normalize_frequencies_cm1(frequencies), eigenvectors
+    return diagonalize_mass_weighted_hessian(working, atoms, indices)

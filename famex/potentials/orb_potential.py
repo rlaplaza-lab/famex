@@ -22,7 +22,7 @@ from famex.core.exceptions import DependencyError
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
-from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
+from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
 
 _ORB_HESSIAN_PATCH_LOCK = threading.Lock()
 
@@ -134,7 +134,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             msg = f"Conflicting spin values: spin={spin}, mult={mult}"
             raise ValueError(msg)
 
-        deps.require("orb_models", purpose="Orb potentials")
+        deps.require(BACKEND_ORB, purpose="Orb potentials")
         deps.require("torch", purpose="Orb potentials")
 
         self._calc: Any | None = None
@@ -143,20 +143,18 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         self.mult = mult if mult is not None else spin
         self.default_charge = int(default_charge)
         self.default_spin = int(default_spin)
-        self.spin = self.mult if self.mult is not None else self.default_spin
 
         super().__init__(
             backend=BACKEND_ORB,
             model_name=model_name,
             device=device,
-            implemented_properties=["energy", "forces", "hessian"],
             **kwargs,
         )
 
     def _load_calculator(self) -> None:
         """Load the Orb model and create calculator."""
         with load_backend_calculator(
-            "orb",
+            BACKEND_ORB,
             self.model_name,
             "pretrained",
             self.device,
@@ -166,7 +164,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
 
             orb_calculator = _import_orb_calculator()
             if self.model_name is None:
-                self.model_name = "orb-v3-conservative-omol"
+                self.model_name = DEFAULT_ORB_MODEL
             model_loader, self.model_name = _resolve_orb_loader(pretrained, self.model_name)
 
             # Eager mode keeps the force graph differentiable. torch.compile
@@ -230,18 +228,17 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using Orb potential."""
-        super().calculate(atoms, properties, system_changes)
+        props = list(properties) if properties is not None else ["energy", "forces"]
+        changes = all_changes if system_changes is None else system_changes
+        super().calculate(atoms, props, changes)
 
-        if self.atoms is None:
-            msg = "No atoms provided for calculation"
-            raise ValueError(msg)
-
-        self._apply_charge_spin()
+        target = self._require_atoms()
+        self._apply_charge_spin(target)
         calc = self._require_calc()
-        calc.calculate(self.atoms, properties, system_changes)
+        calc.calculate(target, props, changes)
 
         if hasattr(calc, "results") and isinstance(calc.results, dict):
-            self.results = calc.results.copy()
+            self._record_results(target, **calc.results)
 
     def get_potential_energy(
         self,
@@ -272,19 +269,19 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
 
         if atoms is not None:
             self.atoms = atoms
-        if self.atoms is None:
-            msg = "No atoms provided for Hessian calculation"
-            raise ValueError(msg)
+        target = self._require_atoms()
 
-        self._apply_charge_spin()
+        self._apply_charge_spin(target)
         calc = self._require_calc()
         if not getattr(calc, "conservative", False):
-            return self._hessian_via_finite_differences()
+            hessian_fd = self._hessian_via_finite_differences()
+            self.atoms = target
+            return self._finalize_hessian(hessian_fd)
 
         import orb_models.forcefield.models.conservative_regressor as orb_regressor
 
         batch = calc.adapter.from_ase_atoms(
-            atoms=self.atoms,
+            atoms=target,
             max_num_neighbors=calc.max_num_neighbors,
             edge_method=calc.edge_method,
             half_supercell=calc.half_supercell,
@@ -312,6 +309,4 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                 calc.model.train(was_training)
 
         hessian_np = np.asarray(hessian.detach().cpu().numpy(), dtype=np.float64)
-        hessian_np = symmetrize_hessian(hessian_np)
-        self.results["hessian"] = hessian_np
-        return hessian_np
+        return self._finalize_hessian(hessian_np)

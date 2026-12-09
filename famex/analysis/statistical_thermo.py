@@ -35,8 +35,6 @@ __all__ = [
     "calculate_electronic_entropy",
 ]
 
-_ROTATIONAL_TEMPERATURE_FLOOR = ROTATIONAL_TEMPERATURE_FLOOR
-
 
 def _require_positive_float(name: str, value: float) -> None:
     if not math.isfinite(value) or value <= 0.0:
@@ -185,7 +183,7 @@ def calculate_rotational_entropy(
         q_rot = temperature / theta
         return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.0)
 
-    positive = rotational_temps[rotational_temps > _ROTATIONAL_TEMPERATURE_FLOOR]
+    positive = rotational_temps[rotational_temps > ROTATIONAL_TEMPERATURE_FLOOR]
     if positive.size != 3:
         msg = (
             "Non-linear rotational entropy expects 3 positive rotational temperatures, "
@@ -205,7 +203,7 @@ def _linear_rotational_temperature(rotational_temperatures: np.ndarray) -> float
     The extreme value farthest from the middle value is dropped and the
     degenerate pair is averaged.
     """
-    positive = rotational_temperatures[rotational_temperatures > _ROTATIONAL_TEMPERATURE_FLOOR]
+    positive = rotational_temperatures[rotational_temperatures > ROTATIONAL_TEMPERATURE_FLOOR]
     if positive.size == 0:
         return 0.0
     if positive.size > 3:

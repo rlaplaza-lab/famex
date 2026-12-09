@@ -514,3 +514,118 @@ class TestRunFrequencyCleanup:
         assert summary["final_imaginary_count"] == 1
         assert freq_result["minima_analysis"]["n_significant_imaginary_frequencies"] == 1
         np.testing.assert_allclose(atoms.positions, attempt1_pos["pos"])
+
+    def test_resets_to_best_geometry_before_retry_when_attempt_worsens(
+        self, h2_equilibrium_molecule
+    ):
+        atoms = h2_equilibrium_molecule.copy()
+        atoms.calc = HarmonicCalculator()
+        initial_pos = atoms.positions.copy()
+        explorer = MagicMock()
+        explorer.optimizer_kwargs = {}
+        explorer.ts_kwargs = {
+            "cleanup_frequency_max_attempts": 2,
+            "cleanup_frequency_steps": 2,
+        }
+        # Initial: 1 imag -> attempt 1 worsens to 3 imag -> attempt 2 should start from initial (1 imag)
+        explorer.calculate_frequencies.side_effect = [
+            {
+                "is_minimum": False,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 1},
+            },
+            {
+                "is_minimum": False,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 3},
+            },
+            {
+                "is_minimum": True,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 0},
+            },
+        ]
+        call_idx = {"n": 0}
+        retry_start_pos: dict[str, np.ndarray] = {}
+
+        def _fake_opt_factory(target_atoms, **_kwargs):
+            opt = MagicMock()
+            opt.get_number_of_steps.return_value = 1
+            opt.converged.return_value = True
+
+            def _run(*_a, **_k):
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    # Move far away on attempt 1 (which worsens imag count).
+                    target_atoms.set_positions(
+                        initial_pos + np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+                    )
+                return True
+
+            opt.run.side_effect = _run
+            return opt
+
+        def _spy_perturb(target_atoms, freq_res, target, amplitude, rng):
+            retry_start_pos["pos"] = target_atoms.positions.copy()
+            return "random"
+
+        with (
+            patch(
+                "famex.strategies.frequency_cleanup._get_local_optimizer_class",
+                return_value=_fake_opt_factory,
+            ),
+            patch(
+                "famex.strategies.frequency_cleanup._apply_perturbation",
+                side_effect=_spy_perturb,
+            ),
+        ):
+            _, _, _, summary = run_frequency_cleanup(
+                atoms,
+                explorer,
+                target="minima",
+                fmax=0.05,
+                temperature=298.15,
+                verbose=0,
+                prepare_optimizer_kwargs=lambda _n, _e: {},
+                prepare_frequency_kwargs=None,
+            )
+
+        assert summary["is_clean"] is True
+        assert summary["attempts"][1]["n_imaginary_before"] == 1
+        np.testing.assert_allclose(retry_start_pos["pos"], initial_pos)
+
+    def test_zero_step_attempt_records_best_converged_consistently(self, h2_equilibrium_molecule):
+        atoms = h2_equilibrium_molecule.copy()
+        atoms.calc = HarmonicCalculator()
+        explorer = MagicMock()
+        explorer.optimizer_kwargs = {}
+        explorer.ts_kwargs = {
+            "cleanup_frequency_max_attempts": 1,
+            "cleanup_frequency_steps": 2,
+        }
+        explorer.calculate_frequencies.return_value = {
+            "is_minimum": False,
+            "minima_analysis": {"n_significant_imaginary_frequencies": 1},
+        }
+
+        def _fake_opt_factory(_atoms, **_kwargs):
+            opt = MagicMock()
+            opt.run.return_value = True
+            opt.get_number_of_steps.return_value = 0
+            opt.converged.return_value = True
+            return opt
+
+        with patch(
+            "famex.strategies.frequency_cleanup._get_local_optimizer_class",
+            return_value=_fake_opt_factory,
+        ):
+            _, _, _, summary = run_frequency_cleanup(
+                atoms,
+                explorer,
+                target="minima",
+                fmax=0.05,
+                temperature=298.15,
+                verbose=0,
+                prepare_optimizer_kwargs=lambda _n, _e: {},
+                prepare_frequency_kwargs=None,
+            )
+
+        assert summary["is_clean"] is False
+        assert summary["converged"] is True

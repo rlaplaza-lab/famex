@@ -127,4 +127,4 @@ Include `famex --version`, Python version, OS, backend and model name, full erro
 
 ### Where can I find examples?
 
-See [`examples/README.md`](https://github.com/rlaplaza-lab/famex/tree/main/examples). Quick start: `python examples/optimize_minimum.py` from the `examples/` directory.
+See [`examples/README.md`](https://github.com/rlaplaza-lab/famex/tree/main/examples). Quick start: `python examples/optimize_minimum.py` from the repository root (or `python optimize_minimum.py` from `examples/`).

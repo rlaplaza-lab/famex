@@ -22,8 +22,17 @@ from famex.utils.hessian_ops import (
 def test_optional_int():
     assert optional_int(3) == 3
     assert optional_int("7") == 7
+    assert optional_int(3.0) == 3
+    assert optional_int(np.float64(4.0)) == 4
     assert optional_int(None) is None
     assert optional_int("x") is None
+    assert optional_int(True) is None
+    assert optional_int(False) is None
+    assert optional_int(np.bool_(True)) is None
+    assert optional_int(3.5) is None
+    assert optional_int(np.float64(-2.25)) is None
+    assert optional_int(float("nan")) is None
+    assert optional_int(float("inf")) is None
 
 
 def test_bond_key():
@@ -154,3 +163,39 @@ def test_translation_rotation_basis_zero_masses_no_nan():
     basis = build_translation_rotation_basis(positions, np.zeros(3))
     assert basis.shape == (9, 6)
     assert np.all(np.isfinite(basis))
+
+
+def test_frequencies_from_hessian_uses_mass_weighted_eckart_projection():
+    """Mass-weighted Eckart projection preserves heteronuclear vibrations at non-equilibrium."""
+    from ase.calculators.emt import EMT
+
+    from famex.analysis.hessian import HessianCalculator
+
+    # Non-equilibrium heteronuclear water (asymmetric stretch + bend)
+    atoms = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [1.15, 0.0, 0.0], [-0.25, 0.85, 0.0]])
+    hessian = HessianCalculator(
+        atoms.copy(), EMT(), delta=0.005, verbose=0
+    ).calculate_numerical_hessian()
+
+    freqs_proj, _ = frequencies_from_hessian(hessian, atoms, project_tr=True)
+
+    # Reference: exact Eckart projection (I - B~ B~^T) M^{-1/2} H M^{-1/2} (I - B~ B~^T)
+    positions = atoms.get_positions()
+    masses = atoms.get_masses()
+    basis = build_translation_rotation_basis(positions, masses)
+    sqrt_m = np.repeat(np.sqrt(masses), 3)
+    inv_sqrt_m = 1.0 / sqrt_m
+    q, r = np.linalg.qr(sqrt_m[:, None] * basis)
+    mw_basis = q[:, np.abs(np.diag(r)) > 1e-12]
+    mw_hessian = (hessian * inv_sqrt_m[:, None]) * inv_sqrt_m[None, :]
+    mw_proj = project_hessian(mw_hessian, mw_basis)
+    h_eckart = symmetrize_hessian((mw_proj * sqrt_m[:, None]) * sqrt_m[None, :])
+    freqs_ref, _ = frequencies_from_hessian(h_eckart, atoms, project_tr=False)
+
+    np.testing.assert_allclose(freqs_proj, freqs_ref, atol=1e-6, rtol=1e-6)
+    # 6 rigid-body modes should be projected to zero
+    assert np.sum(np.abs(freqs_proj) < 1e-3) == 6
+    # Unweighted Cartesian projection would distort stretch frequencies by >5 cm^-1
+    h_unweighted = project_hessian(hessian, basis)
+    freqs_unweighted, _ = frequencies_from_hessian(h_unweighted, atoms, project_tr=False)
+    assert float(np.max(np.abs(freqs_proj - freqs_unweighted))) > 5.0

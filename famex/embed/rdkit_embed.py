@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-from ase.data import atomic_numbers, vdw_radii
+from ase.data import vdw_radii
 
 from famex.core.exceptions import DependencyError
 from famex.embed.mapping import AtomMapSpec
@@ -41,7 +41,7 @@ def _import_rdkit() -> tuple[Any, Any, Any]:
 
 
 def _charge_and_multiplicity(mol: Any) -> tuple[int, int]:
-    numbers = [int(atomic_numbers[atom.GetSymbol()]) for atom in mol.GetAtoms()]
+    numbers = [int(atom.GetAtomicNum()) for atom in mol.GetAtoms()]
     implicit_h = [int(atom.GetTotalNumHs(includeNeighbors=False)) for atom in mol.GetAtoms()]
     charge = int(sum(atom.GetFormalCharge() for atom in mol.GetAtoms()))
     return charge, _guess_multiplicity(numbers, implicit_h, charge)
@@ -173,7 +173,7 @@ def embed_with_rdkit(
                 elements,
                 coords,
                 maps,
-                bonds=[list(pair) for pair in bonds],
+                bonds=bonds,
             )
         )
     return geometries

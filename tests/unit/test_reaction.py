@@ -524,3 +524,35 @@ def test_solve_mapping_h_shift_tautomerization_not_blocked_by_hcount() -> None:
     # maps C0->C0' (1 heavy bond conserved!).
     mapping = solve_mapping(r, p)
     assert mapping[0] == 0 and mapping[1] == 1 and mapping[2] == 2
+
+
+def test_component_gap_radii_uses_vdw_scaling() -> None:
+    from famex.io.reaction_assemble import _component_gap_radii
+
+    # Carbon vdW radius is 1.7 Å -> 1.6 * 1.7 = 2.72 Å (not clamped to 2.0 Å).
+    cc_gap = _component_gap_radii(["C"], ["C"])
+    assert cc_gap == pytest.approx(2.72, abs=0.05)
+    # Larger heavy atoms get larger gaps than smaller atoms.
+    ii_gap = _component_gap_radii(["I"], ["I"])
+    assert ii_gap > cc_gap
+    # Unknown symbol falls back cleanly to 1.5 Å -> 1.6 * 1.5 = 2.4 Å.
+    assert _component_gap_radii(["X"], ["X"]) == pytest.approx(2.4, abs=1e-6)
+
+
+def test_align_endpoints_three_structures_reconciles_charge_spin_in_one_pass() -> None:
+    r = _water()
+    mid = _water()
+    p = _water()
+    p.info["charge"] = 1
+    p.info["spin"] = 2
+
+    aligned = align_endpoints([r, mid, p])
+    assert len(aligned) == 3
+    for atoms in aligned:
+        assert int(atoms.info["charge"]) == 1
+        assert int(atoms.info["spin"]) == 2
+
+    p_conflict = _water()
+    p_conflict.info["charge"] = -1
+    with pytest.raises(ValueError, match="Charge mismatch"):
+        align_endpoints([r, p, p_conflict])

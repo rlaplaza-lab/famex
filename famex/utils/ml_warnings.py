@@ -272,7 +272,6 @@ def install_runtime_ml_filters(verbosity: int = 1) -> None:
 def suppress_ml_warnings() -> Generator[list[str], None, None]:
     """Context manager to suppress verbose warnings and info messages from ML backends."""
     token = push_ml_warnings_context()
-    verbose_filter: VerboseFilter | None = None
     root_logger = logging.getLogger()
     original_stderr = sys.stderr
     captured_messages: list[str] = []
@@ -280,30 +279,47 @@ def suppress_ml_warnings() -> Generator[list[str], None, None]:
     class FilteredStderr(io.TextIOBase):
         """Filtered stderr that suppresses verbose backend messages."""
 
+        def __init__(self) -> None:
+            self._buffer = ""
+
+        def _emit_line(self, line: str) -> None:
+            if not _message_is_ml_noise(line):
+                if not getattr(original_stderr, "closed", False):
+                    original_stderr.write(line)
+                captured_messages.append(line)
+
         def write(self, text: str) -> int:
-            should_suppress = _message_is_ml_noise(text)
-            if not should_suppress and len(text.strip()) > 0:
-                original_stderr.write(text)
-                captured_messages.append(text)
+            if not text:
+                return 0
+            self._buffer += text
+            while "\n" in self._buffer:
+                line, self._buffer = self._buffer.split("\n", 1)
+                self._emit_line(line + "\n")
             return len(text)
 
         def flush(self) -> None:
-            original_stderr.flush()
+            if self._buffer:
+                pending = self._buffer
+                self._buffer = ""
+                self._emit_line(pending)
+            if not getattr(original_stderr, "closed", False):
+                original_stderr.flush()
 
         def close(self) -> None:
-            return None
+            if not self.closed:
+                self.flush()
+                super().close()
 
+    filtered_stderr = FilteredStderr()
     try:
         install_runtime_ml_filters(verbosity=0)
         if not any(isinstance(f, VerboseFilter) for f in root_logger.filters):
-            verbose_filter = VerboseFilter()
-            root_logger.addFilter(verbose_filter)
-        sys.stderr = FilteredStderr()
+            root_logger.addFilter(VerboseFilter())
+        sys.stderr = filtered_stderr
         yield captured_messages
     finally:
+        filtered_stderr.flush()
         sys.stderr = original_stderr
-        if verbose_filter is not None:
-            root_logger.removeFilter(verbose_filter)
         pop_ml_warnings_context(token)
 
 

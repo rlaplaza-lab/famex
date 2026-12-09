@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from typing import Any, cast
 
 import numpy as np
@@ -12,6 +13,7 @@ COORD_NAMES = ("x", "y", "z")
 
 def displaced_atoms(atoms: Atoms, atom_index: int, direction: int, displacement: float) -> Atoms:
     out = cast(Atoms, atoms.copy())
+    out.set_constraint()
     out.positions[atom_index, direction] += displacement
     return out
 
@@ -51,19 +53,63 @@ def validate_indices(atoms: Atoms, indices: list[int] | None) -> list[int]:
     return cleaned
 
 
+def validate_adaptive_delta_params(
+    delta_range: tuple[float, float],
+    target_noise: float,
+    max_iterations: int,
+) -> tuple[float, float]:
+    """Validate adaptive-delta search settings and return ``(min_delta, max_delta)``."""
+    min_delta, max_delta = delta_range
+    if (
+        not np.isfinite(min_delta)
+        or not np.isfinite(max_delta)
+        or min_delta <= 0
+        or max_delta <= 0
+        or min_delta >= max_delta
+    ):
+        msg = (
+            f"Invalid delta_range: require 0 < min_delta < max_delta, "
+            f"got ({min_delta}, {max_delta})"
+        )
+        raise ValueError(msg)
+    if (
+        isinstance(max_iterations, bool)
+        or not isinstance(max_iterations, (int, np.integer))
+        or int(max_iterations) < 1
+    ):
+        raise ValueError(f"max_iterations must be >= 1, got {max_iterations!r}")
+    if not np.isfinite(target_noise) or target_noise < 0:
+        raise ValueError(f"target_noise must be non-negative and finite, got {target_noise}")
+    return float(min_delta), float(max_delta)
+
+
 _GET_PROPERTY_RAISE = object()
 
 
-def _supports_calculator_property(calculator: Any, property_name: str) -> bool:
+def _resolve_calculator_property_getter(
+    calculator: Any,
+    property_name: str,
+) -> tuple[Callable[..., Any], bool] | None:
+    """Resolve the callable getter for ``property_name`` on ``calculator``.
+
+    Returns ``(getter, takes_property_name)`` or ``None`` if unsupported.
+    """
+    implemented = getattr(calculator, "implemented_properties", None)
     if (
-        hasattr(calculator, "implemented_properties")
-        and property_name in calculator.implemented_properties
-        and hasattr(calculator, "get_property")
+        isinstance(implemented, Iterable)
+        and not isinstance(implemented, (str, bytes))
+        and property_name in implemented
     ):
-        return True
-    if hasattr(calculator, f"get_{property_name}"):
-        return True
-    return bool(hasattr(calculator, f"calculate_{property_name}"))
+        get_prop = getattr(calculator, "get_property", None)
+        if callable(get_prop):
+            return get_prop, True
+
+    for prefix in ("get_", "calculate_"):
+        method = getattr(calculator, f"{prefix}{property_name}", None)
+        if callable(method):
+            return method, False
+
+    return None
 
 
 def get_calculator_property(
@@ -72,28 +118,16 @@ def get_calculator_property(
     atoms: Atoms | None = None,
     default: Any = _GET_PROPERTY_RAISE,
 ) -> Any:
-    if (
-        hasattr(calculator, "implemented_properties")
-        and property_name in calculator.implemented_properties
-        and hasattr(calculator, "get_property")
-    ):
+    resolved = _resolve_calculator_property_getter(calculator, property_name)
+    if resolved is not None:
+        getter, takes_property_name = resolved
+        if takes_property_name:
+            if atoms is not None:
+                return getter(property_name, atoms)
+            return getter(property_name)
         if atoms is not None:
-            return calculator.get_property(property_name, atoms)
-        return calculator.get_property(property_name)
-
-    method_name = f"get_{property_name}"
-    if hasattr(calculator, method_name):
-        method = getattr(calculator, method_name)
-        if atoms is not None:
-            return method(atoms)
-        return method()
-
-    alt_method_name = f"calculate_{property_name}"
-    if hasattr(calculator, alt_method_name):
-        method = getattr(calculator, alt_method_name)
-        if atoms is not None:
-            return method(atoms)
-        return method()
+            return getter(atoms)
+        return getter()
 
     if default is not _GET_PROPERTY_RAISE:
         return default
@@ -102,4 +136,4 @@ def get_calculator_property(
 
 
 def has_calculator_property(calculator: Any, property_name: str) -> bool:
-    return _supports_calculator_property(calculator, property_name)
+    return _resolve_calculator_property_getter(calculator, property_name) is not None

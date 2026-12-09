@@ -294,3 +294,86 @@ class TestFrequencyAnalysis:
                 np.testing.assert_allclose(
                     np.abs(v_unsorted), np.abs(v_sorted), atol=1e-6, rtol=1e-6
                 )
+
+    def test_direct_hessian_permutes_full_atom_indices_and_validates_in_order(self):
+        from unittest.mock import patch
+
+        from ase import Atoms
+        from ase.calculators.emt import EMT
+
+        from famex.analysis.validation import validate_hessian
+
+        atoms = Atoms(
+            "OHH",
+            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
+        )
+        canonical_hessian = HessianCalculator(
+            atoms.copy(), EMT(), delta=0.005, verbose=0
+        ).calculate_numerical_hessian()
+
+        class _DirectCalc:
+            implemented_properties = ["hessian"]
+
+            def get_property(self, name, _atoms=None):
+                assert name == "hessian"
+                return canonical_hessian.copy()
+
+        perm_atoms = [2, 0, 1]
+        coord_perm = [3 * a + c for a in perm_atoms for c in range(3)]
+        expected_perm = canonical_hessian[np.ix_(coord_perm, coord_perm)]
+
+        fa = FrequencyAnalysis(atoms.copy(), _DirectCalc(), indices=perm_atoms, verbose=0)
+        with patch(
+            "famex.analysis.frequency.validate_hessian", wraps=validate_hessian
+        ) as mock_validate:
+            h_direct = fa.calculate_hessian(method="direct")
+
+        assert h_direct is not None
+        np.testing.assert_allclose(h_direct, expected_perm, atol=1e-12)
+        _, val_kwargs = mock_validate.call_args
+        np.testing.assert_allclose(val_kwargs["positions"], atoms.get_positions()[perm_atoms])
+        np.testing.assert_allclose(val_kwargs["masses"], atoms.get_masses()[perm_atoms])
+
+    def test_is_minima_reports_moderate_negative_frequencies_without_gap(
+        self, h2o_molecule_with_mock
+    ):
+        fa = FrequencyAnalysis(h2o_molecule_with_mock, h2o_molecule_with_mock.calc, verbose=0)
+        fa._hessian = np.eye(9)
+        fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -35.0, 1500.0, 3500.0])
+        fa._normal_modes = np.eye(9)
+        fa._is_calculated = True
+
+        res = fa.is_minima(threshold=50.0, small_negative_cutoff=-10.0)
+        assert res["is_minimum"] is True
+        assert res["n_significant_imaginary_frequencies"] == 0
+        assert res["n_moderate_negative_frequencies"] == 1
+        assert res["moderate_negative_frequencies"] == [-35.0]
+        assert res["n_small_negative_frequencies"] == 0
+        assert res["assessment"] != "Minimum (no imaginary frequencies)"
+        assert "moderate negative" in str(res["assessment"])
+
+        # Boundary checks: -50.0 and -10.0 land in moderate_negative; -5.0 in small_negative
+        fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, -5.0, -10.0, -50.0, -80.0])
+        fa.nfree = 5
+        res_all = fa.is_minima(threshold=50.0, small_negative_cutoff=-10.0)
+        assert res_all["significant_imaginary_frequencies"] == [-80.0]
+        assert sorted(res_all["moderate_negative_frequencies"]) == [-50.0, -10.0]
+        assert res_all["small_negative_frequencies"] == [-5.0]
+
+    def test_init_validates_atoms_delta_and_nfree(self, h2o_molecule_with_mock):
+        from ase import Atoms
+
+        with pytest.raises(ValueError, match="at least one atom"):
+            FrequencyAnalysis(Atoms(), h2o_molecule_with_mock.calc)
+        for bad_delta in (0.0, -0.01, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError, match="delta"):
+                FrequencyAnalysis(
+                    h2o_molecule_with_mock, h2o_molecule_with_mock.calc, delta=bad_delta
+                )
+        for bad_nfree in (-1, True, 1.5):
+            with pytest.raises(ValueError, match="nfree"):
+                FrequencyAnalysis(
+                    h2o_molecule_with_mock,
+                    h2o_molecule_with_mock.calc,
+                    nfree=bad_nfree,  # type: ignore[arg-type]
+                )

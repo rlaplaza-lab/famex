@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from contextlib import redirect_stdout
 from typing import IO, Any, TextIO, cast
 
@@ -205,7 +206,13 @@ class SymmetryCalculatorWrapper(Calculator):
     def name(self) -> str:
         return self._name
 
-    def _sync_state(self, atoms: Atoms | None = None) -> None:
+    def _sync_state(
+        self,
+        atoms: Atoms | None = None,
+        *,
+        project_properties: Sequence[str] | None = None,
+        preprojected: dict[str, Any] | None = None,
+    ) -> None:
         wrapped_atoms = getattr(self.calculator, "atoms", None)
         if wrapped_atoms is not None:
             self.atoms = wrapped_atoms
@@ -213,21 +220,42 @@ class SymmetryCalculatorWrapper(Calculator):
             self.atoms = atoms.copy()
 
         wrapped = getattr(self.calculator, "results", None)
-        if isinstance(wrapped, dict):
-            projected = dict(wrapped)
-            if self.molecular_symmetry.should_project and (
-                projected.get("forces") is not None or projected.get("hessian") is not None
-            ):
-                target = self._atoms_for_projection(atoms)
-                if projected.get("forces") is not None:
-                    projected["forces"] = self.molecular_symmetry.project_forces(
-                        target, projected["forces"]
+        if not isinstance(wrapped, dict):
+            return
+
+        if not self.molecular_symmetry.should_project:
+            self.results = dict(wrapped)
+            return
+
+        synced: dict[str, Any] = {
+            key: value for key, value in wrapped.items() if key not in ("forces", "hessian")
+        }
+        if preprojected:
+            synced.update(preprojected)
+
+        if atoms is not None and project_properties:
+            target = self._try_atoms_for_projection(atoms)
+            if target is not None:
+                if (
+                    "forces" in project_properties
+                    and "forces" not in synced
+                    and wrapped.get("forces") is not None
+                ):
+                    synced["forces"] = np.asarray(
+                        self.molecular_symmetry.project_forces(target, wrapped["forces"]),
+                        dtype=np.float64,
                     )
-                if projected.get("hessian") is not None:
-                    projected["hessian"] = self.molecular_symmetry.project_hessian(
-                        target, projected["hessian"]
+                if (
+                    "hessian" in project_properties
+                    and "hessian" not in synced
+                    and wrapped.get("hessian") is not None
+                ):
+                    synced["hessian"] = np.asarray(
+                        self.molecular_symmetry.project_hessian(target, wrapped["hessian"]),
+                        dtype=np.float64,
                     )
-            self.results = projected
+
+        self.results = synced
 
     def reset(self) -> None:
         super().reset()
@@ -246,20 +274,20 @@ class SymmetryCalculatorWrapper(Calculator):
 
             def get_hessian(atoms: Atoms | None = None) -> np.ndarray:
                 hessian = np.asarray(attr(atoms), dtype=np.float64)
-                self._sync_state(atoms)
-                if not self.molecular_symmetry.should_project:
-                    return hessian
-                return np.asarray(
-                    self.molecular_symmetry.project_hessian(
-                        self._atoms_for_projection(atoms), hessian
-                    ),
-                    dtype=np.float64,
-                )
+                if self.molecular_symmetry.should_project:
+                    hessian = np.asarray(
+                        self.molecular_symmetry.project_hessian(
+                            self._atoms_for_projection(atoms), hessian
+                        ),
+                        dtype=np.float64,
+                    )
+                self._sync_state(atoms, preprojected={"hessian": hessian})
+                return hessian
 
             return get_hessian
         return attr
 
-    def _atoms_for_projection(self, atoms: Atoms | None) -> Atoms:
+    def _try_atoms_for_projection(self, atoms: Atoms | None) -> Atoms | None:
         if atoms is not None:
             return atoms
         calc_atoms = getattr(self.calculator, "atoms", None)
@@ -267,7 +295,13 @@ class SymmetryCalculatorWrapper(Calculator):
             return cast(Atoms, calc_atoms)
         if self.atoms is not None:
             return cast(Atoms, self.atoms)
-        raise RuntimeError("No atoms available for point-group projection")
+        return None
+
+    def _atoms_for_projection(self, atoms: Atoms | None) -> Atoms:
+        target = self._try_atoms_for_projection(atoms)
+        if target is None:
+            raise RuntimeError("No atoms available for point-group projection")
+        return target
 
     def calculate(
         self,
@@ -280,7 +314,7 @@ class SymmetryCalculatorWrapper(Calculator):
         if system_changes is None:
             system_changes = list(all_changes)
         result = self.calculator.calculate(atoms, properties, system_changes)
-        self._sync_state(atoms)
+        self._sync_state(atoms, project_properties=properties)
         return result
 
     def get_property(
@@ -310,16 +344,17 @@ class SymmetryCalculatorWrapper(Calculator):
             if callable(getattr(self.calculator, "get_hessian", None)):
                 return self.get_hessian(atoms)
             hessian = self.calculator.get_property(name, atoms, allow_calculation=True)
-            self._sync_state(atoms)
             if hessian is None:
+                self._sync_state(atoms)
                 return None
             arr = np.asarray(hessian, dtype=np.float64)
-            if not self.molecular_symmetry.should_project:
-                return arr
-            return np.asarray(
-                self.molecular_symmetry.project_hessian(self._atoms_for_projection(atoms), arr),
-                dtype=np.float64,
-            )
+            if self.molecular_symmetry.should_project:
+                arr = np.asarray(
+                    self.molecular_symmetry.project_hessian(self._atoms_for_projection(atoms), arr),
+                    dtype=np.float64,
+                )
+            self._sync_state(atoms, preprojected={"hessian": arr})
+            return arr
         value = self.calculator.get_property(name, atoms, allow_calculation)
         self._sync_state(atoms)
         return value
@@ -333,13 +368,13 @@ class SymmetryCalculatorWrapper(Calculator):
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         forces = np.asarray(self.calculator.get_forces(atoms), dtype=np.float64)
-        self._sync_state(atoms)
-        if not self.molecular_symmetry.should_project:
-            return forces
-        return np.asarray(
-            self.molecular_symmetry.project_forces(self._atoms_for_projection(atoms), forces),
-            dtype=np.float64,
-        )
+        if self.molecular_symmetry.should_project:
+            forces = np.asarray(
+                self.molecular_symmetry.project_forces(self._atoms_for_projection(atoms), forces),
+                dtype=np.float64,
+            )
+        self._sync_state(atoms, preprojected={"forces": forces})
+        return forces
 
     def get_stress(self, atoms: Atoms | None = None) -> np.ndarray:
         stress = self.calculator.get_stress(atoms)
@@ -382,6 +417,18 @@ class SymmetryCalculatorWrapper(Calculator):
         return projected
 
 
+def wrap_calculator_with_profiler(atoms: Atoms, profiler: Any) -> None:
+    """Wrap ``atoms.calc`` in ``ProfilerCalculatorWrapper`` when ``profiler`` is provided."""
+    if profiler is None or getattr(atoms, "calc", None) is None:
+        return
+    current_calc = atoms.calc
+    if isinstance(current_calc, ProfilerCalculatorWrapper):
+        if current_calc.profiler is not profiler:
+            atoms.calc = ProfilerCalculatorWrapper(current_calc.calculator, profiler)
+    else:
+        atoms.calc = ProfilerCalculatorWrapper(current_calc, profiler)
+
+
 class VerboseOptimizerWrapper(Optimizer):
     def __init__(
         self,
@@ -416,16 +463,7 @@ class VerboseOptimizerWrapper(Optimizer):
         )
 
         self.atoms = self.wrapped_optimizer.atoms
-
-        if getattr(atoms, "calc", None) is not None and self.profiler is not None:
-            current_calc = atoms.calc
-            if isinstance(current_calc, ProfilerCalculatorWrapper):
-                if current_calc.profiler is not self.profiler:
-                    self.atoms.calc = ProfilerCalculatorWrapper(
-                        current_calc.calculator, self.profiler
-                    )
-            else:
-                self.atoms.calc = ProfilerCalculatorWrapper(current_calc, self.profiler)
+        wrap_calculator_with_profiler(self.atoms, self.profiler)
 
         logger.debug(MSG_INITIALIZED_OPTIMIZER_VERBOSITY, wrapped_optimizer_class.__name__)
 

@@ -97,3 +97,71 @@ def test_get_with_retries_enforces_streaming_max_bytes() -> None:
 
     with pytest.raises(ValueError, match="max_bytes must be positive"):
         get_with_retries("https://example.com/x", session=session, max_bytes=0)
+
+
+def test_get_with_retries_retries_mid_stream_request_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("famex.io.http.time.sleep", lambda _delay: None)
+    closed_first = False
+
+    class _FailingStreamResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def iter_content(self, chunk_size: int = 65536):
+            _ = chunk_size
+            yield b"partial"
+            raise requests.exceptions.ChunkedEncodingError("connection reset mid-stream")
+
+        def close(self) -> None:
+            nonlocal closed_first
+            closed_first = True
+
+    class _OkStreamResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def iter_content(self, chunk_size: int = 65536):
+            _ = chunk_size
+            yield b"complete"
+
+        def close(self) -> None:
+            pass
+
+    session = MagicMock()
+    session.get.side_effect = [_FailingStreamResponse(), _OkStreamResponse()]
+
+    result = get_with_retries(
+        "https://example.com/stream", session=session, retry_delays=(0.0,), max_bytes=1024
+    )
+    assert session.get.call_count == 2
+    assert closed_first is True
+    assert result._content == b"complete"
+
+
+def test_get_with_retries_wraps_exhausted_mid_stream_errors_as_download_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("famex.io.http.time.sleep", lambda _delay: None)
+
+    class _FailingStreamResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def iter_content(self, chunk_size: int = 65536):
+            _ = chunk_size
+            raise requests.ConnectionError("stream dropped")
+            yield b""  # pragma: no cover
+
+        def close(self) -> None:
+            pass
+
+    session = MagicMock()
+    session.get.side_effect = [_FailingStreamResponse(), _FailingStreamResponse()]
+
+    with pytest.raises(DownloadError, match="Failed to GET"):
+        get_with_retries(
+            "https://example.com/stream", session=session, retry_delays=(0.0,), max_bytes=1024
+        )
+    assert session.get.call_count == 2

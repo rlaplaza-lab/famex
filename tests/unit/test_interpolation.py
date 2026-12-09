@@ -237,3 +237,15 @@ class TestInterpolationPathQuality:
         for frame in path:
             assert np.isfinite(frame).all()
             assert float(np.max(np.abs(frame - start))) < 5.0
+
+    def test_idpp_supports_2d_coordinates(self):
+        start = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
+        end = np.array([[0.0, 0.0], [0.0, 1.0], [-1.0, 1.0]])
+        interp = IDPPInterpolation(steps=20)
+        path = interp.interpolate(start, end, npoints=5)
+        assert len(path) == 5
+        for frame in path:
+            assert frame.shape == (3, 2)
+            assert np.isfinite(frame).all()
+        assert np.allclose(path[0], start)
+        assert np.allclose(path[-1], end)

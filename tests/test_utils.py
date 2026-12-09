@@ -113,24 +113,6 @@ def check_backend_availability(backend):
     return is_backend_available(backend)
 
 
-class BackendTestMixin:
-    @staticmethod
-    def check_backend_availability(backend):
-        """Check if a backend is truly available for testing."""
-        return check_backend_availability(backend)
-
-    @staticmethod
-    def get_available_backends():
-        """Get list of backends that are actually available for testing."""
-        return get_available_backends()
-
-    @staticmethod
-    def require_backend(backend):
-        """Skip test if backend is not available."""
-        if not check_backend_availability(backend):
-            pytest.skip(f"Backend {backend} not available")
-
-
 class TestResultHandler:
     @staticmethod
     def process_result(result, backend):
@@ -347,23 +329,6 @@ def assert_error_contains(error, text):
     assert text.lower() in error_msg.lower(), (
         f"Expected error message to contain '{text}', but got: {error_msg}"
     )
-
-
-# Pytest fixtures for common test patterns
-@pytest.fixture
-def test_molecules():
-    return {
-        "h2": TestMoleculeFactory.get_h2_stretched(),
-        "water": TestMoleculeFactory.get_water_distorted(),
-        "methane": TestMoleculeFactory.get_methane_distorted(),
-        "benzene": TestMoleculeFactory.get_benzene(),
-    }
-
-
-@pytest.fixture
-def available_backends():
-    """Provide list of available backends."""
-    return BackendTestMixin.get_available_backends()
 
 
 class BackendTestWarning(UserWarning):

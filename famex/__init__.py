@@ -24,7 +24,7 @@ from typing import Any
 
 from famex.utils.ml_warnings import install_runtime_ml_filters as _install_ml_filters
 
-__version__ = "0.6.3"
+__version__ = "0.7.0"
 __author__ = "FAMEX Development Team"
 
 # Ensure headless operation by default to avoid GUI popups from ASE/matplotlib
@@ -41,7 +41,7 @@ _install_ml_filters(verbosity=0)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     # core
-    "Explorer": (f"{__name__}.core.explorer", "Explorer"),
+    "Explorer": (f"{__name__}.core", "Explorer"),
     "PerformanceProfiler": (f"{__name__}.utils.profiler", "PerformanceProfiler"),
     # backends
     "deps": (f"{__name__}.backends", "deps"),
@@ -80,8 +80,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "get_aimnet2_calculator": (f"{__name__}.potentials", "get_aimnet2_calculator"),
     "MACEPotential": (f"{__name__}.potentials.mace_potential", "MACEPotential"),
     "get_mace_calculator": (f"{__name__}.potentials", "get_mace_calculator"),
+    "OrbPotential": (f"{__name__}.potentials.orb_potential", "OrbPotential"),
+    "get_orb_calculator": (f"{__name__}.potentials", "get_orb_calculator"),
     "PETPotential": (f"{__name__}.potentials.pet_potential", "PETPotential"),
     "get_pet_calculator": (f"{__name__}.potentials", "get_pet_calculator"),
+    "TBLitePotential": (f"{__name__}.potentials.tblite_potential", "TBLitePotential"),
+    "get_tblite_calculator": (f"{__name__}.potentials", "get_tblite_calculator"),
+    "PySCFPotential": (f"{__name__}.potentials.pyscf_potential", "PySCFPotential"),
+    "get_pyscf_calculator": (f"{__name__}.potentials", "get_pyscf_calculator"),
     # errors
     "FAMEXError": (f"{__name__}.core.exceptions", "FAMEXError"),
     "DependencyError": (f"{__name__}.core.exceptions", "DependencyError"),
@@ -121,7 +127,10 @@ __all__ = [
     "Geometry",
     "HessianCalculator",
     "MACEPotential",
+    "OrbPotential",
     "PETPotential",
+    "PySCFPotential",
+    "TBLitePotential",
     # Mock calculators
     "MockCalculator",
     "PathManager",
@@ -141,8 +150,11 @@ __all__ = [
     "get_available_backends",
     "get_aimnet2_calculator",
     "get_mace_calculator",
+    "get_orb_calculator",
     "get_pet_calculator",
+    "get_pyscf_calculator",
     "get_so3lr_calculator",
+    "get_tblite_calculator",
     "get_uma_calculator",
     # I/O functions
     "read_geometry",

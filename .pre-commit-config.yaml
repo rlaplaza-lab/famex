@@ -13,7 +13,7 @@ repos:
         files: ^famex/
         args: [--config-file=pyproject.toml, --no-incremental]
         additional_dependencies:
-          - ase==3.26.0
+          - ase>=3.26.0
           - numpy>=2.0.0
           - click>=8.0.0
           - requests>=2.25.0

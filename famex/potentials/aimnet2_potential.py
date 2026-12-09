@@ -165,6 +165,27 @@ def warn_closed_shell_mult(model_name: str, mult: int) -> None:
     )
 
 
+def _validate_local_model_path(model_path: str) -> str:
+    """Validate a user-supplied local AIMNet2 checkpoint path."""
+    if has_unsafe_components(model_path):
+        msg = f"Unsafe model path detected (path traversal attempt): {model_path}"
+        raise PathSecurityError(msg)
+    if not is_safe_relative_path(model_path):
+        if os.path.isabs(model_path):
+            msg = f"Absolute paths not allowed for model: {model_path}"
+            raise PathSecurityError(msg)
+        raise PathSecurityError(f"Unsafe relative model path: {model_path}")
+    resolved = validate_safe_path(
+        model_path,
+        base_dir=os.getcwd(),
+        must_exist=True,
+        allow_absolute=False,
+    )
+    if not resolved.is_file():
+        raise ValueError(f"Model path is not a file: {model_path}")
+    return str(resolved)
+
+
 def get_model_path(model_name: str) -> str:
     """Get the path to a model file, downloading if necessary.
 
@@ -574,8 +595,11 @@ class AIMNet2Potential(BasePotential):
         self,
         model_name: str = "aimnet2",
         device: str | None = None,
-        charge: int = 0,
-        mult: int = 1,
+        charge: int | None = None,
+        mult: int | None = None,
+        default_charge: int = 0,
+        default_spin: int = 1,
+        model_path: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize AIMNET2 potential calculator.
@@ -586,21 +610,40 @@ class AIMNet2Potential(BasePotential):
             Name/path of AIMNET2 model to use
         device : str, optional
             Device for computations ('cpu', 'cuda'). Auto-detected if None.
-        charge : int, default 0
-            Molecular charge
-        mult : int, default 1
-            Spin multiplicity
+        charge : int, optional
+            Explicit total molecular charge (overrides ``atoms.info``)
+        mult : int, optional
+            Explicit spin multiplicity (overrides ``atoms.info``)
+        default_charge : int, default 0
+            Fallback charge when neither explicit ``charge`` nor ``atoms.info`` is set
+        default_spin : int, default 1
+            Fallback spin multiplicity when neither explicit ``mult`` nor ``atoms.info`` is set
+        model_path : str, optional
+            Safe relative path to a local TorchScript checkpoint file (``.jpt``)
         **kwargs
             Additional arguments passed to parent Calculator
 
         """
         deps.require("torch", purpose="AIMNet2 potentials")
 
+        if model_path is not None:
+            if has_unsafe_components(model_path):
+                raise PathSecurityError(
+                    f"Unsafe model path detected (path traversal attempt): {model_path}"
+                )
+            if not is_safe_relative_path(model_path):
+                if os.path.isabs(model_path):
+                    raise PathSecurityError(f"Absolute paths not allowed for model: {model_path}")
+                raise PathSecurityError(f"Unsafe relative model path: {model_path}")
+
         self._calc: Any | None = None
         self._uses_aimnet_package = False
         self._batch_probe_failed = False
         self.charge = charge
         self.mult = mult
+        self.default_charge = int(default_charge)
+        self.default_spin = int(default_spin)
+        self.model_path = model_path
 
         super().__init__(
             backend=BACKEND_AIMNET2,
@@ -612,23 +655,26 @@ class AIMNet2Potential(BasePotential):
     # ASE-compatible properties (class attribute like other potentials)
     implemented_properties = ["energy", "forces", "hessian"]
 
-    def _sync_package_charge_mult(self) -> None:
-        """Push FAMEX charge/mult onto atoms.info and AIMNet2ASE."""
+    def _sync_package_charge_mult(self, atoms: Atoms | None = None) -> None:
+        """Push resolved charge/mult onto atoms.info and AIMNet2ASE."""
         calc = self._calc
         if not self._uses_aimnet_package or calc is None:
             return
-        if self.atoms is not None:
-            self.atoms.info["charge"] = int(self.charge)
-            self.atoms.info["spin"] = int(self.mult)
-            self.atoms.info["mult"] = int(self.mult)
-        calc.set_charge(self.charge)
-        calc.set_mult(self.mult)
+        target = atoms if atoms is not None else self.atoms
+        charge, mult = self._resolve_charge_mult(target)
+        if target is not None:
+            target.info["charge"] = charge
+            target.info["spin"] = mult
+            target.info["mult"] = mult
+        calc.set_charge(charge)
+        calc.set_mult(mult)
 
     def _validate_system_for_model(self, atoms: Atoms) -> None:
         """Reject systems outside the selected model's scope (e.g. aimnet2-rxn)."""
         name = self.model_name or BACKEND_AIMNET2
         if is_aimnet2_rxn_model(name):
-            validate_aimnet2_rxn_system(self.charge, atoms.numbers)
+            charge, _mult = self._resolve_charge_mult(atoms)
+            validate_aimnet2_rxn_system(charge, atoms.numbers)
 
     def _prepare_evaluation(self, atoms: Atoms | None = None) -> Atoms:
         """Load calculator, validate scope, sync charge/mult; return atoms."""
@@ -640,9 +686,10 @@ class AIMNet2Potential(BasePotential):
             raise ValueError(msg)
         self._validate_system_for_model(self.atoms)
         if self._uses_aimnet_package:
-            self._sync_package_charge_mult()
+            self._sync_package_charge_mult(self.atoms)
         else:
-            warn_closed_shell_mult(self.model_name or BACKEND_AIMNET2, self.mult)
+            _charge, mult = self._resolve_charge_mult(self.atoms)
+            warn_closed_shell_mult(self.model_name or BACKEND_AIMNET2, mult)
         return self.atoms
 
     def _load_calculator(self) -> None:
@@ -650,7 +697,12 @@ class AIMNet2Potential(BasePotential):
         if self.model_name is None:
             self.model_name = BACKEND_AIMNET2
 
-        kind, identifier = resolve_aimnet2_backend(self.model_name)
+        if getattr(self, "model_path", None) is not None:
+            assert self.model_path is not None
+            kind: Aimnet2BackendKind = "torchscript"
+            identifier = _validate_local_model_path(self.model_path)
+        else:
+            kind, identifier = resolve_aimnet2_backend(self.model_name)
         with load_backend_calculator(
             BACKEND_AIMNET2,
             self.model_name,
@@ -663,7 +715,8 @@ class AIMNet2Potential(BasePotential):
                 from aimnet.calculators import AIMNet2ASE, AIMNet2Calculator
 
                 base = AIMNet2Calculator(identifier, device=self.device)
-                self._calc = AIMNet2ASE(base, charge=self.charge, mult=self.mult)
+                init_charge, init_mult = self._resolve_charge_mult(self.atoms)
+                self._calc = AIMNet2ASE(base, charge=init_charge, mult=init_mult)
                 self._uses_aimnet_package = True
                 return
 
@@ -766,13 +819,9 @@ class AIMNet2Potential(BasePotential):
             coords.append(np.asarray(atoms.positions, dtype=np.float64))
             numbers.append(np.asarray(atoms.numbers, dtype=np.int64))
             mol_idx_parts.append(np.full(n_atoms, system_i, dtype=np.int64))
-            info = getattr(atoms, "info", None) or {}
-            raw_charge = info.get("charge")
-            raw_spin = info.get("spin")
-            if raw_spin is None:
-                raw_spin = info.get("mult")
-            charges.append(float(self.charge if raw_charge is None else raw_charge))
-            mults.append(float(self.mult if raw_spin is None else raw_spin))
+            charge, mult = self._resolve_charge_mult(atoms)
+            charges.append(float(charge))
+            mults.append(float(mult))
 
         data = {
             "coord": np.concatenate(coords, axis=0),
@@ -856,36 +905,42 @@ class AIMNet2Potential(BasePotential):
         system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using AIMNET2 potential."""
-        if properties is None:
-            properties = ["energy", "forces"]
-        super().calculate(atoms, properties, system_changes)
-        atoms = self._prepare_evaluation(self.atoms)
+        props = list(properties) if properties is not None else ["energy", "forces"]
+        changes = all_changes if system_changes is None else system_changes
+        super().calculate(atoms, props, changes)
+        target = self._prepare_evaluation(self.atoms)
 
         if self._uses_aimnet_package:
             calc = self._require_calc()
-            calc.calculate(atoms, properties, system_changes)
-            self.results = dict(calc.results)
+            calc.calculate(target, props, changes)
+            self._record_results(target, **calc.results)
             return
 
+        charge, mult = self._resolve_charge_mult(target)
         data = {
-            "coord": atoms.positions,
-            "numbers": atoms.numbers,
-            "charge": float(self.charge),
-            "mult": float(self.mult),
+            "coord": target.positions,
+            "numbers": target.numbers,
+            "charge": float(charge),
+            "mult": float(mult),
         }
 
-        hessian_needed = "hessian" in properties
-        forces_needed = hessian_needed or "forces" in properties
+        hessian_needed = "hessian" in props
+        forces_needed = hessian_needed or "forces" in props
         results = self._require_calc()(data, forces=forces_needed, hessian=hessian_needed)
 
-        if "energy" in properties:
-            energy = results["energy"].detach().cpu().numpy()
-            if energy.ndim > 0:
-                energy = float(energy.item()) if energy.size == 1 else float(energy[0])
-            self.results["energy"] = energy
+        recorded: dict[str, Any] = {}
+        if "energy" in props:
+            energy_arr = np.asarray(results["energy"].detach().cpu().numpy(), dtype=np.float64)
+            energy_val = (
+                float(energy_arr.item()) if energy_arr.size == 1 else float(energy_arr.flat[0])
+            )
+            recorded["energy"] = energy_val
 
-        if "forces" in properties and "forces" in results:
-            self.results["forces"] = results["forces"].detach().cpu().numpy()
+        if "forces" in props and "forces" in results:
+            recorded["forces"] = results["forces"].detach().cpu().numpy()
+
+        if recorded:
+            self._record_results(target, **recorded)
 
         if hessian_needed and "hessian" in results:
             hessian = results["hessian"].detach().cpu().numpy()
@@ -911,18 +966,19 @@ class AIMNet2Potential(BasePotential):
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get analytical Hessian matrix (3N x 3N) in eV/Å²."""
-        atoms = self._prepare_evaluation(atoms)
+        target = self._prepare_evaluation(atoms)
         calc = self._require_calc()
 
         if self._uses_aimnet_package:
-            hessian_arr = np.asarray(calc.get_hessian(atoms), dtype=np.float64)
+            hessian_arr = np.asarray(calc.get_hessian(target), dtype=np.float64)
             return self._finalize_hessian(hessian_arr)
 
+        charge, mult = self._resolve_charge_mult(target)
         data = {
-            "coord": atoms.positions,
-            "numbers": atoms.numbers,
-            "charge": float(self.charge),
-            "mult": float(self.mult),
+            "coord": target.positions,
+            "numbers": target.numbers,
+            "charge": float(charge),
+            "mult": float(mult),
         }
         results = calc(data, forces=True, hessian=True)
         hessian: np.ndarray = np.asarray(

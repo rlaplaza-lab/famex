@@ -526,7 +526,7 @@ Limits of the pysmiles embedder:
 - No periodic crystals. Dot-disconnected fragments (salts) are embedded separately and placed at a van der Waals contact.
 - 1–4 distances use generic cis/gauche/trans windows, not element-specific torsion terms. `@` / `@@` and `/` `\` stereo are enforced when the SMILES contains them.
 
-RDKit ETKDGv3 follows RDKit's own valence and UFF atom types. It can reject metal SMILES that the pysmiles path embeds, including `[Ni](C#[O])4`. Disconnected salts can be left on top of each other. The PubChem conformer is a computed model, not a crystal structure.
+RDKit ETKDGv3 follows RDKit's own valence and UFF atom types. It can reject metal SMILES that the pysmiles path embeds, including `[Ni](C#[O])4`. Dot-disconnected fragments (salts) are separated at van der Waals contact. The PubChem conformer is a computed model, not a crystal structure.
 
 ## Python API
 

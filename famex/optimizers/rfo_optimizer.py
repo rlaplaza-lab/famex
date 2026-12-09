@@ -15,6 +15,7 @@ from ase.optimize.optimize import Optimizer
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
 from famex.optimizers._exceptions import ConvergedError
+from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     resolve_trust_radii,
@@ -72,8 +73,10 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         if verbose == 0:
             logfile = None
 
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k != "profiler"}
-        Optimizer.__init__(self, atoms, None, logfile, trajectory, **filtered_kwargs)
+        profiler = kwargs.pop("profiler", None)
+        self.profiler = profiler
+        Optimizer.__init__(self, atoms, None, logfile, trajectory, **kwargs)
+        wrap_calculator_with_profiler(self.atoms, self.profiler)
 
         trust_radius, max_trust_radius = resolve_trust_radii("rfo", trust_radius, max_trust_radius)
         self.hessian_update_freq = normalize_hessian_update_freq(hessian_update_freq)

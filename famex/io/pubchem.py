@@ -129,7 +129,7 @@ def _resolve_cid(session: requests.Session, kind: QueryKind, value: str) -> int:
 
 
 def _properties(session: requests.Session, cid: int) -> dict[str, Any]:
-    url = f"{_BASE}/compound/cid/{cid}/property/Title,Charge,IsomericSMILES,CanonicalSMILES/JSON"
+    url = f"{_BASE}/compound/cid/{cid}/property/Title,Charge,SMILES,ConnectivitySMILES/JSON"
     response = _get(session, url)
     if response.status_code == 404:
         raise ValueError(f"PubChem has no compound with CID {cid}")
@@ -155,7 +155,7 @@ def _conformer_sdf(session: requests.Session, cid: int) -> str | None:
 
 
 def _smiles_from_properties(props: dict[str, Any]) -> str:
-    for key in ("IsomericSMILES", "CanonicalSMILES"):
+    for key in ("SMILES", "ConnectivitySMILES", "IsomericSMILES", "CanonicalSMILES"):
         value = props.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()

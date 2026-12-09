@@ -18,7 +18,6 @@ import numpy as np
 from ase.constraints import FixAtoms, FixConstraint, FixInternals, Hookean
 
 from famex.constraints.constants import (
-    DEFAULT_CLI_HARMONIC_FORCE_CONSTANT,
     DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT,
     DEFAULT_HARMONIC_FORCE_CONSTANT,
     SUPPORTED_CLI_CONSTRAINT_TYPES,
@@ -451,9 +450,10 @@ class HarmonicBondConstraint:
         self.force_constant = force_constant
         self.constraint_type = "bond"
 
-        pos1 = reference_atoms.positions[atom_indices[0]]
-        pos2 = reference_atoms.positions[atom_indices[1]]
-        self.reference_value = np.linalg.norm(pos2 - pos1)
+        use_mic = bool(np.any(reference_atoms.pbc))
+        self.reference_value = float(
+            reference_atoms.get_distance(atom_indices[0], atom_indices[1], mic=use_mic)
+        )
 
     def to_ase_constraints(self) -> list:
         """Return the equivalent ASE constraint objects."""
@@ -630,10 +630,10 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
             harmonic_type = constraint_type.removeprefix("harmonic_")
             atom_indices = [int(x.strip()) for x in parts[1].split(",")]
             _validate_atom_indices(atom_indices, len(reference_atoms))
-            force_constant: float | None = (
+            force_constant: float = (
                 DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT
                 if harmonic_type == "angle"
-                else DEFAULT_CLI_HARMONIC_FORCE_CONSTANT
+                else DEFAULT_HARMONIC_FORCE_CONSTANT
             )
             for part in parts[2:]:
                 if part.startswith("k="):
@@ -641,7 +641,7 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
                 else:
                     msg = f"Unknown option {part!r} for '{constraint_type}' constraint (expected 'k=<float>')"
                     raise ValueError(msg)
-            if force_constant is None or not np.isfinite(force_constant) or force_constant <= 0.0:
+            if not np.isfinite(force_constant) or force_constant <= 0.0:
                 msg = f"Force constant must be finite and positive, got {force_constant!r}"
                 raise ValueError(msg)
 
@@ -651,12 +651,24 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
             fixinternals_type = constraint_type.removeprefix("fixinternals_")
             atom_indices = [int(x.strip()) for x in parts[1].split(",")]
             _validate_atom_indices(atom_indices, len(reference_atoms))
-            target_value = None
+            target_value: float | None = None
             for part in parts[2:]:
                 if part.startswith("value="):
                     target_value = float(part.removeprefix("value="))
                 else:
                     msg = f"Unknown option {part!r} for '{constraint_type}' constraint (expected 'value=<float>')"
+                    raise ValueError(msg)
+            if target_value is not None:
+                if not np.isfinite(target_value):
+                    msg = (
+                        f"Target value for '{constraint_type}' must be finite, got {target_value!r}"
+                    )
+                    raise ValueError(msg)
+                if fixinternals_type == "bond" and target_value <= 0.0:
+                    msg = (
+                        f"Target bond length for '{constraint_type}' must be positive, "
+                        f"got {target_value!r}"
+                    )
                     raise ValueError(msg)
 
             constraint_manager.add_fixinternals_constraint(

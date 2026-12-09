@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import gc
 import hashlib
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from famex.backends import cache as cache_mod
 from famex.backends.cache import (
     CalculatorCache,
     ModelCache,
@@ -21,15 +19,6 @@ from famex.backends.cache import (
 )
 from famex.core.exceptions import DownloadError
 from famex.utils.path_security import PathSecurityError
-
-
-@pytest.fixture(autouse=True)
-def _isolate_global_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent any cache test from touching or clearing the user's real ~/.famex cache."""
-    isolated_model_dir = tmp_path / "isolated_model_cache"
-    monkeypatch.setattr(cache_mod, "_calculator_cache", None)
-    monkeypatch.setattr(cache_mod, "_model_cache", ModelCache(cache_dir=str(isolated_model_dir)))
-    monkeypatch.setattr(cache_mod, "_unified_cache", None)
 
 
 class _WeakCalc:
@@ -434,6 +423,21 @@ class TestModelCacheEdgeCases:
         assert info["models"][0]["model_name"] == "m1"
         assert p1.is_file()
 
+    @pytest.mark.parametrize("checksum_value", [None, ""], ids=["missing", "empty"])
+    def test_get_cached_model_evicts_missing_or_empty_checksum(self, tmp_path, checksum_value):
+        cache = ModelCache(cache_dir=str(tmp_path))
+        cached_path = cache.cache_model("no_sha", "https://example.com/no_sha", b"weights")
+        model_hash = cache._get_model_hash("no_sha", "https://example.com/no_sha")
+        if checksum_value is None:
+            cache.metadata[model_hash].pop("checksum", None)
+        else:
+            cache.metadata[model_hash]["checksum"] = checksum_value
+        cache._save_metadata()
+
+        assert cache.get_cached_model("no_sha", "https://example.com/no_sha") is None
+        assert model_hash not in cache.metadata
+        assert not cached_path.exists()
+
 
 class TestUnifiedCacheEdgeCases:
     def test_unified_cache_info(self):
@@ -455,7 +459,7 @@ class TestUnifiedCacheEdgeCases:
 
         cache.calculator_cache.put(mock_calc, "test", "model", "cpu")
 
-        cache.model_cache.cache_dir = Path(tmp_path)
+        cache.model_cache = ModelCache(cache_dir=str(tmp_path))
         cache.model_cache.cache_model("model1", "http://example.com/m1", b"data1")
 
         cache.clear_all()
@@ -649,3 +653,23 @@ class TestGlobalCacheFunctions:
             pytest.raises(DownloadError, match="non-HTTPS redirect"),
         ):
             download_and_cache_model("redir_bad", "https://example.com/downgrade.jpt")
+
+    def test_download_and_cache_model_forwards_max_bytes_to_get_with_retries(self, tmp_path):
+        cache = ModelCache(cache_dir=str(tmp_path))
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.headers = {"Content-Length": "4"}
+        mock_response.iter_content.return_value = [b"data"]
+        mock_response.raise_for_status = MagicMock()
+
+        with (
+            patch("famex.backends.cache._get_model_cache", return_value=cache),
+            patch("famex.io.http.get_with_retries", return_value=mock_response) as mock_get,
+        ):
+            download_and_cache_model(
+                "limit_model",
+                "https://example.com/limit.jpt",
+                max_bytes=12345,
+            )
+
+        mock_get.assert_called_once_with("https://example.com/limit.jpt", max_bytes=12345)

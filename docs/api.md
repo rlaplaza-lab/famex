@@ -1,6 +1,6 @@
 # API Reference
 
-Generated from the `famex` docstrings. Names in the table are importable from `famex`. The sections below document the same objects.
+Generated from the `famex` docstrings. Names in the table are importable from `famex` unless noted otherwise. The sections below document the same objects.
 
 ## Quick Reference
 
@@ -54,7 +54,7 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
   - Shared calculator API (`get_property`, forces coercion, FD Hessian fallback)
 * - {py:func}`~famex.utils.hessian_ops.symmetrize_hessian`
   - Utils
-  - Symmetrize a Hessian matrix
+  - Symmetrize a Hessian matrix (imported from `famex.utils.hessian_ops`)
 ```
 
 ## Top-Level Package

@@ -211,6 +211,8 @@ def serial_calculate_batch(
         results.append(payload)
     potential.atoms = None
     potential.results = {}
+    if hasattr(potential, "_results_atoms_copy"):
+        potential._results_atoms_copy = None
     return results
 
 
@@ -308,7 +310,7 @@ def forward_energies_forces(model: Any, atoms_list: list[Atoms]) -> list[dict[st
     ]
 
 
-def _max_abs_force_convergence_fn(force_tol: float) -> Any:
+def _max_atomic_force_convergence_fn(force_tol: float) -> Any:
     import torch
 
     def convergence_fn(state: Any, _last_energy: Any = None) -> Any:
@@ -355,7 +357,7 @@ def optimize_independent_lbfgs(
         ),
         model,
         optimizer=ts.Optimizer.lbfgs,
-        convergence_fn=_max_abs_force_convergence_fn(fmax),
+        convergence_fn=_max_atomic_force_convergence_fn(fmax),
         max_steps=max_steps,
         autobatcher=use_autobatcher,
     )
@@ -375,7 +377,7 @@ def optimize_independent_lbfgs(
             out_atoms.calc = atoms.calc
         optimized.append(out_atoms)
 
-    conv_fn = _max_abs_force_convergence_fn(fmax)
+    conv_fn = _max_atomic_force_convergence_fn(fmax)
     try:
         converged_flags = [bool(x) for x in conv_fn(final_state, None).detach().cpu().tolist()]
     except (RuntimeError, TypeError, AttributeError, ValueError):
@@ -389,7 +391,12 @@ def optimize_independent_lbfgs(
                 converged_flags.append(max_norm < fmax)
 
     step_attr = getattr(final_state, "step", max_steps)
-    if isinstance(step_attr, (list, tuple, np.ndarray)) or (
+    if hasattr(step_attr, "detach"):
+        step_attr = step_attr.detach().cpu().numpy()
+    if getattr(step_attr, "ndim", None) == 0:
+        step_val = int(step_attr.item()) if hasattr(step_attr, "item") else int(step_attr)
+        steps_taken = [step_val] * len(atoms_list)
+    elif isinstance(step_attr, (list, tuple, np.ndarray)) or (
         not isinstance(step_attr, (bool, int, float, str)) and hasattr(step_attr, "__iter__")
     ):
         steps_taken = [int(x) for x in step_attr]
@@ -397,7 +404,7 @@ def optimize_independent_lbfgs(
         step_val = max_steps if step_attr is None else int(step_attr)
         steps_taken = [step_val] * len(atoms_list)
     if len(converged_flags) != len(atoms_list):
-        converged_flags = ([False] * len(atoms_list))[: len(atoms_list)]
+        converged_flags = [False] * len(atoms_list)
     if len(steps_taken) != len(atoms_list):
         steps_taken = [max_steps] * len(atoms_list)
     return optimized, converged_flags, steps_taken
@@ -437,6 +444,8 @@ def calculate_batch_via_torchsim(
 
     potential.atoms = None
     potential.results = {}
+    if hasattr(potential, "_results_atoms_copy"):
+        potential._results_atoms_copy = None
     return results
 
 
@@ -471,6 +480,18 @@ def _prepare_calculator_batch_atoms(calculator: Any, atoms_list: Sequence[Atoms]
         current = getattr(current, "calculator", None)
 
 
+def _has_active_symmetry_wrapper(calculator: Any) -> bool:
+    """Return True if ``calculator`` or a nested wrapper projects forces by symmetry."""
+    seen: set[int] = set()
+    current = calculator
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(getattr(current, "molecular_symmetry", None), "should_project", False):
+            return True
+        current = getattr(current, "calculator", None)
+    return False
+
+
 def try_optimize_independent_lbfgs(
     calculator: Any,
     atoms_list: list[Atoms],
@@ -481,6 +502,8 @@ def try_optimize_independent_lbfgs(
     """Run batched LBFGS when a TorchSim model is available; else return ``None``."""
     atoms_seq = list(atoms_list)
     if any(getattr(atoms, "constraints", None) for atoms in atoms_seq):
+        return None
+    if _has_active_symmetry_wrapper(calculator):
         return None
     model = get_torchsim_model_from_calculator(calculator)
     if model is None:

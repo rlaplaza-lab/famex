@@ -88,11 +88,12 @@ def test_neb_issues_one_batch_per_fire_iteration() -> None:
     calc = images[0].calc
     assert isinstance(calc, CountingBatchCalculator)
 
-    # Tiny fmax so FIRE cannot converge immediately; steps caps the iterations.
+    # Tiny fmax so FIRE cannot converge immediately; steps caps the iterations
+    # (3 step evaluations + 1 post-final-step convergence check).
     opt = NEBOptimizer(images, fmax=1e-12, steps=3, spring_constant=1.0)
     opt.optimize()
 
-    assert calc.batch_calls == 3
+    assert calc.batch_calls == 4
     assert calc.single_calls == 0
 
 
@@ -475,11 +476,11 @@ def test_mace_packed_and_capacity_serial_paths_match(
 
 
 def test_torchsim_convergence_uses_euclidean_l2_norm() -> None:
-    """_max_abs_force_convergence_fn must match ASE Euclidean per-atom fmax."""
+    """_max_atomic_force_convergence_fn must match ASE Euclidean per-atom fmax."""
     torch = pytest.importorskip("torch")
     from types import SimpleNamespace
 
-    from famex.potentials.torchsim_batch import _max_abs_force_convergence_fn
+    from famex.potentials.torchsim_batch import _max_atomic_force_convergence_fn
 
     # Force vector [0.04, 0.04, 0.04] has L_inf=0.04 < 0.05 but L2=0.0693 >= 0.05
     state = SimpleNamespace(
@@ -491,7 +492,7 @@ def test_torchsim_convergence_uses_euclidean_l2_norm() -> None:
         n_systems=2,
         device=torch.device("cpu"),
     )
-    conv_fn = _max_abs_force_convergence_fn(0.05)
+    conv_fn = _max_atomic_force_convergence_fn(0.05)
     flags = conv_fn(state).tolist()
     assert flags == [False, True]
 
@@ -556,3 +557,94 @@ def test_calculate_batch_via_torchsim_falls_back_for_unsupported_properties(
     results = tsb.calculate_batch_via_torchsim(pot, [atoms], properties=["energy", "hessian"])
     assert len(results) == 1
     assert pot.single_calls == 1
+
+
+def test_try_optimize_independent_lbfgs_skips_active_symmetry_wrapper(
+    water_c2v: Atoms,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from famex.potentials import torchsim_batch as tsb
+
+    sym_active = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
+    assert sym_active.should_project
+
+    class _ModelCalc(CountingBatchCalculator):
+        def get_torchsim_model(self) -> object:
+            return object()
+
+    wrapped_active = SymmetryCalculatorWrapper(_ModelCalc(), sym_active)
+    assert (
+        tsb.try_optimize_independent_lbfgs(wrapped_active, [water_c2v], fmax=0.05, max_steps=5)
+        is None
+    )
+
+    sym_off = MolecularSymmetry(MolecularSymmetryPolicy(enabled=False), atoms_list=[water_c2v])
+    assert not sym_off.should_project
+    wrapped_off = SymmetryCalculatorWrapper(_ModelCalc(), sym_off)
+    monkeypatch.setattr(
+        tsb,
+        "optimize_independent_lbfgs",
+        lambda _model, al, **_kw: (al, [True], [1]),
+    )
+    res = tsb.try_optimize_independent_lbfgs(wrapped_off, [water_c2v], fmax=0.05, max_steps=5)
+    assert res is not None
+
+
+def test_optimize_independent_lbfgs_handles_0d_step_tensor_and_ndarray(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from famex.potentials import torchsim_batch as tsb
+
+    atoms_list = [
+        Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]]),
+        Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.80, 0.0, 0.0]]),
+    ]
+    for step_value in (torch.tensor(7), np.array(4)):
+        fake_state = SimpleNamespace(
+            positions=torch.tensor(
+                [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0], [0.0, 0.0, 0.0], [0.80, 0.0, 0.0]],
+                dtype=torch.float64,
+            ),
+            system_idx=torch.tensor([0, 0, 1, 1], dtype=torch.int64),
+            forces=torch.zeros((4, 3), dtype=torch.float64),
+            n_systems=2,
+            device=torch.device("cpu"),
+            step=step_value,
+        )
+        fake_ts = SimpleNamespace(
+            Optimizer=SimpleNamespace(lbfgs="lbfgs"),
+            optimize=lambda *_a, _s=fake_state, **_k: _s,
+        )
+        monkeypatch.setattr(tsb, "try_import_torch_sim", lambda _ts=fake_ts: _ts)
+        monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
+        monkeypatch.setattr(tsb, "atoms_to_sim_state", lambda *_a, _s=fake_state, **_k: _s)
+
+        opt_atoms, converged, steps = tsb.optimize_independent_lbfgs(
+            _DeterministicTorchSimModel(),
+            atoms_list,
+            fmax=0.05,
+            max_steps=10,
+        )
+        assert len(opt_atoms) == 2
+        assert converged == [True, True]
+        assert steps == [int(step_value.item()), int(step_value.item())]
+
+
+def test_batch_paths_clear_results_atoms_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("torch")
+    from famex.potentials import torchsim_batch as tsb
+
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    pot = _CapacityAwarePotential()
+    pot._results_atoms_copy = atoms.copy()
+
+    monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
+    tsb.calculate_batch_via_torchsim(pot, [atoms])
+    assert pot._results_atoms_copy is None
+
+    pot._results_atoms_copy = atoms.copy()
+    tsb.serial_calculate_batch(pot, [atoms])
+    assert pot._results_atoms_copy is None

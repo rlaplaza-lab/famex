@@ -326,3 +326,95 @@ class TestUMAPotentialBehaviorFixes:
         ):
             pot._wrap_dftd3(MagicMock())
         assert mock_dftd3_cls.call_args.kwargs["device"] == "cuda"
+
+    def test_fairchem_check_state_safe_with_ndarray_in_atoms_info(self):
+        import numpy as np
+        from ase.calculators.calculator import Calculator
+
+        from famex.potentials.uma_potential import UMAPotential
+
+        class _StrictInfoCalc(Calculator):
+            implemented_properties = ["energy", "forces", "hessian"]
+
+            def check_state(self, atoms, tol=1e-15):
+                state = super().check_state(atoms, tol=tol)
+                # Mirror FAIRChemCalculator.check_state's exact != check on atoms.info.
+                if (not state) and (self.atoms.info != atoms.info):
+                    state.append("info")
+                return state
+
+            def calculate(self, atoms=None, properties=("energy",), system_changes=()):
+                super().calculate(atoms, list(properties), list(system_changes))
+                assert atoms is not None
+                assert set(atoms.info).issubset({"charge", "spin"})
+                self.results = {
+                    "energy": -1.25,
+                    "forces": np.zeros((len(atoms), 3), dtype=np.float64),
+                    "hessian": np.eye(3 * len(atoms), dtype=np.float64),
+                }
+
+        pot = UMAPotential(device="cpu", charge=0, mult=1)
+        strict_calc = _StrictInfoCalc()
+        pot._calc = strict_calc
+        pot._fairchem_calc = strict_calc
+        pot._hessian_capable = True
+
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        atoms.info["bonds"] = np.array([[0, 1]], dtype=np.int64)
+
+        # Call twice on the same atoms so check_state() compares self.atoms.info != atoms.info.
+        assert pot.get_potential_energy(atoms) == pytest.approx(-1.25)
+        assert pot.get_potential_energy(atoms) == pytest.approx(-1.25)
+        forces = pot.get_forces(atoms)
+        assert forces.shape == (2, 3)
+        pot.calculate(atoms)
+        hess = pot.get_hessian(atoms)
+        assert hess.shape == (6, 6)
+        # Caller's atoms.info retains its bonds array untouched.
+        np.testing.assert_array_equal(atoms.info["bonds"], np.array([[0, 1]], dtype=np.int64))
+        assert atoms.info["charge"] == 0
+        assert atoms.info["spin"] == 1
+
+    def test_prepare_atoms_charge_spin_falls_back_to_mult_key(self):
+        from famex.potentials.uma_potential import UMAPotential
+
+        pot = UMAPotential(device="cpu", task_name="omol", default_charge=0, default_spin=1)
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        atoms.info["mult"] = 3
+        pot._prepare_atoms_charge_spin(atoms)
+        assert atoms.info["spin"] == 3
+        assert atoms.info["charge"] == 0
+
+    def test_get_hessian_preserves_dependency_error_instead_of_rewriting_to_torch(self):
+        from famex.core.exceptions import DependencyError
+        from famex.potentials.uma_potential import UMAPotential
+
+        pot = UMAPotential(device="cpu")
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        with (
+            patch.object(
+                UMAPotential,
+                "_ensure_hessian_capable",
+                side_effect=DependencyError("uma", "UMA potentials", "pip install fairchem-core"),
+            ),
+            pytest.raises(DependencyError, match="uma"),
+        ):
+            pot.get_hessian(atoms)
+
+    def test_reload_for_hessian_evicts_cached_instance(self):
+        from famex.backends import cache as cache_mod
+        from famex.potentials.uma_potential import UMAPotential
+
+        cache_mod._get_calculator_cache().clear()
+        pot = UMAPotential(device="cpu", needs_hessian=False)
+        cache_mod.cache_calculator(pot, "uma", DEFAULT_UMA_MODEL, "cpu", needs_hessian=False)
+        assert (
+            cache_mod.get_cached_calculator("uma", DEFAULT_UMA_MODEL, "cpu", needs_hessian=False)
+            is pot
+        )
+        with patch.object(UMAPotential, "_load_calculator"):
+            pot._reload_for_hessian()
+        assert (
+            cache_mod.get_cached_calculator("uma", DEFAULT_UMA_MODEL, "cpu", needs_hessian=False)
+            is None
+        )

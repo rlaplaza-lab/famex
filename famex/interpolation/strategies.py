@@ -166,7 +166,7 @@ class GeodesicInterpolation(InterpolationStrategy):
             force_mag = (target_dists - current_dists) * 0.1
             np.fill_diagonal(force_mag, 0.0)
             pair_forces = force_mag[..., np.newaxis] * direction
-            forces = 0.5 * (pair_forces.sum(axis=0) - pair_forces.sum(axis=1))
+            forces = pair_forces.sum(axis=0)
             step = forces * step_scale
             step_norms = np.linalg.norm(step, axis=1, keepdims=True)
             clip = np.minimum(1.0, max_atom_step / np.maximum(step_norms, 1e-12))
@@ -265,9 +265,9 @@ class IDPPInterpolation(InterpolationStrategy):
 
         fire = _FIREBandStepper()
         npoints = len(path)
-        natoms = path[0].shape[0]
-        ncoords = 3 * natoms
-        zero_forces = np.zeros((natoms, 3), dtype=float)
+        natoms, ndim = path[0].shape
+        ncoords = natoms * ndim
+        zero_forces = np.zeros((natoms, ndim), dtype=float)
 
         def _interior_forces() -> list[np.ndarray]:
             energies: list[float] = [0.0]
@@ -293,7 +293,7 @@ class IDPPInterpolation(InterpolationStrategy):
         def _apply_interior_positions_flat(new_flat: np.ndarray) -> None:
             for idx in range(npoints - 2):
                 start = idx * ncoords
-                path[idx + 1] = new_flat[start : start + ncoords].reshape(natoms, 3)
+                path[idx + 1] = new_flat[start : start + ncoords].reshape(natoms, ndim)
 
         run_interior_fire_relaxation(
             fire,

@@ -12,13 +12,14 @@ from scipy.linalg import orthogonal_procrustes
 import famex
 from famex.backends.availability import is_backend_available
 from famex.cli import main
-from famex.cli.cli_helpers import load_structure_or_smiles, write_atoms
+from famex.core.file_io import write_atoms_safely
 from famex.embed.bounds import _smooth, torsion_distance
 from famex.embed.cleanup import _UFFModel
 from famex.embed.dgeom import _classical_mds, embed_coordinates
 from famex.embed.parse import parse_smiles
 from famex.embed.typing import AtomParams, angle_force_constant, assign_parameters, bond_length
 from famex.io.geometry import Geometry
+from famex.io.structure_load import load_structure_or_smiles
 from tests.test_utils import min_geometry_distance
 
 pytest.importorskip("pysmiles")
@@ -379,10 +380,10 @@ class TestEmbedMolecules:
                 [-1.0, -1.0, 1.0],
             ]
         )
-        vol_before = _spec_volume(coords, 0, (1, 2, 3, 4))
+        vol_before = _spec_volume(coords, (1, 2, 3, 4))
         assert vol_before > 0.0
         _reflect_through_plane(coords, [4], [1, 2, 3])
-        vol_after = _spec_volume(coords, 0, (1, 2, 3, 4))
+        vol_after = _spec_volume(coords, (1, 2, 3, 4))
         assert vol_after < 0.0
 
 
@@ -390,7 +391,7 @@ class TestEmbedCLI:
     def test_smiles_api_writes_xyz(self, tmp_path) -> None:
         out = tmp_path / "ethanol.xyz"
         geom = famex.smiles_to_atoms("CCO", seed=0)
-        write_atoms(geom, str(out))
+        write_atoms_safely(geom, out)
         assert out.exists()
         loaded = load_structure_or_smiles(str(out))
         assert len(loaded) == 9

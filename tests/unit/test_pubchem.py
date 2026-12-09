@@ -7,9 +7,9 @@ from click.testing import CliRunner
 
 import famex
 from famex.cli import main
-from famex.cli.cli_helpers import load_structure_or_smiles
 from famex.io.geometry import Geometry
 from famex.io.pubchem import fetch_pubchem, parse_pubchem_query
+from famex.io.structure_load import load_structure_or_smiles
 
 _WATER_SDF = """
 water
@@ -185,6 +185,37 @@ class TestPubChemDownload:
         assert geom.info["coordinates"] == "embedded"
         assert geom.info["pubchem_cid"] == 962
         assert geom.info["embedder"] == "pysmiles"
+
+    def test_requests_modern_smiles_properties_and_reads_connectivity_smiles(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        props_modern = {
+            "PropertyTable": {
+                "Properties": [
+                    {"CID": 962, "Charge": 0, "Title": "Water", "ConnectivitySMILES": "O"},
+                ]
+            }
+        }
+        session = _patch_session(
+            monkeypatch,
+            [
+                _Response(200, payload={"IdentifierList": {"CID": [962]}}),
+                _Response(200, payload=props_modern),
+                _Response(200, text=_WATER_SDF),
+            ],
+        )
+        geom = fetch_pubchem("water")
+        assert "/property/Title,Charge,SMILES,ConnectivitySMILES/JSON" in session.calls[1]
+        assert geom.info["smiles"] == "O"
+
+    def test_prefers_smiles_over_connectivity_smiles(self) -> None:
+        from famex.io.pubchem import _smiles_from_properties
+
+        assert (
+            _smiles_from_properties({"SMILES": "C[C@H](O)F", "ConnectivitySMILES": "CC(O)F"})
+            == "C[C@H](O)F"
+        )
+        assert _smiles_from_properties({"ConnectivitySMILES": "CC(O)F"}) == "CC(O)F"
 
 
 class TestPubChemAPI:

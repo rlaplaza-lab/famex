@@ -89,7 +89,6 @@ def hessian_via_ase(
     calculator: CalculatorProtocol,
     delta: float,
     indices: list[int] | None = None,
-    verbose: int = 1,
 ) -> NDArray[np.float64]:
     """Compute Hessian matrix using ASE's Vibrations class.
 
@@ -106,8 +105,6 @@ def hessian_via_ase(
         Displacement step size (Å)
     indices : list[int] | None
         Atom indices to include. If None, all atoms included.
-    verbose : int
-        Verbosity level (0=quiet, 1=normal, 2=verbose)
 
     Returns
     -------
@@ -124,9 +121,11 @@ def hessian_via_ase(
       not in this ASE wrapper
     """
     # Keep caller's calculator attached to atoms while running displaced FD on
-    # an unwrapped copy so symmetry-breaking displacements are never projected.
+    # an unconstrained, unwrapped copy so symmetry-breaking displacements and
+    # constrained atoms still yield unconstrained PES derivatives.
     atoms.calc = calculator
     atoms_work = atoms.copy()
+    atoms_work.set_constraint()
     atoms_work.calc = unwrap_symmetry_calculator(calculator)
 
     ase_indices: list[int] | None = None

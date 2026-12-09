@@ -257,6 +257,34 @@ class TestEstimateForceNoise:
         assert np.isfinite(noise)
         assert noise >= 0.0
 
+    def test_unconstrained_under_fix_atoms(self):
+        from ase.calculators.emt import EMT
+        from ase.constraints import FixAtoms
+
+        water = Atoms(
+            "OHH",
+            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
+        )
+        constrained = water.copy()
+        constrained.set_constraint(FixAtoms(indices=[0, 1]))
+
+        noise_free = estimate_force_noise(
+            water,
+            EMT(),
+            n_samples=5,
+            perturbation_size=1e-3,
+            rng=np.random.default_rng(17),
+        )
+        noise_fixed = estimate_force_noise(
+            constrained,
+            EMT(),
+            n_samples=5,
+            perturbation_size=1e-3,
+            rng=np.random.default_rng(17),
+        )
+        assert noise_free > 0.0
+        assert noise_fixed == pytest.approx(noise_free, rel=1e-12, abs=1e-12)
+
 
 class TestEstimateOptimalDelta:
     """Tests for estimate_optimal_delta function."""
@@ -484,3 +512,70 @@ class TestEstimateOptimalDelta:
             np.testing.assert_allclose(hessian, np.eye(6))
             # Only 2 calls in iter 1 (early exit) + 0 extra recomputations!
             assert mock_compute.call_count == 2
+
+    def test_optimal_delta_converges_in_truncation_and_force_noise_regimes(
+        self, h2_equilibrium_molecule
+    ):
+        """Golden-section search must reach both lower and upper halves of delta_range."""
+        atoms = h2_equilibrium_molecule.copy()
+        calculator = MagicMock()
+
+        # 1. Truncation-dominated regime: H(delta) = I + c * delta^2 * I
+        def _truncation_hessian(_atoms, _calc, delta, _method, _indices, n_workers=None):
+            return np.eye(6) * (1.0 + 100.0 * delta**2)
+
+        with patch(
+            "famex.analysis.noise_estimation._compute_hessian_at_delta",
+            side_effect=_truncation_hessian,
+        ):
+            delta_trunc, _ = estimate_optimal_delta(
+                atoms,
+                calculator,
+                delta_range=(0.001, 0.05),
+                method="central",
+                target_noise=0.0,
+                max_iterations=8,
+            )
+        assert 0.001 <= delta_trunc < 0.003
+
+        # 2. Force-noise-dominated regime: H(delta) = I + (sigma / delta) * I
+        #    Must explore the upper half of delta_range (regression in f192553 never updated low).
+        def _noise_hessian(_atoms, _calc, delta, _method, _indices, n_workers=None):
+            return np.eye(6) * (1.0 + 1e-4 / delta)
+
+        with patch(
+            "famex.analysis.noise_estimation._compute_hessian_at_delta",
+            side_effect=_noise_hessian,
+        ):
+            delta_noisy, _ = estimate_optimal_delta(
+                atoms,
+                calculator,
+                delta_range=(0.001, 0.05),
+                method="central",
+                target_noise=0.0,
+                max_iterations=8,
+            )
+        assert 0.03 < delta_noisy <= 0.05
+
+        # 3. Interior U-shaped optimum: error ~ a*delta^2 + b/delta minimized near delta*=0.015
+        #    For Richardson |H(delta/2) - H(delta)|:
+        #    H(delta) = I + (a*delta^2 - b/delta) * I gives |H(d/2) - H(d)| = |0.75*a*d^2 + b/d|
+        a = 100.0
+        b = 0.75 * a * 2.0 * (0.015**3)
+
+        def _u_shaped_hessian(_atoms, _calc, delta, _method, _indices, n_workers=None):
+            return np.eye(6) * (1.0 + a * delta**2 - b / delta)
+
+        with patch(
+            "famex.analysis.noise_estimation._compute_hessian_at_delta",
+            side_effect=_u_shaped_hessian,
+        ):
+            delta_opt, _ = estimate_optimal_delta(
+                atoms,
+                calculator,
+                delta_range=(0.001, 0.05),
+                method="central",
+                target_noise=0.0,
+                max_iterations=8,
+            )
+        assert 0.010 <= delta_opt <= 0.022

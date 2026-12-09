@@ -310,3 +310,121 @@ def test_evaluate_symmetry_reduced_hessian_batch_validation(water_c2v: Atoms) ->
         evaluate_symmetry_reduced_hessian(
             water_c2v, ds, calculator=_NanForcesBatchCalc(), batch=True, molecular_symmetry=sym
         )
+
+
+def test_subset_indices_skip_symmetry_projection_without_crash(water_c2v: Atoms) -> None:
+    from famex.analysis.frequency import FrequencyAnalysis
+    from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
+
+    atoms_sym = water_c2v.copy()
+    sym = MolecularSymmetry(
+        MolecularSymmetryPolicy(point_group="C2v", primary=1e-3),
+        atoms_list=[atoms_sym],
+    )
+    wrapped = SymmetryCalculatorWrapper(EMT(), sym)
+
+    h_raw = HessianCalculator(
+        water_c2v.copy(), EMT(), delta=0.005, indices=[0, 1], verbose=0
+    ).calculate_numerical_hessian()
+
+    h_ase_sym = HessianCalculator(
+        atoms_sym.copy(), wrapped, delta=0.005, indices=[0, 1], verbose=0
+    ).calculate_numerical_hessian()
+    assert h_ase_sym.shape == (6, 6)
+    np.testing.assert_allclose(h_ase_sym, h_raw, atol=1e-6, rtol=1e-6)
+
+    h_5pt_sym = HessianCalculator(
+        atoms_sym.copy(), wrapped, delta=0.005, method="5point", indices=[0, 1], verbose=0
+    ).calculate_numerical_hessian()
+    h_5pt_raw = HessianCalculator(
+        water_c2v.copy(), EMT(), delta=0.005, method="5point", indices=[0, 1], verbose=0
+    ).calculate_numerical_hessian()
+    assert h_5pt_sym.shape == (6, 6)
+    np.testing.assert_allclose(h_5pt_sym, h_5pt_raw, atol=1e-6, rtol=1e-6)
+
+    h_energy_sym = EnergyBasedHessianCalculator(
+        atoms_sym.copy(), wrapped, delta=0.005, indices=[0, 1], verbose=0
+    ).calculate_energy_hessian()
+    assert h_energy_sym.shape == (6, 6)
+    np.testing.assert_allclose(h_energy_sym, h_raw, atol=1e-2, rtol=1e-2)
+
+    class _BatchEMT(EMT):
+        supports_batch_evaluation = True
+
+        def calculate_batch(self, atoms_list, properties=None):
+            out = []
+            for at in atoms_list:
+                c = at.copy()
+                c.calc = EMT()
+                out.append({"forces": c.get_forces()})
+            return out
+
+    wrapped_batch = SymmetryCalculatorWrapper(_BatchEMT(), sym)
+    fa_batch = FrequencyAnalysis(
+        atoms_sym.copy(), wrapped_batch, delta=0.005, indices=[0, 1], verbose=0
+    )
+    h_batch_sym = fa_batch.calculate_hessian(method="batch")
+    assert h_batch_sym is not None and h_batch_sym.shape == (6, 6)
+    np.testing.assert_allclose(h_batch_sym, h_raw, atol=1e-6, rtol=1e-6)
+
+
+def test_permuted_full_indices_apply_symmetry_projection_in_canonical_order(
+    water_c2v: Atoms,
+) -> None:
+    atoms_sym = water_c2v.copy()
+    sym = MolecularSymmetry(
+        MolecularSymmetryPolicy(point_group="C2v", primary=1e-3),
+        atoms_list=[atoms_sym],
+    )
+    wrapped = SymmetryCalculatorWrapper(EMT(), sym)
+
+    h_canon = HessianCalculator(
+        atoms_sym.copy(), wrapped, delta=0.005, method="5point", indices=[0, 1, 2], verbose=0
+    ).calculate_numerical_hessian()
+
+    perm_atoms = [2, 0, 1]
+    h_perm = HessianCalculator(
+        atoms_sym.copy(), wrapped, delta=0.005, method="5point", indices=perm_atoms, verbose=0
+    ).calculate_numerical_hessian()
+
+    coord_perm = [3 * a + c for a in perm_atoms for c in range(3)]
+    np.testing.assert_allclose(h_perm, h_canon[np.ix_(coord_perm, coord_perm)], atol=1e-8)
+
+
+def test_rejected_path_symmetry_does_not_mutate_user_geometry(near_c2v_water: Atoms) -> None:
+    img0 = near_c2v_water.copy()
+    img1 = near_c2v_water.copy()
+    img1.rotate(90, "x")
+    pos0_before = img0.get_positions().copy()
+    pos1_before = img1.get_positions().copy()
+
+    sym = MolecularSymmetry(
+        MolecularSymmetryPolicy(point_group="C2v", primary=1e-2),
+        atoms_list=[img0, img1],
+        is_path=True,
+    )
+    assert sym.should_project is False
+    np.testing.assert_allclose(img0.get_positions(), pos0_before)
+    np.testing.assert_allclose(img1.get_positions(), pos1_before)
+
+
+def test_symmetry_fd_unconstrained_under_fix_atoms(water_c2v: Atoms) -> None:
+    from ase.constraints import FixAtoms
+
+    atoms_free = water_c2v.copy()
+    sym = MolecularSymmetry(
+        MolecularSymmetryPolicy(point_group="C2v", primary=1e-3),
+        atoms_list=[atoms_free],
+    )
+    ds = build_symmetry_displacement_set(atoms_free, delta=0.005, molecular_symmetry=sym)
+    assert ds is not None
+    h_free = evaluate_symmetry_reduced_hessian(
+        atoms_free, ds, calculator=EMT(), batch=False, molecular_symmetry=sym
+    )
+
+    atoms_fixed = atoms_free.copy()
+    atoms_fixed.set_constraint(FixAtoms(indices=[0, 1]))
+    h_fixed = evaluate_symmetry_reduced_hessian(
+        atoms_fixed, ds, calculator=EMT(), batch=False, molecular_symmetry=sym
+    )
+    np.testing.assert_allclose(h_fixed, h_free, atol=1e-10, rtol=1e-10)

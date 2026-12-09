@@ -554,3 +554,48 @@ some trailing four words
         for missing in ("  missing.extxyz  ", "missing.traj", "missing.mol2"):
             with pytest.raises(ValueError, match="File not found"):
                 load_structure_or_smiles(missing)
+
+    def test_read_gaussian_input_multiline_title_and_atomic_numbers(self, tmp_path):
+        content = """#p opt b3lyp/6-31g(d)
+
+Reaction step title
+1 2
+still part of title
+
+-1 2
+6 0.0 0.0 0.0
+1 0.0 0.0 1.09
+
+"""
+        gjf = tmp_path / "atomic_nums.gjf"
+        gjf.write_text(content, encoding="utf-8")
+
+        geom, job_type = read_gaussian_input(gjf)
+        assert job_type == "minimize"
+        assert geom.charge == -1
+        assert geom.mult == 2
+        assert list(geom.get_chemical_symbols()) == ["C", "H"]
+        assert np.allclose(geom.get_positions(), [[0.0, 0.0, 0.0], [0.0, 0.0, 1.09]])
+
+    def test_reorder_atoms_preserves_cell_pbc_arrays_and_deep_info(self):
+        cell = np.diag([10.0, 11.0, 12.0])
+        geom = Geometry(
+            atoms=["O", "H", "H"],
+            positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]],
+            charge=1,
+            mult=2,
+            cell=cell,
+            pbc=[True, False, True],
+        )
+        geom.set_tags([10, 20, 30])
+        geom.info["nested"] = {"k": [1, 2]}
+        geom.info["bonds"] = [[0, 1], [0, 2]]
+
+        reordered = geom.reorder_atoms([2, 0, 1])
+        assert list(reordered.get_chemical_symbols()) == ["H", "O", "H"]
+        assert np.allclose(reordered.get_cell().array, cell)
+        assert list(reordered.get_pbc()) == [True, False, True]
+        assert list(reordered.get_tags()) == [30, 10, 20]
+        assert reordered.info["bonds"] == [[0, 1], [1, 2]]
+        reordered.info["nested"]["k"].append(3)
+        assert geom.info["nested"]["k"] == [1, 2]

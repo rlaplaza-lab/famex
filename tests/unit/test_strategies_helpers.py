@@ -429,3 +429,43 @@ class TestOptimizerKwargsAndFinalization:
         assert events == ["cleanup", "validate"]
         assert result["converged"] is True
         strategy.profiler.increment_call.assert_not_called()
+
+    def test_merge_ts_frequency_fields_preserves_frequency_cleanup(self):
+        from famex.strategies.helpers import merge_ts_frequency_fields
+
+        result: dict = {}
+        cleanup_summary = {"skipped": False, "is_clean": True, "attempts": [{"attempt": 1}]}
+        ts_result = {
+            "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
+            "is_ts": True,
+            "free_energy_correction": 0.25,
+            "frequency_cleanup": cleanup_summary,
+        }
+        merge_ts_frequency_fields(result, ts_result)
+        assert result["frequency_cleanup"] is cleanup_summary
+        assert result["is_ts"] is True
+        assert result["free_energy_correction"] == 0.25
+
+    def test_finalize_ts_frequency_result_sets_free_energy_correction_on_require_ts(self):
+        from unittest.mock import MagicMock
+
+        from ase import Atoms
+
+        from famex.strategies.helpers import finalize_ts_frequency_result
+
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.9]])
+        explorer = MagicMock()
+        explorer.calculate_frequencies.return_value = {
+            "is_ts": True,
+            "n_imaginary_frequencies": 1,
+            "thermodynamic_properties": {"free_energy_correction": 0.42},
+        }
+        result: dict = {}
+        finalize_ts_frequency_result(
+            result,
+            atoms,
+            explorer,
+            require_ts=True,
+        )
+        assert result["is_ts"] is True
+        assert result["free_energy_correction"] == pytest.approx(0.42)

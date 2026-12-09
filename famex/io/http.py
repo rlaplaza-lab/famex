@@ -51,10 +51,7 @@ def _enforce_max_bytes(response: Any, url: str, max_bytes: int) -> None:
 
     iter_content = getattr(response, "iter_content", None)
     is_real_response = isinstance(response, requests.Response)
-    use_stream = is_real_response or (
-        callable(iter_content) and not hasattr(iter_content, "assert_called")
-    )
-    if use_stream and callable(iter_content):
+    if callable(iter_content):
         chunks: list[bytes] = []
         total = 0
         try:
@@ -63,14 +60,15 @@ def _enforce_max_bytes(response: Any, url: str, max_bytes: int) -> None:
                     continue
                 total += len(chunk)
                 if total > max_bytes:
-                    _close_response(response)
                     raise DownloadError(
                         f"Response from {url} exceeds maximum allowed size of {max_bytes} bytes"
                     )
                 chunks.append(chunk)
-        finally:
-            if is_real_response:
-                _close_response(response)
+        except Exception:
+            _close_response(response)
+            raise
+        if is_real_response:
+            _close_response(response)
         body = b"".join(chunks)
         if is_real_response:
             response._content = body
@@ -136,18 +134,17 @@ def get_with_retries(
                     allow_redirects=allow_redirects,
                     stream=max_bytes is not None,
                 )
+                if response.status_code not in retry_codes or delay is None:
+                    if max_bytes is not None:
+                        _enforce_max_bytes(response, url, max_bytes)
+                    return response
+                _close_response(response)
             except requests.RequestException as exc:
                 last_error = exc
                 if delay is None:
                     break
+            if delay is not None:
                 time.sleep(delay)
-                continue
-            if response.status_code not in retry_codes or delay is None:
-                if max_bytes is not None:
-                    _enforce_max_bytes(response, url, max_bytes)
-                return response
-            _close_response(response)
-            time.sleep(delay)
     finally:
         if owns_session:
             active.close()

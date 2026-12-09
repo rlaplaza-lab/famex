@@ -550,26 +550,18 @@ def check_same_formula(
 
 def permute_atoms(atoms: Atoms, product_indices_for_reactant: Sequence[int]) -> Atoms:
     """Reorder ``atoms`` so index ``i`` comes from ``product_indices_for_reactant[i]``."""
-    order = list(product_indices_for_reactant)
-    chemical_symbols = atoms.get_chemical_symbols()
-    symbols = [chemical_symbols[j] for j in order]
-    positions = np.asarray(atoms.get_positions(), dtype=float)[order]
-    inv = [0] * len(order)
-    for new_i, old_i in enumerate(order):
-        inv[old_i] = new_i
-    new_bonds = sorted({bond_key(inv[i], inv[j]) for i, j in get_bonds(atoms)})
     charge, spin = extract_charge_spin_from_atoms(atoms)
-    geom = Geometry(atoms=symbols, positions=positions, charge=charge, mult=spin)
-    geom.info.update(
-        {k: v for k, v in atoms.info.items() if k not in {"bonds", "atom_map", "atom_maps"}}
+    base = (
+        atoms.copy()
+        if isinstance(atoms, Geometry)
+        else Geometry(ase_atoms=atoms, charge=charge, mult=spin)
     )
-    geom.info["charge"] = charge
-    geom.info["spin"] = spin
-    geom.info["bonds"] = [list(pair) for pair in new_bonds]
+    base.charge = charge
+    base.mult = spin
+    base.info["charge"] = charge
+    base.info["spin"] = spin
+    base.info["bonds"] = [list(pair) for pair in get_bonds(atoms)]
     old_map = get_atom_map(atoms)
     if old_map is not None:
-        geom.info["atom_map"] = [old_map[j] for j in order]
-    old_maps = atoms.info.get("atom_maps")
-    if old_maps is not None:
-        geom.info["atom_maps"] = [old_maps[j] for j in order]
-    return geom
+        base.info["atom_map"] = old_map
+    return base.reorder_atoms(product_indices_for_reactant)

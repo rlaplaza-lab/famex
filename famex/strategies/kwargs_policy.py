@@ -68,14 +68,11 @@ GSM_RUN_KEYS: frozenset[str] = frozenset(
         "temperature",
         "record_history",
         "cleanup_frequencies",
-        "require_ts",
         "ts_refinement_fmax",
         "ts_refinement_steps",
         "ts_refinement_candidates",
     }
 )
-
-PATH_INTERPOLATE_RUN_KEYS: frozenset[str] = frozenset({"record_history", "verbose"})
 
 TS_GUESS_RUN_KEYS: frozenset[str] = frozenset(
     {
@@ -104,7 +101,6 @@ DHS_RUN_KEYS: frozenset[str] = frozenset(
         "local_optimizer_name",
         "verbose",
         "temperature",
-        "cleanup_frequencies",
         "ts_refinement_steps",
         "require_ts",
         "initial_hessian",
@@ -173,7 +169,6 @@ __all__ = [
     "LOCAL_OPTIMIZATION_RUN_KEYS",
     "NEB_FILTER_KEYS",
     "NEB_OPTIMIZER_KEYS",
-    "PATH_INTERPOLATE_RUN_KEYS",
     "TS_GUESS_RUN_KEYS",
     "inject_initial_hessian",
     "pick_pass_through_kwargs",

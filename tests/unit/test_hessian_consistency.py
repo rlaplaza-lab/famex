@@ -642,3 +642,51 @@ class TestMockCalculatorCopy:
         hessian = hc.calculate_numerical_hessian()
         assert not called["ase"]
         assert hessian.shape == (9, 9)
+
+
+def test_fd_hessians_match_unconstrained_under_fix_atoms(water_molecule):
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixAtoms
+
+    atoms_free = water_molecule.copy()
+    atoms_fixed = water_molecule.copy()
+    atoms_fixed.set_constraint(FixAtoms(indices=[0, 1]))
+
+    for method in ("forward", "central", "5point"):
+        h_free = HessianCalculator(
+            atoms_free.copy(), EMT(), delta=0.005, method=method, verbose=0
+        ).calculate_numerical_hessian()
+        h_fixed = HessianCalculator(
+            atoms_fixed.copy(), EMT(), delta=0.005, method=method, verbose=0
+        ).calculate_numerical_hessian()
+        np.testing.assert_allclose(h_fixed, h_free, atol=1e-10, rtol=1e-10)
+
+    # Custom central path (n_workers=2 bypasses ASE Vibrations)
+    h_free_par = HessianCalculator(
+        atoms_free.copy(), MockCalculator(), delta=0.005, method="central", n_workers=2, verbose=0
+    ).calculate_numerical_hessian()
+    h_fixed_par = HessianCalculator(
+        atoms_fixed.copy(), MockCalculator(), delta=0.005, method="central", n_workers=2, verbose=0
+    ).calculate_numerical_hessian()
+    np.testing.assert_allclose(h_fixed_par, h_free_par, atol=1e-10, rtol=1e-10)
+
+    # Batch FD path
+    class _BatchEMT(EMT):
+        supports_batch_evaluation = True
+
+        def calculate_batch(self, atoms_list, properties=None):
+            out = []
+            for at in atoms_list:
+                c = at.copy()
+                c.calc = EMT()
+                out.append({"forces": c.get_forces()})
+            return out
+
+    h_batch_free = FrequencyAnalysis(
+        atoms_free.copy(), _BatchEMT(), delta=0.005, verbose=0
+    ).calculate_hessian(method="batch")
+    h_batch_fixed = FrequencyAnalysis(
+        atoms_fixed.copy(), _BatchEMT(), delta=0.005, verbose=0
+    ).calculate_hessian(method="batch")
+    assert h_batch_free is not None and h_batch_fixed is not None
+    np.testing.assert_allclose(h_batch_fixed, h_batch_free, atol=1e-10, rtol=1e-10)

@@ -10,7 +10,7 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
-from famex.strategies.helpers import neb_method_name, preflight_band_path
+from famex.strategies.helpers import neb_method_name, preflight_band_path, profiler_section
 from famex.strategies.kwargs_policy import (
     NEB_FILTER_KEYS,
     NEB_OPTIMIZER_KEYS,
@@ -102,6 +102,9 @@ class MultiStructureNEBStrategy(BaseStrategy):
         )
         rmsd_threshold = float(neb_extra.pop("rmsd_threshold", 0.1))
         energy_threshold = float(neb_extra.pop("energy_threshold", 0.001))
+        if self.profiler is not None:
+            self.profiler.snapshot_memory()
+
         neb_opt = NEBOptimizer(
             images=path,
             spring_constant=spring_constant,
@@ -111,7 +114,10 @@ class MultiStructureNEBStrategy(BaseStrategy):
             **neb_extra,
         )
 
-        optimized_path, converged = neb_opt.optimize()
+        with profiler_section(self.profiler, "neb_optimization"):
+            optimized_path, converged = neb_opt.optimize()
+        if self.profiler is not None:
+            self.profiler.increment_call("optimizer_steps", neb_opt.steps_taken)
         iteration_frames = list(neb_opt.iteration_frames)
 
         if optimized_path:
@@ -132,13 +138,14 @@ class MultiStructureNEBStrategy(BaseStrategy):
 
         result = self.prepare_result(
             optimized_path,
+            steps_taken=neb_opt.steps_taken,
             converged=converged,
             trajectory=optimized_path,
             climb=climb,
         )
         if iteration_frames:
             result["optimization_trajectory"] = iteration_frames
-        return result
+        return self._merge_profiler_results(result)
 
 
 class MultiStructureCINEBStrategy(MultiStructureNEBStrategy):

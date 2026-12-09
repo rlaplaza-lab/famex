@@ -270,7 +270,6 @@ class Explorer:
         )
         self.constraint_manager = ConstraintManager(
             constraints_spec=constraints,
-            cache_parsed=True,
         )
 
     # --- Calculator & Constraints Management ---
@@ -288,12 +287,26 @@ class Explorer:
         *,
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
+        local_optimizer_name: str | None = None,
+        require_ts: bool | None = None,
     ) -> bool:
         """Decide whether the calculator should load Hessian-capable settings."""
         cleanup = self.cleanup_frequencies if cleanup_frequencies is None else cleanup_frequencies
+        target = (
+            ("ts" if require_ts else "minima")
+            if require_ts is not None
+            else (self.target or "minima")
+        )
+        opt_raw = (
+            self.local_optimizer_name if local_optimizer_name is None else local_optimizer_name
+        )
+        opt_norm = (opt_raw or "default").strip().lower()
+        effective_optimizer = (
+            ("rfo" if target == "ts" else "lbfgs") if opt_norm == "default" else opt_norm
+        )
         return compute_needs_hessian(
-            target=self.target or "minima",
-            local_optimizer=self._get_effective_optimizer(),
+            target=target,
+            local_optimizer=effective_optimizer,
             calculate_frequencies=calculate_frequencies,
             cleanup_frequencies=cleanup,
         )
@@ -332,17 +345,14 @@ class Explorer:
 
         """
         out: dict[str, dict[str, str]] = {}
-        for name, metadata in REGISTRY.list_strategies().items():
-            if kind is None or metadata.target == kind:
-                entry = {
-                    "type": (
-                        "multi-structure" if metadata.requires_multiple_structures else "local"
-                    ),
-                    "description": metadata.description,
-                }
-                out[name] = entry
-                for alias in metadata.aliases:
-                    out[alias] = entry.copy()
+        for name, metadata in REGISTRY.list_strategies(target=kind).items():
+            entry = {
+                "type": ("multi-structure" if metadata.requires_multiple_structures else "local"),
+                "description": metadata.description,
+            }
+            out[name] = entry
+            for alias in metadata.aliases:
+                out[alias] = entry.copy()
         return out
 
     # --- Execution ---
@@ -396,7 +406,7 @@ class Explorer:
         cleanup_frequencies: bool | None = None,
         record_history: bool = False,
         **kwargs: Any,
-    ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
+    ) -> dict[str, Any]:
         """Execute a registered or user-supplied runner.
 
         This method is the main entry point for running optimization tasks. It uses
@@ -420,7 +430,7 @@ class Explorer:
 
         Returns
         -------
-        dict[str, Atoms | list[Atoms] | bool | int | float | str]
+        dict[str, Any]
             Standardized result dictionary containing:
 
             - ``optimized_atoms``: Optimized structure(s) (Atoms or list[Atoms])
@@ -1031,8 +1041,8 @@ class Explorer:
             indices=indices,
             verbose=self.verbose,
         )
-        method_norm = method.strip().lower()
-        if self.force_finite_diff_hessian and method_norm in {"auto", "autoselect"}:
+        method = method.strip().lower()
+        if self.force_finite_diff_hessian and method in {"auto", "autoselect"}:
             method = "finite_differences"
         hessian = freq_analysis.calculate_hessian(method=method)
         frequencies, _ = freq_analysis.diagonalize_hessian()

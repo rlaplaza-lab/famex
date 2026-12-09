@@ -7,6 +7,7 @@ from typing import Any
 from famex.core.exceptions import (
     BackendError,
     DependencyError,
+    DownloadError,
     FAMEXError,
     StrategyError,
     StrategyNotFoundError,
@@ -15,6 +16,7 @@ from famex.core.exceptions import (
 __all__ = [
     "BackendError",
     "DependencyError",
+    "DownloadError",
     "Explorer",
     "FAMEXError",
     "StrategyError",

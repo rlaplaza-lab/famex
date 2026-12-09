@@ -14,15 +14,11 @@ from typing import Any, TypeGuard
 import click
 import numpy as np
 from ase import Atoms
-from ase.io import read as ase_read
 
 from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV, STANDARD_TEMPERATURE_K
 from famex.analysis.thermodynamics import read_free_energy_correction
-from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.io.reaction import align_endpoints, load_complex
 from famex.io.reaction import load_reaction_endpoints as _load_reaction_endpoints
-from famex.io.structure_load import load_atoms_from_path
-from famex.io.structure_load import load_structure_or_smiles as _load_structure_or_smiles
 from famex.io.xyz_io import read_xyz_with_metadata
 from famex.utils.logging import MARK_FAIL, MARK_OK
 from famex.utils.path_security import PathSecurityError, validate_output_path
@@ -73,21 +69,6 @@ def input_stem(text: str) -> str:
         return os.path.splitext(text)[0]
     slug = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
     return (slug or "smiles")[:48]
-
-
-def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
-    """CLI wrapper around :func:`famex.io.structure_load.load_structure_or_smiles`."""
-    try:
-        return _load_structure_or_smiles(text, embedder=embedder)
-    except ImportError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from exc
-
-
-def load_atoms_from_xyz(path: str | Path) -> Atoms:
-    """Load atoms from a structure file (XYZ uses FAMEX metadata-aware I/O)."""
-    return load_atoms_from_path(path)
 
 
 def load_path_structures(
@@ -154,47 +135,6 @@ def load_reaction_endpoints(
         raise click.ClickException(str(exc)) from exc
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from exc
-
-
-def _coerce_to_atoms(obj: Any) -> Atoms:
-    """Best-effort conversion of various result shapes into an ASE Atoms."""
-    if isinstance(obj, Atoms):
-        return obj
-    if isinstance(obj, dict):
-        optimized_atoms = obj.get("optimized_atoms")
-        if isinstance(optimized_atoms, Atoms):
-            return optimized_atoms
-    if isinstance(obj, list | tuple) and obj and isinstance(obj[0], Atoms):
-        return obj[0]
-    if isinstance(obj, str) and os.path.exists(obj):
-        result = ase_read(obj)
-        if isinstance(result, list):
-            if result and isinstance(result[-1], Atoms):
-                return result[-1]
-            msg = f"No Atoms frames found in {obj!r}"
-            raise TypeError(msg)
-        if isinstance(result, Atoms):
-            return result
-    msg = f"Cannot coerce object of type {type(obj)} to ASE Atoms"
-    raise TypeError(msg)
-
-
-def write_atoms(
-    atoms: Atoms | list[Atoms] | dict[str, Any] | str,
-    out_path: str | Path | None,
-) -> str | None:
-    """Write atoms or trajectory to a file."""
-    if not out_path:
-        return None
-
-    path = Path(out_path)
-    if isinstance(atoms, list) and atoms and isinstance(atoms[0], Atoms):
-        write_trajectory_safely(atoms, path)
-        return str(path)
-
-    atoms_obj = _coerce_to_atoms(atoms)
-    write_atoms_safely(atoms_obj, path)
-    return str(path)
 
 
 def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
@@ -564,6 +504,19 @@ def _serialize_frequency_analysis(
     return None
 
 
+_SKIP_JSON_KEYS = frozenset({"optimized_atoms", "optimization_trajectory", "search_path"})
+
+
+def _is_atoms_payload(value: Any) -> bool:
+    if isinstance(value, Atoms):
+        return True
+    return (
+        isinstance(value, list | tuple)
+        and bool(value)
+        and all(isinstance(item, Atoms) for item in value)
+    )
+
+
 def save_results_json(
     results: Any,
     output_path: str | Path,
@@ -585,7 +538,7 @@ def save_results_json(
 
     serializable_results: dict[str, Any] = {}
     for key, value in results_dict.items():
-        if key == "optimized_atoms":
+        if key in _SKIP_JSON_KEYS or _is_atoms_payload(value):
             continue
 
         if key == "frequency_analysis":
@@ -644,13 +597,10 @@ def save_results_json(
 
 __all__ = [
     "input_stem",
-    "load_atoms_from_xyz",
     "load_path_structures",
     "load_reaction_endpoints",
-    "load_structure_or_smiles",
     "parse_kv_pairs",
     "print_frequency_summary",
     "save_results_json",
     "validate_frequency_analysis",
-    "write_atoms",
 ]

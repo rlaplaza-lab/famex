@@ -304,8 +304,6 @@ class TestExtractChargeSpin:
 
     def test_comment_sets_presence_flags(self, water_molecule):
         """XYZ comment charge/spin must count as present (no false defaults warning)."""
-        from famex.core.charge_spin import check_missing_charge_spin
-
         atoms = water_molecule.copy()
         atoms.info = {"comment": "charge=-1 spin=2"}
         charge, spin, charge_present, spin_present = _extract_charge_spin(
@@ -315,7 +313,18 @@ class TestExtractChargeSpin:
         assert spin == 2
         assert charge_present is True
         assert spin_present is True
-        assert check_missing_charge_spin(atoms) == (False, False)
+
+    def test_calculator_manager_valid_spin_does_not_mask_invalid_charge(self, h2_molecule):
+        explorer = Explorer(h2_molecule.copy(), backend="mock")
+        bad_charge_atoms = h2_molecule.copy()
+        bad_charge_atoms.info = {"charge": "invalid", "spin": 2}
+        with pytest.raises(ValueError, match="Invalid charge value"):
+            explorer._create_and_attach_calculator(bad_charge_atoms)
+
+        bad_spin_atoms = h2_molecule.copy()
+        bad_spin_atoms.info = {"charge": 1, "spin": "invalid"}
+        with pytest.raises(ValueError, match="Invalid spin value"):
+            explorer._create_and_attach_calculator(bad_spin_atoms)
 
     def test_comment_partial_presence(self, water_molecule):
         atoms = water_molecule.copy()
@@ -680,6 +689,23 @@ class TestExplorerSaveMethods:
         finally:
             Path(temp_path).unlink(missing_ok=True)
 
+    def test_calculate_frequencies_normalizes_uppercase_method(self, h2_molecule):
+        explorer = Explorer(h2_molecule.copy(), backend="mock")
+        results = explorer.calculate_frequencies(method="  FINITE_DIFFERENCES  ")
+        assert results["method_used"] == "finite_differences"
+
+    def test_needs_hessian_respects_local_optimizer_and_require_ts_overrides(self, h2_molecule):
+        explorer = Explorer(
+            h2_molecule.copy(), backend="mock", target="minima", local_optimizer="lbfgs"
+        )
+        assert explorer._needs_hessian() is False
+        assert explorer._needs_hessian(local_optimizer_name="trust-krylov") is True
+        assert (
+            explorer._needs_hessian(local_optimizer_name="trust-krylov", require_ts=True) is False
+        )
+        assert explorer._needs_hessian(local_optimizer_name="rfo", require_ts=True) is True
+        assert explorer._needs_hessian(local_optimizer_name="default", require_ts=True) is True
+
     def test_save_trajectory_clean_atoms_fallback(self, water_molecule):
         atoms = water_molecule.copy()
         # Add some attributes that might cause write issues
@@ -690,19 +716,18 @@ class TestExplorerSaveMethods:
             temp_path = f.name
 
         try:
-            # First write attempt fails, should try clean atoms
+            # First write attempt fails with serialization error, should try clean atoms
             call_count = 0
 
             def failing_write(*args, **kwargs):
                 nonlocal call_count
                 call_count += 1
                 if call_count == 1:
-                    raise OSError("First write failed")
+                    raise ValueError("Unserializable metadata")
                 # Second call succeeds (clean atoms)
                 return None
 
             # Patch ase.io.write where it's imported in file_io module
-            # The write_trajectory_safely function catches OSError and retries with cleaned atoms
             with patch("famex.core.file_io.write", side_effect=failing_write):
                 explorer.save_trajectory([atoms], temp_path, format="json")
 

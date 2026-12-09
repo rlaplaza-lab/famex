@@ -131,6 +131,13 @@ def profiler_section(profiler: Any | None, name: str) -> AbstractContextManager[
     return nullcontext()
 
 
+def optimizer_context(optimizer: Any) -> AbstractContextManager[Any]:
+    """Use ``optimizer`` as a context manager when supported so handles close cleanly."""
+    if hasattr(optimizer, "__enter__") and hasattr(optimizer, "__exit__"):
+        return cast(AbstractContextManager[Any], optimizer)
+    return nullcontext(optimizer)
+
+
 def build_optimizer_kwargs(
     optimizer_name: str,
     explorer: Any,
@@ -270,8 +277,10 @@ def refine_ts_guess_workflow(
     """TS guess → local TS optimization → validate → result assembly."""
     from famex.strategies.ts import LocalTSStrategy
 
-    ts_strategy = LocalTSStrategy(strategy.explorer)
-    call_ts_kwargs = {k: v for k, v in ts_run_kwargs.items() if k != "record_history"}
+    ts_strategy = LocalTSStrategy(
+        strategy.explorer,
+        profiler=getattr(strategy, "profiler", None),
+    )
     ts_result = ts_strategy.run(
         [ts_guess],
         fmax=fmax,
@@ -279,10 +288,12 @@ def refine_ts_guess_workflow(
         local_optimizer_name=local_optimizer_name,
         calculate_frequencies=calculate_frequencies,
         record_history=record_history,
-        **call_ts_kwargs,
+        **ts_run_kwargs,
     )
 
     optimized_atoms = ts_result["optimized_atoms"]
+    raw_steps = ts_result.get("steps_taken")
+    steps_taken = 0 if raw_steps is None else raw_steps
 
     extra = prepare_result_kwargs or {}
     if isinstance(optimized_atoms, Atoms) or (
@@ -290,7 +301,7 @@ def refine_ts_guess_workflow(
     ):
         result = strategy.prepare_result(
             optimized_atoms,
-            steps_taken=ts_result["steps_taken"],
+            steps_taken=steps_taken,
             converged=ts_result["converged"],
             **extra,
         )
@@ -310,7 +321,7 @@ def refine_ts_guess_workflow(
         if search_path:
             result["search_path"] = [image.copy() for image in search_path]
         take_optimization_trajectory(result, ts_result)
-    return cast(dict[str, Any], result)
+    return cast(dict[str, Any], strategy._merge_profiler_results(result))
 
 
 def force_fd_frequency_kwargs(explorer: Any) -> Callable[[Atoms], dict[str, Any]]:
@@ -510,6 +521,7 @@ def _run_local_optimization_common(
     stationary_point_target: Literal["minima", "ts"] = "minima",
     prepare_cleanup_optimizer_kwargs: Callable[[str, Any], dict[str, Any]] | None = None,
     record_history: bool = False,
+    require_ts: bool | None = None,
 ) -> dict[str, Any]:
     """Execute common local optimization pattern for minima and TS."""
     atoms_list = list(atoms_list)
@@ -533,6 +545,8 @@ def _run_local_optimization_common(
         strategy.explorer._needs_hessian(
             calculate_frequencies=calculate_frequencies,
             cleanup_frequencies=cleanup_frequencies,
+            local_optimizer_name=local_optimizer_name,
+            require_ts=require_ts,
         )
         or validation_hook is not None
     )
@@ -557,7 +571,7 @@ def _run_local_optimization_common(
             image_tag = image_index if len(atoms_list) > 1 else None
             attach_step_recorder(opt, atoms_copy, optimization_trajectory, image=image_tag)
 
-        with profiler_section(strategy.profiler, "optimization"):
+        with optimizer_context(opt), profiler_section(strategy.profiler, "optimization"):
             opt.run(fmax=fmax, steps=steps)
 
         steps_taken = StrategyUtils.get_step_count(opt)
@@ -617,11 +631,8 @@ def _run_local_optimization_common(
                 )
             results[idx] = atoms_copy
             step_counts[idx] = (step_counts[idx] or 0) + cleanup_steps
-            if not cleanup_summary.get("skipped", False):
-                if "converged" in cleanup_summary:
-                    converged_flags[idx] = bool(cleanup_summary["converged"])
-                elif "is_clean" in cleanup_summary:
-                    converged_flags[idx] = bool(cleanup_summary["is_clean"])
+            if not cleanup_summary.get("skipped", False) and "converged" in cleanup_summary:
+                converged_flags[idx] = bool(cleanup_summary["converged"])
             frequency_results.append(freq_result)
             cleanup_summaries.append(cleanup_summary)
     elif calculate_frequencies:
@@ -655,7 +666,7 @@ def _run_local_optimization_common(
     if single_input and results:
         result = strategy.prepare_result(
             results[0],
-            steps_taken=step_counts[0],
+            steps_taken=0 if step_counts[0] is None else step_counts[0],
             converged=bool(converged_flags[0]),
             **recorded,
         )
@@ -670,7 +681,7 @@ def _run_local_optimization_common(
     else:
         result = strategy.prepare_result(
             results,
-            steps_taken=step_counts,
+            steps_taken=[0 if s is None else s for s in step_counts],
             converged=[bool(c) for c in converged_flags],
             **recorded,
         )
@@ -738,6 +749,8 @@ def take_optimization_trajectory(result: dict[str, Any], source: dict[str, Any])
 
 
 def merge_ts_frequency_fields(result: dict[str, Any], ts_result: dict[str, Any]) -> None:
+    if "frequency_cleanup" in ts_result:
+        result["frequency_cleanup"] = ts_result["frequency_cleanup"]
     if "frequency_analysis" not in ts_result:
         return
     result["frequency_analysis"] = ts_result["frequency_analysis"]
@@ -813,4 +826,5 @@ def finalize_ts_frequency_result(
     if freq_analysis is not None and (publish_frequency_fields or require_ts):
         result["frequency_analysis"] = freq_analysis
         result["is_ts"] = freq_analysis.get("is_ts")
+        result["free_energy_correction"] = read_free_energy_correction(freq_analysis)
     return freq_analysis

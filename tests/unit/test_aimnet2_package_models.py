@@ -301,3 +301,122 @@ class TestAimnet2SecurityAndBatchNeighborFixes:
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
         with pytest.raises(TypeError, match="Expected NativeAIMNet2Calculator"):
             pot.calculate_batch([atoms])
+
+
+class TestAimnet2ChargeSpinModelPathAndScalarEnergy:
+    """Consistency of default_charge/default_spin/model_path/batch & 0-d energy."""
+
+    def test_default_charge_spin_and_atoms_info_resolution_across_paths(self) -> None:
+        import numpy as np
+
+        from famex.potentials.aimnet2_potential import NativeAIMNet2Calculator
+
+        class _FakeTensor:
+            def __init__(self, arr: np.ndarray) -> None:
+                self._arr = arr
+
+            def detach(self) -> _FakeTensor:
+                return self
+
+            def cpu(self) -> _FakeTensor:
+                return self
+
+            def numpy(self) -> np.ndarray:
+                return self._arr
+
+        seen: list[dict[str, object]] = []
+
+        class _FakeNative(NativeAIMNet2Calculator):
+            def __init__(self) -> None:
+                pass
+
+            def __call__(self, data, forces=False, hessian=False):
+                seen.append(dict(data))
+                n = len(data["coord"])
+                if "mol_idx" in data:
+                    n_sys = int(np.max(data["mol_idx"])) + 1
+                    return {
+                        "energy": _FakeTensor(np.full(n_sys, -1.5, dtype=np.float64)),
+                        "forces": _FakeTensor(np.zeros((n, 3), dtype=np.float64)),
+                    }
+                out = {
+                    "energy": _FakeTensor(np.array(-1.5, dtype=np.float64)),  # 0-d ndarray
+                    "forces": _FakeTensor(np.zeros((n, 3), dtype=np.float64)),
+                }
+                if hessian:
+                    out["hessian"] = _FakeTensor(np.eye(3 * n, dtype=np.float64))
+                return out
+
+        pot = AIMNet2Potential.__new__(AIMNet2Potential)
+        pot.model_name = "aimnet2"
+        pot.device = "cpu"
+        pot.charge = None
+        pot.mult = None
+        pot.default_charge = 1
+        pot.default_spin = 2
+        pot.model_path = None
+        pot.atoms = None
+        pot.results = {}
+        pot._results_atoms_copy = None
+        pot._uses_aimnet_package = False
+        pot._batch_probe_failed = False
+        pot._calc = _FakeNative()
+
+        a_default = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        a_info = Atoms("H2", positions=[[0, 0, 0], [0.80, 0, 0]])
+        a_info.info["charge"] = -1
+        a_info.info["mult"] = 3
+
+        pot.calculate(a_default, properties=["energy", "forces"])
+        assert type(pot.results["energy"]) is float
+        assert pot.results["energy"] == pytest.approx(-1.5)
+        assert seen[-1]["charge"] == 1.0
+        assert seen[-1]["mult"] == 2.0
+
+        pot.calculate(a_info, properties=["energy"])
+        assert seen[-1]["charge"] == -1.0
+        assert seen[-1]["mult"] == 3.0
+
+        pot.get_hessian(a_info)
+        assert seen[-1]["charge"] == -1.0
+        assert seen[-1]["mult"] == 3.0
+
+        batch_out = pot.calculate_batch([a_default, a_info], properties=["energy", "forces"])
+        assert len(batch_out) == 2
+        np.testing.assert_allclose(seen[-1]["charge"], [1.0, -1.0])
+        np.testing.assert_allclose(seen[-1]["mult"], [2.0, 3.0])
+
+        # Explicit charge/mult must override atoms.info in batch too.
+        pot.charge = 2
+        pot.mult = 4
+        pot.calculate_batch([a_info], properties=["energy"])
+        np.testing.assert_allclose(seen[-1]["charge"], [2.0])
+        np.testing.assert_allclose(seen[-1]["mult"], [4.0])
+
+    def test_model_path_honored_and_validated(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from famex.utils.path_security import PathSecurityError
+
+        monkeypatch.setattr(aimnet2_mod.deps, "require", lambda *_a, **_k: MagicMock())
+
+        with pytest.raises(PathSecurityError):
+            AIMNet2Potential(model_path="../escape.jpt", device="cpu")
+        with pytest.raises(PathSecurityError):
+            AIMNet2Potential(model_path="/abs/model.jpt", device="cpu")
+
+        monkeypatch.chdir(tmp_path)
+        local_ckpt = tmp_path / "custom.jpt"
+        local_ckpt.write_bytes(b"fake")
+
+        captured: list[tuple[str, str]] = []
+
+        def _fake_native(path: str, device: str = "cpu") -> MagicMock:
+            captured.append((path, device))
+            return MagicMock()
+
+        monkeypatch.setattr(aimnet2_mod, "NativeAIMNet2Calculator", _fake_native)
+        pot = AIMNet2Potential(model_name="aimnet2-nse", model_path="custom.jpt", device="cpu")
+        pot._load_calculator()
+        assert captured == [(str(local_ckpt.resolve()), "cpu")]
+        assert pot._uses_aimnet_package is False

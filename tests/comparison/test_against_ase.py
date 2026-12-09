@@ -69,13 +69,22 @@ class TestFAMEXvsASEHessian:
         famex_freq.diagonalize_hessian()
         fq_famex = famex_freq.get_frequencies(unit="cm-1")
 
-        # ASE: project rigid modes out of the Cartesian Hessian (same as FAMEX),
+        # ASE: project rigid modes in mass-weighted Eckart coordinates (same as FAMEX),
         # then diagonalize with VibrationsData for an apples-to-apples comparison.
+        masses = atoms.get_masses()[indices]
         basis = build_translation_rotation_basis(
             atoms.get_positions()[indices],
-            atoms.get_masses()[indices],
+            masses,
         )
-        ase_hess_proj = project_hessian(ase_hessian, basis)
+        sqrt_m = np.repeat(np.sqrt(masses), 3)
+        inv_sqrt_m = 1.0 / sqrt_m
+        q, _ = np.linalg.qr(sqrt_m[:, None] * basis)
+        mw_hess = (ase_hessian * inv_sqrt_m[:, None]) * inv_sqrt_m[None, :]
+        mw_proj = project_hessian(mw_hess, q)
+        ase_hess_proj = 0.5 * (
+            (mw_proj * sqrt_m[:, None]) * sqrt_m[None, :]
+            + ((mw_proj * sqrt_m[:, None]) * sqrt_m[None, :]).T
+        )
         fq_ase_all = normalize_frequencies_cm1(
             VibrationsData.from_2d(atoms, ase_hess_proj, indices=indices).get_frequencies()
         )

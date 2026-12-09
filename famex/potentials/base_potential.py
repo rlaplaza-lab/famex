@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-from ase.calculators.calculator import compare_atoms
+from ase.calculators.calculator import all_changes, compare_atoms
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -93,7 +93,7 @@ class BasePotential:
         self,
         atoms: Atoms | None = None,
         properties: Sequence[str] | None = None,
-        system_changes: Any | None = None,
+        system_changes: Any = all_changes,
     ) -> None:
         """Perform minimal setup for calculation.
 
@@ -104,6 +104,13 @@ class BasePotential:
             self.atoms = atoms
         self.results = {}
         self._results_atoms_copy = self.atoms.copy() if self.atoms is not None else None
+
+    def _record_results(self, atoms: Atoms, **values: Any) -> None:
+        """Store calculated property values for ``atoms``, clearing stale entries."""
+        if self._results_are_stale(atoms):
+            self.results = {}
+        self.results.update(values)
+        self._results_atoms_copy = atoms.copy()
 
     def _prepare_calculation(self, atoms: Atoms | None = None) -> Any | None:
         """Prepare for a calculation by setting atoms and ensuring backend is loaded.
@@ -178,16 +185,25 @@ class BasePotential:
         backend = self._prepare_calculation(atoms)
         if backend is None:
             # Fallback: run a calculation to populate results
-            self.calculate(self.atoms, properties=["energy"], system_changes=None)
-            return float(self.results["energy"])
+            self.calculate(self.atoms, properties=["energy"], system_changes=all_changes)
+            energy = float(self.results["energy"])
+            if self.atoms is not None:
+                self._record_results(self.atoms, energy=energy)
+            return energy
 
         if hasattr(backend, "get_potential_energy"):
             # Delegate to backend implementation
-            return float(backend.get_potential_energy(self.atoms, force_consistent))
+            energy = float(backend.get_potential_energy(self.atoms, force_consistent))
+            if self.atoms is not None:
+                self._record_results(self.atoms, energy=energy)
+            return energy
 
         # Backend does not implement the ASE helper -> run calculate
-        self.calculate(self.atoms, properties=["energy"], system_changes=None)
-        return float(self.results["energy"])
+        self.calculate(self.atoms, properties=["energy"], system_changes=all_changes)
+        energy = float(self.results["energy"])
+        if self.atoms is not None:
+            self._record_results(self.atoms, energy=energy)
+        return energy
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray | None:
         """Get forces by delegating to underlying backend.
@@ -198,17 +214,20 @@ class BasePotential:
         """
         backend = self._prepare_calculation(atoms)
         if backend is None:
-            self.calculate(self.atoms, properties=["forces"], system_changes=None)
+            self.calculate(self.atoms, properties=["forces"], system_changes=all_changes)
             forces = self.results.get("forces")
         elif hasattr(backend, "get_forces"):
             forces = backend.get_forces(self.atoms)
         else:
-            self.calculate(self.atoms, properties=["forces"], system_changes=None)
+            self.calculate(self.atoms, properties=["forces"], system_changes=all_changes)
             forces = self.results.get("forces")
 
         if forces is None:
             return None
-        return np.asarray(forces)
+        forces_arr = np.asarray(forces)
+        if self.atoms is not None:
+            self._record_results(self.atoms, forces=forces_arr)
+        return forces_arr
 
     def _resolve_charge_mult(self, atoms: Atoms | None = None) -> tuple[int, int]:
         info = atoms.info if atoms is not None else {}
@@ -337,16 +356,14 @@ class BasePotential:
         *,
         symmetrize: bool = True,
     ) -> np.ndarray:
-        n_atoms = len(self._require_atoms())
+        target = self._require_atoms()
         hessian_np = coerce_square_hessian_shape(
             np.asarray(hessian_np, dtype=np.float64),
-            n_atoms,
+            len(target),
         )
         if symmetrize:
             hessian_np = symmetrize_hessian(hessian_np)
-        self.results["hessian"] = hessian_np
-        if self.atoms is not None:
-            self._results_atoms_copy = self.atoms.copy()
+        self._record_results(target, hessian=hessian_np)
         return hessian_np
 
     def _hessian_via_finite_differences(

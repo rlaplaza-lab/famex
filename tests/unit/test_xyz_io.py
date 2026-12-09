@@ -400,6 +400,44 @@ class TestXYZRoundTrip:
         finally:
             Path(temp_file).unlink()
 
+    def test_round_trip_syncs_stale_info_charge_mult_and_energy(self, tmp_path):
+        geom = Geometry(["H", "H"], positions=[[0, 0, 0], [0, 0, 0.74]], charge=2, mult=3)
+        geom.info["charge"] = 0
+        geom.info["spin"] = 1
+        geom.info["energy"] = -99.0
+        out = tmp_path / "synced.xyz"
+
+        write_xyz_with_metadata(geom, out, energy=-1.25)
+        loaded = read_xyz_with_metadata(out)
+        assert isinstance(loaded, Geometry)
+        assert loaded.charge == 2
+        assert loaded.mult == 3
+        assert loaded.info["charge"] == 2
+        assert loaded.info["spin"] == 3
+        assert loaded.energy == pytest.approx(-1.25)
+        assert loaded.info["energy"] == pytest.approx(-1.25)
+
+    def test_read_prefers_comment_charge_spin_over_stale_extxyz_header(self, tmp_path):
+        xyz_path = tmp_path / "stale_header.xyz"
+        xyz_path.write_text(
+            '2\nProperties=species:S:1:pos:R:3 charge=0 spin=1 comment="charge=-1 spin=2"\n'
+            "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+            encoding="utf-8",
+        )
+        loaded = read_xyz_with_metadata(xyz_path)
+        assert isinstance(loaded, Geometry)
+        assert loaded.charge == -1
+        assert loaded.mult == 2
+        assert loaded.info["charge"] == -1
+        assert loaded.info["spin"] == 2
+
+    @pytest.mark.parametrize("bad_frame", [True, False])
+    def test_read_rejects_bool_frame(self, tmp_path, bad_frame):
+        xyz_path = tmp_path / "bool_frame.xyz"
+        xyz_path.write_text("2\ncharge=0 spin=1\nH 0 0 0\nH 0 0 0.74\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid frame selection"):
+            read_xyz_with_metadata(xyz_path, frame=bad_frame)
+
 
 class TestBackwardCompatibility:
     def test_read_ase_written_xyz(self):

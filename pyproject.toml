@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "famex"
-version = "0.6.3"
+version = "0.7.0"
 description = "Fast mechanistic explorer using machine learning potentials"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -107,8 +107,6 @@ omit = [
     "*/potentials/orb_potential.py",
     "*/potentials/so3lr_potential.py",
     "*/potentials/tblite_potential.py",
-    "*/potentials/pyscf_potential.py",
-    "*/potentials/uma_potential.py",
 ]
 branch = true
 
@@ -203,7 +201,6 @@ exclude = [
     ".*egg-info/",
     ".venv/",
     "venv/",
-    "hessian_issues/",
     "tests/",
     "examples/",
 ]

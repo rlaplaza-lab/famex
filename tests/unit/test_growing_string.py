@@ -410,3 +410,122 @@ class TestGrowingStringGeometry:
         explorer.calculate_frequencies.assert_called_once()
         assert result["frequency_analysis"] is full_freq
         assert "ts_validation" in result
+
+    def test_post_growth_relaxes_full_string_and_uses_reparam_every_full(self):
+        from unittest.mock import patch
+
+        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
+        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+        explorer = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+        )
+        strategy = MultiStructureGrowingStringStrategy(explorer)
+        perp_calls_when_full: list[bool] = []
+        reparam_calls_when_full: list[bool] = []
+        orig_opt_perp = strategy.optimize_perpendicular
+        orig_reparam = strategy.reparam_cart
+
+        def _spy_opt_perp(fmax, max_steps=20):
+            perp_calls_when_full.append(strategy.fully_grown)
+            return orig_opt_perp(fmax, max_steps=max_steps)
+
+        def _spy_reparam(desired):
+            reparam_calls_when_full.append(strategy.fully_grown)
+            return orig_reparam(desired)
+
+        with (
+            patch.object(strategy, "optimize_perpendicular", side_effect=_spy_opt_perp),
+            patch.object(strategy, "reparam_cart", side_effect=_spy_reparam),
+        ):
+            result = strategy.run(
+                [reactant, product],
+                npoints=4,
+                steps=4,
+                fmax=1e-9,
+                reparam_every=1,
+                reparam_every_full=2,
+                optimize_endpoints=False,
+                refine_ts=False,
+            )
+
+        assert any(perp_calls_when_full)
+        assert any(reparam_calls_when_full)
+        assert result["steps_taken"] >= 1
+
+    def test_refine_ts_preserves_sella_optimizer(self):
+        from unittest.mock import patch
+
+        from famex.strategies.ts import LocalTSStrategy
+
+        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
+        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+        explorer = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+        )
+        strategy = MultiStructureGrowingStringStrategy(explorer)
+        seen_optimizers: list[str] = []
+
+        def _fake_ts_run(_self, atoms_list, **kwargs):
+            seen_optimizers.append(str(kwargs.get("local_optimizer_name")))
+            return {
+                "optimized_atoms": atoms_list[0].copy(),
+                "converged": True,
+                "steps_taken": 1,
+                "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
+            }
+
+        with patch.object(LocalTSStrategy, "run", _fake_ts_run):
+            strategy.run(
+                [reactant, product],
+                npoints=4,
+                steps=2,
+                local_optimizer_name="sella",
+                optimize_endpoints=False,
+                refine_ts=True,
+            )
+
+        assert seen_optimizers == ["sella"]
+
+    def test_validate_ts_and_calculate_frequencies_avoids_double_hessian_and_sets_free_energy(self):
+        from unittest.mock import MagicMock, patch
+
+        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
+        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+        explorer = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+        )
+        full_freq = {
+            "is_ts": True,
+            "frequencies": [-200.0, 100.0],
+            "thermodynamic_properties": {"free_energy_correction": 0.123},
+            "n_imaginary_frequencies": 1,
+            "ts_analysis": {"is_transition_state": True, "n_imaginary_frequencies": 1},
+        }
+        explorer.calculate_frequencies = MagicMock(return_value=full_freq)  # type: ignore[method-assign]
+        strategy = MultiStructureGrowingStringStrategy(explorer)
+        with patch(
+            "famex.strategies.helpers.validate_ts_structure",
+            side_effect=AssertionError("validate_ts_structure must not run a second Hessian"),
+        ):
+            result = strategy.run(
+                [reactant, product],
+                npoints=4,
+                steps=1,
+                optimize_endpoints=False,
+                refine_ts=False,
+                validate_ts=True,
+                calculate_frequencies=True,
+            )
+
+        explorer.calculate_frequencies.assert_called_once()
+        assert result["free_energy_correction"] == pytest.approx(0.123)
+        assert result["ts_validation"]["is_transition_state"] is True

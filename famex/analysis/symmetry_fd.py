@@ -22,15 +22,9 @@ from famex.utils.logging import get_famex_logger
 logger = get_famex_logger(__name__)
 
 
-def _displacement_attr(displacement_set: Any, name: str) -> Any:
-    """Read ``n`` / ``plus`` / ``minus`` / ``step`` across molsymm API variants."""
-    value = getattr(displacement_set, name)
-    return value() if callable(value) else value
-
-
 def unique_displacement_count(displacement_set: Any) -> int:
     """Return the number of unique ± geometries in a DisplacementSet."""
-    return int(_displacement_attr(displacement_set, "n"))
+    return int(displacement_set.n)
 
 
 def build_symmetry_displacement_set(
@@ -75,7 +69,7 @@ def build_symmetry_displacement_set(
         if analysis.point_group == "C1" or int(analysis.order) <= 1:
             return None
         displacement_set = analysis.displacements(step=float(delta))
-        n_unique = int(_displacement_attr(displacement_set, "n"))
+        n_unique = int(displacement_set.n)
         if n_unique <= 0:
             return None
         return displacement_set
@@ -90,10 +84,11 @@ def atoms_from_displacement_geometry(
 ) -> Atoms:
     """Copy ``reference`` and set positions from a DisplacementSet geometry."""
     displaced = reference.copy()
+    displaced.set_constraint()
     positions = np.asarray(geometry, dtype=np.float64)
     if positions.ndim == 1:
         positions = positions.reshape(-1, 3)
-    displaced.set_positions(positions)
+    displaced.positions = positions
     if reference.calc is not None:
         displaced.calc = unwrap_symmetry_calculator(reference.calc)
     return cast(Atoms, displaced)
@@ -104,8 +99,8 @@ def unique_displaced_atoms(
     displacement_set: Any,
 ) -> tuple[list[Atoms], list[Atoms]]:
     """Build ASE Atoms for each plus/minus unique displacement geometry."""
-    plus_geoms = _displacement_attr(displacement_set, "plus")
-    minus_geoms = _displacement_attr(displacement_set, "minus")
+    plus_geoms = displacement_set.plus
+    minus_geoms = displacement_set.minus
     plus_atoms = [atoms_from_displacement_geometry(atoms, geom) for geom in plus_geoms]
     minus_atoms = [atoms_from_displacement_geometry(atoms, geom) for geom in minus_geoms]
     return plus_atoms, minus_atoms
@@ -145,7 +140,6 @@ def evaluate_symmetry_reduced_hessian(
     *,
     calculator: Any,
     batch: bool = False,
-    attach_calc: Any | None = None,
     molecular_symmetry: MolecularSymmetry | None = None,
 ) -> NDArray[np.float64]:
     """Evaluate unique ± displacements and assemble the Cartesian Hessian."""
@@ -180,8 +174,8 @@ def evaluate_symmetry_reduced_hessian(
         def _forces_for(geoms: list[Atoms]) -> list[NDArray[np.float64]]:
             out: list[NDArray[np.float64]] = []
             for displaced in geoms:
-                calc_for_disp = attach_calc() if attach_calc is not None else raw_calculator
-                displaced.calc = unwrap_symmetry_calculator(calc_for_disp)
+                displaced.set_constraint()
+                displaced.calc = raw_calculator
                 forces = np.asarray(displaced.get_forces(), dtype=np.float64)
                 if not np.all(np.isfinite(forces)):
                     raise RuntimeError(

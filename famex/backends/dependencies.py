@@ -138,18 +138,10 @@ class DependencyManager:
         """
         if name not in self._cache:
             try:
-                if name == "torch":
-                    import torch
-
-                    self._cache["torch"] = torch
-                elif name == "sella":
+                if name == "sella":
                     from sella import Sella
 
                     self._cache["sella"] = Sella
-                elif name == "so3lr":
-                    import so3lr
-
-                    self._cache["so3lr"] = so3lr
                 elif name == "tblite":
                     import tblite.ase
 

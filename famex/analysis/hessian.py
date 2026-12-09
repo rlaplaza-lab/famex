@@ -32,6 +32,7 @@ from famex.analysis.utils import (
     COORD_NAMES,
     displaced_atoms,
     hessian_column_failure_message,
+    validate_adaptive_delta_params,
     validate_indices,
 )
 from famex.utils.logging import get_famex_logger
@@ -241,29 +242,7 @@ class HessianCalculator:
             raise ValueError(msg)
 
         if adaptive_delta:
-            min_delta, max_delta = delta_range
-            if (
-                not np.isfinite(min_delta)
-                or not np.isfinite(max_delta)
-                or min_delta <= 0
-                or max_delta <= 0
-                or min_delta >= max_delta
-            ):
-                msg = (
-                    f"Invalid delta_range: require 0 < min_delta < max_delta, "
-                    f"got ({min_delta}, {max_delta})"
-                )
-                raise ValueError(msg)
-            if (
-                isinstance(max_iterations, bool)
-                or not isinstance(max_iterations, (int, np.integer))
-                or int(max_iterations) < 1
-            ):
-                raise ValueError(f"max_iterations must be >= 1, got {max_iterations!r}")
-            if not np.isfinite(target_noise) or target_noise < 0:
-                raise ValueError(
-                    f"target_noise must be non-negative and finite, got {target_noise}"
-                )
+            validate_adaptive_delta_params(delta_range, target_noise, max_iterations)
 
         self.indices = validate_indices(atoms, indices)
 
@@ -334,6 +313,7 @@ class HessianCalculator:
         else:
             msg = f"Unknown finite difference method: {method}. Use 'forward', 'central', '5point', or '7point'."
             raise ValueError(msg)
+        self.method = method
 
         if self.richardson:
             if isinstance(self.scheme, SevenPointCentralDifferenceScheme):
@@ -408,32 +388,17 @@ class HessianCalculator:
         >>> print(f"Symmetry error: {symmetry_error:.2e}")  # Should be ~0
 
         """
-        # Check if ASE can handle this case
-        # Determine method string from scheme type
-        method_str = "central"
-        if isinstance(self.scheme, ForwardDifferenceScheme):
-            method_str = "forward"
-        elif isinstance(self.scheme, CentralDifferenceScheme):
-            method_str = "central"
-        else:
-            # 5-point, 7-point, etc. - not supported by ASE
-            method_str = "unknown"
-
-        if method_str == "central" and not self.richardson and not self.adaptive_delta:
+        if self.method == "central" and not self.richardson and not self.adaptive_delta:
             symmetry_hessian = self._try_symmetry_reduced_hessian()
             if symmetry_hessian is not None:
                 return symmetry_hessian
 
         # ASE central path is serial; skip it when parallel workers are requested.
         want_parallel = self.n_workers is not None and self.n_workers > 1
-        if (
-            not want_parallel
-            and method_str == "central"
-            and can_use_ase(
-                method=method_str,
-                richardson=self.richardson,
-                adaptive_delta=self.adaptive_delta,
-            )
+        if not want_parallel and can_use_ase(
+            method=self.method,
+            richardson=self.richardson,
+            adaptive_delta=self.adaptive_delta,
         ):
             logger.info("Using ASE Vibrations for Hessian calculation")
             ase_hessian = hessian_via_ase(
@@ -441,12 +406,12 @@ class HessianCalculator:
                 calculator=self.calculator,
                 delta=self.delta,
                 indices=self.indices,
-                verbose=self.verbose,
             )
             return finalize_assembled_hessian(
                 self.atoms,
                 ase_hessian,
                 calculator=self.calculator,
+                indices=self.indices,
             )
 
         # Reset cache at start of calculation
@@ -560,6 +525,7 @@ class HessianCalculator:
             return self._reference_forces
 
         atoms_ref = self.atoms.copy()
+        atoms_ref.set_constraint()
         atoms_ref.calc = unwrap_symmetry_calculator(self.calculator)
         forces = np.asarray(atoms_ref.get_forces(), dtype=np.float64)
         if not np.all(np.isfinite(forces)):
@@ -646,7 +612,6 @@ class HessianCalculator:
             self.atoms,
             displacement_set,
             calculator=self.calculator,
-            attach_calc=lambda: self._calculator_for_displacement(in_parallel=False),
         )
 
     def _supports_parallel_workers(self) -> bool:
@@ -698,6 +663,7 @@ class HessianCalculator:
         coord_name = COORD_NAMES[direction]
 
         atoms_displaced = displaced_atoms(self.atoms, atom_index, direction, displacement)
+        atoms_displaced.set_constraint()
         atoms_displaced.calc = self._calculator_for_displacement()
 
         try:
@@ -808,7 +774,8 @@ class HessianCalculator:
     def _calculate_hessian_adaptive(self) -> np.ndarray:
         """Calculate Hessian with adaptive delta selection.
 
-        Uses binary search from :func:`~famex.analysis.noise_estimation._search_optimal_delta`
+        Uses golden-section search in log-delta space from
+        :func:`~famex.analysis.noise_estimation._search_optimal_delta`
         to balance truncation and roundoff errors, reusing the best evaluated
         Hessian directly without recomputing an extra full Hessian.
 
@@ -820,35 +787,26 @@ class HessianCalculator:
         """
         from famex.analysis.noise_estimation import _RICHARDSON_ORDERS, _search_optimal_delta
 
-        if isinstance(self.scheme, SevenPointCentralDifferenceScheme):
-            method = "7point"
-        elif isinstance(self.scheme, FivePointCentralDifferenceScheme):
-            method = "5point"
-        elif isinstance(self.scheme, ForwardDifferenceScheme):
-            method = "forward"
-        else:
-            method = "central"
-
         best_delta, best_noise, best_hessian, best_hessian_half = _search_optimal_delta(
             self.atoms,
             self.calculator,
             delta_range=self.delta_range,
-            method=method,
+            method=self.method,
             target_noise=self.target_noise,
             max_iterations=self.max_iterations,
             indices=self.indices,
-            verbose=self.verbose,
             n_workers=self.n_workers,
         )
         logger.info("Adaptive delta selected: %.4f Å (noise %.2e eV/Å²)", best_delta, best_noise)
         if self.richardson:
-            order = self._richardson_order or _RICHARDSON_ORDERS[method]
+            order = self._richardson_order or _RICHARDSON_ORDERS[self.method]
             factor = float(2**order)
             extrapolated = (factor * best_hessian_half - best_hessian) / (factor - 1.0)
             return finalize_assembled_hessian(
                 self.atoms,
                 extrapolated,
                 calculator=self.calculator,
+                indices=self.indices,
             )
         return best_hessian
 
@@ -898,8 +856,6 @@ class HessianCalculator:
         logger.debug(
             "Calculating Hessian for %s atoms using %s", n_atoms, type(self.scheme).__name__
         )
-        if self.n_workers and self.n_workers > 1:
-            logger.debug("Using %s parallel workers", self.n_workers)
 
         forces_ref = None
         if isinstance(self.scheme, ForwardDifferenceScheme):
@@ -907,7 +863,9 @@ class HessianCalculator:
 
         want_parallel = self.n_workers is not None and self.n_workers > 1 and not self.richardson
         use_parallel = want_parallel and self._supports_parallel_workers()
-        if want_parallel and not use_parallel:
+        if use_parallel:
+            logger.debug("Using %s parallel workers", self.n_workers)
+        elif want_parallel:
             logger.warning("Calculator has no copy() method; computing Hessian serially")
 
         use_progress_bar = self.verbose >= 3 and HAS_TQDM and not use_parallel
@@ -935,7 +893,7 @@ class HessianCalculator:
                             _, column = future.result()
                             hessian[:, j] = column
                             completed += 1
-                            elapsed = time.perf_counter() - (start_time or 0)
+                            elapsed = time.perf_counter() - start_time
                             rate = completed / elapsed if elapsed > 0 else 0
                             eta = (n_coords - completed) / rate if rate > 0 else 0
                             logger.debug(
@@ -962,7 +920,7 @@ class HessianCalculator:
                         raise RuntimeError(msg) from e
 
                     if not use_progress_bar:
-                        elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
+                        elapsed = time.perf_counter() - start_time
                         rate = (j + 1) / elapsed if elapsed > 0 else 0
                         eta = (n_coords - j - 1) / rate if rate > 0 else 0
                         logger.debug(
@@ -979,8 +937,9 @@ class HessianCalculator:
             self.atoms,
             hessian,
             calculator=self.calculator,
+            indices=self.indices,
         )
 
-        elapsed = time.perf_counter() - (start_time or 0) if start_time else 0
+        elapsed = time.perf_counter() - start_time
         logger.info("Hessian calculation completed in %.2f seconds", elapsed)
         return symmetrized

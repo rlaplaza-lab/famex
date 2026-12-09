@@ -35,6 +35,8 @@ class ExplorerProtocol(Protocol):
         *,
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
+        local_optimizer_name: str | None = None,
+        require_ts: bool | None = None,
     ) -> bool: ...
 
     def calculate_frequencies(

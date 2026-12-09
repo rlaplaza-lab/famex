@@ -224,3 +224,32 @@ class TestHasCalculatorProperty:
         assert has_calculator_property(calculator, "hessian") is True
         assert has_calculator_property(calculator, "energy") is True
         assert has_calculator_property(calculator, "forces") is True
+
+    def test_non_callable_and_non_iterable_guards(self):
+        class _BrokenCalc:
+            implemented_properties = None
+            get_property = "not_callable"
+            get_hessian = 42
+            calculate_hessian = None
+
+        calc = _BrokenCalc()
+        assert has_calculator_property(calc, "hessian") is False
+        assert get_calculator_property(calc, "hessian", default="fallback") == "fallback"
+        with pytest.raises(AttributeError, match="does not support property"):
+            get_calculator_property(calc, "hessian")
+
+        class _StringImplCalc:
+            implemented_properties = "hessian"
+
+            def get_property(self, name, atoms=None):
+                return name
+
+        str_calc = _StringImplCalc()
+        assert has_calculator_property(str_calc, "hessian") is False
+        assert has_calculator_property(str_calc, "h") is False
+
+        class _NonCallableGetProperty:
+            implemented_properties = ["hessian"]
+            get_property = None
+
+        assert has_calculator_property(_NonCallableGetProperty(), "hessian") is False

@@ -117,15 +117,38 @@ def _stamp_bond_changes(atoms: Atoms, formed: list[list[int]], broken: list[list
     atoms.info["broken_bonds"] = list(broken)
 
 
-def _reconcile_charge_spin(reactant: Atoms, product: Atoms) -> tuple[int, int]:
-    """Return shared charge/spin; raise when both sides set conflicting values."""
-    r_c, r_s, r_cp, r_sp = extract_charge_spin_from_atoms(reactant, return_presence=True)
-    p_c, p_s, p_cp, p_sp = extract_charge_spin_from_atoms(product, return_presence=True)
-    if r_cp and p_cp and r_c != p_c:
-        raise ValueError(f"Charge mismatch between endpoints: reactant {r_c} vs product {p_c}")
-    if r_sp and p_sp and r_s != p_s:
-        raise ValueError(f"Spin mismatch between endpoints: reactant {r_s} vs product {p_s}")
-    return (r_c if r_cp else p_c), (r_s if r_sp else p_s)
+def _reconcile_charge_spin(structures: Sequence[Atoms]) -> tuple[int, int]:
+    """Return shared charge/spin across all endpoints; raise on conflicting values."""
+    resolved_charge: int | None = None
+    resolved_charge_idx = 0
+    resolved_spin: int | None = None
+    resolved_spin_idx = 0
+    default_charge = 0
+    default_spin = 1
+    for idx, atoms in enumerate(structures):
+        c, s, c_present, s_present = extract_charge_spin_from_atoms(atoms, return_presence=True)
+        if idx == 0:
+            default_charge, default_spin = c, s
+        if c_present:
+            if resolved_charge is not None and c != resolved_charge:
+                raise ValueError(
+                    f"Charge mismatch between endpoints: "
+                    f"structure {resolved_charge_idx} ({resolved_charge}) vs structure {idx} ({c})"
+                )
+            resolved_charge = c
+            resolved_charge_idx = idx
+        if s_present:
+            if resolved_spin is not None and s != resolved_spin:
+                raise ValueError(
+                    f"Spin mismatch between endpoints: "
+                    f"structure {resolved_spin_idx} ({resolved_spin}) vs structure {idx} ({s})"
+                )
+            resolved_spin = s
+            resolved_spin_idx = idx
+    return (
+        resolved_charge if resolved_charge is not None else default_charge,
+        resolved_spin if resolved_spin is not None else default_spin,
+    )
 
 
 def _sync_charge_spin(atoms: Atoms, charge: int, spin: int) -> None:
@@ -153,20 +176,21 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
     r_symbols = list(reactant.get_chemical_symbols())
     r_bonds = get_bonds(reactant)
 
-    reordered_endpoints: list[Atoms] = []
-    endpoint_bond_lists: list[tuple[list[list[int]], list[list[int]]]] = []
     for idx, endpoint in enumerate(structures[1:], start=1):
-        p_symbols = list(endpoint.get_chemical_symbols())
         check_same_formula(
             r_symbols,
-            p_symbols,
+            list(endpoint.get_chemical_symbols()),
             left_label="structure 0",
             right_label=f"structure {idx}",
         )
-        charge, spin = _reconcile_charge_spin(reactant, endpoint)
+    charge, spin = _reconcile_charge_spin(structures)
+    _sync_charge_spin(reactant, charge, spin)
+
+    reordered_endpoints: list[Atoms] = []
+    endpoint_bond_lists: list[tuple[list[list[int]], list[list[int]]]] = []
+    for idx, endpoint in enumerate(structures[1:], start=1):
         mapping = solve_mapping(reactant, endpoint)
         reordered = permute_atoms(endpoint, mapping)
-        _sync_charge_spin(reactant, charge, spin)
         _sync_charge_spin(reordered, charge, spin)
         reordered.info["endpoint_map"] = list(mapping)
         if list(reordered.get_chemical_symbols()) != r_symbols:
@@ -174,7 +198,6 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
         formed, broken = bond_changes(mapping, r_bonds, get_bonds(endpoint))
         formed_lists = _as_bond_lists(formed)
         broken_lists = _as_bond_lists(broken)
-        _stamp_bond_changes(reordered, formed_lists, broken_lists)
         endpoint_bond_lists.append((formed_lists, broken_lists))
         reordered_endpoints.append(reordered)
 

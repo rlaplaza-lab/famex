@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.data import atomic_numbers, covalent_radii
+from ase.data import atomic_numbers, covalent_radii, vdw_radii
 from numpy.typing import NDArray
 
 from famex.core.charge_spin import ensure_atoms_charge_spin
@@ -126,19 +127,19 @@ def get_atom_map(atoms: Atoms) -> list[int | None] | None:
 
 
 def _component_gap_radii(symbols_a: Sequence[str], symbols_b: Sequence[str]) -> float:
-    def max_x(symbols: Sequence[str]) -> float:
-        values = []
+    def max_vdw(symbols: Sequence[str]) -> float:
+        values: list[float] = []
         for sym in symbols:
             z = int(atomic_numbers.get(sym, 0))
-            if z <= 0 or z >= len(covalent_radii):
-                values.append(1.5)
-            else:
-                values.append(float(covalent_radii[z]))
-        return max(values) if values else 1.5
+            r = float(vdw_radii[z]) if 0 < z < len(vdw_radii) else float("nan")
+            if not math.isfinite(r) or r <= 0.2:
+                r = 1.5
+            values.append(r)
+        return max(values, default=1.5)
 
-    x_a = max_x(symbols_a)
-    x_b = max_x(symbols_b)
-    raw = 0.8 * float(np.sqrt(max(x_a * x_b, 1e-8)))
+    r_a = max_vdw(symbols_a)
+    r_b = max_vdw(symbols_b)
+    raw = 1.6 * math.sqrt(max(r_a * r_b, 1e-8))
     return float(min(4.5, max(2.0, raw)))
 
 

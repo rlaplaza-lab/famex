@@ -241,7 +241,7 @@ def read_xyz_with_metadata(
         ase_index = 0
     elif frame == "last":
         ase_index = -1
-    elif isinstance(frame, int):
+    elif isinstance(frame, int) and not isinstance(frame, bool):
         if frame < 0:
             logger.debug("Frame index %d out of range for file %s", frame, filename)
             raise ValueError(f"Frame index {frame} out of range")
@@ -278,17 +278,19 @@ def read_xyz_with_metadata(
             energy_val = float(metadata["energy"])
             geom.energy = energy_val
             geom.info["energy"] = energy_val
-        for key in ("charge", "spin", "iteration", "image", "step", "mode", "frequency"):
-            if key in metadata and key not in geom.info:
-                geom.info[key] = metadata[key]
         if "charge" in metadata:
-            charge_val = optional_int(geom.info.get("charge"))
+            charge_val = optional_int(metadata["charge"])
             if charge_val is not None:
                 geom.charge = charge_val
+                geom.info["charge"] = charge_val
         if "spin" in metadata:
-            spin_val = optional_int(geom.info.get("spin"))
+            spin_val = optional_int(metadata["spin"])
             if spin_val is not None:
                 geom.mult = spin_val
+                geom.info["spin"] = spin_val
+        for key in ("iteration", "image", "step", "mode", "frequency"):
+            if key in metadata and key not in geom.info:
+                geom.info[key] = metadata[key]
 
         if validate:
             issues = validate_xyz_structure(geom)
@@ -342,11 +344,22 @@ def write_xyz_with_metadata(
     prepared_atoms = []
     for atom in atoms_list:
         comment = format_xyz_comment(atom, energy)
+        comment_meta = parse_xyz_comment(comment)
         atom_copy = atom.copy()
 
         if atom_copy.info is None:
             atom_copy.info = {}
         atom_copy.info["comment"] = comment
+        if "charge" in comment_meta:
+            atom_copy.info["charge"] = int(comment_meta["charge"])
+        if "spin" in comment_meta:
+            atom_copy.info["spin"] = int(comment_meta["spin"])
+        if energy is not None:
+            atom_copy.info["energy"] = float(energy)
+        elif "energy" in comment_meta:
+            atom_copy.info["energy"] = float(comment_meta["energy"])
+        else:
+            atom_copy.info.pop("energy", None)
 
         prepared_atoms.append(atom_copy)
 

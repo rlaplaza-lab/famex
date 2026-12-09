@@ -85,7 +85,7 @@ class CalculatorManager:
             return DEFAULT_TBLITE_MODEL
         if backend_lower == BACKEND_PYSCF:
             return DEFAULT_PYSCF_MODEL
-        if backend_lower in calculator_registry._registry:
+        if calculator_registry.is_registered(self.backend):
             return self.backend
         raise ValueError(f"Unknown backend: {self.backend!r}")
 
@@ -126,7 +126,8 @@ class CalculatorManager:
             atoms,
             charge,
             spin,
-            overwrite=bool(charge_present or spin_present),
+            overwrite_charge=charge_present,
+            overwrite_spin=spin_present,
         )
 
         if not self._model_info_printed and not is_in_quiet_context():

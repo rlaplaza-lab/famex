@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -20,25 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 logger = get_famex_logger(__name__)
-
-
-@dataclass
-class StructureSimilarity:
-    """Result of structure similarity comparison.
-
-    Attributes
-    ----------
-    is_similar : bool
-        Whether structures are considered similar
-    rmsd : float
-        RMSD value in Å
-    energy_diff : float | None
-        Energy difference in eV, or None if energy unavailable
-    """
-
-    is_similar: bool
-    rmsd: float
-    energy_diff: float | None
 
 
 class PathManager:
@@ -278,6 +258,10 @@ class PathManager:
 
         """
         energies = PathManager.path_energies(path)
+        for index, energy in enumerate(energies):
+            if not np.isfinite(energy):
+                msg = f"Non-finite energy ({energy}) encountered for path image {index}"
+                raise RuntimeError(msg)
         ts_index = energies.index(max(energies))
         return path[ts_index], ts_index
 
@@ -313,69 +297,6 @@ class PathManager:
             return float(np.sqrt(np.mean(np.sum(diff**2, axis=1))))
 
         return kabsch_rmsd(pos1, pos2)
-
-    @staticmethod
-    def calculate_structure_similarity(
-        atoms1: Atoms,
-        atoms2: Atoms,
-        rmsd_threshold: float,
-        energy_threshold: float,
-        energy1: float | None = None,
-        energy2: float | None = None,
-        align: bool = True,
-        rmsd: float | None = None,
-        *,
-        trust_energies: bool = False,
-    ) -> StructureSimilarity:
-        """Decide whether two structures are the same within thresholds.
-
-        Parameters
-        ----------
-        atoms1, atoms2 : Atoms
-            Structures to compare.
-        rmsd_threshold : float
-            Maximum RMSD in Å.
-        energy_threshold : float
-            Maximum energy difference in eV.
-        energy1, energy2 : float, optional
-            Known energies in eV; computed from the calculators when omitted
-            unless ``trust_energies`` is True.
-        align : bool, default True
-            Superimpose the structures before computing the RMSD.
-        rmsd : float, optional
-            Precomputed RMSD; calculated when omitted.
-        trust_energies : bool, default False
-            When True, use the provided ``energy1``/``energy2`` as-is (including
-            ``None``) and do not re-fetch from the calculators.
-
-        Returns
-        -------
-        StructureSimilarity
-            Whether they are similar, with the RMSD and energy difference.
-
-        """
-        if rmsd is None:
-            rmsd = PathManager.calculate_rmsd(atoms1, atoms2, align=align)
-
-        if not trust_energies:
-            if energy1 is None:
-                energy1 = atoms1.get_potential_energy()
-            if energy2 is None:
-                energy2 = atoms2.get_potential_energy()
-        elif energy1 is None or energy2 is None:
-            raise ValueError(
-                "trust_energies=True requires both energy1 and energy2; "
-                "cannot decide similarity on RMSD alone."
-            )
-
-        energy_diff = abs(energy1 - energy2)
-        is_similar = rmsd < rmsd_threshold and energy_diff < energy_threshold
-
-        return StructureSimilarity(
-            is_similar=is_similar,
-            rmsd=rmsd,
-            energy_diff=energy_diff,
-        )
 
     @staticmethod
     def filter_redundant_structures(
@@ -463,7 +384,10 @@ class PathManager:
             if energy_i is not None:
                 for filtered_idx in kept_indices:
                     energy_j = energies[filtered_idx]
-                    if energy_j is None or abs(energy_i - energy_j) >= energy_threshold:
+                    if energy_j is None:
+                        continue
+                    energy_diff = abs(energy_i - energy_j)
+                    if energy_diff >= energy_threshold:
                         continue
 
                     rmsd = PathManager.calculate_rmsd(
@@ -474,28 +398,11 @@ class PathManager:
                     if rmsd >= rmsd_threshold:
                         continue
 
-                    similarity = PathManager.calculate_structure_similarity(
-                        atoms,
-                        structures[filtered_idx],
-                        rmsd_threshold,
-                        energy_threshold,
-                        energy1=energy_i,
-                        energy2=energy_j,
-                        align=align_rmsd,
-                        rmsd=rmsd,
-                        trust_energies=True,
-                    )
-
-                    if similarity.is_similar:
-                        is_redundant = True
-                        best_match_idx = filtered_idx
-                        best_rmsd = similarity.rmsd
-                        best_energy_diff = (
-                            similarity.energy_diff
-                            if similarity.energy_diff is not None
-                            else abs(energy_i - energy_j)
-                        )
-                        break
+                    is_redundant = True
+                    best_match_idx = filtered_idx
+                    best_rmsd = rmsd
+                    best_energy_diff = energy_diff
+                    break
 
             if preserve_path_continuity and not is_redundant and kept_indices:
                 last_kept = kept_indices[-1]

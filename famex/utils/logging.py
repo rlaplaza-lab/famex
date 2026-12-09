@@ -105,7 +105,7 @@ def print_model_info(
     verbose: int = 1,
 ) -> None:
     """Log backend/model initialization details."""
-    if verbose == 0:
+    if verbose <= 0:
         return
 
     logger.info("\n🔧 Initializing %s Backend", backend.upper())

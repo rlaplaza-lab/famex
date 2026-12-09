@@ -10,11 +10,9 @@ from famex.backends.availability import (
     filter_available_backends,
     get_availability_reason,
     get_available_backends,
-    get_available_backends_with_logging,
     get_available_ml_backends,
     get_backend_error_message,
     is_backend_available,
-    require_backend,
 )
 from famex.backends.cache import (
     cache_calculator,
@@ -44,13 +42,11 @@ __all__ = [
     # Backend availability
     "is_backend_available",
     "get_available_backends",
-    "get_available_backends_with_logging",
     "get_available_ml_backends",
     "get_availability_reason",
     "get_backend_error_message",
     "clear_availability_cache",
     "filter_available_backends",
-    "require_backend",
     # Calculator registry and creation
     "CalculatorRegistry",
     "calculator_registry",

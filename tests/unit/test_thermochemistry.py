@@ -212,6 +212,40 @@ class TestQuasiHarmonic:
         assert entropy == pytest.approx(expected_entropy, rel=1e-12)
         assert energy == pytest.approx(expected_energy, rel=1e-12)
 
+    def test_quasiharmonic_functions_handle_nonpositive_frequencies_cleanly(self):
+        import warnings
+
+        from famex.analysis.quasiharmonic import (
+            calculate_free_rotor_entropy,
+            calculate_qRRHO_entropy,
+        )
+
+        mixed = np.array([-200.0, -0.5, 0.0, 50.0, 1000.0])
+        positive = np.array([50.0, 1000.0])
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            s_rrho = calculate_rrho_entropy(mixed, _TEMPERATURE)
+            e_rrho = calculate_rrho_energy(mixed, _TEMPERATURE)
+            s_free = calculate_free_rotor_entropy(mixed, _TEMPERATURE)
+            s_qrrho = calculate_qRRHO_entropy(mixed, _TEMPERATURE, freq_cutoff=100.0)
+            s_qrrho_zero = calculate_qRRHO_entropy(mixed, _TEMPERATURE, freq_cutoff=0.0)
+
+        for arr in (s_rrho, e_rrho, s_free, s_qrrho, s_qrrho_zero):
+            assert np.all(np.isfinite(arr))
+            np.testing.assert_array_equal(arr[:3], np.zeros(3))
+
+        np.testing.assert_allclose(s_rrho[3:], calculate_rrho_entropy(positive, _TEMPERATURE))
+        np.testing.assert_allclose(e_rrho[3:], calculate_rrho_energy(positive, _TEMPERATURE))
+        np.testing.assert_allclose(s_free[3:], calculate_free_rotor_entropy(positive, _TEMPERATURE))
+        np.testing.assert_allclose(
+            s_qrrho[3:], calculate_qRRHO_entropy(positive, _TEMPERATURE, freq_cutoff=100.0)
+        )
+        np.testing.assert_allclose(
+            s_qrrho_zero[3:], calculate_qRRHO_entropy(positive, _TEMPERATURE, freq_cutoff=0.0)
+        )
+
 
 class TestStatisticalThermodynamics:
     def test_translational_energy(self):

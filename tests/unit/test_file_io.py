@@ -24,10 +24,11 @@ _WRITE_CLEAN_FAILURE_CASES = [
     (ValueError, "Clean attempt also failed"),
     (TypeError, "Clean attempt also failed"),
     (KeyError, "Clean attempt also failed"),
+    (OSError, "Clean attempt also failed"),
 ]
 
-_WRITE_DIRECT_FAILURE_CASES = [
-    (ValueError, "Unsupported format"),
+_WRITE_SERIALIZATION_ERRORS = [
+    (ValueError, "Unsupported metadata value"),
     (TypeError, "Type error"),
     (KeyError, "Missing key"),
 ]
@@ -128,8 +129,11 @@ class TestWriteAtomsSafely:
         write_atoms_safely(water_molecule, output_file, format="cif")
         assert output_file.exists()
 
-    def test_write_ase_oserror_with_clean(self, water_molecule, tmp_path):
-        """Test ASE write with OSError that succeeds with cleaned atoms."""
+    @pytest.mark.parametrize("exception_class,exception_msg", _WRITE_SERIALIZATION_ERRORS)
+    def test_write_ase_serialization_error_retries_with_clean(
+        self, water_molecule, tmp_path, exception_class, exception_msg
+    ):
+        """Test ASE write with serialization error that succeeds with cleaned atoms."""
         output_file = tmp_path / "test.cif"
         call_count = 0
 
@@ -137,27 +141,28 @@ class TestWriteAtomsSafely:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise OSError("First attempt failed")
+                raise exception_class(exception_msg)
             # Second attempt succeeds
 
         with patch("famex.core.file_io.write", side_effect=mock_write):
             write_atoms_safely(water_molecule, output_file, format="cif")
         assert call_count == 2
 
-    def test_write_ase_oserror_both_fail(self, water_molecule, tmp_path):
-        """Test ASE write with OSError where both attempts fail."""
+    def test_write_ase_oserror_fails_without_retry(self, water_molecule, tmp_path):
+        """Test ASE write with OSError fails immediately without clean retry."""
         output_file = tmp_path / "test.cif"
         with (
-            patch("famex.core.file_io.write", side_effect=OSError("Permission denied")),
-            pytest.raises(RuntimeError, match="Clean attempt also failed"),
+            patch("famex.core.file_io.write", side_effect=OSError("Permission denied")) as mock_w,
+            pytest.raises(RuntimeError, match="Failed to save structure"),
         ):
             write_atoms_safely(water_molecule, output_file, format="cif")
+        assert mock_w.call_count == 1
 
     @pytest.mark.parametrize("exception_class,exception_msg", _WRITE_CLEAN_FAILURE_CASES)
     def test_write_ase_errors_with_clean(
         self, water_molecule, tmp_path, exception_class, exception_msg
     ):
-        """Test ASE write with errors that fail even with cleaned atoms."""
+        """Test ASE write with serialization error that fails even with cleaned atoms."""
         output_file = tmp_path / "test.cif"
         call_count = 0
 
@@ -165,7 +170,7 @@ class TestWriteAtomsSafely:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise OSError("First attempt failed")
+                raise ValueError("First attempt failed")
             raise exception_class(exception_msg)
 
         with (
@@ -173,18 +178,7 @@ class TestWriteAtomsSafely:
             pytest.raises(RuntimeError, match="Clean attempt also failed"),
         ):
             write_atoms_safely(water_molecule, output_file, format="cif")
-
-    @pytest.mark.parametrize("exception_class,exception_msg", _WRITE_DIRECT_FAILURE_CASES)
-    def test_write_ase_errors_direct(
-        self, water_molecule, tmp_path, exception_class, exception_msg
-    ):
-        """Test ASE write with errors on first attempt."""
-        output_file = tmp_path / "test.cif"
-        with (
-            patch("famex.core.file_io.write", side_effect=exception_class(exception_msg)),
-            pytest.raises(RuntimeError, match="Failed to save structure"),
-        ):
-            write_atoms_safely(water_molecule, output_file, format="cif")
+        assert call_count == 2
 
 
 class TestWriteTrajectorySafely:
@@ -213,21 +207,22 @@ class TestWriteTrajectorySafely:
         ):
             write_trajectory_safely(trajectory, output_file)
 
-    def test_write_trajectory_ase_oserror_both_fail(self, water_molecule, tmp_path):
-        """Test ASE trajectory write with OSError where both attempts fail."""
+    def test_write_trajectory_ase_oserror_fails_without_retry(self, water_molecule, tmp_path):
+        """Test ASE trajectory write with OSError fails immediately without clean retry."""
         output_file = tmp_path / "trajectory.cif"
         trajectory = [water_molecule.copy()]
         with (
-            patch("famex.core.file_io.write", side_effect=OSError("Permission denied")),
-            pytest.raises(RuntimeError, match="Clean attempt also failed"),
+            patch("famex.core.file_io.write", side_effect=OSError("Permission denied")) as mock_w,
+            pytest.raises(RuntimeError, match="Failed to save trajectory"),
         ):
             write_trajectory_safely(trajectory, output_file, format="cif")
+        assert mock_w.call_count == 1
 
     @pytest.mark.parametrize("exception_class,exception_msg", _WRITE_CLEAN_FAILURE_CASES)
     def test_write_trajectory_ase_errors_with_clean(
         self, water_molecule, tmp_path, exception_class, exception_msg
     ):
-        """Test ASE trajectory write with errors that fail even with cleaned atoms."""
+        """Test ASE trajectory write with serialization error that fails even with cleaned atoms."""
         output_file = tmp_path / "trajectory.cif"
         trajectory = [water_molecule.copy()]
         call_count = 0
@@ -236,7 +231,7 @@ class TestWriteTrajectorySafely:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise OSError("First attempt failed")
+                raise ValueError("First attempt failed")
             raise exception_class(exception_msg)
 
         with (
@@ -244,16 +239,23 @@ class TestWriteTrajectorySafely:
             pytest.raises(RuntimeError, match="Clean attempt also failed"),
         ):
             write_trajectory_safely(trajectory, output_file, format="cif")
+        assert call_count == 2
 
-    @pytest.mark.parametrize("exception_class,exception_msg", _WRITE_DIRECT_FAILURE_CASES)
-    def test_write_trajectory_ase_errors_direct(
+    @pytest.mark.parametrize("exception_class,exception_msg", _WRITE_SERIALIZATION_ERRORS)
+    def test_write_trajectory_ase_serialization_error_retries_with_clean(
         self, water_molecule, tmp_path, exception_class, exception_msg
     ):
-        """Test ASE trajectory write with errors on first attempt."""
+        """Test ASE trajectory write retries with clean atoms on serialization errors."""
         output_file = tmp_path / "trajectory.cif"
         trajectory = [water_molecule.copy()]
-        with (
-            patch("famex.core.file_io.write", side_effect=exception_class(exception_msg)),
-            pytest.raises(RuntimeError, match="Failed to save trajectory"),
-        ):
+        call_count = 0
+
+        def mock_write(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise exception_class(exception_msg)
+
+        with patch("famex.core.file_io.write", side_effect=mock_write):
             write_trajectory_safely(trajectory, output_file, format="cif")
+        assert call_count == 2

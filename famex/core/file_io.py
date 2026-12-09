@@ -53,7 +53,7 @@ def _write_with_clean_retry(
 
     try:
         do_write(payload)
-    except OSError as e:
+    except _ASE_WRITE_ERRORS as e:
         try:
             do_write(clean_payload_factory())
         except _ASE_CLEAN_RETRY_ERRORS as e2:
@@ -61,7 +61,7 @@ def _write_with_clean_retry(
                 f"Failed to save {entity_label} to {output_file}: {e}. "
                 f"Clean attempt also failed: {e2}"
             ) from e2
-    except _ASE_WRITE_ERRORS as e:
+    except OSError as e:
         raise RuntimeError(f"Failed to save {entity_label} to {output_file}: {e}") from e
 
 

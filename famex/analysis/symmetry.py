@@ -7,6 +7,7 @@ detection drives optional force and Hessian symmetrization.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -247,6 +248,7 @@ class MolecularSymmetry:
         if not structures:
             return
 
+        symmetrized_positions: list[NDArray[np.float64]] | None = None
         user_pg = self.policy.point_group
         if user_pg is not None:
             user_pg = user_pg.strip()
@@ -255,14 +257,15 @@ class MolecularSymmetry:
             symmetrized_positions = [
                 self._compute_symmetrized_positions(atoms, user_pg) for atoms in structures
             ]
-            for atoms, positions in zip(structures, symmetrized_positions, strict=True):
-                atoms.set_positions(positions)
+            candidate_first = structures[0].copy()
+            candidate_first.set_constraint()
+            candidate_first.positions = symmetrized_positions[0]
             try:
                 self.symmetry_number = get_point_group_symmetry_number(user_pg)
                 self.resolved_point_group = user_pg
             except ValueError as exc:
                 fallback_sigma = _symmetry_number_via_molsymm(
-                    structures[0], user_pg, primary=self.policy.primary
+                    candidate_first, user_pg, primary=self.policy.primary
                 )
                 if fallback_sigma is not None:
                     self.symmetry_number = fallback_sigma
@@ -281,9 +284,23 @@ class MolecularSymmetry:
             )
 
         if is_path:
-            if len(structures) < 2 or not endpoints_share_point_group_axis(
-                structures[0], structures[-1], primary=self.policy.primary
-            ):
+            if len(structures) < 2:
+                shared_axis = False
+            elif symmetrized_positions is not None:
+                cand_a = structures[0].copy()
+                cand_a.set_constraint()
+                cand_a.positions = symmetrized_positions[0]
+                cand_b = structures[-1].copy()
+                cand_b.set_constraint()
+                cand_b.positions = symmetrized_positions[-1]
+                shared_axis = endpoints_share_point_group_axis(
+                    cand_a, cand_b, primary=self.policy.primary
+                )
+            else:
+                shared_axis = endpoints_share_point_group_axis(
+                    structures[0], structures[-1], primary=self.policy.primary
+                )
+            if not shared_axis:
                 logger.info(
                     "Path symmetry inactive: endpoints do not share the same "
                     "point group and principal axis (resolved=%s)",
@@ -293,6 +310,10 @@ class MolecularSymmetry:
 
         if self.resolved_point_group == "C1":
             return
+
+        if symmetrized_positions is not None:
+            for atoms, positions in zip(structures, symmetrized_positions, strict=True):
+                atoms.set_positions(positions)
 
         self.active = True
         logger.info(
@@ -320,15 +341,6 @@ class MolecularSymmetry:
                 f"within tolerance {primary:g} Å."
             ) from exc
         return np.asarray(out.positions, dtype=np.float64)
-
-    def apply_user_geometry(self, atoms: Atoms, point_group: str | None = None) -> None:
-        """Project ``atoms`` onto ``point_group`` in place, or raise ValueError."""
-        pg = (point_group or self.policy.point_group or "").strip()
-        if not pg:
-            raise ValueError("A point group must be supplied to project the geometry.")
-
-        atoms.set_positions(self._compute_symmetrized_positions(atoms, pg))
-        self.resolved_point_group = pg
 
     def project_forces(self, atoms: Atoms, forces: NDArray[np.floating]) -> NDArray[np.float64]:
         """Project Cartesian forces onto the resolved point group."""
@@ -429,12 +441,32 @@ def project_assembled_hessian(
     hessian: NDArray[np.floating],
     calculator: Any | None = None,
     molecular_symmetry: MolecularSymmetry | None = None,
+    indices: Sequence[int] | None = None,
 ) -> NDArray[np.float64]:
     """Project an assembled Hessian when an active MolecularSymmetry is available."""
     hessian_arr = np.asarray(hessian, dtype=np.float64)
     symmetry = molecular_symmetry or molecular_symmetry_from_calculator(calculator)
     if symmetry is None or not symmetry.should_project:
         return hessian_arr
+
+    n_atoms = len(atoms)
+    if hessian_arr.shape != (3 * n_atoms, 3 * n_atoms):
+        return hessian_arr
+
+    if indices is not None:
+        idx_list = [int(i) for i in indices]
+        if len(idx_list) != n_atoms or set(idx_list) != set(range(n_atoms)):
+            return hessian_arr
+        if idx_list != list(range(n_atoms)):
+            pos_of_atom = [0] * n_atoms
+            for pos, atom_idx in enumerate(idx_list):
+                pos_of_atom[atom_idx] = pos
+            to_canonical = [3 * pos_of_atom[a] + c for a in range(n_atoms) for c in range(3)]
+            from_canonical = [3 * a + c for a in idx_list for c in range(3)]
+            canonical = hessian_arr[np.ix_(to_canonical, to_canonical)]
+            projected = symmetry.project_hessian(atoms, canonical)
+            return np.asarray(projected[np.ix_(from_canonical, from_canonical)], dtype=np.float64)
+
     return symmetry.project_hessian(atoms, hessian_arr)
 
 
@@ -443,6 +475,7 @@ def finalize_assembled_hessian(
     hessian: NDArray[np.floating],
     calculator: Any | None = None,
     molecular_symmetry: MolecularSymmetry | None = None,
+    indices: Sequence[int] | None = None,
 ) -> NDArray[np.float64]:
     """Symmetrize then project an assembled Hessian."""
     return project_assembled_hessian(
@@ -450,6 +483,7 @@ def finalize_assembled_hessian(
         symmetrize_hessian(hessian),
         calculator=calculator,
         molecular_symmetry=molecular_symmetry,
+        indices=indices,
     )
 
 

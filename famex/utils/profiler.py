@@ -93,14 +93,36 @@ class PerformanceProfiler:
         # GPU detection (must be done before memory info)
         self._gpu_available = is_cuda_available()
 
+        self._psutil_module: ModuleType | None = None
+        self._process: Any = None
+        self._prime_process()
+
         self._initial_memory = self._get_memory_info()
         self._memory_snapshots.append((self._start_time, self._initial_memory))
 
+    def _get_process(self) -> Any | None:
+        """Return cached psutil.Process for current PID, refreshing if psutil changed."""
+        psutil = _get_psutil()
+        if psutil is None:
+            return None
+        if self._process is None or self._psutil_module is not psutil:
+            self._psutil_module = psutil
+            self._process = psutil.Process(os.getpid())
+        return self._process
+
+    def _prime_process(self) -> None:
+        """Cache current process handle and prime CPU percent baseline."""
+        try:
+            process = self._get_process()
+            if process is not None:
+                process.cpu_percent()
+        except (OSError, AttributeError, RuntimeError):
+            self._process = None
+
     def _get_memory_info(self) -> MemoryInfo:
         """Get current memory usage information."""
-        psutil = _get_psutil()
-        if psutil is not None:
-            process = psutil.Process(os.getpid())
+        process = self._get_process()
+        if process is not None:
             ram_info = process.memory_info()
             ram_mb = ram_info.rss / 1024 / 1024  # Convert to MB
             ram_percent = process.memory_percent()
@@ -219,10 +241,10 @@ class PerformanceProfiler:
 
         stats = {
             "initial_mb": initial_ram,
-            "peak_mb": max(ram_values) if ram_values else 0,
-            "final_mb": ram_values[-1] if ram_values else 0,
-            "delta_mb": (ram_values[-1] - initial_ram) if ram_values else 0,
-            "avg_mb": sum(ram_values) / len(ram_values) if ram_values else 0,
+            "peak_mb": max(ram_values),
+            "final_mb": ram_values[-1],
+            "delta_mb": ram_values[-1] - initial_ram,
+            "avg_mb": sum(ram_values) / len(ram_values),
             "snapshots": len(self._memory_snapshots),
         }
 
@@ -247,7 +269,9 @@ class PerformanceProfiler:
             return {"error": "psutil not available"}
 
         try:
-            process = psutil.Process(os.getpid())
+            process = self._get_process()
+            if process is None:
+                return {"error": "psutil not available"}
             cpu_percent = process.cpu_percent()
 
             stats = {

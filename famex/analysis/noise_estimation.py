@@ -7,13 +7,15 @@ calculation strategies to select optimal methods and parameters.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
 from famex.analysis.hessian import CalculatorProtocol
 from famex.analysis.symmetry import unwrap_symmetry_calculator
-from famex.analysis.utils import validate_indices
+from famex.analysis.utils import validate_adaptive_delta_params, validate_indices
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -129,8 +131,9 @@ def estimate_force_noise(
     generator = rng if rng is not None else np.random.default_rng()
     raw_calculator = unwrap_symmetry_calculator(calculator)
 
-    # Get reference forces
+    # Get reference forces (unconstrained PES)
     atoms_ref = atoms.copy()
+    atoms_ref.set_constraint()
     atoms_ref.calc = raw_calculator
     forces_ref = np.asarray(atoms_ref.get_forces(), dtype=np.float64)[indices].flatten()
     if not np.all(np.isfinite(forces_ref)):
@@ -143,11 +146,13 @@ def estimate_force_noise(
 
         try:
             atoms_plus = atoms.copy()
+            atoms_plus.set_constraint()
             atoms_plus.positions = atoms.positions + perturb
             atoms_plus.calc = raw_calculator
             forces_plus = np.asarray(atoms_plus.get_forces(), dtype=np.float64)[indices].flatten()
 
             atoms_minus = atoms.copy()
+            atoms_minus.set_constraint()
             atoms_minus.positions = atoms.positions - perturb
             atoms_minus.calc = raw_calculator
             forces_minus = np.asarray(atoms_minus.get_forces(), dtype=np.float64)[indices].flatten()
@@ -181,39 +186,20 @@ def _search_optimal_delta(
     target_noise: float = 1e-5,
     max_iterations: int = 5,
     indices: list[int] | None = None,
-    verbose: int = 0,
     n_workers: int | None = None,
 ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64]]:
-    """Search for optimal delta and return ``(delta, noise, H(delta), H(delta/2))``."""
-    min_delta, max_delta = delta_range
+    """Search for optimal delta and return ``(delta, noise, H(delta), H(delta/2))``.
 
-    if (
-        not np.isfinite(min_delta)
-        or not np.isfinite(max_delta)
-        or min_delta <= 0
-        or max_delta <= 0
-        or min_delta >= max_delta
-    ):
-        msg = (
-            f"Invalid delta_range: require 0 < min_delta < max_delta, "
-            f"got ({min_delta}, {max_delta})"
-        )
-        raise ValueError(msg)
+    Uses golden-section bracketing in log-delta space so both truncation-dominated
+    (large delta) and force-noise-dominated (small delta) regimes converge toward
+    the minimum-noise step size across the full ``delta_range``.
+    """
+    min_delta, max_delta = validate_adaptive_delta_params(delta_range, target_noise, max_iterations)
 
     if method not in _RICHARDSON_ORDERS:
         supported = ", ".join(f"'{m}'" for m in _RICHARDSON_ORDERS)
         msg = f"Unknown method '{method}', use one of {supported}"
         raise ValueError(msg)
-
-    if (
-        isinstance(max_iterations, bool)
-        or not isinstance(max_iterations, (int, np.integer))
-        or int(max_iterations) < 1
-    ):
-        raise ValueError(f"max_iterations must be >= 1, got {max_iterations!r}")
-
-    if not np.isfinite(target_noise) or target_noise < 0:
-        raise ValueError(f"target_noise must be non-negative and finite, got {target_noise}")
 
     indices = validate_indices(atoms, indices)
     order = _RICHARDSON_ORDERS[method]
@@ -223,13 +209,28 @@ def _search_optimal_delta(
     best_hessian_current: NDArray[np.float64] | None = None
     best_hessian_half: NDArray[np.float64] | None = None
 
-    current_low = float(min_delta)
-    current_high = float(max_delta)
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    log_low = math.log(min_delta)
+    log_high = math.log(max_delta)
+
+    x1 = log_high - phi * (log_high - log_low)
+    x2 = log_low + phi * (log_high - log_low)
+    noise1: float | None = None
+    noise2: float | None = None
+    eval1_done = False
+    eval2_done = False
 
     for iteration in range(int(max_iterations)):
-        current_delta = (current_low + current_high) / 2.0
-        half_delta = current_delta / 2.0
+        if not eval1_done:
+            slot = 1
+            current_delta = math.exp(x1)
+        elif not eval2_done:
+            slot = 2
+            current_delta = math.exp(x2)
+        else:
+            break
 
+        half_delta = current_delta / 2.0
         logger.info(
             "Iteration %s: trying delta=%.4f, half=%.4f",
             iteration + 1,
@@ -237,6 +238,7 @@ def _search_optimal_delta(
             half_delta,
         )
 
+        noise_estimate: float | None = None
         try:
             hessian_current = _compute_hessian_at_delta(
                 atoms, calculator, current_delta, method, indices, n_workers=n_workers
@@ -260,11 +262,6 @@ def _search_optimal_delta(
             if noise_estimate <= target_noise:
                 break
 
-            current_high = current_delta
-
-            if current_high - current_low < min_delta * 0.1:
-                break
-
         except (
             RuntimeError,
             ValueError,
@@ -273,7 +270,43 @@ def _search_optimal_delta(
             FloatingPointError,
         ) as e:
             logger.warning("Failed to compute at delta=%.4f: %s", current_delta, e, exc_info=True)
-            current_high = current_delta
+            noise_estimate = None
+
+        if slot == 1:
+            noise1 = noise_estimate
+            eval1_done = True
+        else:
+            noise2 = noise_estimate
+            eval2_done = True
+
+        if eval1_done and eval2_done:
+            if noise1 is None and noise2 is None:
+                log_high = x1
+                x1 = log_high - phi * (log_high - log_low)
+                x2 = log_low + phi * (log_high - log_low)
+                noise1 = None
+                noise2 = None
+                eval1_done = False
+                eval2_done = False
+            elif noise2 is None or (noise1 is not None and noise1 <= noise2):
+                log_high = x2
+                x2 = x1
+                noise2 = noise1
+                eval2_done = True
+                x1 = log_high - phi * (log_high - log_low)
+                noise1 = None
+                eval1_done = False
+            else:
+                log_low = x1
+                x1 = x2
+                noise1 = noise2
+                eval1_done = True
+                x2 = log_low + phi * (log_high - log_low)
+                noise2 = None
+                eval2_done = False
+
+            if math.exp(log_high) - math.exp(log_low) < min_delta * 0.1:
+                break
 
     if best_delta is None or best_hessian_current is None or best_hessian_half is None:
         raise RuntimeError(
@@ -298,8 +331,9 @@ def estimate_optimal_delta(
 ) -> tuple[float, float]:
     """Estimate optimal delta for finite difference Hessian calculation.
 
-    Uses binary search with order-matched Richardson extrapolation error to
-    find a delta that achieves ``target_noise`` or minimizes estimated noise.
+    Uses golden-section search in log-delta space with order-matched Richardson
+    extrapolation error to find a delta that achieves ``target_noise`` or
+    minimizes estimated noise.
 
     Parameters
     ----------
@@ -314,12 +348,12 @@ def estimate_optimal_delta(
     target_noise : float, default 1e-5
         Target noise level in eV/Å²
     max_iterations : int, default 5
-        Maximum binary search iterations (>= 1)
+        Maximum search iterations (>= 1)
     indices : list[int], optional
         Indices of atoms to include
         If None, all atoms are included
     verbose : int, default 0
-        Verbosity level
+        Verbosity level (retained for API compatibility)
     n_workers : int, optional
         Number of parallel worker threads forwarded to ``HessianCalculator``
 
@@ -341,6 +375,7 @@ def estimate_optimal_delta(
     >>> hessian_calc = HessianCalculator(atoms, calc, delta=opt_delta)
     >>> hessian = hessian_calc.calculate_numerical_hessian()
     """
+    _ = verbose
     best_delta, best_noise, _h_cur, _h_half = _search_optimal_delta(
         atoms=atoms,
         calculator=calculator,
@@ -349,7 +384,6 @@ def estimate_optimal_delta(
         target_noise=target_noise,
         max_iterations=max_iterations,
         indices=indices,
-        verbose=verbose,
         n_workers=n_workers,
     )
     return best_delta, best_noise

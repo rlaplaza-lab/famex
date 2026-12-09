@@ -9,10 +9,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_MACE, DEFAULT_MACE_MODEL
 from famex.backends.dependencies import deps
 from famex.backends.mace_compat import format_mace_e3nn_conflict_message, is_mace_e3nn_error
+from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.core.exceptions import FAMEXError
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
@@ -111,6 +113,10 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         self,
         model_name: str | None = None,
         device: str | None = None,
+        charge: int | None = None,
+        mult: int | None = None,
+        default_charge: int = 0,
+        default_spin: int = 1,
         **kwargs: Any,
     ) -> None:
         """Initialize MACE potential calculator.
@@ -125,6 +131,14 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             - "mace-off23": Organic chemistry models (small, medium, large)
         device : str, optional
             Device to run computations on ('cpu', 'cuda'). Auto-detected if None.
+        charge : int, optional
+            Explicit total charge (overrides ``atoms.info`` when provided).
+        mult : int, optional
+            Explicit spin multiplicity (overrides ``atoms.info`` when provided).
+        default_charge : int, default 0
+            Fallback charge when neither explicit ``charge`` nor ``atoms.info`` is set.
+        default_spin : int, default 1
+            Fallback spin multiplicity when neither explicit ``mult`` nor ``atoms.info`` is set.
         **kwargs : dict
             Additional arguments passed to Calculator
 
@@ -133,6 +147,10 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             model_name = DEFAULT_MACE_MODEL
         self._calc: Any | None = None
         self._init_torchsim_batch_state()
+        self.charge = charge
+        self.mult = mult
+        self.default_charge = int(default_charge)
+        self.default_spin = int(default_spin)
 
         super().__init__(
             backend=BACKEND_MACE,
@@ -140,6 +158,23 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             device=device,
             **kwargs,
         )
+
+    def _prepare_atoms_charge_spin(self, atoms: Atoms) -> None:
+        charge, mult = self._resolve_charge_mult(atoms)
+        overwrite_charge = getattr(self, "charge", None) is not None
+        overwrite_spin = getattr(self, "mult", None) is not None
+        if overwrite_charge and overwrite_spin:
+            ensure_atoms_charge_spin(atoms, charge, mult, overwrite=True)
+        else:
+            ensure_atoms_charge_spin(atoms, charge, mult, overwrite=False)
+            if overwrite_charge:
+                atoms.info["charge"] = charge
+            if overwrite_spin:
+                atoms.info["spin"] = mult
+
+    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
+        for atoms in atoms_list:
+            self._prepare_atoms_charge_spin(atoms)
 
     def _raise_e3nn_conflict(
         self, error: BaseException, *, hessian: bool = False, context: str
@@ -156,6 +191,7 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
 
         try:
             deps.require("torch", purpose="MACE backend")
+            deps.require(BACKEND_MACE, purpose="MACE backend")
 
             family, model_size = parse_mace_model_name(self.model_name)
             with quiet_backend_loading(
@@ -224,29 +260,37 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         self,
         atoms: Atoms | None = None,
         properties: Sequence[str] | None = None,
-        system_changes: Any = None,
+        system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using the MACE calculator."""
-        super().calculate(atoms, properties, system_changes)
+        props = list(properties) if properties is not None else ["energy", "forces"]
+        changes = all_changes if system_changes is None else system_changes
+        super().calculate(atoms, props, changes)
 
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
         calc = self._require_calc()
 
         try:
-            calc.calculate(self.atoms, properties, system_changes)
+            calc.calculate(target, props, changes)
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, context="calculation")
             logger.debug("Unexpected error during MACE calculation", exc_info=True)
             raise
 
-        self.results = calc.results.copy()
+        self._record_results(target, **calc.results)
 
     def get_potential_energy(
         self, atoms: Atoms | None = None, force_consistent: bool = False
     ) -> float:
         """Get potential energy."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
         try:
-            return super().get_potential_energy(atoms, force_consistent)
+            return super().get_potential_energy(target, force_consistent)
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, context="energy calculation")
@@ -255,8 +299,12 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces on atoms."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
         try:
-            forces = super().get_forces(atoms)
+            forces = super().get_forces(target)
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, context="force calculation")
@@ -284,6 +332,8 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         """
         if atoms is not None:
             self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
 
         calc = self._require_calc()
 
@@ -297,12 +347,7 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             raise NotImplementedError(msg)
 
         try:
-            if self.atoms is None:
-                raise ValueError("atoms cannot be None")
-            hessian = calc.get_hessian(atoms=self.atoms)
-            n_atoms = len(self.atoms)
-            if hasattr(hessian, "shape") and hessian.shape == (3 * n_atoms, n_atoms, 3):
-                hessian = hessian.reshape(3 * n_atoms, 3 * n_atoms)
+            hessian = calc.get_hessian(atoms=target)
             return self._finalize_hessian(np.asarray(hessian, dtype=np.float64))
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):

@@ -94,16 +94,28 @@ def test_hessian_sign_convention_on_harmonic_potential() -> None:
 
 
 def _aimnet2_model_available() -> bool:
-    """Check if torch and the AIMNet2 model can be loaded."""
+    """Check if torch and a locally cached AIMNet2 model exist without downloading."""
     if not _torch_available():
         return False
     try:
-        from famex.potentials.aimnet2_potential import get_model_path
+        from pathlib import Path
 
-        get_model_path("aimnet2")
-    except (ImportError, RuntimeError):
+        from famex.backends.cache import get_model_cache
+        from famex.core.exceptions import FAMEXError
+        from famex.potentials.aimnet2_potential import MODEL_REGISTRY
+
+        default_cache_dir = Path.home() / ".famex" / "cache" / "models"
+        if not (default_cache_dir / "metadata.json").is_file():
+            return False
+        model_rel = MODEL_REGISTRY["aimnet2"]
+        if not model_rel.endswith(".jpt"):
+            model_rel = f"{model_rel}.jpt"
+        cache_key = f"aimnet2/{model_rel}"
+        model_url = f"https://github.com/zubatyuk/aimnet-model-zoo/raw/main/{model_rel}"
+        cached = get_model_cache().get_cached_model(cache_key, model_url)
+        return cached is not None and cached.is_file()
+    except (ImportError, RuntimeError, OSError, FAMEXError):
         return False
-    return True
 
 
 def _water_equilibrium() -> tuple[np.ndarray, np.ndarray]:
@@ -121,7 +133,9 @@ def _water_equilibrium() -> tuple[np.ndarray, np.ndarray]:
     return pos, numbers
 
 
-@pytest.mark.skipif(not _aimnet2_model_available(), reason="AIMNet2 model not available")
+@pytest.mark.integration
+@pytest.mark.slow
+@pytest.mark.skipif(not _aimnet2_model_available(), reason="AIMNet2 model not cached locally")
 class TestAIMNet2AnalyticalHessian:
     """Integration tests for the analytical Hessian against the real model."""
 
@@ -320,6 +334,7 @@ class TestAIMNet2AnalyticalHessian:
         assert not np.any(np.isnan(H)), "Hessian contains NaN"
 
 
+@pytest.mark.integration
 def test_make_analytical_hessian_function_eligibility() -> None:
     """sella-analytical: validate_calculator_supports_hessian should accept aimnet2."""
     if not _aimnet2_model_available():

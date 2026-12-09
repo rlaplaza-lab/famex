@@ -496,3 +496,134 @@ class TestPotentialRegressionFixes:
         assert len(calc.atoms) == 2
         assert "energy" in calc.results
         assert "forces" in calc.results
+
+    def test_record_results_clears_stale_properties_on_geometry_change(self):
+        atoms1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        atoms2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.20, 0.0, 0.0]])
+
+        pot = BasePotential()
+        backend = MagicMock()
+        backend.get_potential_energy.return_value = -1.0
+        backend.get_forces.return_value = np.zeros((2, 3))
+        pot._calc = backend
+
+        assert pot.get_potential_energy(atoms1) == pytest.approx(-1.0)
+        assert pot.get_property("energy", atoms1, allow_calculation=False) == pytest.approx(-1.0)
+
+        # Computing forces for a new geometry must clear stale energy from atoms1.
+        pot.get_forces(atoms2)
+        assert pot.get_property("forces", atoms2, allow_calculation=False) is not None
+        assert pot.get_property("energy", atoms2, allow_calculation=False) is None
+
+        # Computing energy for the same atoms2 keeps forces alongside energy.
+        pot.get_potential_energy(atoms2)
+        assert pot.get_property("energy", atoms2, allow_calculation=False) == pytest.approx(-1.0)
+        assert pot.get_property("forces", atoms2, allow_calculation=False) is not None
+
+    def test_mace_charge_spin_propagation_and_deps_require(self):
+        from famex.backends.constants import BACKEND_MACE
+        from famex.core.exceptions import DependencyError
+        from famex.potentials.mace_potential import MACEPotential
+
+        pot = MACEPotential(device="cpu", charge=-1, mult=2, default_charge=0, default_spin=1)
+        mock_calc = MagicMock()
+        mock_calc.results = {"energy": -2.0, "forces": np.zeros((2, 3))}
+        mock_calc.get_potential_energy.return_value = -2.0
+        mock_calc.get_forces.return_value = np.zeros((2, 3))
+        mock_calc.get_hessian.return_value = np.eye(6)
+        pot._calc = mock_calc
+
+        a1 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        pot.calculate(a1)
+        assert a1.info["charge"] == -1
+        assert a1.info["spin"] == 2
+        # Default properties and non-None system_changes must be forwarded.
+        call_args = mock_calc.calculate.call_args.args
+        assert call_args[1] == ["energy", "forces"]
+        assert call_args[2] is not None
+
+        a2 = Atoms("H2", positions=[[0, 0, 0], [0.80, 0, 0]])
+        pot.get_potential_energy(a2)
+        assert a2.info["charge"] == -1 and a2.info["spin"] == 2
+
+        a3 = Atoms("H2", positions=[[0, 0, 0], [0.85, 0, 0]])
+        pot.get_forces(a3)
+        assert a3.info["charge"] == -1 and a3.info["spin"] == 2
+
+        a4 = Atoms("H2", positions=[[0, 0, 0], [0.90, 0, 0]])
+        pot.get_hessian(a4)
+        assert a4.info["charge"] == -1 and a4.info["spin"] == 2
+
+        a5 = Atoms("H2", positions=[[0, 0, 0], [0.95, 0, 0]])
+        pot._prepare_batch_atoms([a5])
+        assert a5.info["charge"] == -1 and a5.info["spin"] == 2
+
+        # _load_calculator must call deps.require(BACKEND_MACE, ...)
+        pot_unloaded = MACEPotential(device="cpu")
+        required: list[str] = []
+
+        def _fake_require(name: str, purpose: str = "") -> object:
+            required.append(name)
+            if name == BACKEND_MACE:
+                raise DependencyError(BACKEND_MACE, purpose, "pip install mace-torch")
+            return MagicMock()
+
+        with (
+            patch("famex.potentials.mace_potential.deps.require", side_effect=_fake_require),
+            pytest.raises(DependencyError),
+        ):
+            pot_unloaded._load_calculator()
+        assert BACKEND_MACE in required
+
+    def test_orb_non_conservative_fd_hessian_records_results_and_uses_backend_orb_dep(self):
+        from famex.backends.constants import BACKEND_ORB
+        from famex.potentials.orb_potential import OrbPotential
+
+        with patch("famex.potentials.orb_potential.deps") as mock_deps:
+            mock_deps.require.return_value = MagicMock()
+            pot = OrbPotential(device="cpu")
+            req_names = [call.args[0] for call in mock_deps.require.call_args_list]
+            assert BACKEND_ORB in req_names
+            assert not hasattr(pot, "spin")
+
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        mock_calc = MagicMock()
+        mock_calc.conservative = False
+        pot._calc = mock_calc
+        fd = np.eye(6, dtype=np.float64)
+        with patch.object(OrbPotential, "_hessian_via_finite_differences", return_value=fd):
+            hess = pot.get_hessian(atoms)
+        np.testing.assert_allclose(hess, fd)
+        assert "hessian" in pot.results
+        assert pot.get_property("hessian", atoms, allow_calculation=False) is not None
+
+    def test_tblite_unknown_property_raises_without_loading_and_backend_props_record_results(self):
+        from famex.potentials.tblite_potential import TBLitePotential
+
+        pot = TBLitePotential()
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        with (
+            patch.object(TBLitePotential, "_load_calculator") as mock_load,
+            pytest.raises(KeyError, match="hessian"),
+        ):
+            pot.get_property("hessian", atoms)
+        mock_load.assert_not_called()
+
+        mock_calc = MagicMock()
+        mock_calc.get_charges.return_value = np.array([0.0, 0.0])
+        pot._calc = mock_calc
+        charges = pot.get_charges(atoms)
+        np.testing.assert_array_equal(charges, np.array([0.0, 0.0]))
+        assert pot.get_property("charges", atoms, allow_calculation=False) is not None
+
+    def test_fairchem_install_spec_uses_version_pin(self):
+        from famex.backends.constants import (
+            BACKEND_UMA,
+            FAIRCHEM_INSTALL,
+            format_install_command,
+            install_package_spec,
+        )
+
+        assert FAIRCHEM_INSTALL in install_package_spec(BACKEND_UMA)
+        assert FAIRCHEM_INSTALL in install_package_spec("fairchem")
+        assert FAIRCHEM_INSTALL in format_install_command(BACKEND_UMA)

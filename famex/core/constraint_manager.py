@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-import weakref
 from typing import Any
 
 from ase import Atoms
 
 from famex.constraints.parser import parse_constraints
+
+_MANAGED_ATTR = "_famex_managed"
+
+
+def _is_managed_constraint(constraint: Any) -> bool:
+    return getattr(constraint, _MANAGED_ATTR, False) is True
 
 
 class ConstraintManager:
@@ -16,43 +21,23 @@ class ConstraintManager:
     def __init__(
         self,
         constraints_spec: str | list | dict | None = None,
-        cache_parsed: bool = True,
     ) -> None:
         self.constraints_spec = constraints_spec
-        self.cache_parsed = cache_parsed
-        self._cached_constraints: list[Any] | None = None
-        self._cached_atoms_ref: weakref.ReferenceType[Atoms] | None = None
-
-    def _can_cache_constraints(self) -> bool:
-        if not self.cache_parsed or not isinstance(self.constraints_spec, list):
-            return False
-        if not self.constraints_spec:
-            return False
-
-        return all(hasattr(constraint, "adjust_positions") for constraint in self.constraints_spec)
 
     def apply_constraints(self, atoms: Atoms) -> list[Any]:
+        """Apply Explorer-managed constraints idempotently while preserving user constraints."""
         if self.constraints_spec is None:
             return []
 
-        can_cache = self._can_cache_constraints()
-        if (
-            can_cache
-            and self._cached_constraints is not None
-            and self._cached_atoms_ref is not None
-        ):
-            if self._cached_atoms_ref() is atoms:
-                constraints = self._cached_constraints.copy()
-                atoms.set_constraint(constraints)
-                return constraints
+        existing = list(getattr(atoms, "constraints", []) or [])
+        user_constraints = [c for c in existing if not _is_managed_constraint(c)]
+        atoms.set_constraint(user_constraints)
 
-        constraints = parse_constraints(self.constraints_spec, atoms, verbose=0)
-
-        if can_cache:
-            self._cached_constraints = constraints.copy()
+        n_user = len(user_constraints)
+        all_constraints = parse_constraints(self.constraints_spec, atoms, verbose=0)
+        for constraint in all_constraints[n_user:]:
             try:
-                self._cached_atoms_ref = weakref.ref(atoms)
-            except TypeError:
-                self._cached_atoms_ref = None
-
-        return constraints
+                setattr(constraint, _MANAGED_ATTR, True)
+            except AttributeError:
+                pass
+        return all_constraints

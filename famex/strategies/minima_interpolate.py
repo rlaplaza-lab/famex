@@ -8,6 +8,7 @@ from typing import Any, cast
 from ase import Atoms
 
 from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
+from famex.analysis.symmetry import molecular_symmetry_from_calculator
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
@@ -206,7 +207,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         if any(summary is not None for summary in cleanup_summaries):
             result["frequency_cleanup"] = cleanup_summaries
 
-        return result
+        return self._merge_profiler_results(result)
 
     def _can_use_batched_lbfgs(
         self,
@@ -220,6 +221,10 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         """Return True only when TorchSim batched LBFGS matches serial semantics."""
         optimizer_key = local_optimizer_name.lower().replace("-", "").replace("_", "")
         if optimizer_key != "lbfgs" or record_history or cleanup_frequencies:
+            return False
+        calc = next((atoms.calc for atoms in path if atoms.calc is not None), None)
+        sym = molecular_symmetry_from_calculator(calc)
+        if sym is not None and sym.should_project:
             return False
         if any(getattr(atoms, "constraints", None) for atoms in path):
             return False

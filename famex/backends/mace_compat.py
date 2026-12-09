@@ -32,12 +32,12 @@ def format_mace_e3nn_conflict_message(exc: BaseException, *, hessian: bool = Fal
     )
     return (
         f"MACE compatibility issue with e3nn versions. "
-        f"MACE 0.3.14 was built with e3nn=={MACE_BUILT_E3NN_VERSION}, but e3nn "
+        f"This MACE installation expects e3nn=={MACE_BUILT_E3NN_VERSION}, but e3nn "
         f"{get_e3nn_version()} is installed. "
         f"This causes serialization format incompatibilities. "
         f"\n\nWorkaround options:"
         f"\n1. Use a separate environment with e3nn=={MACE_BUILT_E3NN_VERSION} for MACE"
         f"{option2}"
-        f"\n3. Wait for MACE update compatible with e3nn 0.5+"
+        f"\n3. Upgrade mace-torch to a release compatible with e3nn 0.5+"
         f"\n\nOriginal error: {exc}"
     )

@@ -119,7 +119,7 @@ def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> None:
                 "twoended.xyz",
             ],
             "twoended.xyz",
-            False,  # multi-structure minima do not always emit a frequency JSON
+            False,  # multi-structure minima writes a list of frequency dicts, not a single dict
             False,
         ),
         (

@@ -39,14 +39,16 @@ def diagonalize_mass_weighted_hessian(
     Returns
     -------
     tuple[NDArray[np.float64], NDArray[np.float64]]
-        Frequencies in cm^-1 and mass-weighted normal mode eigenvectors.
+        Frequencies in cm^-1 and normalized Cartesian normal mode vectors
+        (shape ``(3N, 3N)``, one mode per column).
         Frequencies are signed: positive for real modes, negative for imaginary.
 
     Notes
     -----
     - Uses ASE's VibrationsData.from_2d() for consistency
     - Frequencies follow ASE's convention, normalized to signed real cm^-1 values
-    - Normal modes come from mass-weighted Hessian diagonalization (ASE convention)
+    - Normal modes are normalized Cartesian displacement vectors obtained from
+      mass-weighted Hessian diagonalization (ASE convention)
 
     """
     # Use ASE's VibrationsData for consistency

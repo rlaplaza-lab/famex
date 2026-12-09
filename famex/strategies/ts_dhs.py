@@ -10,6 +10,13 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.constants import (
+    DEFAULT_DHS_DIST_TOL,
+    DEFAULT_DHS_LARGE_STEP,
+    DEFAULT_DHS_SMALL_STEP,
+    DEFAULT_FMAX,
+)
+from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import (
     copy_labeled_frame,
     finalize_ts_frequency_result,
@@ -41,7 +48,7 @@ def distance_constrained_minimize(
     atoms: Atoms,
     pivot: Atoms,
     *,
-    fmax: float = 0.05,
+    fmax: float = DEFAULT_FMAX,
     max_steps: int = 50,
     trust_radius: float = 0.1,
 ) -> bool:
@@ -64,7 +71,7 @@ def distance_constrained_minimize(
 
     for _ in range(max_steps):
         tangential = _project_orthogonal_to_vector(forces, atoms.positions - pivot_pos)
-        if float(np.max(np.abs(tangential))) < fmax:
+        if max_atomic_force(tangential) < fmax:
             return True
 
         tangential_norm = float(np.linalg.norm(tangential))
@@ -107,7 +114,7 @@ def distance_constrained_minimize(
             return False
 
     tangential = _project_orthogonal_to_vector(forces, atoms.positions - pivot_pos)
-    return float(np.max(np.abs(tangential))) < fmax
+    return max_atomic_force(tangential) < fmax
 
 
 class MultiStructureTSDHSStrategy(BaseStrategy):
@@ -131,16 +138,16 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: list[Atoms],
-        fmax: float = 0.05,
+        fmax: float = DEFAULT_FMAX,
         steps: int = 200,
         validate_ts: bool = False,
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
-        dist_tol: float = 0.5,
-        large_step: float = 0.2,
-        small_step: float = 0.05,
+        dist_tol: float = DEFAULT_DHS_DIST_TOL,
+        large_step: float = DEFAULT_DHS_LARGE_STEP,
+        small_step: float = DEFAULT_DHS_SMALL_STEP,
         switch_thresh: float = 1.5,
-        constrain_fmax: float = 0.05,
+        constrain_fmax: float = DEFAULT_FMAX,
         constrain_steps: int = 50,
         trust_radius: float = 0.1,
         **kwargs: Any,
@@ -236,11 +243,6 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         ts_guess = left if left_energy >= right_energy else right
 
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
-        resolved_cleanup = (
-            cleanup_frequencies
-            if cleanup_frequencies is not None
-            else run_extra.get("cleanup_frequencies")
-        )
         ts_kwargs = {
             k: v
             for k, v in run_extra.items()
@@ -249,23 +251,24 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 "local_optimizer_name",
                 "max_macro_steps",
                 "ts_refinement_steps",
-                "cleanup_frequencies",
             }
         }
-        ts_result = LocalTSStrategy(self.explorer).run(
+        ts_result = LocalTSStrategy(self.explorer, profiler=self.profiler).run(
             [ts_guess],
             fmax=fmax,
             steps=int(run_extra.get("ts_refinement_steps", 500)),
             local_optimizer_name=local_optimizer_name,
             calculate_frequencies=calculate_frequencies,
-            cleanup_frequencies=resolved_cleanup,
+            cleanup_frequencies=cleanup_frequencies,
             **ts_kwargs,
         )
 
         optimized_atoms = cast(Atoms | list[Atoms], ts_result["optimized_atoms"])
+        raw_steps = ts_result.get("steps_taken")
+        steps_taken = int(raw_steps) if isinstance(raw_steps, int | float) else 0
         result = self.prepare_result(
             optimized_atoms,
-            steps_taken=ts_result.get("steps_taken", 0),
+            steps_taken=steps_taken,
             converged=bool(ts_result.get("converged", False)),
             dhs_distance=_euclidean_distance(left, right),
             dhs_converged=converged_bracket,
@@ -280,7 +283,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         if search_path:
             result["search_path"] = search_path
         take_optimization_trajectory(result, ts_result)
-        return result
+        return self._merge_profiler_results(result)
 
 
 REGISTRY.register(MultiStructureTSDHSStrategy)

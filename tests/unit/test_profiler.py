@@ -258,3 +258,25 @@ class TestPerformanceProfiler:
 
         assert "exception_test" in profiler._timings
         assert len(profiler._timings["exception_test"]) == 1
+
+    def test_caches_and_primes_psutil_process_for_cpu_percent(self, monkeypatch):
+        mock_process = MagicMock()
+        mock_process.memory_info.return_value = MagicMock(rss=32 * 1024 * 1024)
+        mock_process.memory_percent.return_value = 0.5
+        mock_process.cpu_percent.side_effect = [0.0, 42.5]
+
+        mock_psutil = MagicMock()
+        mock_psutil.Process.return_value = mock_process
+        mock_psutil.virtual_memory.return_value = MagicMock(
+            total=1024 * 1024 * 1024, available=512 * 1024 * 1024, percent=50.0
+        )
+        monkeypatch.setattr("famex.utils.profiler._get_psutil", lambda: mock_psutil)
+
+        profiler = PerformanceProfiler()
+        # Process created once and primed with cpu_percent() in __init__.
+        assert mock_psutil.Process.call_count == 1
+        assert mock_process.cpu_percent.call_count == 1
+
+        summary = profiler.get_summary()
+        assert mock_psutil.Process.call_count == 1
+        assert summary["resources"]["cpu_percent"] == pytest.approx(42.5)

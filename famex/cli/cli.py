@@ -65,13 +65,6 @@ def _strategy_choices(target: str) -> list[str]:
     return list(CLI_TARGET_STRATEGIES[target])
 
 
-def _validate_temperature(ctx: Any, _param: Any, value: float) -> float:
-    if value is not None and (not math.isfinite(value) or value <= 0):
-        msg = f"Temperature must be a positive finite number, got {value} K"
-        raise click.BadParameter(msg)
-    return value
-
-
 def _validate_positive_float(
     _ctx: Any, param: click.Parameter, value: float | None
 ) -> float | None:
@@ -117,7 +110,6 @@ def _handle_frequency_results(
         return
 
     freq_analysis = results["frequency_analysis"]
-    freq_warnings: list[str] | None = None
     if isinstance(freq_analysis, dict):
         freq_warnings = validate_frequency_analysis(freq_analysis)
         _echo_frequency_warnings(freq_warnings)
@@ -155,7 +147,7 @@ def _handle_frequency_results(
     save_results_json(
         results,
         output_path,
-        frequency_warnings=freq_warnings,
+        frequency_warnings=None,
         validate_frequency=False,
     )
 
@@ -587,12 +579,6 @@ def _prepare_and_run(
     mode_amplitude: float,
 ) -> None:
     """Create and run the explorer inside the loading context, then save outputs."""
-    if output is not None:
-        try:
-            validate_output_path(output)
-        except PathSecurityError as exc:
-            raise click.BadParameter(str(exc)) from exc
-
     with ctx:
         explorer = create_explorer()
         if dry_run:
@@ -878,7 +864,7 @@ def _common_explorer_options(*, include_freq: bool = True) -> Callable[[Any], An
                         type=float,
                         default=STANDARD_TEMPERATURE_K,
                         show_default=True,
-                        callback=_validate_temperature,
+                        callback=_validate_positive_float,
                         help="Temperature in Kelvin for thermodynamic calculations (must be > 0)",
                     ),
                 ]
@@ -1349,8 +1335,6 @@ def ts(
         mode_amplitude,
         mode_indices,
     )
-    dist_default = DEFAULT_DHS_DIST_TOL if strategy == "dhs" else 0.1
-    step_default = DEFAULT_DHS_LARGE_STEP if strategy == "dhs" else 0.1
 
     def _ts_run_kwargs(_exp: Explorer) -> dict[str, Any]:
         return {
@@ -1366,14 +1350,14 @@ def ts(
             "spring_constant": spring_constant if strategy == "cineb" else None,
             "max_images": max_images if strategy == "growing_string" else None,
             "distance_threshold": (
-                (distance_threshold if distance_threshold is not None else dist_default)
-                if strategy in ("growing_string", "dhs")
-                else None
+                (distance_threshold if distance_threshold is not None else 0.1)
+                if strategy == "growing_string"
+                else (distance_threshold if strategy == "dhs" else None)
             ),
             "step_size": (
-                (step_size if step_size is not None else step_default)
-                if strategy in ("growing_string", "dhs")
-                else None
+                (step_size if step_size is not None else 0.1)
+                if strategy == "growing_string"
+                else (step_size if strategy == "dhs" else None)
             ),
             "dhs_small_step": dhs_small_step if strategy == "dhs" else None,
             "dhs_switch_thresh": dhs_switch_thresh if strategy == "dhs" else None,
@@ -1608,9 +1592,7 @@ def path(
                 charge=default_charge,
                 spin=default_spin,
             )
-    except ImportError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except (ValueError, RuntimeError) as exc:
+    except RuntimeError as exc:
         raise click.BadParameter(str(exc)) from exc
 
     warnings = _raise_or_warn_strategy_requirements(

@@ -185,13 +185,15 @@ def _embed_component(
     rng: np.random.Generator,
     *,
     deterministic: bool,
-    bounds: tuple[np.ndarray, np.ndarray] | None = None,
-    targets: list[tuple[int, int, float]] | None = None,
+    bounds: tuple[np.ndarray, np.ndarray] | None,
+    targets: list[tuple[int, int, float]],
 ) -> np.ndarray:
     m = len(indices)
     if m == 1:
         return np.zeros((1, 3), dtype=float)
-    lower, upper = bounds if bounds is not None else distance_bounds(graph, params, indices)
+    if bounds is None:
+        raise ValueError("Distance bounds are required for multi-atom components")
+    lower, upper = bounds
     dist = _sample_distances(lower, upper, rng, deterministic=deterministic)
     try:
         coords = _classical_mds(dist)
@@ -200,13 +202,6 @@ def _embed_component(
     except (np.linalg.LinAlgError, ValueError):
         coords = _line_fallback(indices, graph, params)
 
-    if targets is None:
-        g2l = {global_i: local_i for local_i, global_i in enumerate(indices)}
-        targets = [
-            (g2l[i], g2l[j], bond_length(params[i], params[j], order))
-            for i, j, order in graph.bonds
-            if i in g2l and j in g2l
-        ]
     coords = _polish(coords, targets)
     _separate_clashes(coords)
     return coords
@@ -337,8 +332,7 @@ def _enforce_ez(coords: np.ndarray, graph: MolGraph) -> None:
         _rotate(coords, atoms, coords[spec.anchor_a], axis, -delta)
 
 
-def _spec_volume(coords: np.ndarray, center: int, neighbors: tuple[int, ...]) -> float:
-    _ = center
+def _spec_volume(coords: np.ndarray, neighbors: tuple[int, ...]) -> float:
     a, b, c, d = neighbors[0], neighbors[1], neighbors[2], neighbors[3]
     v1 = coords[a] - coords[d]
     v2 = coords[b] - coords[d]
@@ -349,7 +343,7 @@ def _spec_volume(coords: np.ndarray, center: int, neighbors: tuple[int, ...]) ->
 def _chiral_violations(coords: np.ndarray, graph: MolGraph) -> int:
     bad = 0
     for spec in graph.chiral:
-        if _spec_volume(coords, spec.center, spec.neighbors) <= 0.02:
+        if _spec_volume(coords, spec.neighbors) <= 0.02:
             bad += 1
     return bad
 
@@ -393,7 +387,7 @@ def _reflect_one_center(
         if not _reflect_through_plane(coords, branch, plane):
             continue
         if (
-            _spec_volume(coords, center, neighbors) > 0.02
+            _spec_volume(coords, neighbors) > 0.02
             and _chiral_violations(coords, graph) < before_violations
         ):
             return True
@@ -414,7 +408,7 @@ def _fix_chirality(coords: np.ndarray, graph: MolGraph) -> bool:
     neigh = graph.neighbor_lists
     reflected = False
     for spec in graph.chiral:
-        if _spec_volume(coords, spec.center, spec.neighbors) > 0.02:
+        if _spec_volume(coords, spec.neighbors) > 0.02:
             continue
         if _reflect_one_center(coords, spec.center, spec.neighbors, neigh, centers, graph):
             reflected = True
@@ -482,16 +476,11 @@ def embed_coordinates(
     coords = _pack(graph, params, pieces)
     _separate_clashes(coords)
     coords = relax_coordinates(coords, graph, params, model=active.uff_model)
-    if not np.isfinite(coords).all():
-        coords = _pack(graph, params, pieces)
     _enforce_ez(coords, graph)
     for _attempt in range(2):
         if not _fix_chirality(coords, graph):
             break
         coords = relax_coordinates(coords, graph, params, model=active.uff_model)
-        if not np.isfinite(coords).all():
-            coords = _pack(graph, params, pieces)
-            break
         _enforce_ez(coords, graph)
     coords -= coords.mean(axis=0)
     return coords

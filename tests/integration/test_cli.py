@@ -485,7 +485,11 @@ class TestBackendMinimaIntegration:
             return {"bond": bond, "converged": processed.get("converged", False)}
 
         results = BackendTestRunner.run_with_warnings(_run_minima, include_mock=True)
-        BackendTestRunner.assert_backend_results(results, min_successful=1)
+        _, failed = BackendTestRunner.assert_backend_results(results, min_successful=1)
+        assert not failed, (
+            f"Available backend(s) failed H2 minima optimization: "
+            f"{[(b, results[b]['error']) for b in failed]}"
+        )
 
 
 class TestBackendTransitionStateIntegration:

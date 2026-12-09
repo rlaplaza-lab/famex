@@ -93,9 +93,9 @@ def vibrational_thermal_factor(frequencies_cm1: np.ndarray, temperature: float) 
 
 
 def _rrho_entropy_from_x(x: np.ndarray) -> np.ndarray:
-    """RRHO entropy in J/(mol·K). Large x uses the zero thermal-entropy limit."""
+    """RRHO entropy in J/(mol·K). Non-positive and high-frequency limits are 0."""
     entropy = np.zeros(x.shape, dtype=np.float64)
-    stable = x < _X_STABLE
+    stable = (x > 0.0) & (x < _X_STABLE)
     if np.any(stable):
         xs = x[stable]
         entropy[stable] = GAS_CONSTANT * (xs / np.expm1(xs) - np.log(-np.expm1(-xs)))
@@ -103,19 +103,24 @@ def _rrho_entropy_from_x(x: np.ndarray) -> np.ndarray:
 
 
 def _rrho_energy_from_x(x: np.ndarray, temperature: float) -> np.ndarray:
-    """RRHO energy in J/mol, including the zero-point term."""
-    thermal = np.zeros(x.shape, dtype=np.float64)
-    stable = x < _X_STABLE
-    if np.any(stable):
-        thermal[stable] = x[stable] / np.expm1(x[stable])
-    return GAS_CONSTANT * temperature * (0.5 * x + thermal)
+    """RRHO energy in J/mol, including the zero-point term. Non-positive modes return 0."""
+    energy = np.zeros(x.shape, dtype=np.float64)
+    positive = x > 0.0
+    if np.any(positive):
+        xp = x[positive]
+        thermal = np.zeros(xp.shape, dtype=np.float64)
+        stable = xp < _X_STABLE
+        if np.any(stable):
+            thermal[stable] = xp[stable] / np.expm1(xp[stable])
+        energy[positive] = GAS_CONSTANT * temperature * (0.5 * xp + thermal)
+    return energy
 
 
 def harmonic_heat_capacity_factor(x: np.ndarray) -> np.ndarray:
-    """Return x² e^x / (e^x − 1)². The high-frequency limit is 0."""
+    """Return x² e^x / (e^x − 1)². Non-positive and high-frequency limits are 0."""
     values = np.asarray(x, dtype=np.float64)
     factor = np.zeros_like(values)
-    stable = values < _X_STABLE
+    stable = (values > 0.0) & (values < _X_STABLE)
     if np.any(stable):
         xs = values[stable]
         factor[stable] = xs**2 * np.exp(xs) / np.expm1(xs) ** 2
@@ -220,10 +225,15 @@ def calculate_free_rotor_entropy(
             f"got {average_moment_of_inertia}"
         )
     frequencies_scaled = _scale_frequencies(frequencies, freq_scale_factor)
-    mu = PLANCK_CONSTANT / (8 * math.pi**2 * frequencies_scaled * SPEED_OF_LIGHT)
-    mu_primed = mu * average_moment_of_inertia / (mu + average_moment_of_inertia)
-    factor = 8 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temperature / PLANCK_CONSTANT**2
-    return np.asarray((0.5 + np.log(np.sqrt(factor))) * GAS_CONSTANT, dtype=np.float64)
+    entropy = np.zeros(frequencies_scaled.shape, dtype=np.float64)
+    positive = frequencies_scaled > 0.0
+    if np.any(positive):
+        fp = frequencies_scaled[positive]
+        mu = PLANCK_CONSTANT / (8 * math.pi**2 * fp * SPEED_OF_LIGHT)
+        mu_primed = mu * average_moment_of_inertia / (mu + average_moment_of_inertia)
+        factor = 8 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temperature / PLANCK_CONSTANT**2
+        entropy[positive] = (0.5 + np.log(np.sqrt(factor))) * GAS_CONSTANT
+    return entropy
 
 
 def calculate_qRRHO_entropy(  # noqa: N802
@@ -261,7 +271,11 @@ def calculate_qRRHO_entropy(  # noqa: N802
         return entropy_full
     x_cutoff = np.array([HC_OVER_KB * freq_cutoff / temperature], dtype=np.float64)
     entropy_cutoff = float(_rrho_entropy_from_x(x_cutoff)[0])
-    return np.where(scaled > freq_cutoff, entropy_full, entropy_cutoff)
+    return np.where(
+        scaled <= 0.0,
+        0.0,
+        np.where(scaled > freq_cutoff, entropy_full, entropy_cutoff),
+    )
 
 
 class QuasiHarmonicHandler:

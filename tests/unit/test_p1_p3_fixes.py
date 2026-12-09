@@ -41,24 +41,34 @@ class TestSetHessianHonored:
         assert freqs.size > 0
 
 
-class TestConstraintManagerIdentityCache:
-    def test_cache_key_uses_atoms_identity(self):
+class TestConstraintManagerIdempotence:
+    def test_reapply_replaces_managed_constraints_and_preserves_user_constraints(self):
         atoms_a = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
         atoms_b = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+        user_c = MagicMock(name="user_c")
+        user_c.adjust_positions = MagicMock()
+        atoms_a.set_constraint([user_c])
+
         c1 = MagicMock(name="c1")
         c1.adjust_positions = MagicMock()
         c2 = MagicMock(name="c2")
         c2.adjust_positions = MagicMock()
 
-        manager = ConstraintManager(constraints_spec=[c1], cache_parsed=True)
+        manager = ConstraintManager(constraints_spec=[c1])
         first = manager.apply_constraints(atoms_a)
-        manager.constraints_spec = [c2]
-        second_same = manager.apply_constraints(atoms_a)
-        third_other = manager.apply_constraints(atoms_b)
+        assert first == [user_c, c1]
 
-        assert first[0] is c1
-        assert second_same[0] is c1
-        assert third_other[0] is c2
+        # Re-applying is idempotent and does not accumulate duplicates.
+        second = manager.apply_constraints(atoms_a)
+        assert second == [user_c, c1]
+
+        # Updating constraints_spec replaces Explorer-managed constraints while keeping user ones.
+        manager.constraints_spec = [c2]
+        third = manager.apply_constraints(atoms_a)
+        assert third == [user_c, c2]
+
+        other = manager.apply_constraints(atoms_b)
+        assert other == [c2]
 
 
 class TestExplorerFromFileWarning:
@@ -87,10 +97,12 @@ class TestRefineTsGuessReusesFrequencies:
         ts_guess = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]])
         strategy = MagicMock()
         strategy.explorer = MagicMock()
+        strategy.profiler = None
         strategy.prepare_result.side_effect = lambda atoms, **kw: {
             "optimized_atoms": atoms,
             **kw,
         }
+        strategy._merge_profiler_results.side_effect = lambda res: res
         fake_ts = {
             "optimized_atoms": ts_guess,
             "steps_taken": 1,
@@ -110,8 +122,9 @@ class TestRefineTsGuessReusesFrequencies:
             from famex.strategies import ts as ts_mod
 
             class _FakeLocalTS:
-                def __init__(self, explorer):
+                def __init__(self, explorer, profiler=None):
                     self.explorer = explorer
+                    self.profiler = profiler
 
                 def run(self, *_args, **_kwargs):
                     return fake_ts

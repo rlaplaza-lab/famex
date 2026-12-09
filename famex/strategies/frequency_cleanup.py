@@ -17,6 +17,7 @@ from famex.strategies.helpers import (
     TRUST_OPTIMIZER_ALIASES,
     StationaryPointTarget,
     _get_local_optimizer_class,
+    optimizer_context,
     strip_cleanup_frequency_kwargs,
 )
 from famex.strategies.kwargs_policy import inject_initial_hessian
@@ -284,6 +285,12 @@ def run_frequency_cleanup(
     best_converged: bool | None = None
 
     for attempt_idx in range(1, max_attempts + 1):
+        # When a previous attempt worsened the stationary-point classification,
+        # restart the next perturbation from the best geometry seen so far.
+        if attempt_idx > 1 and best_freq_result is not frequency_result:
+            atoms.set_positions(best_positions)
+            frequency_result = best_freq_result
+
         n_imaginary_before = relevant_imaginary_count(frequency_result, target)
 
         # The optimizer cannot escape an already-converged stationary point on its
@@ -309,17 +316,19 @@ def run_frequency_cleanup(
 
         positions_before_opt = atoms.positions.copy()
         opt = opt_class(atoms, **opt_kwargs)
-        opt.run(fmax=fmax, steps=cleanup_steps)
+        with optimizer_context(opt):
+            opt.run(fmax=fmax, steps=cleanup_steps)
 
         steps_taken = StrategyUtils.get_step_count(opt) or 0
         attempt_converged = StrategyUtils.get_convergence_status(opt, atoms)
         total_cleanup_steps += steps_taken
 
-        if (
+        unchanged_attempt_1 = (
             attempt_idx == 1
             and steps_taken == 0
             and np.allclose(atoms.positions, positions_before_opt, atol=1e-12, rtol=0.0)
-        ):
+        )
+        if unchanged_attempt_1:
             logger.debug(
                 "Frequency cleanup attempt 1 took 0 steps with unchanged geometry; "
                 "reusing initial frequency analysis"
@@ -347,7 +356,13 @@ def run_frequency_cleanup(
         if (
             is_clean
             or attempt_distance < best_distance
-            or (attempt_distance == best_distance and best_converged is False and attempt_converged)
+            or (
+                attempt_distance == best_distance
+                and (
+                    (best_converged is None and (unchanged_attempt_1 or attempt_converged))
+                    or (best_converged is False and attempt_converged)
+                )
+            )
         ):
             best_positions = atoms.positions.copy()
             best_freq_result = frequency_result

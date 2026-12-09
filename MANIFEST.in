@@ -1,7 +1,8 @@
 include README.md
 include LICENSE
-recursive-include examples *.py *.xyz
+include CHANGELOG.md
 recursive-include famex *.py
+include famex/embed/uff_params.json
 recursive-exclude tests *
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]

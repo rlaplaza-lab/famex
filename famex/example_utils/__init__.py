@@ -12,7 +12,7 @@ import gc
 import json
 import os
 import time
-from collections.abc import Callable, Generator, Sequence, Sized
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ from famex.backends.availability import (
 )
 from famex.backends.cache import get_unified_cache
 from famex.backends.registry import calculator_registry, create_calculator
+from famex.core.charge_spin import extract_charge_spin_from_atoms
 from famex.core.explorer import Explorer
 from famex.utils.device import get_optimal_device, print_device_info
 from famex.utils.logging import get_famex_logger, setup_famex_logging
@@ -249,15 +250,7 @@ def _benchmark_prepare_ts_initial_hessian(
     try:
         from famex.analysis.frequency import FrequencyAnalysis
 
-        charge = getattr(structure, "charge", None)
-        if charge is None and hasattr(structure, "info") and "charge" in structure.info:
-            charge = structure.info["charge"]
-        charge = charge if charge is not None else 0
-
-        multiplicity = getattr(structure, "spin", None)
-        if multiplicity is None and hasattr(structure, "info") and "spin" in structure.info:
-            multiplicity = structure.info["spin"]
-        multiplicity = multiplicity if multiplicity is not None else 1
+        charge, multiplicity = extract_charge_spin_from_atoms(structure)
 
         temp_calc = create_calculator(
             backend=backend,
@@ -398,15 +391,37 @@ def _benchmark_maybe_write_structure(
     return None
 
 
+_BENCHMARK_PHASE_TIMING_KEYS: tuple[str, ...] = (
+    "initialization",
+    "structure_loading",
+    "single_energy_first",
+    "single_energy_second",
+    "single_forces",
+    "optimization",
+    "frequency_analysis",
+)
+
+
+def _is_frequency_array(values: Any) -> bool:
+    return isinstance(values, (Sequence, np.ndarray)) and not isinstance(values, (str, bytes))
+
+
+def _slice_frequency_values(values: Any, limit: int) -> list[Any]:
+    if not _is_frequency_array(values):
+        return []
+    if isinstance(values, np.ndarray):
+        return list(values[:limit].tolist())
+    return list(values[:limit])
+
+
 def _benchmark_build_frequency_results(
     *,
     test_ts: bool,
     calculate_frequencies: bool,
     freq_results: dict[str, Any],
 ) -> dict[str, Any]:
-    frequencies = freq_results.get("frequencies", []) if freq_results else []
-    if not isinstance(frequencies, list | np.ndarray):
-        frequencies = []
+    raw_frequencies = freq_results.get("frequencies", []) if freq_results else []
+    frequencies = raw_frequencies if _is_frequency_array(raw_frequencies) else []
 
     if test_ts:
         if calculate_frequencies and freq_results:
@@ -426,13 +441,9 @@ def _benchmark_build_frequency_results(
 
         all_frequencies_from_freq = freq_results.get("all_frequencies", []) if freq_results else []
         return {
-            "n_frequencies": (len(frequencies) if isinstance(frequencies, Sized) else 0),
-            "frequencies": (frequencies[:10] if isinstance(frequencies, Sequence) else []),
-            "all_frequencies": (
-                all_frequencies_from_freq[:20]
-                if isinstance(all_frequencies_from_freq, Sequence)
-                else []
-            ),
+            "n_frequencies": len(frequencies),
+            "frequencies": _slice_frequency_values(frequencies, 10),
+            "all_frequencies": _slice_frequency_values(all_frequencies_from_freq, 20),
             "zero_point_energy": (
                 freq_results.get("zero_point_energy", 0.0) if freq_results else 0.0
             ),
@@ -468,8 +479,8 @@ def _benchmark_build_frequency_results(
         is_valid_result = False
 
     return {
-        "n_frequencies": (len(frequencies) if isinstance(frequencies, Sized) else 0),
-        "frequencies": (frequencies[:10] if isinstance(frequencies, Sequence) else []),
+        "n_frequencies": len(frequencies),
+        "frequencies": _slice_frequency_values(frequencies, 10),
         "zero_point_energy": (freq_results.get("zero_point_energy", 0.0) if freq_results else 0.0),
         "is_minimum": is_minimum,
         "is_valid_result": is_valid_result,
@@ -611,7 +622,7 @@ def benchmark_optimization(
             profile=True,  # Enable profiling for benchmark mode
             verbose=verbose,
             ts_kwargs=ts_kwargs if test_ts else None,
-            force_finite_diff_hessian=force_finite_diff_hessian if test_ts else False,
+            force_finite_diff_hessian=force_finite_diff_hessian,
             initial_hessian=initial_hessian,
             symmetry=symmetry,
         )
@@ -653,13 +664,10 @@ def benchmark_optimization(
             converged,
             optimized_atoms,
             final_energy,
-            _max_force,
-            final_forces,
+            final_max_force,
+            _final_forces,
             avg_time_per_step,
         ) = _benchmark_collect_optimization_metrics(run_results, explorer, opt_time)
-        final_max_force = (
-            float(np.max(np.abs(final_forces))) if final_forces is not None else _max_force
-        )
 
         results["timings"]["optimization"] = opt_time
         results["timings"]["avg_time_per_step"] = avg_time_per_step
@@ -697,7 +705,7 @@ def benchmark_optimization(
                 freq_results = explorer.calculate_frequencies(
                     atoms=atoms_for_freq,  # Use optimized atoms if available
                     delta=0.01,
-                    method="auto",
+                    method="finite_differences" if force_finite_diff_hessian else "auto",
                     temperature=298.15,
                     save_hessian=False,  # Don't save large Hessian matrix
                 )
@@ -717,7 +725,9 @@ def benchmark_optimization(
 
         timings = results.get("timings", {})
         if isinstance(timings, dict):
-            total_time = sum(v for v in timings.values() if v is not None)
+            total_time = sum(
+                timings[key] for key in _BENCHMARK_PHASE_TIMING_KEYS if timings.get(key) is not None
+            )
             results["timings"]["total"] = total_time
 
     except Exception as e:
@@ -779,9 +789,10 @@ def setup_example_environment(func: Callable | None = None) -> Callable:
         with setup_example_environment():
             pass
     """
-    original_display = os.environ.get("DISPLAY")
-    original_mplbackend = os.environ.get("MPLBACKEND")
-    original_qt = os.environ.get("QT_QPA_PLATFORM")
+    env_vars = ("DISPLAY", "MPLBACKEND", "QT_QPA_PLATFORM")
+
+    def _snapshot() -> dict[str, str | None]:
+        return {key: os.environ.get(key) for key in env_vars}
 
     def _setup() -> None:
         """Set environment variables for headless operation."""
@@ -789,42 +800,35 @@ def setup_example_environment(func: Callable | None = None) -> Callable:
         os.environ["MPLBACKEND"] = "Agg"
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-    def _restore() -> None:
+    def _restore(saved: dict[str, str | None]) -> None:
         """Restore original environment variables."""
-        if original_display is not None:
-            os.environ["DISPLAY"] = original_display
-        elif "DISPLAY" in os.environ:
-            del os.environ["DISPLAY"]
-
-        if original_mplbackend is not None:
-            os.environ["MPLBACKEND"] = original_mplbackend
-        elif "MPLBACKEND" in os.environ:
-            del os.environ["MPLBACKEND"]
-
-        if original_qt is not None:
-            os.environ["QT_QPA_PLATFORM"] = original_qt
-        elif "QT_QPA_PLATFORM" in os.environ:
-            del os.environ["QT_QPA_PLATFORM"]
+        for key, value in saved.items():
+            if value is not None:
+                os.environ[key] = value
+            elif key in os.environ:
+                del os.environ[key]
 
     @contextlib.contextmanager
     def _context_manager() -> Generator[None, None, None]:
         """Context manager for environment setup."""
+        saved = _snapshot()
         _setup()
         try:
             yield
         finally:
-            _restore()
+            _restore(saved)
 
     if func is None:
         return _context_manager()
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        saved = _snapshot()
         _setup()
         try:
             return func(*args, **kwargs)
         finally:
-            _restore()
+            _restore(saved)
 
     return wrapper
 
@@ -857,23 +861,30 @@ def select_backend_with_fallback(
         Selected backend (or None if none available) and list of all available backends
     """
     available_backends = interface.get_available_ml_backends()
+    candidates = (
+        [b for b in available_backends if b in required_backends]
+        if required_backends
+        else list(available_backends)
+    )
+    if required_backends and not candidates:
+        return None, available_backends
 
     if requested_backends:
         filtered = interface.filter_available_backends(requested_backends, verbose=verbose)
         if required_backends:
-            filtered_required = [b for b in filtered if b in required_backends]
-            if not filtered_required:
+            filtered = [b for b in filtered if b in required_backends]
+            if not filtered:
                 return None, available_backends
         if filtered:
             return filtered[0], filtered
 
     if preferred_backends:
         for backend in preferred_backends:
-            if backend in available_backends:
-                return backend, available_backends
+            if backend in candidates:
+                return backend, candidates
 
-    if available_backends:
-        return available_backends[0], available_backends
+    if candidates:
+        return candidates[0], candidates
 
     return None, available_backends
 

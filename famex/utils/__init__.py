@@ -7,7 +7,6 @@ profiling, validation, and device management.
 from famex.backends.availability import (
     get_available_backends,
     is_backend_available,
-    require_backend,
 )
 from famex.core.exceptions import BackendError, DependencyError, FAMEXError
 from famex.utils.device import (
@@ -27,7 +26,6 @@ __all__ = [
     "validate_atoms_compatibility",
     "get_available_backends",
     "is_backend_available",
-    "require_backend",
     "get_device_info",
     "get_optimal_device",
     "normalize_device",

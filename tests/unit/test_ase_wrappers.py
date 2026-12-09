@@ -291,6 +291,83 @@ class TestSymmetryCalculatorWrapper:
         assert wrapper.results == {}
         assert calc.results == {}
 
+    def test_init_no_atoms_safe_and_no_double_or_stale_projection(self):
+        import numpy as np
+        from ase import Atoms
+        from ase.calculators.calculator import Calculator, all_changes
+
+        from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
+
+        water = Atoms(
+            "OHH",
+            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
+        )
+        sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water])
+        assert sym.should_project
+
+        force_proj_calls = 0
+        hess_proj_calls = 0
+        orig_project_forces = sym.project_forces
+        orig_project_hessian = sym.project_hessian
+
+        def _spy_forces(atoms, forces):
+            nonlocal force_proj_calls
+            force_proj_calls += 1
+            return orig_project_forces(atoms, forces)
+
+        def _spy_hessian(atoms, hessian):
+            nonlocal hess_proj_calls
+            hess_proj_calls += 1
+            return orig_project_hessian(atoms, hessian)
+
+        sym.project_forces = _spy_forces  # type: ignore[method-assign]
+        sym.project_hessian = _spy_hessian  # type: ignore[method-assign]
+
+        class _PrepopulatedCalc(Calculator):
+            implemented_properties = ["energy", "forces", "hessian"]
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.atoms = None
+                self.results = {
+                    "energy": -1.0,
+                    "forces": np.zeros((3, 3)),
+                    "hessian": np.eye(9),
+                }
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                self.results = {
+                    "energy": -1.0,
+                    "forces": np.array([[0.0, 0.0, 0.1], [0.05, 0.02, -0.05], [0.0, -0.02, -0.05]]),
+                    "hessian": np.eye(9),
+                }
+
+            def get_hessian(self, atoms=None):
+                self.calculate(atoms, ["hessian"], all_changes)
+                return self.results["hessian"]
+
+        calc = _PrepopulatedCalc()
+        # Wrapping a calculator with cached results and atoms=None must not crash or project.
+        wrapper = SymmetryCalculatorWrapper(calc, sym)
+        assert force_proj_calls == 0
+        assert hess_proj_calls == 0
+
+        # Energy call must not project stale forces or hessian.
+        _ = wrapper.get_potential_energy(water)
+        assert force_proj_calls == 0
+        assert hess_proj_calls == 0
+
+        # Force call projects forces exactly once and does not project stale hessian.
+        _ = wrapper.get_forces(water)
+        assert force_proj_calls == 1
+        assert hess_proj_calls == 0
+
+        # Hessian call projects hessian exactly once and does not project forces.
+        _ = wrapper.get_hessian(water)
+        assert force_proj_calls == 1
+        assert hess_proj_calls == 1
+
 
 class TestVerboseOptimizerWrapper:
     """Test VerboseOptimizerWrapper class."""

@@ -106,6 +106,18 @@ class TestSanitizeFilename:
         assert result == "file-name.txt"
         assert "\x00" not in sanitize_filename("bad\x00name$.txt", allow_path_sep=True)
         assert "$" not in sanitize_filename("bad\x00name$.txt", allow_path_sep=True)
+        assert sanitize_filename("nested/sub dir/file@1.xyz", allow_path_sep=True) == (
+            "nested/sub_dir/file_1.xyz"
+        )
+        assert sanitize_filename("/leading/slash/file.xyz", allow_path_sep=True) == (
+            "leading/slash/file.xyz"
+        )
+        with pytest.raises(PathSecurityError, match="unsafe traversal"):
+            sanitize_filename("../etc/passwd", allow_path_sep=True)
+        with pytest.raises(PathSecurityError, match="unsafe traversal"):
+            sanitize_filename("safe/../../secret.txt", allow_path_sep=True)
+        with pytest.raises(PathSecurityError, match="unsafe traversal"):
+            sanitize_filename("safe\\..\\secret.txt", allow_path_sep=True)
 
 
 class TestValidateSafePath:

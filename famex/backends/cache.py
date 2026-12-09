@@ -178,6 +178,15 @@ class CalculatorCache:
                 return True
         return False
 
+    def evict_instance(self, calculator: Any) -> int:
+        """Remove all cache entries referring to ``calculator``."""
+        self._prune_access_order()
+        matching_keys = [key for key, value in list(self._cache.items()) if value is calculator]
+        for key in matching_keys:
+            self._cache.pop(key, None)
+            self._access_order.pop(key, None)
+        return len(matching_keys)
+
     def clear(self) -> None:
         """Clear all cached calculators."""
         self._cache.clear()
@@ -332,16 +341,22 @@ class ModelCache:
             self._save_metadata()
             return None
 
-        # Verify file integrity if checksum is available
-        if "checksum" in cache_entry:
-            checksum = cache_entry["checksum"]
-            if not isinstance(checksum, str) or not self._verify_checksum(cached_path, checksum):
-                logger.warning("Cached model %s failed checksum verification", model_name)
-                if not cached_path.is_symlink():
-                    cached_path.unlink(missing_ok=True)
-                del self.metadata[model_hash]
-                self._save_metadata()
-                return None
+        # Verify file integrity (require a non-empty checksum string, matching verify_entries)
+        checksum = cache_entry.get("checksum")
+        if (
+            not isinstance(checksum, str)
+            or not checksum
+            or not self._verify_checksum(cached_path, checksum)
+        ):
+            logger.warning(
+                "Cached model %s missing or failed checksum verification; evicting entry",
+                model_name,
+            )
+            if not cached_path.is_symlink():
+                cached_path.unlink(missing_ok=True)
+            del self.metadata[model_hash]
+            self._save_metadata()
+            return None
 
         logger.info("Using cached model: %s", cached_path)
         return cached_path
@@ -692,6 +707,13 @@ def cache_calculator(
     return cache.put(calculator, backend, model_name, device, **kwargs)
 
 
+def evict_cached_calculator(calculator: Any) -> int:
+    """Evict ``calculator`` from the global calculator cache if present."""
+    if _calculator_cache is None:
+        return 0
+    return _calculator_cache.evict_instance(calculator)
+
+
 # Model cache functions
 def get_model_cache() -> ModelCache:
     """Get the global model cache instance."""
@@ -759,7 +781,7 @@ def download_and_cache_model(
     current_url = model_url
     try:
         for _hop in range(_MAX_HTTPS_REDIRECTS + 1):
-            response = get_with_retries(current_url)
+            response = get_with_retries(current_url, max_bytes=max_bytes)
             status_code = getattr(response, "status_code", None)
             if isinstance(status_code, int) and status_code in _REDIRECT_STATUS_CODES:
                 headers = getattr(response, "headers", None)

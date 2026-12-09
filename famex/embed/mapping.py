@@ -54,19 +54,18 @@ def _mapped_index_by_number(spec: AtomMapSpec, *, side: str) -> dict[int, int]:
     return by_map
 
 
-def _hydrogens_by_parent(spec: AtomMapSpec, *, side: str) -> dict[int, list[int]]:
+def _hydrogens_by_parent(spec: AtomMapSpec) -> tuple[dict[int, list[int]], list[int]]:
     grouped: dict[int, list[int]] = defaultdict(list)
+    unattached: list[int] = []
     for index, (element, map_num) in enumerate(zip(spec.elements, spec.atom_maps, strict=True)):
         if element != "H" or map_num > 0:
             continue
         parents = [nb for nb in spec.neighbors[index] if spec.elements[nb] != "H"]
         if len(parents) != 1:
-            raise ValueError(
-                f"{side}: unmapped hydrogen at index {index} must have exactly one "
-                f"heavy parent (found {len(parents)})"
-            )
-        grouped[parents[0]].append(index)
-    return dict(grouped)
+            unattached.append(index)
+        else:
+            grouped[parents[0]].append(index)
+    return dict(grouped), unattached
 
 
 def _orders_from_pairs(
@@ -75,12 +74,10 @@ def _orders_from_pairs(
     pairs: list[tuple[int, int]],
 ) -> tuple[list[int], list[int]]:
     """Build shared orders from heavy/mapped pairs; pair H by parent, then leftovers."""
-    reactant_h = _hydrogens_by_parent(reactant, side="reactant")
-    product_h = _hydrogens_by_parent(product, side="product")
+    reactant_h, leftover_r = _hydrogens_by_parent(reactant)
+    product_h, leftover_p = _hydrogens_by_parent(product)
     reactant_order = [r for r, _p in pairs]
     product_order = [p for _r, p in pairs]
-    leftover_r: list[int] = []
-    leftover_p: list[int] = []
     for r_index, p_index in pairs:
         if reactant.elements[r_index] == "H":
             continue

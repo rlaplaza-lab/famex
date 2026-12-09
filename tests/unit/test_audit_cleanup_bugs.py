@@ -318,6 +318,8 @@ def test_suppress_ml_warnings_repeated_and_nested() -> None:
 
     saved_stack = list(mw._runtime_restore_stack)
     saved_state = mw._capture_ml_runtime()
+    saved_configured_quiet = mw._configured_quiet
+    saved_pre_quiet_snapshot = mw._pre_quiet_snapshot
     try:
         mw._runtime_restore_stack.clear()
         mw._configured_quiet = None
@@ -340,6 +342,8 @@ def test_suppress_ml_warnings_repeated_and_nested() -> None:
     finally:
         mw._runtime_restore_stack[:] = saved_stack
         mw._apply_ml_runtime(saved_state)
+        mw._configured_quiet = saved_configured_quiet
+        mw._pre_quiet_snapshot = saved_pre_quiet_snapshot
 
 
 def test_path_security_allows_tilde_in_filename() -> None:

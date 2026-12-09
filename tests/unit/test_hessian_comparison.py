@@ -177,14 +177,14 @@ class TestRecommendations:
             },
         }
 
-        recommendations = _generate_recommendations(hessians, timings, metrics, verbose=0)
+        recommendations = _generate_recommendations(hessians, timings, metrics)
 
         assert len(recommendations) > 0
         assert "method1" in recommendations  # Should be preferred (better metrics)
 
     def test_empty_hessians(self):
         """Test with empty hessians dict."""
-        recommendations = _generate_recommendations({}, {}, {}, verbose=0)
+        recommendations = _generate_recommendations({}, {}, {})
         assert recommendations == []
 
     def test_methods_with_nan_inf(self):
@@ -209,7 +209,7 @@ class TestRecommendations:
             },
         }
 
-        recommendations = _generate_recommendations(hessians, timings, metrics, verbose=0)
+        recommendations = _generate_recommendations(hessians, timings, metrics)
 
         assert "bad_method" not in recommendations
         assert "good_method" in recommendations
@@ -227,7 +227,7 @@ class TestRecommendations:
             }
         }
 
-        recommendations = _generate_recommendations(hessians, timings, metrics, verbose=0)
+        recommendations = _generate_recommendations(hessians, timings, metrics)
 
         assert len(recommendations) == 1
         assert "method1" in recommendations
@@ -260,7 +260,7 @@ class TestRecommendations:
                 "has_inf": False,
             },
         }
-        recommendations = _generate_recommendations(hessians, timings, metrics, verbose=0)
+        recommendations = _generate_recommendations(hessians, timings, metrics)
         assert "fast_nan" not in recommendations
         assert recommendations == ["fast_valid", "slow_valid"]
 

@@ -197,3 +197,18 @@ class TestEmbedAndCLI:
         )
         assert mixed.exit_code != 0
         assert "single string" in mixed.output
+
+    def test_unmapped_h2_and_proton_hydrogens_pair_via_leftovers(self) -> None:
+        # H2 addition to ethene: hydrogens in [H][H] have 0 heavy parents.
+        elements = _orders_match("C=C.[H][H]", "CC")
+        assert elements.count("C") == 2
+        assert elements.count("H") == 6
+
+        # Pure H2 -> H2.
+        h2_elements = _orders_match("[H][H]", "[H][H]")
+        assert h2_elements == ["H", "H"]
+
+        # Free proton transfer: [H+] has 0 heavy parents.
+        proton_elements = _orders_match("O.[H+]", "[OH3+]")
+        assert proton_elements.count("O") == 1
+        assert proton_elements.count("H") == 3

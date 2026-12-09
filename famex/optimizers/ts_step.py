@@ -18,6 +18,7 @@ from scipy.linalg import eigh as scipy_eigh
 from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
 
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
+from famex.analysis.symmetry import unwrap_symmetry_calculator
 from famex.utils.hessian_ops import (
     build_translation_rotation_basis,
     project_gradient,
@@ -163,26 +164,6 @@ def _restricted_prfo_step_from_eigen(
         y_ot[valid] = -g_ot[valid] / denom[valid]
         y_eigen[ot_mask] = y_ot
     return np.asarray(eigenvectors @ y_eigen, dtype=float)
-
-
-def _restricted_prfo_step(
-    gradient: np.ndarray,
-    eigenvalues: np.ndarray,
-    eigenvectors: np.ndarray,
-    tv_index: int,
-    alpha: float,
-    null_threshold: float = NULL_MODE_THRESHOLD,
-) -> np.ndarray:
-    """RS-P-RFO step. Smaller ``alpha`` lengthens the step."""
-    gradient_eigen = eigenvectors.T @ gradient
-    return _restricted_prfo_step_from_eigen(
-        gradient_eigen,
-        eigenvalues,
-        eigenvectors,
-        tv_index,
-        alpha,
-        null_threshold=null_threshold,
-    )
 
 
 def _alpha_for_trust_radius(
@@ -499,11 +480,23 @@ def make_atoms_hessp(
     def _project(vec: np.ndarray) -> np.ndarray:
         return project_gradient(vec, basis) if basis is not None else vec
 
+    def _eval_unwrapped_forces(positions: np.ndarray) -> np.ndarray:
+        orig_calc = atoms.calc
+        raw_calc = unwrap_symmetry_calculator(orig_calc)
+        swapped = orig_calc is not None and raw_calc is not orig_calc
+        if swapped:
+            atoms.calc = raw_calc
+        try:
+            atoms.set_positions(positions)
+            return np.asarray(atoms.get_forces(), dtype=float).ravel()
+        finally:
+            if swapped:
+                atoms.calc = orig_calc
+
     def _ensure_base_forces() -> np.ndarray:
         nonlocal cached_x, cached_forces0
         if cached_x is None or cached_forces0 is None or not np.array_equal(cached_x, x):
-            atoms.set_positions(x_to_positions(x))
-            cached_forces0 = atoms.get_forces().ravel()
+            cached_forces0 = _eval_unwrapped_forces(x_to_positions(x))
             cached_x = x.copy()
         if cached_forces0 is None:
             raise RuntimeError("Failed to compute reference forces for Hessian-vector product")
@@ -518,8 +511,7 @@ def make_atoms_hessp(
         unit_vec = projected / v_norm
         step = delta * unit_vec
         try:
-            atoms.set_positions(x_to_positions(x + step))
-            forces1 = atoms.get_forces().ravel()
+            forces1 = _eval_unwrapped_forces(x_to_positions(x + step))
         finally:
             atoms.set_positions(x_to_positions(x))
         result = -(forces1 - forces0) * (v_norm / delta)
