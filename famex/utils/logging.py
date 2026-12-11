@@ -65,6 +65,10 @@ def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
         for existing in famex_logger.handlers:
             if getattr(existing, _FAMEX_DEFAULT_HANDLER_ATTR, False):
                 existing.setLevel(log_level)
+                if isinstance(existing, logging.StreamHandler) and (
+                    getattr(existing.stream, "closed", False) or existing.stream is not sys.stdout
+                ):
+                    existing.setStream(sys.stdout)
 
 
 def get_famex_logger(name: str) -> logging.Logger:

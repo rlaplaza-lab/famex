@@ -23,6 +23,7 @@ class TestDependencyManager:
     def test_package_name_map_contains_pyscf_dispersion(self):
         assert PACKAGE_NAME_MAP["pyscf_dispersion"] == "pyscf.dispersion.dftd3"
         assert PACKAGE_NAME_MAP["fairchem"] == "fairchem.core"
+        assert PACKAGE_NAME_MAP["orb"] == "orb_models.forcefield.inference.calculator"
 
     def test_has_sella(self, manager):
         """Test checking for sella dependency."""

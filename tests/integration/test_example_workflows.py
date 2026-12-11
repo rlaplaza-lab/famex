@@ -392,19 +392,20 @@ def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> None:
 )
 def test_cli_example_scenarios(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     args: list[str],
     output_name: str,
     expect_freq: bool,
     expect_ts: bool,
 ) -> None:
     runner = CliRunner()
-    with runner.isolated_filesystem(temp_dir=tmp_path) as cwd:
-        result = runner.invoke(main, args, catch_exceptions=False)
-        assert result.exit_code == 0, result.output
-        out = Path(cwd) / output_name
-        assert out.exists(), f"missing output {out}"
-        if expect_freq:
-            _assert_frequency_json(out.with_suffix(".json"), expect_ts=expect_ts)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(main, args, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    out = tmp_path / output_name
+    assert out.exists(), f"missing output {out}"
+    if expect_freq:
+        _assert_frequency_json(out.with_suffix(".json"), expect_ts=expect_ts)
 
 
 def test_irc_api_writes_trajectory(tmp_path: Path) -> None:

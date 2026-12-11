@@ -332,10 +332,42 @@ def _compare_batch_results(
         np.testing.assert_allclose(left["forces"], right["forces"], atol=atol, rtol=0.0)
 
 
+def _ensure_sim_state_builder(monkeypatch: pytest.MonkeyPatch, tsb: Any) -> None:
+    """Provide a minimal pure-PyTorch SimState stub when optional torch_sim is absent."""
+    if tsb.try_import_torch_sim() is not None:
+        return
+    from types import SimpleNamespace
+
+    import torch
+
+    def _stub_atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
+        positions = torch.cat(
+            [torch.as_tensor(a.get_positions(), device=device, dtype=dtype) for a in atoms_list],
+            dim=0,
+        )
+        system_idx = torch.cat(
+            [
+                torch.full((len(a),), idx, device=device, dtype=torch.int64)
+                for idx, a in enumerate(atoms_list)
+            ],
+            dim=0,
+        )
+        return SimpleNamespace(
+            positions=positions,
+            system_idx=system_idx,
+            n_systems=len(atoms_list),
+            device=device,
+        )
+
+    monkeypatch.setattr(tsb, "atoms_to_sim_state", _stub_atoms_to_sim_state)
+
+
 def test_capacity_gate_packed_and_serial_match(monkeypatch: pytest.MonkeyPatch) -> None:
     """Packed (capacity OK) and serial (capacity miss) paths agree tightly."""
     pytest.importorskip("torch")
     from famex.potentials import torchsim_batch as tsb
+
+    _ensure_sim_state_builder(monkeypatch, tsb)
 
     atoms_list = [
         Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74 + 0.02 * i, 0.0, 0.0]]) for i in range(3)
@@ -367,6 +399,8 @@ def test_capacity_oom_falls_back_to_serial_matching_packed(
     """OOM fallback serial path matches a successful packed forward."""
     pytest.importorskip("torch")
     from famex.potentials import torchsim_batch as tsb
+
+    _ensure_sim_state_builder(monkeypatch, tsb)
 
     atoms_list = [
         Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.80, 0.1, 0.0]]),
@@ -636,6 +670,8 @@ def test_optimize_independent_lbfgs_handles_0d_step_tensor_and_ndarray(
 def test_batch_paths_clear_results_atoms_copy(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("torch")
     from famex.potentials import torchsim_batch as tsb
+
+    _ensure_sim_state_builder(monkeypatch, tsb)
 
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
     pot = _CapacityAwarePotential()

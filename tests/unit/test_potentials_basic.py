@@ -168,13 +168,11 @@ class TestPETPotentialParsing:
         mock_calculator_module = MagicMock()
         mock_calculator_module.UPETCalculator = mock_upet_calc
         mock_upet_module = MagicMock()
-        mock_upet_module.calculator = mock_calculator_module
+        mock_upet_module.ase = mock_calculator_module
 
         with (
             patch("famex.potentials.pet_potential.deps") as mock_deps,
-            patch.dict(
-                sys.modules, {"upet": mock_upet_module, "upet.calculator": mock_calculator_module}
-            ),
+            patch.dict(sys.modules, {"upet": mock_upet_module, "upet.ase": mock_calculator_module}),
         ):
             mock_deps.has.return_value = True
             potential = PETPotential(model_name="pet-mad-s@1.5.0", device="cpu")
@@ -201,7 +199,12 @@ class TestPETPotentialParsing:
         with (
             patch("famex.potentials.pet_potential.deps") as mock_deps,
             patch.dict(
-                sys.modules, {"upet": mock_upet_module, "upet.calculator": mock_calculator_module}
+                sys.modules,
+                {
+                    "upet": mock_upet_module,
+                    "upet.ase": None,
+                    "upet.calculator": mock_calculator_module,
+                },
             ),
         ):
             mock_deps.has.return_value = True

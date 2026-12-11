@@ -138,7 +138,10 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             deps.require("torch", purpose="PET backend")
             deps.require(BACKEND_PET, purpose="PET backend")
 
-            from upet.calculator import UPETCalculator
+            try:
+                from upet.ase import UPETCalculator
+            except ImportError:
+                from upet.calculator import UPETCalculator
 
             device = self.device
             if self.model_path is not None:

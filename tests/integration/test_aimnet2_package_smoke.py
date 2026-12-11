@@ -7,7 +7,7 @@ import math
 import pytest
 from ase import Atoms
 
-pytest.importorskip("aimnet")
+pytest.importorskip("aimnet.calculators")
 pytest.importorskip("torch")
 
 from famex.potentials.aimnet2_potential import AIMNet2Potential

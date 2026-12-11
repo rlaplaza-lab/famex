@@ -76,6 +76,23 @@ class TestSetupFamexLogging:
         assert host_handler.level == logging.ERROR
         assert clear_famex_logger.propagate is False
 
+    def test_setup_logging_rebinds_default_handler_when_stdout_closed_or_replaced(
+        self, clear_famex_logger, monkeypatch
+    ):
+        first_stdout = StringIO()
+        monkeypatch.setattr("sys.stdout", first_stdout)
+        setup_famex_logging(verbosity=1, force=True)
+        clear_famex_logger.warning("First warning")
+        assert "First warning" in first_stdout.getvalue()
+
+        # Simulate Click CliRunner closing its temporary stream between invocations.
+        first_stdout.close()
+        second_stdout = StringIO()
+        monkeypatch.setattr("sys.stdout", second_stdout)
+        setup_famex_logging(verbosity=1, force=False)
+        clear_famex_logger.warning("Second warning")
+        assert "Second warning" in second_stdout.getvalue()
+
     def test_logging_formatter_info_level(self, clear_famex_logger):
         setup_famex_logging(verbosity=2, force=True)
 

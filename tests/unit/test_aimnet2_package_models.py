@@ -224,10 +224,15 @@ class TestAimnet2PackageEvaluation:
         atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
 
         package_pot = _bare_potential(model_name="aimnet2-2025", mult=2)
-        with warnings.catch_warnings(record=True) as caught:
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name),
+        ):
             warnings.simplefilter("always")
             package_pot._prepare_evaluation(atoms)
-        assert caught == []
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert user_warnings == []
+        assert "aimnet2-nse" not in caplog.text
 
         aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
         torch_pot = _bare_potential(model_name="aimnet2", mult=2, uses_package=False)

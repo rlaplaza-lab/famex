@@ -5,7 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.0] - 2026-12-11
+## [0.8.0] - 2026-12-11
+
+### Security
+
+- Deduplicated MCS chemistry graph mapping into `famex/io/reaction_mapping.py` (removing duplicate `famex/embed/mapping.py`), added deterministic node budgets and wall-clock timeout guards to exact bond/atom isomorphism backtracking, and added early symlink/path-traversal validation on CLI `--model-path` and `save_results_json` output paths.
+
+### Changed
+
+- Declared `scipy>=1.11.0` as an explicit core dependency in `pyproject.toml`, enabled test coverage tracking for `orb_potential.py`, `so3lr_potential.py`, and `tblite_potential.py`, and removed blanket `mypy` `override` suppressions across `famex/`.
+- Multi-fragment reaction assembly (`concatenate_fragments`, `load_complex`, `load_reaction_endpoints`, `Explorer.from_reaction`, and CLI structure loaders) now sums formal charges (`sum(q_i)`) and unpaired electrons (`1 + sum(s_i - 1)`) automatically unless explicitly overridden; endpoint docking (`dock_fragments`) transforms each covalent molecule strictly as a rigid body to pre-reactive van der Waals approach distances instead of collapsing covalent bonds onto zero separation.
+- Converted `famex.utils`, `famex.backends`, and `famex.analysis` `__init__.py` modules (plus CLI `Explorer` loading) to PEP 562 lazy imports, extracted `famex.interpolation.band_fire` out of `strategies` to eliminate layer inversion, and ceased forcing `DISPLAY=""` when `DISPLAY` is unset on `import famex`.
+- Aligned `famex path --strategy irc` multi-frame trajectory loading with `Explorer.from_file` and `Explorer.load_structure` (`geom[-1]` with a warning and empty-list guards).
+- Updated `PETPotential` to prefer `upet.ase.UPETCalculator` (with `upet.calculator` fallback) and tightened `BACKEND_ORB` availability probing to check `orb_models.forcefield.inference.calculator` (`orb-models>=0.7.0`).
+- Expanded and updated API docstrings, user guides, tutorials, and FAQ documentation across all backends, strategies, and CLI flags.
+
+### Fixed
+
+- **Analysis & Thermochemistry**:
+  - Fixed `EnergyBasedHessianCalculator` diagonal `H[i, i]` formula to use single `±δ` displacements `(E(+δ) - 2 E0 + E(-δ)) / δ²` instead of `±2δ` divided by `δ²` (eliminating a 4× diagonal error).
+  - Fixed partial-Hessian `FrequencyAnalysis(..., indices=...)` to skip rigid-body Eckart T/R projection (`nfree=0`) so all `3 * len(indices)` localized subspace modes are preserved without corruption.
+  - Fixed `StatisticalThermodynamics.calculate_Gibbs_energy()` passing `self.symmetry_number` instead of hardcoded `1`.
+- **Optimizers & Constraints**:
+  - Added full linear-holonomic (`FixAtoms`, `FixCartesian`) frozen-DOF projection and pure-Python soft harmonic restraint (`HarmonicBondASEConstraint`, `HarmonicAngleASEConstraint`, `Hookean`) analytical Hessian contributions to `HessianOptimizerBase`, `RFOTransitionState`, and SciPy second-order optimizers; ordered soft spring restraints before holonomic projection constraints so fixed anchor atoms maintain zero residual force.
+  - Fixed `ConstraintManager` idempotency tracking across `constraints_spec` mutations (`_spec_token()`) and identity deduplication in `parse_constraints`.
+- **Potentials & Backends**:
+  - Fixed `UMAPotential` analytical Hessian when `dftd3_functional` is enabled by adding the finite-difference DFT-D3(BJ) dispersion second derivative onto FairChem's bare neural-network Hessian, and aligned `CalculatorManager` non-`omol` default spin (`0`) and `check_electron_spin_parity(atoms, ...)` invocation.
+  - Added electronic-state (`(charge, mult)`) cache invalidation and ASE-compatible `check_state()` / `calculation_required()` across `BasePotential` subclasses, fixed `PySCFPotential` UKS `(2, nao, nao)` Hessian spin summation and thread-safe temporary `chkfile` cleanup, and guarded `TorchSimBatchMixin` against heterogeneous periodic cells (`pbc`/sheared cell vectors) and charge/spin changes.
+- **Strategies, Logging & CLI**:
+  - Fixed DE-GSM (`growing_string.py`) `not self.fully_grown` interior tangent selection, simultaneous frozen-polyline `reparam_cart`, holonomic perpendicular-force projection, separated `distance_threshold` (`0.05` default on both Python and CLI) vs `step_size` (`0.1` default), full `1 .. nimages - 2` local-peak-prioritized TS candidate ranking, post-`strings_met` full-string relaxation, and endpoint LBFGS `stationary_point_target="minima"`.
+  - Fixed `LocalIRCStrategy` mass-weighted initial displacement, recorded initial displaced frame, valley-overshoot damping and endpoint handoff, holonomic force projection in DHS (`ts_dhs.py`), initial-Hessian reuse and deterministic RNG in `frequency_cleanup.py`, explicit endpoint charge/spin conflict detection in `BaseStrategy.validate_inputs`, `Explorer._needs_hessian` honoring `force_finite_diff_hessian=True`, and `PerformanceProfiler.has_recorded_activity()`.
+  - Fixed `setup_famex_logging()` rebinding its default `StreamHandler` when `sys.stdout` is replaced or closed across repeated Click `CliRunner` invocations.
+
+## [0.7.0] - 2026-12-09
 
 ### Security
 
@@ -13,14 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hardened model cache and CLI verification (`famex/backends/cache.py`, `famex/cli/cache_commands.py`): strictly reject traversal/symlink/mismatched metadata filenames, require valid checksums on `ModelCache.get_cached_model()` reads, delegate `famex cache verify` to `ModelCache.verify_entries()` with non-zero exit on corruption, use atomic temp-file swaps for model/metadata writes, unlink tracked cache files instead of `shutil.rmtree(cache_dir)`, forward `max_bytes` to `get_with_retries`, and enforce HTTPS-only URLs, optional SHA-256 verification, and streamed byte caps on downloads.
 - Added output/input path validation across `save_results_json` (with atomic writes), early CLI `--output` checks (including `--dry-run`), `write_vibrational_modes` `filename_prefix` sanitization, `PETPotential` checkpoint paths, `AIMNet2` local model paths (rejecting escaping symlinks and unpinned non-registry downloads), and optimizer `trajectory`/`logfile` paths.
 - Hardened HTTP/PubChem downloads (`famex/io/http.py`, `famex/io/pubchem.py`) with URL scheme validation, `allow_redirects=False` by default, streamed response size caps inside retry handling, and strict `cid:` / ASCII-digit / dot-segment query validation.
-- Added deterministic node budgets and match-before-skip ordering to MCS backtracking (`famex/io/reaction_mapping.py`, deduplicating `famex/embed/mapping.py`), plus timeout/node guards on exact chemistry graph matching and early CLI `--model-path` / `save_results_json` symlink validation to prevent DoS and path traversal.
+- Added deterministic node budgets and match-before-skip ordering to MCS backtracking (`famex/embed/mapping.py`) to prevent exponential DoS.
 
 ### Changed
 
-- Declared `scipy>=1.11.0` as an explicit core dependency in `pyproject.toml`, enabled coverage tracking for `orb_potential.py`, `so3lr_potential.py`, and `tblite_potential.py`, and removed blanket `mypy` `override` suppressions.
-- Multi-fragment reaction assembly (`concatenate_fragments`, `load_complex`, `load_reaction_endpoints`, `Explorer.from_reaction`, and CLI structure loaders) now sums formal charges (`sum(q_i)`) and unpaired electrons (`1 + sum(s_i - 1)`) automatically unless explicitly overridden; endpoint docking (`dock_fragments`) transforms each covalent molecule strictly as a rigid body to pre-reactive van der Waals approach distances instead of breaking covalent bonds onto zero separation.
-- Converted `famex.utils`, `famex.backends`, and `famex.analysis` `__init__.py` modules (plus CLI `Explorer` loading) to PEP 562 lazy imports, extracted `famex.interpolation.band_fire` out of `strategies` to eliminate layer inversion, and ceased forcing `DISPLAY=""` when `DISPLAY` is unset on `import famex`.
-- `Explorer.from_file`, `Explorer.load_structure`, and `famex path --strategy irc` consistently select the last frame (`geom[-1]`) on multi-frame trajectories with a warning and empty-list guards.
+- `Explorer.from_file` and `Explorer.load_structure` consistently select the last frame (`geom[-1]`), matching `load_atoms_from_path`, with updated warning/docstring messages and empty-list guards.
 - Multi-structure strategies (`path:neb`, `path:cineb`, `ts:cineb`, `ts:interpolate`, `ts:growing_string`, `minima:interpolate`, and `NEBOptimizer`) now strictly reject unknown keyword arguments (`TypeError`), splitting NEB filter keys (`rmsd_threshold`, `energy_threshold`) from optimizer keys.
 - Scoped `--ts-kw` strictly to `famex ts` and aligned `--mode-frames` minimum (`>= 3`) with `write_vibrational_modes`.
 - Standardized force convergence norms to per-atom Euclidean `max_atomic_force` across `NEBOptimizer`, `LocalIRCStrategy`, `ts_dhs`, `HessianOptimizerBase`, and TorchSim batched LBFGS.
@@ -35,8 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Analysis & Thermochemistry**:
   - Fixed sign inversion (`-H` instead of `+H`) in symmetry-reduced finite-difference Hessians (`famex/analysis/symmetry_fd.py`) by negating ASE forces to energy gradients.
-  - Fixed `EnergyBasedHessianCalculator` diagonal `H[i, i]` formula (using single `±δ` displacements `(E(+δ) - 2 E0 + E(-δ)) / δ²` instead of `±2δ` divided by `δ²`, eliminating the 4× diagonal error) and off-diagonal pre-symmetrization scaling ($2n^2 + 1$ evaluations).
-  - Fixed partial-Hessian `FrequencyAnalysis(..., indices=...)` skipping rigid-body Eckart T/R projection (`nfree=0`) so all `3 * len(indices)` localized modes are preserved instead of corrupting subspace modes, and fixed `StatisticalThermodynamics.calculate_Gibbs_energy()` passing `self.symmetry_number` instead of hardcoded `1`.
+  - Fixed `EnergyBasedHessianCalculator` halving off-diagonal Hessian elements prior to symmetrization and corrected expected evaluation count ($2n^2 + 1$).
   - Unwrapped `SymmetryCalculatorWrapper` during displaced FD, noise-estimation, and `make_atoms_hessp` force evaluations so symmetry-breaking displacements are never projected or crashed.
   - Fixed `finalize_assembled_hessian`, `project_assembled_hessian`, `_calculate_direct_hessian`, and `validate_hessian` for subset and permuted atom `indices` under active `MolecularSymmetry`, and avoided mutating path structures in `MolecularSymmetry.__init__` when path symmetry is rejected.
   - Standardized unconstrained PES derivatives across all FD Hessian and noise-estimation paths under `FixAtoms` / ASE constraints.
@@ -47,21 +75,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Optimizers & Constraints**:
   - Fixed 2×–20× constraint accumulation across multi-structure strategies by making `ConstraintManager.apply_constraints()` idempotent for Explorer-managed constraints while preserving user constraints.
   - Fixed PBC/MIC mismatch in `HarmonicBondConstraint` reference distance, replaced one-sided ASE `Hookean` with symmetric two-sided `HarmonicBondASEConstraint`, combined multiple `FixInternalsConstraint` entries into one coupled `FixInternals`, validated `fixinternals_*` target values, deduplicated pre-made ASE constraints, and hardened `parse_constraint_string`.
-  - Added full linear-holonomic (`FixAtoms`, `FixCartesian`) frozen-DOF projection and pure-Python soft harmonic restraint (`HarmonicBondASEConstraint`, `HarmonicAngleASEConstraint`, `Hookean`) Hessian contributions to `HessianOptimizerBase`, `RFOTransitionState`, and SciPy second-order optimizers; ordered soft spring restraints before holonomic projection constraints so fixed anchor atoms maintain zero residual force.
+  - Fixed `NEBOptimizer.compute_forces` double-applying additive harmonic/Hookean restraints and added post-step convergence evaluation in `run_interior_fire_relaxation`.
   - Fixed dead trust-radius adaptation inside `run_ts_optimization_loop` (syncing `optimizer.trust_radius`), `NaN` step rejection, constrained-position readback, and duplicate Hessian/frame emission on rejected steps.
   - Fixed `ProfilerCalculatorWrapper` / `SymmetryCalculatorWrapper` ASE contracts (eliminating double projection and `atoms=None` `__init__` crash), enabled profiler wrapping in `RFOTransitionState`, `HessianOptimizerBase`, and multi-structure strategies, and wrapped strategy optimizer runs in context managers so log/trajectory handles close cleanly.
   - Fixed `HessianOptimizerBase` BFGS skipping the first update after every full Hessian, `initial_hessian` being overwritten on step 1, step-0 convergence check and off-by-one step budget, `make_atoms_hessp` vector normalization & position restoration, `lowest_eigenpair` crashes on diatomics (`n <= 9`), and null-mode filtering in `select_transition_mode`.
 - **Potentials & Backends**:
-  - Fixed `UMAPotential` analytical Hessian with `dftd3_functional` set by adding the finite-difference DFT-D3(BJ) dispersion second derivative onto FairChem's bare neural-network Hessian, fixed `FAIRChemCalculator.check_state()` compatibility when `atoms.info` contains NumPy arrays (such as `bonds`), aligned `CalculatorManager` non-`omol` default spin (`0`), restored `atoms.info["mult"]` fallback, preserved `DependencyError("uma")`, and evicted mutated instances from `CalculatorCache` on `_reload_for_hessian`.
-  - Unified `BasePotential._record_results()` and electronic-state (`(charge, mult)`) cache invalidation across all potentials (`check_state` / `calculation_required` compatible with ASE `Calculator`), fixed `PySCFPotential` UKS `(2, nao, nao)` Hessian summation and thread-safe temporary `chkfile` cleanup, and guarded `TorchSimBatchMixin` against periodic cells with heterogeneous `pbc`/sheared cell vectors and charge/spin state changes.
+  - Fixed `UMAPotential` crashing `FAIRChemCalculator.check_state()` when `atoms.info` contains NumPy arrays (such as `bonds` from `extxyz`), restored `atoms.info["mult"]` fallback, preserved `DependencyError("uma")` in `get_hessian`, and evicted mutated instances from `CalculatorCache` on `_reload_for_hessian`.
+  - Unified `BasePotential._record_results()` across all potentials so stale `self.results` entries are cleared on geometry changes and `properties`/`system_changes` are never forwarded as `None`.
   - Fixed `AIMNet2Potential` `default_charge`/`default_spin`/`model_path` handling, single-vs-batch charge/spin precedence, `float32` `spatial_offset` precision loss, cross-molecule Coulomb masking per `mol_idx`, and 0-d energy coercion.
   - Fixed `MACEPotential` silently dropping `charge`/`mult`/`default_charge`/`default_spin` and added `deps.require(BACKEND_MACE)`.
   - Fixed TorchSim batched LBFGS convergence norm ($L_\infty \to L_2$ per-atom `fmax`), constraint and `SymmetryCalculatorWrapper` guards, 0-d `step` tensor handling, `_prepare_batch_atoms` propagation, and `step == 0` reporting.
   - Preserved `FAMEXError`/`DependencyError` in `load_backend_calculator` and `_get_calculator_generic`, fixed `CalculatorRegistry.register()` case normalization, added `is_registered()` and `model_path` warnings, fixed `DependencyManager` cache poisoning and FairChem alias `require()`, fixed `get_available_ml_backends()` excluding `pyscf`, and fixed `TBLite`/`Orb`/`SO3LR`/`PET`/`PySCF`/`Mock` property & cache handling.
 - **Core, Strategies, IO, Embed, Example Utils & CLI**:
   - Fixed `CalculatorManager` independent `overwrite_charge`/`overwrite_spin` validation, unconditional `method` normalization and `local_optimizer_name`/`require_ts` forwarding in `Explorer`, and `MolecularSymmetry` refresh in `Explorer.load_structure()` / `calculate_frequencies(atoms=...)`.
-  - Fixed DE-GSM (`growing_string.py`) `not self.fully_grown` interior tangent selection, simultaneous frozen-polyline `reparam_cart`, holonomic perpendicular-force projection, separated `distance_threshold` (`0.05` default on both Python and CLI) vs `step_size` (`0.1` default), full `1 .. nimages - 2` local-peak-prioritized TS candidate ranking, post-`strings_met` full-string relaxation, and endpoint LBFGS `stationary_point_target="minima"`.
-  - Fixed `LocalIRCStrategy` mass-weighted initial displacement, recorded initial displaced frame, valley-overshoot damping and endpoint handoff, holonomic force projection in DHS (`ts_dhs.py`), initial-Hessian reuse and deterministic RNG in `frequency_cleanup.py`, explicit endpoint charge/spin conflict detection in `BaseStrategy.validate_inputs`, and `Explorer._needs_hessian` honoring `force_finite_diff_hessian=True`.
+  - Fixed GSM exiting before relaxing final barrier nodes (`reparam_every_full`), silent `"sella"` → `"rfo"` override, `frequency_cleanup` dropped from multi-structure TS strategies, `free_energy_correction` population under `require_ts=True`, `frequency_cleanup` retry-from-best & `best_converged` tracking, `irc.py` constraint accumulation, `inject_initial_hessian` and `cleanup_frequency_*` non-Hessian/Sella handling, `ts_cineb`/`ts_interpolate` `record_history` forwarding, `finalize_ts_frequency_result`, `minima_interpolate` batched LBFGS gating, `ts.py` cleanup/validation ordering, and `ts_dhs.py` step stability.
   - Fixed PubChem PUG REST deprecated SMILES keys (`SMILES` / `ConnectivitySMILES`), XYZ round-trip stale `charge`/`mult`/`energy` sync & `bool` frame guard, `_component_gap_radii` covalent-vs-vdW clamping, 3+ endpoint `align_endpoints` charge/spin reconciliation, `PathManager.find_ts_guess` `NaN` handling, `read_gaussian_input` multi-line title & atomic-number parsing, `Geometry.reorder_atoms` / `permute_atoms` metadata preservation, `embed/mapping.py` `H2`/parentless hydrogen handling, `IDPP` 2D & coincident-atom stability, `Geodesic` large-molecule divergence, `rdkit_embed` disconnected fragment packing & bracket-H multiplicity, CLI duplicate frequency warnings & `--history` trajectory JSON serialization, `FilteredStderr` newline preservation & closed-stream safety, `optional_int` bool/float validation, and `example_utils` NumPy array serialization / timing / backend selection.
   - Isolated unit/security tests from `~/.famex` globally in `tests/conftest.py` and prevented `test_aimnet2_hessian.py` from downloading models at pytest collection time.
 
