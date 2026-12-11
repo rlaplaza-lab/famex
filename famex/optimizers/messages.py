@@ -48,7 +48,7 @@ def max_atomic_force(forces: np.ndarray) -> float:
     arr = np.asarray(forces, dtype=float)
     if arr.size == 0:
         return 0.0
-    if arr.ndim == 2 and arr.shape[1] == 3:
+    if arr.ndim == 2:
         return float(np.max(np.linalg.norm(arr, axis=1)))
     if arr.ndim == 1 and arr.size % 3 == 0:
         return float(np.max(np.linalg.norm(arr.reshape(-1, 3), axis=1)))

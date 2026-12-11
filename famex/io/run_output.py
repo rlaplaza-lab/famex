@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from ase import Atoms
+
+from famex.utils.path_security import has_unsafe_components, sanitize_filename
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 
 
 class RunOutputResult(NamedTuple):
@@ -13,35 +18,44 @@ class RunOutputResult(NamedTuple):
     frame_count: int
 
 
-def default_output_name(stem: str, target: str, strategy: str) -> str:
-    """Return the default artifact name for a target and strategy.
+def _validate_run_token(name: str, value: str) -> str:
+    if not isinstance(value, str) or not _SAFE_TOKEN_RE.match(value):
+        raise ValueError(f"Invalid {name}: {value!r}")
+    return value
 
-    ``local`` omits the strategy token: ``{stem}.minima.xyz``, ``{stem}.ts.xyz``.
-    Every other strategy keeps its registry name: ``{stem}.ts.growing_string.xyz``.
-    """
-    if strategy == "local":
-        return f"{stem}.{target}.xyz"
-    return f"{stem}.{target}.{strategy}.xyz"
+
+def _normalize_stem(stem: str) -> str:
+    if not isinstance(stem, str) or not stem.strip():
+        raise ValueError("Output stem must be a non-empty string")
+    stripped = stem.strip().rstrip("/\\")
+    if not stripped or not Path(stripped).name:
+        raise ValueError(f"Invalid output stem: {stem!r}")
+    return stripped
+
+
+def default_output_name(stem: str, target: str, strategy: str) -> str:
+    """Return the default artifact name for a target and strategy."""
+    clean_stem = _normalize_stem(stem)
+    clean_target = _validate_run_token("target", target)
+    clean_strategy = _validate_run_token("strategy", strategy)
+    if clean_strategy == "local":
+        return f"{clean_stem}.{clean_target}.xyz"
+    return f"{clean_stem}.{clean_target}.{clean_strategy}.xyz"
 
 
 def history_output_name(stem: str, target: str, strategy: str, tag: str) -> str:
-    """Return an optional-file name with ``tag`` on the last token.
-
-    Examples: ``water.minima_trajectory.xyz``, ``water.ts.growing_string_path.xyz``,
-    ``ts.path.irc_forward.xyz``.
-    """
-    if strategy == "local":
-        return f"{stem}.{target}_{tag}.xyz"
-    return f"{stem}.{target}.{strategy}_{tag}.xyz"
+    """Return an optional-file name with ``tag`` on the last token."""
+    clean_stem = _normalize_stem(stem)
+    clean_target = _validate_run_token("target", target)
+    clean_strategy = _validate_run_token("strategy", strategy)
+    clean_tag = _validate_run_token("tag", tag)
+    if clean_strategy == "local":
+        return f"{clean_stem}.{clean_target}_{clean_tag}.xyz"
+    return f"{clean_stem}.{clean_target}.{clean_strategy}_{clean_tag}.xyz"
 
 
 def select_default_frames(result: dict[str, Any], target: str) -> Atoms | list[Atoms]:
-    """Select the geometry the target writes by default.
-
-    A transition state is always one structure. A path is the end-to-end
-    trajectory. Minima is the optimized structure, or one frame per image
-    when interpolation optimized several minima.
-    """
+    """Select the geometry the target writes by default."""
     optimized = result.get("optimized_atoms")
     if target == "minima":
         return _minima_frames(optimized)
@@ -63,19 +77,15 @@ def write_run_outputs(
     output: str | Path | None = None,
     history: bool = False,
 ) -> RunOutputResult:
-    """Write the default artifact and, when asked, geometry history.
+    """Write the default artifact and, when asked, geometry history."""
+    effective_stem = _normalize_stem(stem)
+    if output is None and has_unsafe_components(effective_stem):
+        effective_stem = sanitize_filename(Path(effective_stem).name, allow_path_sep=False)
 
-    History files are optimizer steps, a TS search path, NEB iteration frames,
-    or the IRC forward and reverse branches. ``output`` replaces only the
-    default file. History files use the canonical names and are placed in
-    that file's directory.
-
-    Returns written paths (default file first) and the default artifact frame count.
-    """
     if output is not None:
         default_path = str(Path(output))
     else:
-        default_path = default_output_name(stem, target, strategy)
+        default_path = default_output_name(effective_stem, target, strategy)
     written = [default_path]
     default_frames = select_default_frames(result, target)
     frame_count = len(default_frames) if isinstance(default_frames, list) else 1
@@ -89,13 +99,13 @@ def write_run_outputs(
             branch = _frame_list(result.get(key))
             if branch is None:
                 continue
-            path = _place_history(default_path, stem, target, strategy, tag)
+            path = _place_history(default_path, effective_stem, target, strategy, tag)
             _write_frames(branch, path)
             written.append(path)
 
     trajectory = _frame_list(result.get("optimization_trajectory"))
     if trajectory is not None:
-        path = _place_history(default_path, stem, target, strategy, "trajectory")
+        path = _place_history(default_path, effective_stem, target, strategy, "trajectory")
         _write_frames(trajectory, path)
         written.append(path)
 
@@ -105,7 +115,7 @@ def write_run_outputs(
             search = result.get("trajectory")
         band = _frame_list(search)
         if band is not None:
-            path = _place_history(default_path, stem, target, strategy, "path")
+            path = _place_history(default_path, effective_stem, target, strategy, "path")
             _write_frames(band, path)
             written.append(path)
 

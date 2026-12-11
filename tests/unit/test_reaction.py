@@ -1,4 +1,4 @@
-"""Tests for bimolecular assembly and atom mapping."""
+"""Tests for bimolecular assembly, Option A rigid-molecule docking, and atom mapping."""
 
 from __future__ import annotations
 
@@ -77,9 +77,8 @@ def _assert_docked(
     broken_elems: set[frozenset[str]] | None = None,
     forbid_ch: bool = False,
     min_pieces: int | None = None,
-    contact_atol: float = 0.2,
 ) -> list[Atoms]:
-    """Align endpoints and check bond changes, contact matching, and piece rigidity."""
+    """Align endpoints and verify bond changes, rigid intact molecules, and pre-reactive contacts."""
     reactant = Geometry.from_smiles(reactant_smi)
     product = Geometry.from_smiles(product_smi)
     mapping = solve_mapping(reactant, product)
@@ -106,25 +105,41 @@ def _assert_docked(
         assert {frozenset({symbols[i], symbols[j]}) for i, j in broken} == broken_elems
 
     docked, reference = aligned[mobile], aligned[1 - mobile]
-    for i, j in formed | broken:
-        undocked_d = _dist(undocked, i, j)
-        docked_d = _dist(docked, i, j)
-        ref_d = _dist(reference, i, j)
-        assert abs(docked_d - ref_d) < contact_atol
-        # Undocked contact still disagrees with the intact side; docking closes the gap.
-        if ref_d < 2.0:
-            assert undocked_d > 2.5
-        else:
-            assert undocked_d < 2.0
+    docked_bonds = set(get_bonds(docked))
+    docked_mols = connected_components(n, list(docked_bonds))
+    mol_of = {atom: mol_idx for mol_idx, mol in enumerate(docked_mols) for atom in mol}
 
-    for piece in pieces:
-        if len(piece) < 2:
+    # Option A invariant 1: Every intact covalent molecule in `docked` is transformed strictly
+    # as a single rigid body (zero broken or distorted intramolecular bonds).
+    for mol in docked_mols:
+        if len(mol) < 2:
             continue
         assert np.allclose(
-            _pairwise(docked.positions, piece),
-            _pairwise(undocked.positions, piece),
+            _pairwise(docked.positions, mol),
+            _pairwise(undocked.positions, mol),
             atol=1e-6,
         )
+
+    # Option A invariant 2: Inter-molecular reactive contacts sit at pre-reactive vdW approach
+    # distances (never collapsed onto covalent length and never stranded far apart).
+    for i, j in formed | broken:
+        if mol_of[i] != mol_of[j]:
+            docked_d = _dist(docked, i, j)
+            assert 1.8 <= docked_d <= 3.6, (
+                f"Expected pre-reactive contact in [1.8, 3.6] Å for {(i, j)}, got {docked_d:.3f} Å"
+            )
+
+    # Option A invariant 3: No inter-molecular steric clashes across distinct molecules.
+    for left_idx, mol_a in enumerate(docked_mols):
+        for mol_b in docked_mols[left_idx + 1 :]:
+            inter = np.linalg.norm(
+                docked.positions[mol_a, None, :] - docked.positions[None, mol_b, :],
+                axis=2,
+            )
+            assert float(inter.min()) >= 1.25
+
+    # Option A invariant 4: Distinct chemical endpoints never collapse onto zero RMSD.
+    assert kabsch_rmsd(aligned[0].positions, aligned[1].positions) > 0.3
     assert abs(_max_span(reference.positions) - fixed_span) < 1e-6
     return aligned
 
@@ -134,6 +149,8 @@ def test_split_reaction_smiles() -> None:
     assert split_reaction_smiles("CCO") is None
     with pytest.raises(ValueError, match="non-empty"):
         split_reaction_smiles("C=C>>")
+    with pytest.raises(ValueError, match="agent"):
+        split_reaction_smiles("C=C>O>CC")
 
 
 def test_formula_mismatch_raises() -> None:
@@ -211,11 +228,10 @@ def test_cyclobutane_dissociation_docks_product_fragments() -> None:
         n_formed=0,
         n_broken=2,
         broken_elems={frozenset({"C"})},
-        contact_atol=0.05,
     )
 
 
-def test_substitution_docks_conserved_subfragments() -> None:
+def test_substitution_docks_rigid_molecules_without_collapsing_endpoints() -> None:
     _assert_docked(
         "CCl.O",
         "CO.Cl",
@@ -225,11 +241,10 @@ def test_substitution_docks_conserved_subfragments() -> None:
         formed_elems={frozenset({"C", "O"})},
         broken_elems={frozenset({"C", "Cl"})},
         min_pieces=2,
-        contact_atol=0.05,
     )
 
 
-def test_claisen_rearrangement_docks_conserved_subfragments() -> None:
+def test_claisen_rearrangement_keeps_intact_molecule_rigid() -> None:
     _assert_docked(
         "C=COCC=C",
         "C=CCCC=O",
@@ -383,18 +398,39 @@ def test_charge_spin_conflict_raises() -> None:
         align_endpoints([reactant, product])
 
 
-def test_assembled_complex_uses_overall_charge_spin() -> None:
+def test_assembled_complex_sums_charges_and_spins_unless_overridden() -> None:
+    # Explicit per-fragment charges and spins sum when not overridden (Option A)
     a, b = _water(), _water()
-    ensure_atoms_charge_spin(a, 0, 1, overwrite=True)
-    ensure_atoms_charge_spin(b, 0, 1, overwrite=True)
-    complex_atoms = concatenate_fragments([a, b], charge=-1, spin=2)
-    assert int(complex_atoms.info["charge"]) == -1
-    assert int(complex_atoms.info["spin"]) == 2
+    ensure_atoms_charge_spin(a, 1, 2, overwrite=True)
+    ensure_atoms_charge_spin(b, -2, 2, overwrite=True)
+    summed = concatenate_fragments([a, b])
+    assert int(summed.info["charge"]) == -1
+    assert int(summed.info["spin"]) == 3
+
+    # Explicit overrides take precedence over fragment sums
+    overridden = concatenate_fragments([a, b], charge=-1, spin=1)
+    assert int(overridden.info["charge"]) == -1
+    assert int(overridden.info["spin"]) == 1
+
+    # SMILES fragments sum formal charges and reconcile parity-inferred spins
+    ion_pair = load_complex(["[NH4+]", "[Cl-]"])
+    assert int(ion_pair.info["charge"]) == 0
+    assert int(ion_pair.info["spin"]) == 1
+
+    dication = load_complex(["[NH4+]", "[NH4+]"])
+    assert int(dication.info["charge"]) == 2
+    assert int(dication.info["spin"]) == 1
+
+    radical_pair = load_complex(["[CH3]", "[OH]"])
+    assert int(radical_pair.info["charge"]) == 0
+    assert int(radical_pair.info["spin"]) == 1
 
 
-def test_load_complex_single_keeps_smiles_charge() -> None:
+def test_load_complex_single_keeps_smiles_charge_unless_overridden() -> None:
     atoms = load_complex(["[NH4+]"], charge=0, spin=1)
     assert int(atoms.info["charge"]) == 1
+    overridden = load_complex(["[NH4+]"], charge=0, spin=1, overwrite_charge=True)
+    assert int(overridden.info["charge"]) == 0
 
 
 @pytest.mark.parametrize(
@@ -485,11 +521,6 @@ def test_hydrogen_counts_ignores_h_h_bonds_and_perceive_bonds_guards_dummy() -> 
 
 
 def test_solve_mapping_h_shift_tautomerization_not_blocked_by_hcount() -> None:
-    # Reactant: C0(H3)-C1(H1)-O2(H0), C3(H2) detached; heavy bond 0-1, 1-2.
-    # Product:  C0(H2)-C1(H1)-O2(H0), C3(H3) detached; heavy bond 0-1, 1-2,
-    # plus C0-O2 bond in reactant vs C0-C1 in both — specifically construct a
-    # graph where (symbol, hcount) multisets match {(C,3):1, (C,2):1, (O,0):1}
-    # yet preserving the C-O bond requires C0(H3)->C0'(H2) and C2(H2)->C2'(H3).
     r = Atoms(
         "CCOHHHHH",
         positions=[
@@ -517,11 +548,7 @@ def test_solve_mapping_h_shift_tautomerization_not_blocked_by_hcount() -> None:
             [4.5, -0.9, 0.0],
         ],
     )
-    # In product, C0 has 2 H's and is still bonded to O2; C1 has 3 H's and is detached.
     p.info["bonds"] = [[0, 2], [0, 3], [0, 4], [1, 5], [1, 6], [1, 7]]
-    # Add an extra broken heavy bond so max_possible_heavy = 1 while hcount-restricted
-    # search maps C0(H3)->C1'(H3) (0 heavy bonds conserved!) whereas element search
-    # maps C0->C0' (1 heavy bond conserved!).
     mapping = solve_mapping(r, p)
     assert mapping[0] == 0 and mapping[1] == 1 and mapping[2] == 2
 
@@ -529,13 +556,10 @@ def test_solve_mapping_h_shift_tautomerization_not_blocked_by_hcount() -> None:
 def test_component_gap_radii_uses_vdw_scaling() -> None:
     from famex.io.reaction_assemble import _component_gap_radii
 
-    # Carbon vdW radius is 1.7 Å -> 1.6 * 1.7 = 2.72 Å (not clamped to 2.0 Å).
     cc_gap = _component_gap_radii(["C"], ["C"])
     assert cc_gap == pytest.approx(2.72, abs=0.05)
-    # Larger heavy atoms get larger gaps than smaller atoms.
     ii_gap = _component_gap_radii(["I"], ["I"])
     assert ii_gap > cc_gap
-    # Unknown symbol falls back cleanly to 1.5 Å -> 1.6 * 1.5 = 2.4 Å.
     assert _component_gap_radii(["X"], ["X"]) == pytest.approx(2.4, abs=1e-6)
 
 

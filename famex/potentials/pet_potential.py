@@ -6,8 +6,8 @@ potentials based on the Point Edge Transformer architecture.
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -15,14 +15,16 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL
 from famex.backends.dependencies import deps
-from famex.potentials._load_utils import load_backend_calculator
+from famex.potentials._load_utils import (
+    load_backend_calculator,
+    validate_local_checkpoint_path,
+)
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
-from famex.utils.path_security import PathSecurityError, has_unsafe_components
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -34,11 +36,7 @@ logger = get_famex_logger(__name__)
 
 @contextmanager
 def _math_attention_context() -> Iterator[None]:
-    """Force math SDPA so CUDA second-order autograd can run.
-
-    Efficient/flash SDPA kernels do not implement higher-order backward.
-    Requires torch (same as PET calculator load).
-    """
+    """Force math SDPA so CUDA second-order autograd can run."""
     deps.require("torch", purpose="PET Hessian math-attention context")
     try:
         from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -71,11 +69,7 @@ def parse_pet_model_name(model_name: str | None) -> tuple[str, str]:
 
 
 class PETPotential(TorchSimBatchMixin, BasePotential):
-    """ASE Calculator interface for UPET neural network potentials.
-
-    Wraps UPET's ``UPETCalculator`` for universal materials and molecular
-    modeling with PET-MAD, PET-OAM, PET-OMat, and related model families.
-    """
+    """ASE Calculator interface for UPET neural network potentials."""
 
     implemented_properties = ["energy", "forces", "hessian"]
 
@@ -85,43 +79,35 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         device: str | None = None,
         model_path: str | None = None,
         version: str = "latest",
+        charge: int | None = None,
+        mult: int | None = None,
+        default_charge: int = 0,
+        default_spin: int = 1,
         **kwargs: Any,
     ) -> None:
-        """Initialize PET potential calculator.
-
-        Parameters
-        ----------
-        model_name : str, optional
-            UPET model identifier (e.g. ``pet-mad-s``, ``pet-oam-xl``).
-            An optional version suffix is supported: ``pet-mad-s@1.5.0``.
-        device : str, optional
-            Device for computations (``cpu``, ``cuda``). Auto-detected if None.
-        model_path : str, optional
-            Path to a local UPET checkpoint file. When set, ``model_name`` and
-            ``version`` are ignored by UPET (parsed from filename).
-        version : str, default "latest"
-            UPET model version. Overridden by ``@`` suffix in ``model_name``.
-        **kwargs
-            Additional arguments passed to BasePotential.
-        """
         self._calc: Any | None = None
         self._hessian_calc: Any | None = None
         self._exported_atomistic_model: Any | None = None
         self._init_torchsim_batch_state()
-        if model_path is not None and has_unsafe_components(model_path):
-            raise PathSecurityError(f"Unsafe PET model path detected: {model_path}")
+        self.charge = charge
+        self.mult = mult
+        self.default_charge = int(default_charge)
+        self.default_spin = int(default_spin)
+
+        if model_path is not None:
+            validate_local_checkpoint_path(model_path, must_exist=False, allow_absolute=True)
         self.model_path = model_path
 
         parsed_model, parsed_version = parse_pet_model_name(model_name)
         if model_name is not None and "@" in model_name:
             version = parsed_version
-        if has_unsafe_components(parsed_model):
-            raise PathSecurityError(f"Unsafe PET model name/path detected: {parsed_model}")
+        validate_local_checkpoint_path(parsed_model, must_exist=False, allow_absolute=True)
         self.pet_model = parsed_model
         self.pet_version = version
-        # A checkpoint path passed as model_name loads locally and skips the
-        # Hugging Face repository listing that UPET otherwise does on startup.
-        if self.model_path is None and Path(self.pet_model).is_file():
+        if self.model_path is None and (
+            os.path.exists(self.pet_model) or os.path.islink(self.pet_model)
+        ):
+            validate_local_checkpoint_path(self.pet_model, must_exist=True, allow_absolute=True)
             self.model_path = self.pet_model
 
         super().__init__(
@@ -131,11 +117,17 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             **kwargs,
         )
 
+    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
+        for atoms in atoms_list:
+            self._prepare_atoms_charge_spin(atoms)
+
     def _load_calculator(self) -> None:
         """Load the UPET calculator implementation."""
         if self._calc is not None:
             return
 
+        if self.model_path is not None:
+            validate_local_checkpoint_path(self.model_path, must_exist=False, allow_absolute=True)
         with load_backend_calculator(
             "pet",
             self.pet_model,
@@ -165,15 +157,20 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
 
         from upet._models import _get_upet_exported_atomistic_model
 
+        resolved_path = (
+            validate_local_checkpoint_path(self.model_path, must_exist=True, allow_absolute=True)
+            if self.model_path is not None
+            else None
+        )
         with quiet_backend_loading(
             "pet",
             self.pet_model,
-            self.model_path,
+            resolved_path,
             self.device,
             show_model_info=False,
         ):
-            if self.model_path is not None:
-                model = _get_upet_exported_atomistic_model(checkpoint_path=self.model_path)
+            if resolved_path is not None:
+                model = _get_upet_exported_atomistic_model(checkpoint_path=resolved_path)
             else:
                 if "-" not in self.pet_model:
                     msg = (
@@ -233,27 +230,44 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         super().calculate(atoms, props, changes)
 
         target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
         calc = self._require_calc()
-        calc.calculate(target, props, changes)
-        self._record_results(target, **calc.results)
+        ef_props = [p for p in props if p != "hessian"]
+        if ef_props:
+            calc.calculate(target, ef_props, changes)
+            self._record_results(target, **calc.results)
+        if "hessian" in props:
+            self.get_hessian(target)
 
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces as a numpy array (required by HessianCalculator protocol)."""
-        forces = super().get_forces(atoms)
-        if forces is None:
-            raise RuntimeError("PET calculator did not return forces")
-        return forces
-
-    def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Return the analytical Hessian (3N x 3N) in eV/Å².
-
-        Uses double-backward through an unscripted PET model under math SDPA.
-        Falls back to finite differences if analytical autograd fails (same
-        pattern as UMA).
-        """
+    def get_potential_energy(
+        self,
+        atoms: Atoms | None = None,
+        force_consistent: bool = False,
+    ) -> float:
+        """Get potential energy."""
         if atoms is not None:
             self.atoms = atoms
         target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
+        return super().get_potential_energy(target, force_consistent)
+
+    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+        """Get forces as a numpy array (required by HessianCalculator protocol)."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
+        forces = super().get_forces(target)
+        if forces is None:
+            raise RuntimeError("PET calculator did not return forces")
+        return np.asarray(forces, dtype=np.float64)
+
+    def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
+        """Return the analytical Hessian (3N x 3N) in eV/Å²."""
+        if atoms is not None:
+            self.atoms = atoms
+        target = self._require_atoms()
+        self._prepare_atoms_charge_spin(target)
 
         try:
             hessian = self._compute_analytical_hessian(target)
@@ -300,7 +314,6 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             calculate_stress=False,
             calculate_stresses=False,
         )
-        # Math SDPA must wrap the forward: the attention op is chosen then.
         with _math_attention_context():
             predictions = hessian_calc._model(
                 systems=[input_system],

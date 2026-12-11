@@ -9,8 +9,7 @@ import threading
 from famex.utils.ml_warnings import install_runtime_ml_filters
 
 _quiet_context_local = threading.local()
-
-_famex_log_level = logging.INFO
+_FAMEX_DEFAULT_HANDLER_ATTR = "_is_famex_default_handler"
 
 SEPARATOR_LINE = "─" * 40
 MARK_OK = "✓"
@@ -41,13 +40,10 @@ def _verbosity_to_log_level(verbosity: int) -> int:
 
 
 def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
-    global _famex_log_level
-
     # Suppress FairChem/torch/triton noise at normal verbosity; show at >=2.
     install_runtime_ml_filters(verbosity=verbosity)
 
     log_level = _verbosity_to_log_level(verbosity)
-    _famex_log_level = log_level
 
     famex_logger = logging.getLogger("famex")
     famex_logger.setLevel(log_level)
@@ -63,10 +59,12 @@ def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
         handler = logging.StreamHandler(sys.stdout)
         handler.setLevel(log_level)
         handler.setFormatter(FAMEXFormatter())
+        setattr(handler, _FAMEX_DEFAULT_HANDLER_ATTR, True)
         famex_logger.addHandler(handler)
     else:
         for existing in famex_logger.handlers:
-            existing.setLevel(log_level)
+            if getattr(existing, _FAMEX_DEFAULT_HANDLER_ATTR, False):
+                existing.setLevel(log_level)
 
 
 def get_famex_logger(name: str) -> logging.Logger:
@@ -77,7 +75,8 @@ def get_famex_logger(name: str) -> logging.Logger:
 
 
 def get_famex_log_level() -> int:
-    return _famex_log_level
+    level = logging.getLogger("famex").level
+    return logging.INFO if level == logging.NOTSET else level
 
 
 def is_in_quiet_context() -> bool:

@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.linalg import eigh as scipy_eigh
+from scipy.spatial import cKDTree
 
 from famex.embed.bounds import distance_bounds
 from famex.embed.cleanup import _UFFModel, relax_coordinates
@@ -57,17 +59,21 @@ def _sample_distances(
 ) -> np.ndarray:
     n = int(lower.shape[0])
     dist = np.zeros((n, n), dtype=float)
-    for i in range(n):
-        for j in range(i + 1, n):
-            lo = float(lower[i, j])
-            hi = float(upper[i, j])
-            if hi < lo:
-                lo, hi = hi, lo
-            if deterministic or hi - lo < 0.05:
-                value = 0.5 * (lo + hi)
-            else:
-                value = float(rng.triangular(lo, 0.5 * (lo + hi), hi))
-            dist[i, j] = dist[j, i] = value
+    if n < 2:
+        return dist
+    iu, ju = np.triu_indices(n, k=1)
+    lo = np.minimum(lower[iu, ju], upper[iu, ju])
+    hi = np.maximum(lower[iu, ju], upper[iu, ju])
+    mid = 0.5 * (lo + hi)
+    if deterministic:
+        vals = mid
+    else:
+        vals = mid.copy()
+        wide = (hi - lo) >= 0.05
+        if np.any(wide):
+            vals[wide] = rng.triangular(lo[wide], mid[wide], hi[wide])
+    dist[iu, ju] = vals
+    dist[ju, iu] = vals
     return dist
 
 
@@ -82,7 +88,7 @@ def _classical_mds(dist: np.ndarray) -> np.ndarray:
     col_mean = d2.mean(axis=0, keepdims=True)
     grand_mean = float(d2.mean())
     b_mat = -0.5 * (d2 - row_mean - col_mean + grand_mean)
-    evals, evecs = np.linalg.eigh(b_mat)
+    evals, evecs = scipy_eigh(b_mat, subset_by_index=[max(0, n - 3), n - 1])
     order = np.argsort(evals)[::-1][:3]
     lam = np.clip(evals[order], 0.0, None)
     coords = evecs[:, order] * np.sqrt(lam)
@@ -132,17 +138,19 @@ def _polish(coords: np.ndarray, targets: list[tuple[int, int, float]]) -> np.nda
     coords = np.array(coords, dtype=float, copy=True)
     if not targets:
         return coords
+    idx_i = np.asarray([t[0] for t in targets], dtype=np.intp)
+    idx_j = np.asarray([t[1] for t in targets], dtype=np.intp)
+    r0 = np.asarray([t[2] for t in targets], dtype=float)
     for _ in range(12):
+        vec = coords[idx_j] - coords[idx_i]
+        dist = np.linalg.norm(vec, axis=1)
+        valid = dist >= 1e-8
+        if not np.any(valid):
+            break
         forces = np.zeros_like(coords)
-        for i, j, r0 in targets:
-            vec = coords[j] - coords[i]
-            dist = float(np.linalg.norm(vec))
-            if dist < 1e-8:
-                continue
-            direction = vec / dist
-            err = r0 - dist
-            forces[i] -= direction * err
-            forces[j] += direction * err
+        shift = ((r0[valid] - dist[valid]) / dist[valid])[:, None] * vec[valid]
+        np.add.at(forces, idx_i[valid], -shift)
+        np.add.at(forces, idx_j[valid], shift)
         disp = 0.25 * forces
         scale = float(np.linalg.norm(disp))
         if scale > 0.5:
@@ -152,21 +160,24 @@ def _polish(coords: np.ndarray, targets: list[tuple[int, int, float]]) -> np.nda
 
 
 def _separate_clashes(coords: np.ndarray, min_dist: float = 0.35) -> None:
-    n = len(coords)
+    if len(coords) < 2 or not np.all(np.isfinite(coords)):
+        return
     for _ in range(3):
-        for i in range(n):
-            for j in range(i + 1, n):
-                vec = coords[j] - coords[i]
-                dist = float(np.linalg.norm(vec))
-                if dist >= min_dist:
-                    continue
-                if dist < 1e-8:
-                    direction = np.array([1.0, 0.0, 0.0])
-                else:
-                    direction = vec / dist
-                shift = 0.5 * (min_dist - dist) * direction
-                coords[i] -= shift
-                coords[j] += shift
+        pairs = sorted(cKDTree(coords).query_pairs(r=min_dist))
+        if not pairs:
+            return
+        for i, j in pairs:
+            vec = coords[j] - coords[i]
+            dist = float(np.linalg.norm(vec))
+            if dist >= min_dist:
+                continue
+            if dist < 1e-8:
+                direction = np.array([1.0, 0.0, 0.0])
+            else:
+                direction = vec / dist
+            shift = 0.5 * (min_dist - dist) * direction
+            coords[i] -= shift
+            coords[j] += shift
 
 
 def _component_gap(
@@ -314,22 +325,26 @@ def _side(neigh: Sequence[Sequence[int]], origin: int, blocked: int) -> list[int
     return out
 
 
-def _enforce_ez(coords: np.ndarray, graph: MolGraph) -> None:
+def _enforce_ez(coords: np.ndarray, graph: MolGraph, *, threshold: float = 0.65) -> bool:
+    """Rotate acyclic double bonds trapped in the opposite E/Z basin; return True if rotated."""
     if not graph.ez:
-        return
+        return False
     neigh = graph.neighbor_lists
+    rotated = False
     for spec in graph.ez:
         if not _is_bridge(neigh, spec.anchor_a, spec.anchor_b):
             continue
         phi = _dihedral(coords, spec.ligand_a, spec.anchor_a, spec.anchor_b, spec.ligand_b)
         target = 0.0 if spec.kind == "cis" else math.pi
         delta = _wrap(target - phi)
-        if abs(delta) < 1e-3:
+        if abs(delta) < threshold:
             continue
         axis = coords[spec.anchor_b] - coords[spec.anchor_a]
         atoms = _side(neigh, spec.anchor_b, spec.anchor_a)
         # A right-handed rotation about the bond changes the dihedral by the opposite angle.
         _rotate(coords, atoms, coords[spec.anchor_a], axis, -delta)
+        rotated = True
+    return rotated
 
 
 def _spec_volume(coords: np.ndarray, neighbors: tuple[int, ...]) -> float:
@@ -375,6 +390,8 @@ def _reflect_one_center(
     ranked: list[tuple[bool, bool, int, int, list[int]]] = []
     neighbor_set = set(neighbors)
     for neighbor in neighbors:
+        if neighbor == center:
+            continue
         branch = _side(neigh, neighbor, center)
         others = neighbor_set - {neighbor}
         contains_center = any(atom in centers for atom in branch)
@@ -438,12 +455,11 @@ def geometry_score(coords: np.ndarray, graph: MolGraph, params: Sequence[AtomPar
         target = preferred_angle(theta, math.radians(params[j].theta), params[j].cn)
         score += ((theta - target) / math.pi) ** 2
     if graph.n_atoms >= 2:
-        delta = coords[:, None, :] - coords[None, :, :]
-        dmat = np.linalg.norm(delta, axis=-1)
-        np.fill_diagonal(dmat, np.inf)
-        min_d = float(dmat.min())
-        if min_d < 0.5:
-            score += (0.5 - min_d) * 100.0
+        pairs = cKDTree(coords).query_pairs(r=0.75)
+        if pairs:
+            min_d = min(float(np.linalg.norm(coords[j] - coords[i])) for i, j in pairs)
+            if min_d < 0.75:
+                score += (0.75 - min_d) * 100.0
     score += 8.0 * _chiral_violations(coords, graph)
     score += 3.0 * _ez_penalty(coords, graph)
     return float(score)
@@ -476,11 +492,16 @@ def embed_coordinates(
     coords = _pack(graph, params, pieces)
     _separate_clashes(coords)
     coords = relax_coordinates(coords, graph, params, model=active.uff_model)
-    _enforce_ez(coords, graph)
+    if _enforce_ez(coords, graph):
+        _separate_clashes(coords)
+        coords = relax_coordinates(coords, graph, params, model=active.uff_model)
     for _attempt in range(2):
         if not _fix_chirality(coords, graph):
             break
+        _separate_clashes(coords)
         coords = relax_coordinates(coords, graph, params, model=active.uff_model)
-        _enforce_ez(coords, graph)
+        if _enforce_ez(coords, graph):
+            _separate_clashes(coords)
+            coords = relax_coordinates(coords, graph, params, model=active.uff_model)
     coords -= coords.mean(axis=0)
     return coords

@@ -40,6 +40,18 @@ __all__ = [
 _X_STABLE = 40.0
 
 
+def _require_non_negative_float(name: str, value: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"{name} must be non-negative and finite, got {value!r}")
+    return float(value)
+
+
+def _require_positive_float(name: str, value: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be positive and finite, got {value!r}")
+    return float(value)
+
+
 def calculate_damping_function(
     frequencies: np.ndarray, freq_cutoff: float, alpha: float = 4
 ) -> np.ndarray:
@@ -63,33 +75,34 @@ def calculate_damping_function(
     np.ndarray
         Damping factors (0 to 1)
     """
-    if not math.isfinite(freq_cutoff) or freq_cutoff < 0.0:
-        raise ValueError(f"freq_cutoff must be non-negative and finite, got {freq_cutoff}")
-    if not math.isfinite(alpha) or alpha <= 0.0:
-        raise ValueError(f"alpha must be positive and finite, got {alpha}")
-    # Avoid division by zero for zero frequencies
-    # Handle complex frequencies by taking real part for comparison
-    signed_freqs = normalize_frequencies_cm1(frequencies)
-    frequencies_safe = np.where(signed_freqs > 0, signed_freqs, 1e-10)
-    damp = 1.0 / (1.0 + (freq_cutoff / frequencies_safe) ** alpha)
+    cutoff = _require_non_negative_float("freq_cutoff", freq_cutoff)
+    alpha_val = _require_positive_float("alpha", alpha)
+    signed_freqs = np.atleast_1d(normalize_frequencies_cm1(frequencies))
+    if cutoff == 0.0:
+        return np.ones(signed_freqs.shape, dtype=np.float64)
+
+    damp = np.zeros(signed_freqs.shape, dtype=np.float64)
+    positive = signed_freqs > 0.0
+    if np.any(positive):
+        log_ratio = alpha_val * (math.log(cutoff) - np.log(signed_freqs[positive]))
+        clipped = np.clip(log_ratio, -700.0, 700.0)
+        damp[positive] = 1.0 / (1.0 + np.exp(clipped))
     return damp
 
 
 def _as_frequency_array(frequencies: np.ndarray) -> np.ndarray:
-    return np.atleast_1d(np.asarray(frequencies, dtype=np.float64))
+    return np.atleast_1d(normalize_frequencies_cm1(frequencies))
 
 
 def _scale_frequencies(frequencies: np.ndarray, freq_scale_factor: float = 1.0) -> np.ndarray:
-    if not math.isfinite(freq_scale_factor) or freq_scale_factor <= 0.0:
-        raise ValueError(f"freq_scale_factor must be positive and finite, got {freq_scale_factor}")
-    return _as_frequency_array(frequencies) * freq_scale_factor
+    scale = _require_positive_float("freq_scale_factor", freq_scale_factor)
+    return _as_frequency_array(frequencies) * scale
 
 
 def vibrational_thermal_factor(frequencies_cm1: np.ndarray, temperature: float) -> np.ndarray:
     """Return x = hν/kT for frequencies in cm^-1."""
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        raise ValueError(f"temperature must be positive and finite, got {temperature}")
-    return HC_OVER_KB * np.asarray(frequencies_cm1) / temperature
+    temp = _require_positive_float("temperature", temperature)
+    return HC_OVER_KB * _as_frequency_array(frequencies_cm1) / temp
 
 
 def _rrho_entropy_from_x(x: np.ndarray) -> np.ndarray:
@@ -128,8 +141,8 @@ def harmonic_heat_capacity_factor(x: np.ndarray) -> np.ndarray:
 
 
 def harmonic_zero_point_energy_ev(frequencies_cm1: np.ndarray) -> float:
-    """Harmonic zero-point energy in eV from the same hν as the RRHO energy."""
-    freqs = _as_frequency_array(frequencies_cm1)
+    """Harmonic zero-point energy in eV from positive vibrational frequencies."""
+    freqs = filter_positive_frequencies(frequencies_cm1)
     zpe_j_per_mol = (
         0.5 * PLANCK_CONSTANT * float(np.sum(freqs)) * SPEED_OF_LIGHT * AVOGADRO_CONSTANT
     )
@@ -217,21 +230,16 @@ def calculate_free_rotor_entropy(
     np.ndarray
         Free rotor entropy in J/(mol·K) for each mode
     """
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        raise ValueError(f"temperature must be positive and finite, got {temperature}")
-    if not math.isfinite(average_moment_of_inertia) or average_moment_of_inertia <= 0.0:
-        raise ValueError(
-            "average_moment_of_inertia must be positive and finite, "
-            f"got {average_moment_of_inertia}"
-        )
+    temp = _require_positive_float("temperature", temperature)
+    avg_moi = _require_positive_float("average_moment_of_inertia", average_moment_of_inertia)
     frequencies_scaled = _scale_frequencies(frequencies, freq_scale_factor)
     entropy = np.zeros(frequencies_scaled.shape, dtype=np.float64)
     positive = frequencies_scaled > 0.0
     if np.any(positive):
         fp = frequencies_scaled[positive]
         mu = PLANCK_CONSTANT / (8 * math.pi**2 * fp * SPEED_OF_LIGHT)
-        mu_primed = mu * average_moment_of_inertia / (mu + average_moment_of_inertia)
-        factor = 8 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temperature / PLANCK_CONSTANT**2
+        mu_primed = mu * avg_moi / (mu + avg_moi)
+        factor = 8 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temp / PLANCK_CONSTANT**2
         entropy[positive] = (0.5 + np.log(np.sqrt(factor))) * GAS_CONSTANT
     return entropy
 
@@ -263,18 +271,17 @@ def calculate_qRRHO_entropy(  # noqa: N802
     np.ndarray
         Quasi-RRHO entropy in J/(mol·K) for each mode
     """
-    if not math.isfinite(freq_cutoff) or freq_cutoff < 0.0:
-        raise ValueError(f"freq_cutoff must be non-negative and finite, got {freq_cutoff}")
+    cutoff = _require_non_negative_float("freq_cutoff", freq_cutoff)
     scaled = _scale_frequencies(frequencies, freq_scale_factor)
     entropy_full = _rrho_entropy_from_x(vibrational_thermal_factor(scaled, temperature))
-    if freq_cutoff == 0.0:
+    if cutoff == 0.0:
         return entropy_full
-    x_cutoff = np.array([HC_OVER_KB * freq_cutoff / temperature], dtype=np.float64)
+    x_cutoff = np.array([HC_OVER_KB * cutoff / float(temperature)], dtype=np.float64)
     entropy_cutoff = float(_rrho_entropy_from_x(x_cutoff)[0])
     return np.where(
         scaled <= 0.0,
         0.0,
-        np.where(scaled > freq_cutoff, entropy_full, entropy_cutoff),
+        np.where(scaled > cutoff, entropy_full, entropy_cutoff),
     )
 
 
@@ -307,25 +314,13 @@ class QuasiHarmonicHandler:
         if method not in ["rrho", "grimme", "truhlar"]:
             msg = f"Unknown method: {method}. Must be 'rrho', 'grimme', or 'truhlar'"
             raise ValueError(msg)
-        if not math.isfinite(freq_cutoff) or freq_cutoff < 0.0:
-            raise ValueError(f"freq_cutoff must be non-negative and finite, got {freq_cutoff}")
-        if not math.isfinite(freq_scale_factor) or freq_scale_factor <= 0.0:
-            raise ValueError(
-                f"freq_scale_factor must be positive and finite, got {freq_scale_factor}"
-            )
-        if not math.isfinite(alpha) or alpha <= 0.0:
-            raise ValueError(f"alpha must be positive and finite, got {alpha}")
-        if not math.isfinite(average_moment_of_inertia) or average_moment_of_inertia <= 0.0:
-            raise ValueError(
-                "average_moment_of_inertia must be positive and finite, "
-                f"got {average_moment_of_inertia}"
-            )
-
         self.method = method
-        self.freq_cutoff = freq_cutoff
-        self.freq_scale_factor = freq_scale_factor
-        self.alpha = alpha
-        self.average_moment_of_inertia = average_moment_of_inertia
+        self.freq_cutoff = _require_non_negative_float("freq_cutoff", freq_cutoff)
+        self.freq_scale_factor = _require_positive_float("freq_scale_factor", freq_scale_factor)
+        self.alpha = _require_positive_float("alpha", alpha)
+        self.average_moment_of_inertia = _require_positive_float(
+            "average_moment_of_inertia", average_moment_of_inertia
+        )
 
     def _positive_scaled_frequencies(self, frequencies: np.ndarray) -> np.ndarray:
         return _scale_frequencies(filter_positive_frequencies(frequencies), self.freq_scale_factor)

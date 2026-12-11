@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from ase import Atoms
 
+from famex.core.charge_spin import extract_charge_spin_from_atoms
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_compatible_structures
 
@@ -102,6 +103,34 @@ class BaseStrategy(ABC):
         labels = [f"structure {i}" for i in range(len(atoms_list))]
         require_compatible_structures(atoms_list, labels)
 
+        ref_charge: tuple[int, int] | None = None
+        ref_spin: tuple[int, int] | None = None
+        for idx, atoms in enumerate(atoms_list):
+            charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
+                atoms,
+                return_presence=True,
+            )
+            info = getattr(atoms, "info", None)
+            spin_inferred = bool(isinstance(info, dict) and info.get("spin_inferred"))
+            if charge_present:
+                if ref_charge is None:
+                    ref_charge = (idx, charge)
+                elif charge != ref_charge[1]:
+                    raise ValueError(
+                        f"Inconsistent explicit charges across input structures: "
+                        f"structure {ref_charge[0]} has charge={ref_charge[1]}, "
+                        f"structure {idx} has charge={charge}"
+                    )
+            if spin_present and not spin_inferred:
+                if ref_spin is None:
+                    ref_spin = (idx, spin)
+                elif spin != ref_spin[1]:
+                    raise ValueError(
+                        f"Inconsistent explicit spin multiplicities across input structures: "
+                        f"structure {ref_spin[0]} has spin={ref_spin[1]}, "
+                        f"structure {idx} has spin={spin}"
+                    )
+
     def _merge_profiler_results(self, result: dict[str, Any]) -> dict[str, Any]:
         if self.profiler is not None:
             result["performance"] = self.profiler.get_summary()
@@ -133,7 +162,7 @@ class BaseStrategy(ABC):
             "strategy": self.metadata.name,
         }
         for key, value in metadata.items():
-            if isinstance(value, (Atoms, list, bool, int, float, str)):
+            if value is None or isinstance(value, (Atoms, list, bool, int, float, str)):
                 result[key] = value
             elif isinstance(value, (np.bool_, np.integer, np.floating)):
                 result[key] = value.item()

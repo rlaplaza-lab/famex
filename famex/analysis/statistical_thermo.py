@@ -37,8 +37,13 @@ __all__ = [
 
 
 def _require_positive_float(name: str, value: float) -> None:
-    if not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"{name} must be positive and finite, got {value}")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float, np.number))
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
+        raise ValueError(f"{name} must be positive and finite, got {value!r}")
 
 
 def _require_positive_int(name: str, value: int) -> None:
@@ -173,17 +178,21 @@ def calculate_rotational_entropy(
     _require_positive_float("temperature", temperature)
     _require_positive_int("symmetry_number", symmetry_number)
     rotational_temps = np.asarray(rotational_temperatures, dtype=np.float64).reshape(-1)
-    if is_atom or bool(np.allclose(rotational_temps, 0.0)):
+    if np.any(~np.isfinite(rotational_temps)) or np.any(rotational_temps < 0.0):
+        raise ValueError(
+            f"rotational_temperatures must be finite and non-negative, got {rotational_temperatures!r}"
+        )
+    if is_atom or rotational_temps.size == 0 or bool(np.all(rotational_temps == 0.0)):
         return 0.0
 
     if linear:
         theta = _linear_rotational_temperature(rotational_temps)
         if theta == 0.0:
             return 0.0
-        q_rot = temperature / theta
+        q_rot = float(temperature) / theta
         return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.0)
 
-    positive = rotational_temps[rotational_temps > ROTATIONAL_TEMPERATURE_FLOOR]
+    positive = rotational_temps[rotational_temps > 0.0]
     if positive.size != 3:
         msg = (
             "Non-linear rotational entropy expects 3 positive rotational temperatures, "
@@ -191,7 +200,7 @@ def calculate_rotational_entropy(
         )
         raise ValueError(msg)
 
-    q_rot = math.sqrt(math.pi * temperature**3 / float(np.prod(positive)))
+    q_rot = math.sqrt(math.pi * float(temperature) ** 3 / float(np.prod(positive)))
     return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.5)
 
 
@@ -234,12 +243,11 @@ def calculate_electronic_entropy(multiplicity: int) -> float:
     float
         Electronic entropy in J/(mol·K)
     """
-    if multiplicity <= 0:
-        raise ValueError("Multiplicity must be positive")
+    _require_positive_int("multiplicity", multiplicity)
     if multiplicity == 1:
         # For singlet, entropy is 0
         return 0.0
-    return GAS_CONSTANT * math.log(multiplicity)
+    return GAS_CONSTANT * math.log(int(multiplicity))
 
 
 class StatisticalThermodynamics:
@@ -271,6 +279,8 @@ class StatisticalThermodynamics:
         multiplicity : int
             Spin multiplicity 2S+1 (default: 1 for singlet)
         """
+        if len(atoms) == 0:
+            raise ValueError("Atoms object must contain at least one atom")
         _require_positive_int("symmetry_number", symmetry_number)
         _require_positive_int("multiplicity", multiplicity)
         self.atoms = atoms
@@ -315,13 +325,21 @@ class StatisticalThermodynamics:
             Rotational temperatures in Kelvin
         """
         if rotational_temperatures is not None:
-            return np.asarray(rotational_temperatures)
+            temps = np.asarray(rotational_temperatures, dtype=np.float64)
+            if np.any(~np.isfinite(temps)) or np.any(temps < 0.0):
+                raise ValueError(
+                    f"rotational_temperatures must be finite and non-negative, got {rotational_temperatures!r}"
+                )
+            return temps
 
         if rotational_constants is not None:
+            constants = np.asarray(rotational_constants, dtype=np.float64)
+            if np.any(~np.isfinite(constants)) or np.any(constants < 0.0):
+                raise ValueError(
+                    f"rotational_constants must be finite and non-negative, got {rotational_constants!r}"
+                )
             # Θ = hcB/k_B. 1 GHz = 1e9 / c(cm/s) cm^-1.
-            rotational_constants_cm1 = (
-                np.asarray(rotational_constants, dtype=np.float64) * GHZ_TO_CM1
-            )
+            rotational_constants_cm1 = constants * GHZ_TO_CM1
             return HC_OVER_KB * rotational_constants_cm1
 
         return rotational_temperatures_from_atoms(self.atoms, self.linear)

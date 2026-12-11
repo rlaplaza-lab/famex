@@ -23,9 +23,14 @@ from famex.backends.constants import (
     DEFAULT_SO3LR_MODEL,
     DEFAULT_TBLITE_MODEL,
     DEFAULT_UMA_MODEL,
+    DEFAULT_UMA_TASK,
 )
 from famex.backends.registry import calculator_registry, create_calculator
-from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
+from famex.core.charge_spin import (
+    check_electron_spin_parity,
+    ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
+)
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.utils.device import resolve_backend_device
 from famex.utils.logging import get_famex_logger, is_in_quiet_context, print_model_info
@@ -61,6 +66,18 @@ class CalculatorManager:
         self.molecular_symmetry = molecular_symmetry
         self._model_info_printed = False
         self._warned_about_defaults = False
+        self._warned_parity = False
+        self._created_calculators: list[Any] = []
+
+    def _effective_default_spin(self) -> int:
+        if (
+            self.backend.lower() == BACKEND_UMA
+            and self.task_name is not None
+            and self.task_name.strip().lower() != DEFAULT_UMA_TASK
+            and self.default_spin == 1
+        ):
+            return 0
+        return self.default_spin
 
     def get_effective_model_name(self) -> str:
         if self.model_name is not None:
@@ -70,7 +87,7 @@ class CalculatorManager:
         if backend_lower == BACKEND_UMA:
             return DEFAULT_UMA_MODEL
         if backend_lower == BACKEND_AIMNET2:
-            return BACKEND_AIMNET2
+            return self.model_path or BACKEND_AIMNET2
         if backend_lower == BACKEND_MACE:
             return DEFAULT_MACE_MODEL
         if backend_lower == BACKEND_ORB:
@@ -78,7 +95,7 @@ class CalculatorManager:
         if backend_lower == BACKEND_SO3LR:
             return self.model_path or DEFAULT_SO3LR_MODEL
         if backend_lower == BACKEND_PET:
-            return DEFAULT_PET_MODEL
+            return self.model_path or DEFAULT_PET_MODEL
         if backend_lower == BACKEND_MOCK:
             return "mock-model"
         if backend_lower == BACKEND_TBLITE:
@@ -95,10 +112,11 @@ class CalculatorManager:
         *,
         needs_hessian: bool = False,
     ) -> Any:
+        effective_default_spin = self._effective_default_spin()
         charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
             atoms,
             self.default_charge,
-            self.default_spin,
+            effective_default_spin,
             return_presence=True,
         )
 
@@ -110,7 +128,7 @@ class CalculatorManager:
                 missing_parts.append(f"spin={spin}")
             missing_msg = ", ".join(missing_parts)
 
-            if charge != 0 or spin != 1:
+            if charge != 0 or spin != effective_default_spin:
                 logger.warning(
                     "Charge and/or spin not specified in atoms. Using defaults: %s",
                     missing_msg,
@@ -122,6 +140,16 @@ class CalculatorManager:
                 )
             self._warned_about_defaults = True
 
+        if len(atoms) > 0 and spin >= 1 and not self._warned_parity:
+            parity_warning = check_electron_spin_parity(
+                atoms,
+                charge,
+                spin,
+            )
+            if parity_warning is not None:
+                logger.warning("%s", parity_warning)
+                self._warned_parity = True
+
         ensure_atoms_charge_spin(
             atoms,
             charge,
@@ -130,8 +158,23 @@ class CalculatorManager:
             overwrite_spin=spin_present,
         )
 
+        effective_model_name = self.get_effective_model_name()
+        calc = create_calculator(
+            backend=self.backend,
+            model_name=self.model_name,
+            model_path=self.model_path,
+            device=self.device,
+            default_charge=self.default_charge,
+            default_spin=effective_default_spin,
+            charge=charge,
+            mult=spin,
+            verbose=self.verbose,
+            needs_hessian=needs_hessian,
+            task_name=self.task_name,
+            dftd3_functional=self.dftd3_functional,
+        )
+
         if not self._model_info_printed and not is_in_quiet_context():
-            effective_model_name = self.get_effective_model_name()
             print_model_info(
                 self.backend,
                 effective_model_name,
@@ -141,20 +184,11 @@ class CalculatorManager:
             )
             self._model_info_printed = True
 
-        calc = create_calculator(
-            backend=self.backend,
-            model_name=self.model_name,
-            model_path=self.model_path,
-            device=self.device,
-            default_charge=self.default_charge,
-            default_spin=self.default_spin,
-            charge=charge,
-            mult=spin,
-            verbose=self.verbose,
-            needs_hessian=needs_hessian,
-            task_name=self.task_name,
-            dftd3_functional=self.dftd3_functional,
-        )
+        if not any(existing is calc for existing in self._created_calculators):
+            self._created_calculators.append(calc)
+            if len(self._created_calculators) > 8:
+                del self._created_calculators[:-8]
+
         if self.molecular_symmetry is not None and self.molecular_symmetry.should_project:
             calc = SymmetryCalculatorWrapper(calc, self.molecular_symmetry)
         atoms.calc = calc

@@ -22,6 +22,7 @@ from famex.backends.mace_compat import (
     E3NN_FAIRCHEM_CONFLICT_PREFIXES,
     MACE_BUILT_E3NN_VERSION,
     get_e3nn_version,
+    mace_accepts_installed_e3nn,
 )
 from famex.utils.logging import get_famex_logger
 
@@ -35,21 +36,23 @@ def _candidate_backends(include_mock: bool = True) -> list[str]:
 
 
 def _check_e3nn_conflict() -> str | None:
-    """Check for e3nn version conflicts between MACE and FairChem.
-
-    Returns
-    -------
-        Error message if conflict detected, None otherwise
-
-    """
-    if not (deps.has(BACKEND_MACE) and deps.has("fairchem")):
+    """Check for e3nn version conflicts with installed MACE metadata."""
+    if not deps.has(BACKEND_MACE):
         return None
 
     e3nn_version = get_e3nn_version()
     if e3nn_version == "unknown":
         return None
 
-    if e3nn_version.startswith(E3NN_FAIRCHEM_CONFLICT_PREFIXES):
+    accepts = mace_accepts_installed_e3nn(e3nn_version)
+    if accepts is True:
+        return None
+    if accepts is False:
+        return (
+            f"e3nn version conflict: installed mace-torch is incompatible with e3nn {e3nn_version}"
+        )
+
+    if deps.has("fairchem") and e3nn_version.startswith(E3NN_FAIRCHEM_CONFLICT_PREFIXES):
         return (
             f"e3nn version conflict: MACE requires e3nn=={MACE_BUILT_E3NN_VERSION} but "
             f"e3nn {e3nn_version} is installed (required by FairChem)"
@@ -73,17 +76,9 @@ class BackendAvailabilityChecker:
         return all(deps.has(pkg) for pkg in required)
 
     def _check_import_compatibility(self, backend: str) -> str | None:
-        """Check if backend modules can be imported without errors."""
-        # Only MACE has a complex import chain worth probing here.
-        if backend.lower() != BACKEND_MACE:
-            return None
-
-        try:
-            import mace.calculators  # noqa: F401
-
-            return None
-        except Exception as e:
-            return f"Import error: {e}"
+        """Fast non-importing hook for backend compatibility checks."""
+        _ = backend
+        return None
 
     def _check_known_conflicts(self, backend: str) -> str | None:
         """Check for known package version conflicts."""
@@ -92,7 +87,6 @@ class BackendAvailabilityChecker:
             return self._conflict_cache[backend_key]
 
         conflict = None
-
         if backend_key == BACKEND_MACE:
             conflict = _check_e3nn_conflict()
 
@@ -133,11 +127,7 @@ class BackendAvailabilityChecker:
         return reason
 
     def is_backend_available(self, backend: str) -> bool:
-        """Check if a backend is available using fast dependency and import checks.
-
-        This avoids expensive calculator instantiation while catching most
-        compatibility issues through dependency analysis.
-        """
+        """Check if a backend is available using fast dependency and metadata checks."""
         backend_key = backend.lower()
         if backend_key in self._cache:
             return self._cache[backend_key]
@@ -170,78 +160,32 @@ class BackendAvailabilityChecker:
 _checker = BackendAvailabilityChecker()
 
 
-# Core convenience functions
 def is_backend_available(backend: str) -> bool:
-    """Check whether a backend can be used in this environment.
-
-    Parameters
-    ----------
-    backend : str
-        Backend name.
-
-    Returns
-    -------
-    bool
-        ``True`` if its dependencies are installed and importable.
-
-    """
+    """Check whether a backend can be used in this environment."""
     return _checker.is_backend_available(backend)
 
 
 def get_availability_reason(backend: str) -> str:
-    """Explain why a backend is or isn't available.
-
-    Parameters
-    ----------
-    backend : str
-        Backend name.
-
-    Returns
-    -------
-    str
-        Human-readable reason, such as a missing dependency.
-
-    """
+    """Explain why a backend is or isn't available."""
     return _checker.get_availability_reason(backend)
 
 
 def get_available_backends(include_mock: bool = True) -> list[str]:
-    """List the backends that can be used in this environment.
-
-    Parameters
-    ----------
-    include_mock : bool, default True
-        Include the built-in ``mock`` backend.
-
-    Returns
-    -------
-    list[str]
-        Names of the available backends (ML and non-ML).
-
-    """
+    """List the backends that can be used in this environment."""
     return _checker.get_available_backends(include_mock)
 
 
 def clear_availability_cache() -> None:
-    """Clear the availability cache."""
+    """Clear the availability cache, dependency sentinel cache, and CUDA probe cache."""
+    from famex.utils.device import is_cuda_available
+
     _checker.clear_cache()
-    deps._availability_cache.clear()
+    deps.clear_failed_cache()
+    is_cuda_available.cache_clear()
 
 
 def get_backend_error_message(backend: str) -> str:
-    """Get a clear error message for why backend is unavailable.
-
-    Parameters
-    ----------
-    backend : str
-        Backend name.
-
-    Returns
-    -------
-    str
-        Human-readable error message with installation instructions.
-
-    """
+    """Get a clear error message for why backend is unavailable."""
     reason = get_availability_reason(backend)
 
     if backend.lower() == BACKEND_MOCK:
@@ -265,21 +209,7 @@ def get_available_ml_backends(verbose: bool = False) -> list[str]:
 
 
 def filter_available_backends(requested_backends: list[str], verbose: bool = False) -> list[str]:
-    """Filter a list of requested backends to only include those that are available.
-
-    Parameters
-    ----------
-    requested_backends : list[str]
-        Backend names to check.
-    verbose : bool, default False
-        Whether to print status messages.
-
-    Returns
-    -------
-    list[str]
-        Available backends from the requested list.
-
-    """
+    """Filter a list of requested backends to only include those that are available."""
     available = []
     unavailable = []
 

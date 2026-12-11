@@ -65,14 +65,16 @@ def estimate_richardson_noise(
     if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or int(order) < 1:
         raise ValueError(f"order must be a positive integer, got {order!r}")
 
+    h1 = np.asarray(hessian1, dtype=np.float64)
+    h2 = np.asarray(hessian2, dtype=np.float64)
+    if h1.shape != h2.shape:
+        raise ValueError(f"hessian1 shape {h1.shape} does not match hessian2 shape {h2.shape}")
+    if h1.size == 0:
+        raise ValueError("Hessian arrays must be non-empty")
+
     factor = float(2 ** int(order))
-    extrapolated = (factor * hessian2 - hessian1) / (factor - 1.0)
-
-    # Estimate truncation error from Richardson
-    truncation_error = np.abs(hessian2 - extrapolated)
-
-    # RMS of truncation error across matrix
-    noise_estimate = np.sqrt(np.mean(truncation_error**2))
+    truncation_error = (h1 - h2) / (factor - 1.0)
+    noise_estimate = np.sqrt(np.mean(truncation_error * truncation_error))
 
     return float(noise_estimate)
 
@@ -118,14 +120,22 @@ def estimate_force_noise(
     >>> if noise > 1e-4:
     ...     print("High force noise detected, may affect FD Hessians")
     """
+    if len(atoms) == 0:
+        raise ValueError("Atoms object must contain at least one atom")
     if (
         isinstance(n_samples, bool)
         or not isinstance(n_samples, (int, np.integer))
         or int(n_samples) <= 0
     ):
         raise ValueError(f"n_samples must be a positive integer, got {n_samples!r}")
-    if not np.isfinite(perturbation_size) or perturbation_size <= 0:
-        raise ValueError(f"perturbation_size must be positive and finite, got {perturbation_size}")
+    if (
+        isinstance(perturbation_size, bool)
+        or not np.isfinite(perturbation_size)
+        or perturbation_size <= 0
+    ):
+        raise ValueError(
+            f"perturbation_size must be positive and finite, got {perturbation_size!r}"
+        )
 
     indices = validate_indices(atoms, indices)
     generator = rng if rng is not None else np.random.default_rng()
@@ -139,43 +149,99 @@ def estimate_force_noise(
     if not np.all(np.isfinite(forces_ref)):
         raise RuntimeError("Calculator returned non-finite reference forces.")
 
-    noise_samples = []
+    n_samp = int(n_samples)
+    selected_idx = np.asarray(indices, dtype=np.intp)
+    perturbations: list[NDArray[np.float64]] = []
+    for _ in range(n_samp):
+        perturb = np.zeros_like(atoms.positions, dtype=np.float64)
+        perturb[selected_idx] = generator.normal(
+            0.0, float(perturbation_size), size=(len(selected_idx), 3)
+        )
+        perturbations.append(perturb)
 
-    for i in range(int(n_samples)):
-        perturb = generator.normal(0, perturbation_size, atoms.positions.shape)
+    sum_sq = 0.0
+    total_elements = 0
 
-        try:
+    use_batch = getattr(raw_calculator, "supports_batch_evaluation", False) is True and callable(
+        getattr(raw_calculator, "calculate_batch", None)
+    )
+    batch_succeeded = False
+    if use_batch:
+        displaced: list[Atoms] = []
+        for perturb in perturbations:
             atoms_plus = atoms.copy()
             atoms_plus.set_constraint()
             atoms_plus.positions = atoms.positions + perturb
-            atoms_plus.calc = raw_calculator
-            forces_plus = np.asarray(atoms_plus.get_forces(), dtype=np.float64)[indices].flatten()
+            displaced.append(atoms_plus)
 
             atoms_minus = atoms.copy()
             atoms_minus.set_constraint()
             atoms_minus.positions = atoms.positions - perturb
-            atoms_minus.calc = raw_calculator
-            forces_minus = np.asarray(atoms_minus.get_forces(), dtype=np.float64)[indices].flatten()
+            displaced.append(atoms_minus)
 
-            if not (np.all(np.isfinite(forces_plus)) and np.all(np.isfinite(forces_minus))):
-                logger.debug("Non-finite forces for perturbation sample %s, skipping", i)
+        try:
+            batch_fn = raw_calculator.calculate_batch
+            batch_results: list[dict[str, object]] = []
+            for start in range(0, len(displaced), 64):
+                batch_results.extend(batch_fn(displaced[start : start + 64], properties=["forces"]))
+            if len(batch_results) == 2 * n_samp:
+                batch_succeeded = True
+                for i in range(n_samp):
+                    raw_plus = batch_results[2 * i].get("forces")
+                    raw_minus = batch_results[2 * i + 1].get("forces")
+                    if raw_plus is None or raw_minus is None:
+                        continue
+                    forces_plus = np.asarray(raw_plus, dtype=np.float64)[selected_idx].flatten()
+                    forces_minus = np.asarray(raw_minus, dtype=np.float64)[selected_idx].flatten()
+                    if not (np.all(np.isfinite(forces_plus)) and np.all(np.isfinite(forces_minus))):
+                        logger.debug("Non-finite forces for perturbation sample %s, skipping", i)
+                        continue
+                    residual = 0.5 * (forces_plus + forces_minus) - forces_ref
+                    sum_sq += float(np.dot(residual, residual))
+                    total_elements += residual.size
+        except (RuntimeError, ValueError, OSError):
+            logger.debug("Batch force noise evaluation failed; falling back to serial sampling")
+            sum_sq = 0.0
+            total_elements = 0
+            batch_succeeded = False
+
+    if not batch_succeeded:
+        for i, perturb in enumerate(perturbations):
+            try:
+                atoms_plus = atoms.copy()
+                atoms_plus.set_constraint()
+                atoms_plus.positions = atoms.positions + perturb
+                atoms_plus.calc = raw_calculator
+                forces_plus = np.asarray(atoms_plus.get_forces(), dtype=np.float64)[
+                    selected_idx
+                ].flatten()
+
+                atoms_minus = atoms.copy()
+                atoms_minus.set_constraint()
+                atoms_minus.positions = atoms.positions - perturb
+                atoms_minus.calc = raw_calculator
+                forces_minus = np.asarray(atoms_minus.get_forces(), dtype=np.float64)[
+                    selected_idx
+                ].flatten()
+
+                if not (np.all(np.isfinite(forces_plus)) and np.all(np.isfinite(forces_minus))):
+                    logger.debug("Non-finite forces for perturbation sample %s, skipping", i)
+                    continue
+
+                # Symmetric ±δ cancels H·δ; residual has variance (1/4 + 1/4 + 1) * σ_F² = 1.5 * σ_F².
+                residual = 0.5 * (forces_plus + forces_minus) - forces_ref
+                sum_sq += float(np.dot(residual, residual))
+                total_elements += residual.size
+            except (RuntimeError, ValueError, OSError):
+                logger.debug("Force calculation failed for perturbation sample %s, skipping", i)
                 continue
 
-            # Symmetric ±δ cancels H·δ; residual is noise / higher-order terms.
-            noise = np.abs(0.5 * (forces_plus + forces_minus) - forces_ref)
-            noise_samples.append(noise)
-        except (RuntimeError, ValueError, OSError):
-            logger.debug("Force calculation failed for perturbation sample %s, skipping", i)
-            continue
-
-    if len(noise_samples) == 0:
+    if total_elements == 0:
         msg = "All force noise samples failed. Cannot estimate noise."
         raise RuntimeError(msg)
 
-    noise_array = np.array(noise_samples)
-    rms_noise = np.sqrt(np.mean(noise_array**2))
-
-    return float(rms_noise)
+    rms_residual = math.sqrt(sum_sq / total_elements)
+    return float(rms_residual / math.sqrt(1.5))
 
 
 def _search_optimal_delta(
@@ -219,6 +285,18 @@ def _search_optimal_delta(
     noise2: float | None = None
     eval1_done = False
     eval2_done = False
+    hessian_cache: dict[float, NDArray[np.float64]] = {}
+
+    def _eval_cached(step_delta: float) -> NDArray[np.float64]:
+        key = round(float(step_delta), 12)
+        cached = hessian_cache.get(key)
+        if cached is not None:
+            return cached
+        computed = _compute_hessian_at_delta(
+            atoms, calculator, step_delta, method, indices, n_workers=n_workers
+        )
+        hessian_cache[key] = computed
+        return computed
 
     for iteration in range(int(max_iterations)):
         if not eval1_done:
@@ -240,12 +318,8 @@ def _search_optimal_delta(
 
         noise_estimate: float | None = None
         try:
-            hessian_current = _compute_hessian_at_delta(
-                atoms, calculator, current_delta, method, indices, n_workers=n_workers
-            )
-            hessian_half = _compute_hessian_at_delta(
-                atoms, calculator, half_delta, method, indices, n_workers=n_workers
-            )
+            hessian_current = _eval_cached(current_delta)
+            hessian_half = _eval_cached(half_delta)
 
             noise_estimate = estimate_richardson_noise(hessian_current, hessian_half, order=order)
             if not np.isfinite(noise_estimate):

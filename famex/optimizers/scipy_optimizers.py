@@ -57,11 +57,45 @@ class TrustNCG(_NamedSciPyHessianOptimizer):
 
     method_name = "trust-ncg"
 
+    def __init__(
+        self,
+        atoms: Atoms,
+        trust_radius: float | None = None,
+        max_trust_radius: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        trust_radius, max_trust_radius = resolve_trust_radii(
+            "trust-ncg-exact", trust_radius, max_trust_radius
+        )
+        super().__init__(
+            atoms,
+            trust_radius=trust_radius,
+            max_trust_radius=max_trust_radius,
+            **kwargs,
+        )
+
 
 class TrustExact(_NamedSciPyHessianOptimizer):
     """Trust-Exact optimizer for ASE."""
 
     method_name = "trust-exact"
+
+    def __init__(
+        self,
+        atoms: Atoms,
+        trust_radius: float | None = None,
+        max_trust_radius: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        trust_radius, max_trust_radius = resolve_trust_radii(
+            "trust-ncg-exact", trust_radius, max_trust_radius
+        )
+        super().__init__(
+            atoms,
+            trust_radius=trust_radius,
+            max_trust_radius=max_trust_radius,
+            **kwargs,
+        )
 
 
 class NewtonCG(_NamedSciPyHessianOptimizer):

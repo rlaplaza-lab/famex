@@ -22,6 +22,9 @@ class ExplorerProtocol(Protocol):
     cleanup_frequencies: bool
     molecular_symmetry: Any
 
+    @property
+    def constraints(self) -> Any: ...
+
     def _create_and_attach_calculator(
         self, atoms: Atoms, *, needs_hessian: bool = False
     ) -> object: ...
@@ -37,6 +40,7 @@ class ExplorerProtocol(Protocol):
         cleanup_frequencies: bool | None = None,
         local_optimizer_name: str | None = None,
         require_ts: bool | None = None,
+        stationary_point_target: str | None = None,
     ) -> bool: ...
 
     def calculate_frequencies(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class FAMEXError(Exception):
     """General FAMEX error with an optional suggestion."""
@@ -15,6 +17,9 @@ class FAMEXError(Exception):
         if self.suggestion:
             return f"{self.message}\n\n💡 Suggestion: {self.suggestion}"
         return self.message
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.message, self.suggestion))
 
 
 class BackendError(FAMEXError, ImportError):
@@ -34,6 +39,9 @@ class BackendError(FAMEXError, ImportError):
         self.available_backends = available
         self.operation = operation
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.backend, self.available_backends, self.operation))
+
 
 class DependencyError(FAMEXError, ImportError):
     """Raised when an optional dependency is missing (also an ``ImportError``)."""
@@ -45,6 +53,9 @@ class DependencyError(FAMEXError, ImportError):
         self.dependency = dependency
         self.purpose = purpose
         self.install_command = install_command
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.dependency, self.purpose, self.install_command))
 
 
 class DownloadError(FAMEXError):
@@ -69,3 +80,6 @@ class StrategyNotFoundError(StrategyError):
         if self.available_strategies:
             msg += f". Available strategies: {sorted(self.available_strategies)}"
         super().__init__(msg)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.strategy_name, self.available_strategies))

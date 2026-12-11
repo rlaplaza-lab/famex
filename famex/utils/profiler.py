@@ -15,7 +15,16 @@ from typing import Any, cast
 
 from famex.utils.device import is_cuda_available
 
-# psutil is optional - import lazily when needed
+
+def _psutil_error_types() -> tuple[type[BaseException], ...]:
+    psutil = _get_psutil()
+    base: tuple[type[BaseException], ...] = (OSError, AttributeError, RuntimeError)
+    psutil_err = getattr(psutil, "Error", None) if psutil is not None else None
+    if isinstance(psutil_err, type) and issubclass(psutil_err, BaseException):
+        return (*base, psutil_err)
+    return base
+
+
 _psutil: ModuleType | bool | None = None
 
 
@@ -87,7 +96,6 @@ class PerformanceProfiler:
             "hessian": 0,
             "optimizer_steps": 0,
         }
-        self._active_timings: dict[str, list[TimingEntry]] = {}
         self._start_time = time.perf_counter()
 
         # GPU detection (must be done before memory info)
@@ -99,6 +107,12 @@ class PerformanceProfiler:
 
         self._initial_memory = self._get_memory_info()
         self._memory_snapshots.append((self._start_time, self._initial_memory))
+
+    def has_recorded_activity(self) -> bool:
+        """Return whether timings, calculator calls, or extra snapshots were recorded."""
+        return bool(
+            self._timings or any(self._calculator_calls.values()) or len(self._memory_snapshots) > 1
+        )
 
     def _get_process(self) -> Any | None:
         """Return cached psutil.Process for current PID, refreshing if psutil changed."""
@@ -116,17 +130,20 @@ class PerformanceProfiler:
             process = self._get_process()
             if process is not None:
                 process.cpu_percent()
-        except (OSError, AttributeError, RuntimeError):
+        except _psutil_error_types():
             self._process = None
 
     def _get_memory_info(self) -> MemoryInfo:
         """Get current memory usage information."""
-        process = self._get_process()
-        if process is not None:
-            ram_info = process.memory_info()
-            ram_mb = ram_info.rss / 1024 / 1024  # Convert to MB
-            ram_percent = process.memory_percent()
-        else:
+        ram_mb = 0.0
+        ram_percent = 0.0
+        try:
+            process = self._get_process()
+            if process is not None:
+                ram_info = process.memory_info()
+                ram_mb = ram_info.rss / 1024 / 1024  # Convert to MB
+                ram_percent = process.memory_percent()
+        except _psutil_error_types():
             ram_mb = 0.0
             ram_percent = 0.0
 
@@ -140,10 +157,16 @@ class PerformanceProfiler:
                 if torch.cuda.is_available():
                     allocated = torch.cuda.memory_allocated()
                     gpu_mb = allocated / 1024 / 1024  # Convert to MB
-                    max_mem = torch.cuda.max_memory_allocated()
-                    if max_mem > 0:
-                        gpu_percent = (allocated / max_mem) * 100
-            except (ImportError, RuntimeError, AttributeError):
+                    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+                    raw_total = getattr(props, "total_memory", 0)
+                    total_mem = (
+                        raw_total
+                        if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+                        else 0
+                    )
+                    if total_mem > 0:
+                        gpu_percent = (allocated / total_mem) * 100
+            except (ImportError, RuntimeError, AttributeError, TypeError, ValueError):
                 pass
 
         return MemoryInfo(
@@ -172,18 +195,10 @@ class PerformanceProfiler:
         """Context manager for timing a code section."""
         timing = TimingEntry(name=name, start_time=time.perf_counter())
 
-        self._active_timings.setdefault(name, []).append(timing)
-
         try:
             yield timing
         finally:
             timing.finish()
-            stack = self._active_timings.get(name)
-            if stack:
-                stack.pop()
-                if not stack:
-                    del self._active_timings[name]
-
             if name not in self._timings:
                 self._timings[name] = []
             self._timings[name].append(timing)
@@ -306,5 +321,5 @@ class PerformanceProfiler:
 
             return stats
 
-        except (OSError, AttributeError, RuntimeError):
+        except _psutil_error_types():
             return {"error": "Could not calculate resource stats"}

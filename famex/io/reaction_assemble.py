@@ -11,12 +11,17 @@ import numpy as np
 from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii, vdw_radii
 from numpy.typing import NDArray
+from scipy.spatial import cKDTree
 
-from famex.core.charge_spin import ensure_atoms_charge_spin
+from famex.core.charge_spin import (
+    ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
+    multiplicity_from_electron_count,
+)
 from famex.io.geometry import Geometry
 from famex.io.reaction_smiles import split_reaction_smiles
 from famex.io.structure_load import load_structure_or_smiles
-from famex.utils.hessian_ops import bond_key
+from famex.utils.hessian_ops import bond_key, optional_int
 
 _FRAGMENT_JOIN = "::"
 _COVALENT_SCALE = 1.2
@@ -51,14 +56,20 @@ def formula(symbols: Sequence[str]) -> str:
     return "".join(parts) or "empty"
 
 
-def normalize_bonds(raw: Any) -> list[tuple[int, int]]:
+def normalize_bonds(raw: Any, *, n_atoms: int | None = None) -> list[tuple[int, int]]:
     if raw is None:
         return []
     bonds: list[tuple[int, int]] = []
     for item in raw:
         if len(item) < 2:
             continue
-        bonds.append(bond_key(int(item[0]), int(item[1])))
+        i = optional_int(item[0])
+        j = optional_int(item[1])
+        if i is None or j is None or i < 0 or j < 0 or i == j:
+            raise ValueError(f"Invalid bond atom indices: {item!r}")
+        if n_atoms is not None and (i >= n_atoms or j >= n_atoms):
+            raise ValueError(f"Bond atom index out of range 0..{n_atoms - 1}: {(i, j)!r}")
+        bonds.append(bond_key(i, j))
     return sorted(set(bonds))
 
 
@@ -67,7 +78,7 @@ def perceive_bonds(atoms: Atoms) -> list[tuple[int, int]]:
     positions = np.asarray(atoms.get_positions(), dtype=float)
     numbers = np.asarray(atoms.get_atomic_numbers(), dtype=int)
     n = len(atoms)
-    if n < 2:
+    if n < 2 or not np.all(np.isfinite(positions)):
         return []
     max_z = len(covalent_radii)
     radii = np.asarray(
@@ -77,37 +88,40 @@ def perceive_bonds(atoms: Atoms) -> list[tuple[int, int]]:
         ],
         dtype=float,
     )
-    cutoffs = _COVALENT_SCALE * (radii[:, np.newaxis] + radii[np.newaxis, :])
-    diff = positions[:, np.newaxis, :] - positions[np.newaxis, :, :]
-    distances = np.linalg.norm(diff, axis=2)
-    i_idx, j_idx = np.triu_indices(n, k=1)
-    bonded = (
-        (numbers[i_idx] > 0)
-        & (numbers[j_idx] > 0)
-        & (distances[i_idx, j_idx] <= cutoffs[i_idx, j_idx])
-    )
-    return [(int(i), int(j)) for i, j in zip(i_idx[bonded], j_idx[bonded], strict=True)]
+    max_radius = float(np.max(radii))
+    if max_radius <= 0.0:
+        return []
+
+    tree = cKDTree(positions)
+    candidate_pairs = tree.query_pairs(r=2.0 * _COVALENT_SCALE * max_radius)
+    bonds: list[tuple[int, int]] = []
+    for i, j in sorted(candidate_pairs):
+        if numbers[i] <= 0 or numbers[j] <= 0:
+            continue
+        cutoff = _COVALENT_SCALE * (radii[i] + radii[j])
+        dist = float(np.linalg.norm(positions[i] - positions[j]))
+        if dist <= cutoff:
+            bonds.append((int(i), int(j)))
+    return bonds
 
 
 def get_bonds(atoms: Atoms) -> list[tuple[int, int]]:
     """Return undirected bonds from ``info`` or a covalent-radius perception."""
     info = getattr(atoms, "info", None) or {}
-    if "bonds" in info:
-        return normalize_bonds(info["bonds"])
+    if isinstance(info, dict) and "bonds" in info and info["bonds"] is not None:
+        return normalize_bonds(info["bonds"], n_atoms=len(atoms))
     return perceive_bonds(atoms)
 
 
 def get_atom_map(atoms: Atoms) -> list[int | None] | None:
-    """Return per-atom OpenSMILES map numbers, or ``None`` when absent.
-
-    Accepts either ``info['atom_map']`` (``None`` / positive ints) or the embed
-    package's ``info['atom_maps']`` (``0`` for unset).
-    """
+    """Return per-atom OpenSMILES map numbers, or ``None`` when absent."""
     info = getattr(atoms, "info", None) or {}
-    if "atom_map" in info:
+    if not isinstance(info, dict):
+        return None
+    if info.get("atom_map") is not None:
         raw = info["atom_map"]
         key = "atom_map"
-    elif "atom_maps" in info:
+    elif info.get("atom_maps") is not None:
         raw = info["atom_maps"]
         key = "atom_maps"
     else:
@@ -119,7 +133,9 @@ def get_atom_map(atoms: Atoms) -> list[int | None] | None:
         if value is None:
             out.append(None)
             continue
-        number = int(value)
+        number = optional_int(value)
+        if number is None:
+            raise ValueError(f"Invalid atom-map value in {key}: {value!r}")
         out.append(number if number > 0 else None)
     if not any(value is not None for value in out):
         return None
@@ -146,20 +162,9 @@ def _component_gap_radii(symbols_a: Sequence[str], symbols_b: Sequence[str]) -> 
 def _min_distance(pos_a: np.ndarray, pos_b: np.ndarray) -> float:
     if len(pos_a) == 0 or len(pos_b) == 0:
         return float("inf")
-    diffs = pos_a[:, None, :] - pos_b[None, :, :]
-    return float(np.linalg.norm(diffs, axis=2).min())
-
-
-def _overlap_cutoff(symbols_a: Sequence[str], symbols_b: Sequence[str]) -> float:
-    def radius(sym: str) -> float:
-        z = int(atomic_numbers.get(sym, 0))
-        if z <= 0 or z >= len(covalent_radii):
-            return 0.7
-        return float(covalent_radii[z])
-
-    radii_a = [radius(sym) for sym in symbols_a]
-    radii_b = [radius(sym) for sym in symbols_b]
-    return _COVALENT_SCALE * (max(radii_a, default=0.7) + max(radii_b, default=0.7))
+    tree = cKDTree(pos_a)
+    dists, _ = tree.query(pos_b, k=1)
+    return float(np.min(dists))
 
 
 def _place_fragment(
@@ -168,42 +173,125 @@ def _place_fragment(
     frag_pos: np.ndarray,
     frag_symbols: list[str],
 ) -> np.ndarray:
-    """Keep ``frag_pos`` unless it overlaps the assembled atoms; then shift +x."""
+    """Keep ``frag_pos`` unless it overlaps/clashes with assembled atoms; then shift +x."""
     placed = np.asarray(frag_pos, dtype=float, copy=True)
     if len(assembled_pos) == 0:
         return placed
-    if _min_distance(assembled_pos, placed) >= _overlap_cutoff(assembled_symbols, frag_symbols):
+    gap = _component_gap_radii(assembled_symbols, frag_symbols)
+    # Use pre-reactive non-bonded clearance (well above covalent bond perception 1.2 * (r_a + r_b))
+    overlap_threshold = max(1.8, 0.85 * gap)
+    if _min_distance(assembled_pos, placed) >= overlap_threshold:
         return placed
     ass = np.asarray(assembled_pos, dtype=float)
     placed -= placed.mean(axis=0)
     rad_frag = float(np.linalg.norm(placed, axis=1).max()) if len(placed) else 0.0
-    gap = _component_gap_radii(assembled_symbols, frag_symbols)
     xmax = float(ass[:, 0].max())
+    yz_center = ass[:, 1:].mean(axis=0)
     placed[:, 0] += xmax + gap + rad_frag
+    placed[:, 1:] += yz_center
     return placed
+
+
+def _sum_fragment_charges_and_spins(
+    fragments: Sequence[Atoms],
+) -> tuple[int, int, bool, bool, bool]:
+    """Combine fragment charges (additive) and spins (additive unpaired electrons)."""
+    total_charge = 0
+    total_unpaired = 0
+    any_charge_explicit = False
+    any_spin_explicit = False
+    all_spins_inferred = True
+    total_atomic_num = 0
+
+    for frag in fragments:
+        c, s, c_present, s_present = extract_charge_spin_from_atoms(
+            frag, default_charge=0, default_spin=1, return_presence=True
+        )
+        info = getattr(frag, "info", None) or {}
+        spin_inferred = isinstance(info, dict) and bool(info.get("spin_inferred"))
+        total_charge += int(c)
+        if c_present:
+            any_charge_explicit = True
+        if s_present and not spin_inferred:
+            any_spin_explicit = True
+            all_spins_inferred = False
+        total_unpaired += max(0, int(s) - 1)
+        total_atomic_num += int(sum(int(z) for z in frag.get_atomic_numbers()))
+
+    if all_spins_inferred and not any_spin_explicit:
+        combined_spin = multiplicity_from_electron_count(total_atomic_num - total_charge)
+    else:
+        combined_spin = 1 + total_unpaired
+
+    return (
+        total_charge,
+        combined_spin,
+        any_charge_explicit,
+        any_spin_explicit,
+        all_spins_inferred and not any_spin_explicit,
+    )
 
 
 def concatenate_fragments(
     fragments: Sequence[Atoms],
     *,
-    charge: int = 0,
-    spin: int = 1,
+    charge: int | None = None,
+    spin: int | None = None,
+    overwrite_charge: bool = False,
+    overwrite_spin: bool = False,
 ) -> Atoms:
-    """Join fragments into one complex with overall ``charge`` and ``spin``.
+    """Join fragments into one complex.
 
-    Per-fragment charge/spin metadata is discarded for multi-fragment assemblies.
-    A single fragment keeps existing charge/spin unless missing. Overlapping
-    fragments are translated along +x without rotation. Inter-fragment bonds
-    are not added.
+    When ``charge`` / ``spin`` are ``None`` (not explicitly overridden), explicit
+    fragment charges are summed and fragment unpaired electrons are combined.
+    When ``charge`` / ``spin`` are explicitly supplied, they set the overall
+    complex charge/spin (honoring ``overwrite_charge`` / ``overwrite_spin`` on
+    single-fragment inputs).
     """
     if not fragments:
         raise ValueError("At least one fragment is required")
     if len(fragments) == 1:
         atoms = cast(Atoms, fragments[0].copy())
-        ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
+        frag_c, frag_s, c_present, s_present = extract_charge_spin_from_atoms(
+            atoms,
+            default_charge=0 if charge is None else charge,
+            default_spin=1 if spin is None else spin,
+            return_presence=True,
+        )
+        eff_charge = int(charge) if (overwrite_charge and charge is not None) else frag_c
+        eff_spin = int(spin) if (overwrite_spin and spin is not None) else frag_s
+        should_set_c = overwrite_charge or c_present or (charge is not None and charge != 0)
+        should_set_s = overwrite_spin or s_present or (spin is not None and spin != 1)
+        if should_set_c or should_set_s:
+            ensure_atoms_charge_spin(
+                atoms,
+                eff_charge,
+                eff_spin,
+                overwrite_charge=overwrite_charge or c_present,
+                overwrite_spin=overwrite_spin or s_present,
+            )
+            if isinstance(atoms, Geometry):
+                if overwrite_charge or (charge is not None and not c_present and charge != 0):
+                    atoms.charge = eff_charge
+                if overwrite_spin or (spin is not None and not s_present and spin != 1):
+                    atoms.mult = eff_spin
+                    atoms.info.pop("spin_inferred", None)
         if "bonds" not in getattr(atoms, "info", {}):
             atoms.info["bonds"] = [list(pair) for pair in get_bonds(atoms)]
         return atoms
+
+    (
+        summed_charge,
+        summed_spin,
+        any_c_explicit,
+        any_s_explicit,
+        all_s_inferred,
+    ) = _sum_fragment_charges_and_spins(fragments)
+
+    resolved_charge = summed_charge if charge is None else int(charge)
+    resolved_spin = summed_spin if spin is None else int(spin)
+    charge_was_explicit = (charge is not None) or any_c_explicit
+    spin_was_explicit = (spin is not None) or any_s_explicit or not all_s_inferred
 
     symbols: list[str] = []
     bonds: list[tuple[int, int]] = []
@@ -236,8 +324,15 @@ def concatenate_fragments(
     coords = assembled_pos
     if len(coords):
         coords = coords - coords.mean(axis=0)
-    geom = Geometry(atoms=symbols, positions=coords, charge=charge, mult=spin)
-    ensure_atoms_charge_spin(geom, charge, spin, overwrite=True)
+    geom = Geometry(
+        atoms=symbols,
+        positions=coords,
+        charge=resolved_charge if charge_was_explicit else None,
+        mult=resolved_spin if (spin_was_explicit or resolved_spin != 1) else None,
+    )
+    ensure_atoms_charge_spin(geom, resolved_charge, resolved_spin, overwrite=True)
+    if all_s_inferred and spin is None:
+        geom.info["spin_inferred"] = True
     geom.info["bonds"] = [list(pair) for pair in sorted(set(bonds))]
     geom.info["assembled_from_fragments"] = True
     if have_any_map and any(value is not None for value in atom_maps):
@@ -249,14 +344,13 @@ def load_complex(
     fragments: Sequence[str],
     *,
     embedder: str = "pysmiles",
-    charge: int = 0,
-    spin: int = 1,
+    charge: int | None = None,
+    spin: int | None = None,
+    overwrite_charge: bool = False,
+    overwrite_spin: bool = False,
     load_one: LoadOne | None = None,
 ) -> Atoms:
-    """Load one or more fragment tokens and assemble them into a complex.
-
-    ``load_one`` defaults to :func:`famex.io.structure_load.load_structure_or_smiles`.
-    """
+    """Load one or more fragment tokens and assemble them into a complex."""
     if not fragments:
         raise ValueError("At least one fragment is required")
     tokens: list[str] = []
@@ -264,4 +358,10 @@ def load_complex(
         tokens.extend(split_fragment_token(item))
     loader = load_structure_or_smiles if load_one is None else load_one
     loaded = [loader(token, embedder=embedder) for token in tokens]
-    return concatenate_fragments(loaded, charge=charge, spin=spin)
+    return concatenate_fragments(
+        loaded,
+        charge=charge,
+        spin=spin,
+        overwrite_charge=overwrite_charge,
+        overwrite_spin=overwrite_spin,
+    )

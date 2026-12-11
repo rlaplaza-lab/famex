@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 from ase import Atoms
 
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM, STANDARD_TEMPERATURE_K
+from famex.analysis.symmetry import molecular_symmetry_from_calculator
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
@@ -216,6 +217,32 @@ def prepare_ts_optimizer_kwargs(optimizer_name: str, explorer: Any) -> dict[str,
     return opt_kwargs
 
 
+def can_use_batched_lbfgs(
+    explorer: Any,
+    atoms_seq: Sequence[Atoms],
+    *,
+    local_optimizer_name: str = "lbfgs",
+    record_history: bool = False,
+    cleanup_frequencies: bool = False,
+    initial_hessian: Any = None,
+) -> bool:
+    """Return True only when TorchSim batched LBFGS matches serial semantics."""
+    optimizer_key = str(local_optimizer_name).lower().replace("-", "").replace("_", "")
+    if optimizer_key != "lbfgs" or record_history or cleanup_frequencies:
+        return False
+    calc = next((atoms.calc for atoms in atoms_seq if atoms.calc is not None), None)
+    sym = molecular_symmetry_from_calculator(calc)
+    if sym is not None and sym.should_project:
+        return False
+    if any(getattr(atoms, "constraints", None) for atoms in atoms_seq):
+        return False
+    if getattr(explorer, "constraints", None):
+        return False
+    if getattr(explorer, "optimizer_kwargs", None):
+        return False
+    return initial_hessian is None and getattr(explorer, "initial_hessian", None) is None
+
+
 def preflight_band_path(
     path: Sequence[Atoms],
     explorer: Any,
@@ -273,11 +300,17 @@ def refine_ts_guess_workflow(
     prepare_result_kwargs: dict[str, Any] | None = None,
     record_history: bool = False,
     search_path: Sequence[Atoms] | None = None,
+    ts_strategy_cls: type[Any] | None = None,
 ) -> dict[str, Any]:
     """TS guess → local TS optimization → validate → result assembly."""
-    from famex.strategies.ts import LocalTSStrategy
+    if ts_strategy_cls is None:
+        from famex.strategies.ts import LocalTSStrategy
 
-    ts_strategy = LocalTSStrategy(
+        resolved_ts_cls: type[Any] = LocalTSStrategy
+    else:
+        resolved_ts_cls = ts_strategy_cls
+
+    ts_strategy = resolved_ts_cls(
         strategy.explorer,
         profiler=getattr(strategy, "profiler", None),
     )
@@ -547,6 +580,7 @@ def _run_local_optimization_common(
             cleanup_frequencies=cleanup_frequencies,
             local_optimizer_name=local_optimizer_name,
             require_ts=require_ts,
+            stationary_point_target=stationary_point_target,
         )
         or validation_hook is not None
     )
@@ -800,7 +834,7 @@ def finalize_ts_frequency_result(
         freq_analysis = freq_analysis or _as_freq_dict(ts_result.get("frequency_analysis"))
     freq_analysis = freq_analysis or _as_freq_dict(result.get("frequency_analysis"))
 
-    if validate_ts:
+    if validate_ts and not require_ts:
         if freq_analysis is not None:
             result["ts_validation"] = _ts_validation_from_frequency_analysis(freq_analysis)
         elif atoms is not None and "ts_validation" not in result:
@@ -823,6 +857,13 @@ def finalize_ts_frequency_result(
     )
     if freq_analysis is None and enforced_freq is not None and enforced_freq is not validation_stub:
         freq_analysis = enforced_freq
+    if validate_ts and "ts_validation" not in result:
+        if freq_analysis is not None:
+            result["ts_validation"] = _ts_validation_from_frequency_analysis(freq_analysis)
+        elif atoms is not None:
+            validation = validate_ts_structure(atoms, explorer)
+            if isinstance(validation, dict):
+                result["ts_validation"] = validation
     if freq_analysis is not None and (publish_frequency_fields or require_ts):
         result["frequency_analysis"] = freq_analysis
         result["is_ts"] = freq_analysis.get("is_ts")

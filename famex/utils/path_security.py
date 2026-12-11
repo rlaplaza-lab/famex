@@ -6,12 +6,19 @@ import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from famex.core.exceptions import FAMEXError
 
-class PathSecurityError(ValueError):
+
+class PathSecurityError(FAMEXError, ValueError):
     """Raised when an unsafe path is detected."""
 
+    def __init__(self, message: str, suggestion: str | None = None) -> None:
+        FAMEXError.__init__(self, message, suggestion=suggestion)
+        ValueError.__init__(self, message)
 
-_ENCODED_TRAVERSAL_MARKERS = ("%2e", "%2f", "%5c", "%00", "\\x")
+
+_ENCODED_TRAVERSAL_MARKERS = ("%2e", "%2f", "%5c", "%00")
+_HEX_ESCAPE_TRAVERSAL_RE = re.compile(r"\\x(?:00|2e|2f|5c)", re.IGNORECASE)
 
 
 def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) -> bool:
@@ -34,6 +41,8 @@ def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) 
     lowered = path_str.lower()
     if any(marker in lowered for marker in _ENCODED_TRAVERSAL_MARKERS):
         return True
+    if _HEX_ESCAPE_TRAVERSAL_RE.search(path_str):
+        return True
     if "$" in path_str:
         return True
     return bool(re.search(r"(^|[/\\])~", path_str))
@@ -41,8 +50,8 @@ def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) 
 
 def sanitize_filename(filename: str, allow_path_sep: bool = False) -> str:
     """Return a safe basename, or a sanitized relative path when ``allow_path_sep=True``."""
+    normalized = filename.replace("\\", "/")
     if allow_path_sep:
-        normalized = filename.replace("\\", "/")
         sanitized_parts: list[str] = []
         for part in normalized.split("/"):
             stripped = part.strip()
@@ -59,7 +68,7 @@ def sanitize_filename(filename: str, allow_path_sep: bool = False) -> str:
             raise PathSecurityError(f"Filename '{filename}' contains no safe characters")
         return "/".join(sanitized_parts)
 
-    safe = os.path.basename(filename).strip(". ").replace("..", "_")
+    safe = os.path.basename(normalized).strip(". ").replace("..", "_")
     safe = re.sub(r"[^\w\-.]", "_", safe)
     if not safe or safe.isspace():
         raise PathSecurityError(f"Filename '{filename}' contains no safe characters")
@@ -70,7 +79,7 @@ def validate_safe_path(
     path: Path | str,
     base_dir: Path | str | None = None,
     must_exist: bool = False,
-    allow_absolute: bool = False,
+    allow_absolute: bool | None = None,
 ) -> Path:
     """Validate that a path is safe and within ``base_dir`` when provided."""
     try:
@@ -79,7 +88,15 @@ def validate_safe_path(
         raise PathSecurityError(f"Invalid path: {e}") from e
 
     path_str = str(path)
-    base_path = Path(base_dir).resolve() if base_dir else None
+    if base_dir is not None:
+        base_str = str(base_dir)
+        if not base_str.strip():
+            raise PathSecurityError("Base directory cannot be empty")
+        base_path: Path | None = Path(base_dir).resolve()
+    else:
+        base_path = None
+
+    effective_allow_absolute = (base_path is not None) if allow_absolute is None else allow_absolute
     reject_parent_refs = base_path is None
     if has_unsafe_components(path_obj, reject_parent_refs=reject_parent_refs):
         if "\x00" in path_str:
@@ -88,7 +105,7 @@ def validate_safe_path(
             raise PathSecurityError("Path contains parent-directory components")
         raise PathSecurityError(f"Unsafe path detected: {path_str}")
 
-    if not allow_absolute and not base_dir and path_obj.is_absolute():
+    if not effective_allow_absolute and path_obj.is_absolute():
         raise PathSecurityError(f"Absolute paths not allowed: {path_str}")
 
     try:
@@ -127,12 +144,38 @@ def is_safe_relative_path(path: str) -> bool:
 def validate_output_path(output_file: str | Path) -> Path:
     """Validate output file path for security and return a normalized ``Path``."""
     try:
+        raw_str = os.fspath(output_file)
         output_path = Path(output_file)
     except (TypeError, ValueError) as e:
         raise PathSecurityError(f"Invalid output path: {e}") from e
 
+    if not str(raw_str).strip() or str(raw_str).strip() in {".", ".."}:
+        raise PathSecurityError(f"Unsafe output path detected: {output_file!r}")
+
     if has_unsafe_components(output_path):
         raise PathSecurityError(f"Unsafe output path detected: {output_path}")
+
+    try:
+        if output_path.is_symlink():
+            raise PathSecurityError(f"Refusing to write output through symlink: {output_path}")
+        if not output_path.is_absolute():
+            cwd_resolved = Path.cwd().resolve()
+            parent_resolved = (cwd_resolved / output_path.parent).resolve()
+            try:
+                parent_resolved.relative_to(cwd_resolved)
+            except ValueError as e:
+                raise PathSecurityError(
+                    f"Unsafe output path detected (escapes working directory): {output_path}"
+                ) from e
+        else:
+            # Reject symlinked ancestor components on explicit paths if any component is a symlink
+            # only when targeting a symlinked file; directory symlinks like macOS /var -> /private/var
+            # or system /tmp symlinks are valid, while output_path.is_symlink() above blocks file symlinks.
+            pass
+    except PathSecurityError:
+        raise
+    except OSError as e:
+        raise PathSecurityError(f"Invalid output path: {e}") from e
 
     return output_path
 

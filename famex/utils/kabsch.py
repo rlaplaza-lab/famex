@@ -5,6 +5,26 @@ from __future__ import annotations
 import numpy as np
 
 
+def proper_rotation_about_origin(ref_vecs: np.ndarray, mov_vecs: np.ndarray) -> np.ndarray:
+    """Return proper SO(3) rotation ``R`` minimizing ``||mov_vecs @ R - ref_vecs||``."""
+    ref_arr = np.asarray(ref_vecs, dtype=float)
+    mov_arr = np.asarray(mov_vecs, dtype=float)
+    if len(ref_arr) != len(mov_arr):
+        raise ValueError("Kabsch rotation requires matching point counts")
+    if len(ref_arr) == 0:
+        return np.eye(3)
+    cov = mov_arr.T @ ref_arr
+    try:
+        v, _s, wt = np.linalg.svd(cov)
+        d = float(np.sign(np.linalg.det(v @ wt)))
+        if d == 0.0:
+            d = 1.0
+        rotation = v @ np.diag([1.0, 1.0, d]) @ wt
+    except np.linalg.LinAlgError:
+        rotation = np.eye(3)
+    return np.asarray(rotation, dtype=float)
+
+
 def kabsch_transform(ref: np.ndarray, mov: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
     """Return ``(R, t, rmsd)`` for the rigid map ``mov @ R + t ≈ ref``."""
     ref_arr = np.asarray(ref, dtype=float)
@@ -17,17 +37,7 @@ def kabsch_transform(ref: np.ndarray, mov: np.ndarray) -> tuple[np.ndarray, np.n
     mov_c = mov_arr.mean(axis=0)
     if len(ref_arr) == 1:
         return np.eye(3), ref_c - mov_c, 0.0
-    a = ref_arr - ref_c
-    b = mov_arr - mov_c
-    cov = b.T @ a
-    try:
-        v, _s, wt = np.linalg.svd(cov)
-        d = np.sign(np.linalg.det(v @ wt))
-        if d == 0.0:
-            d = 1.0
-        rotation = v @ np.diag([1.0, 1.0, d]) @ wt
-    except np.linalg.LinAlgError:
-        rotation = np.eye(3)
+    rotation = proper_rotation_about_origin(ref_arr - ref_c, mov_arr - mov_c)
     translation = ref_c - mov_c @ rotation
     aligned = mov_arr @ rotation + translation
     rmsd = float(np.sqrt(np.mean(np.sum((aligned - ref_arr) ** 2, axis=1))))

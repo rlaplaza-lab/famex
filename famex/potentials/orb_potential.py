@@ -17,13 +17,15 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.core.exceptions import DependencyError
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
+from famex.utils.logging import get_famex_logger
 
+logger = get_famex_logger(__name__)
 _ORB_HESSIAN_PATCH_LOCK = threading.Lock()
 
 
@@ -85,36 +87,7 @@ def _resolve_orb_loader(pretrained: Any, model_name: str) -> tuple[Any, str]:
 
 
 class OrbPotential(TorchSimBatchMixin, BasePotential):
-    """ASE Calculator interface for Orb neural network potential.
-
-    Orb provides universal neural network potentials for molecular and materials
-    property prediction and geometry optimization. This implementation uses the
-    OrbMol variant which requires charge and spin multiplicity specification.
-
-    Parameters
-    ----------
-    model_name : str, default "orb-v3-conservative-omol"
-        Name of Orb model to use. Available models:
-        - "orbmol-v2": OrbMol-v2 with learnable electrostatics (orb-models>=0.7.0)
-        - "orb-v3-conservative-omol": Conservative molecular model (default)
-        - "orb-v3-conservative-inf-omat": Inference materials model
-        - "orb-v2": Orb v2 model
-    device : str, optional
-        Device for computations ('cpu', 'cuda'). Auto-detected if None.
-    charge : int, optional
-        Explicit total charge of the system (overrides ``atoms.info``)
-    spin : int, optional
-        Explicit spin multiplicity (2S + 1); alias for ``mult``
-    mult : int, optional
-        Explicit spin multiplicity (2S + 1) (overrides ``atoms.info``)
-    default_charge : int, default 0
-        Fallback charge when neither explicit ``charge`` nor ``atoms.info`` is set
-    default_spin : int, default 1
-        Fallback spin multiplicity when neither explicit ``mult``/``spin`` nor ``atoms.info`` is set
-    **kwargs
-        Additional arguments passed to BasePotential
-
-    """
+    """ASE Calculator interface for Orb neural network potential."""
 
     implemented_properties = ["energy", "forces", "hessian"]
 
@@ -127,6 +100,8 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         mult: int | None = None,
         default_charge: int = 0,
         default_spin: int = 1,
+        needs_hessian: bool = False,
+        compile_model: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize Orb potential calculator."""
@@ -143,6 +118,8 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         self.mult = mult if mult is not None else spin
         self.default_charge = int(default_charge)
         self.default_spin = int(default_spin)
+        self.needs_hessian = bool(needs_hessian)
+        self._compile_model = bool(compile_model) and not self.needs_hessian
 
         super().__init__(
             backend=BACKEND_ORB,
@@ -167,10 +144,8 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                 self.model_name = DEFAULT_ORB_MODEL
             model_loader, self.model_name = _resolve_orb_loader(pretrained, self.model_name)
 
-            # Eager mode keeps the force graph differentiable. torch.compile
-            # on this model rejects the second backward used for the Hessian.
             try:
-                loaded = model_loader(device=self.device, compile=False)
+                loaded = model_loader(device=self.device, compile=self._compile_model)
             except TypeError:
                 loaded = model_loader(device=self.device)
             atoms_adapter = None
@@ -187,25 +162,13 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         target = atoms if atoms is not None else self.atoms
         if target is None:
             return
-        charge, mult = self._resolve_charge_mult(target)
-        has_explicit_charge = self.charge is not None
-        has_explicit_spin = self.mult is not None
-        if has_explicit_charge and has_explicit_spin:
-            ensure_atoms_charge_spin(target, charge, mult, overwrite=True)
-        else:
-            ensure_atoms_charge_spin(target, charge, mult, overwrite=False)
-            if has_explicit_charge:
-                target.info["charge"] = int(charge)
-            if has_explicit_spin:
-                target.info["spin"] = int(mult)
+        self._prepare_atoms_charge_spin(target)
 
     def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
         for atoms in atoms_list:
             self._apply_charge_spin(atoms)
 
     def _build_torchsim_model(self) -> Any:
-        # OrbModel accepts the pretrained module; force-head checkpoints use
-        # predicted forces (non-conservative), not energy autograd.
         import torch
         from torch_sim.models.orb import OrbModel
 
@@ -213,9 +176,17 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         orb_module = getattr(calc, "model", None) or getattr(calc, "orbff", None)
         if orb_module is None:
             raise RuntimeError("Orb calculator has no underlying forcefield module")
-        # TorchSim stubs mark ModelInterface.forward abstract; runtime OrbModel is concrete.
         model_cls: Any = OrbModel
         init_kwargs: dict[str, Any] = {"device": torch.device(self.device)}
+        adapter = getattr(calc, "adapter", None) or getattr(calc, "atoms_adapter", None)
+        if adapter is not None:
+            try:
+                return model_cls(orb_module, atoms_adapter=adapter, **init_kwargs)
+            except TypeError:
+                try:
+                    return model_cls(model=orb_module, atoms_adapter=adapter, **init_kwargs)
+                except TypeError:
+                    pass
         try:
             return model_cls(orb_module, **init_kwargs)
         except TypeError:
@@ -235,10 +206,13 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         target = self._require_atoms()
         self._apply_charge_spin(target)
         calc = self._require_calc()
-        calc.calculate(target, props, changes)
-
-        if hasattr(calc, "results") and isinstance(calc.results, dict):
-            self._record_results(target, **calc.results)
+        ef_props = [p for p in props if p != "hessian"]
+        if ef_props:
+            calc.calculate(target, ef_props, changes)
+            if hasattr(calc, "results") and isinstance(calc.results, dict):
+                self._record_results(target, **calc.results)
+        if "hessian" in props:
+            self.get_hessian(target)
 
     def get_potential_energy(
         self,
@@ -248,64 +222,87 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         """Get potential energy."""
         if atoms is not None:
             self.atoms = atoms
-        self._apply_charge_spin()
-        return super().get_potential_energy(atoms, force_consistent)
+        target = self._require_atoms()
+        self._apply_charge_spin(target)
+        return super().get_potential_energy(target, force_consistent)
 
-    def get_forces(self, atoms: Atoms | None = None) -> Any:
+    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces."""
         if atoms is not None:
             self.atoms = atoms
-        self._apply_charge_spin()
-        return super().get_forces(atoms)
+        target = self._require_atoms()
+        self._apply_charge_spin(target)
+        forces = super().get_forces(target)
+        if forces is None:
+            raise RuntimeError("Orb calculator did not return forces")
+        return np.asarray(forces, dtype=np.float64)
+
+    def _requires_fd_hessian(self, calc: Any, target: Atoms) -> bool:
+        if not getattr(calc, "conservative", False):
+            return True
+        model_obj = getattr(calc, "model", None)
+        if model_obj is not None:
+            cls_name = type(model_obj).__name__.lower()
+            if "d3" in cls_name or hasattr(model_obj, "d3_model"):
+                return True
+        return bool(np.any(target.pbc)) and (self.model_name or "").replace("-", "_") == "orbmol_v2"
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Analytical Hessian (3N x 3N, eV/Å²) for conservative Orb models.
-
-        Forces are minus the energy gradient, so the Hessian is minus the
-        Jacobian of those forces. Direct (non-conservative) Orb models have no
-        energy graph and fall back to finite differences.
-        """
+        """Analytical Hessian (3N x 3N, eV/Å²) for conservative Orb models, else FD fallback."""
         if atoms is not None:
             self.atoms = atoms
         target = self._require_atoms()
 
         self._apply_charge_spin(target)
+        if self._compile_model and self._calc is not None:
+            self._compile_model = False
+            self._calc = None
+            self._torchsim_model = None
         calc = self._require_calc()
-        if not getattr(calc, "conservative", False):
+        if self._requires_fd_hessian(calc, target):
             hessian_fd = self._hessian_via_finite_differences()
             self.atoms = target
             return self._finalize_hessian(hessian_fd)
 
-        import orb_models.forcefield.models.conservative_regressor as orb_regressor
-        import torch
+        try:
+            import orb_models.forcefield.models.conservative_regressor as orb_regressor
+            import torch
 
-        batch = calc.adapter.from_ase_atoms(
-            atoms=target,
-            max_num_neighbors=calc.max_num_neighbors,
-            edge_method=calc.edge_method,
-            half_supercell=calc.half_supercell,
-            device=calc.device,
-        )
+            batch = calc.adapter.from_ase_atoms(
+                atoms=target,
+                max_num_neighbors=calc.max_num_neighbors,
+                edge_method=calc.edge_method,
+                half_supercell=calc.half_supercell,
+                device=calc.device,
+            )
 
-        with _ORB_HESSIAN_PATCH_LOCK, _temporary_torch_dynamo_disable():
-            original = orb_regressor.compute_gradient_forces_and_stress
+            with _ORB_HESSIAN_PATCH_LOCK, _temporary_torch_dynamo_disable():
+                original = orb_regressor.compute_gradient_forces_and_stress
 
-            def _keep_force_graph(*args: Any, **kwargs: Any) -> Any:
-                kwargs["training"] = True
-                return original(*args, **kwargs)
+                def _keep_force_graph(*args: Any, **kwargs: Any) -> Any:
+                    kwargs["training"] = True
+                    return original(*args, **kwargs)
 
-            orb_regressor.compute_gradient_forces_and_stress = _keep_force_graph
-            was_training = calc.model.training
-            calc.model.eval()
-            try:
-                prediction = calc.model(batch)
-                forces = prediction[calc.model.grad_forces_name]
-                positions = batch.node_features["positions"]
-                rows = autograd_hessian_rows_from_forces(forces, positions)
-                hessian = torch.stack(rows)
-            finally:
-                orb_regressor.compute_gradient_forces_and_stress = original
-                calc.model.train(was_training)
+                orb_regressor.compute_gradient_forces_and_stress = _keep_force_graph
+                was_training = calc.model.training
+                calc.model.eval()
+                try:
+                    prediction = calc.model(batch)
+                    forces = prediction[calc.model.grad_forces_name]
+                    positions = batch.node_features["positions"]
+                    rows = autograd_hessian_rows_from_forces(forces, positions)
+                    hessian = torch.stack(rows)
+                finally:
+                    orb_regressor.compute_gradient_forces_and_stress = original
+                    calc.model.train(was_training)
 
-        hessian_np = np.asarray(hessian.detach().cpu().numpy(), dtype=np.float64)
-        return self._finalize_hessian(hessian_np)
+            hessian_np = np.asarray(hessian.detach().cpu().numpy(), dtype=np.float64)
+            return self._finalize_hessian(hessian_np)
+        except CALCULATION_ERRORS as exc:
+            logger.warning(
+                "Orb analytical Hessian failed (%s); falling back to finite differences.",
+                exc,
+            )
+            hessian_fd = self._hessian_via_finite_differences()
+            self.atoms = target
+            return self._finalize_hessian(hessian_fd)

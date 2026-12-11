@@ -51,7 +51,7 @@ class LocalTSStrategy(BaseStrategy):
         cleanup_frequencies: bool | None = None,
         require_ts: bool | None = None,
         **kwargs: Any,
-    ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
+    ) -> dict[str, Any]:
         run_extra = take_allowed_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="ts:local")
         local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
         verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))
@@ -87,7 +87,7 @@ class LocalTSStrategy(BaseStrategy):
                 opt_kwargs["initial_hessian"] = run_extra["initial_hessian"]
             return opt_kwargs
 
-        has_post_freq = calculate_frequencies or cleanup_frequencies
+        has_post_freq = bool(calculate_frequencies or cleanup_frequencies or require_ts)
         result = _run_local_optimization_common(
             strategy=self,
             atoms_list=atoms_list,

@@ -120,15 +120,19 @@ class FrequencyAnalysis:
         self.delta2 = delta2
         self.indices = validate_indices(atoms, indices)
         self.verbose = verbose
+        max_nfree = 3 * len(self.indices)
         if nfree is not None:
             if (
                 isinstance(nfree, bool)
                 or not isinstance(nfree, (int, np.integer))
                 or int(nfree) < 0
+                or int(nfree) > max_nfree
             ):
-                msg = f"nfree must be a non-negative integer, got {nfree!r}"
+                msg = f"nfree must be an integer in [0, {max_nfree}], got {nfree!r}"
                 raise ValueError(msg)
             self.nfree = int(nfree)
+        elif len(self.indices) < len(atoms):
+            self.nfree = 0
         else:
             self.nfree = determine_degrees_of_freedom(atoms, self.indices)
 
@@ -237,14 +241,16 @@ class FrequencyAnalysis:
             self._hessian = self._calculate_hessian_autoselect()
         else:
             if method == "auto":
-                if has_calculator_property(self.calculator, "frequencies"):
+                raw_calc = unwrap_symmetry_calculator(self.calculator)
+                if len(self.indices) == len(self.atoms) and has_calculator_property(
+                    self.calculator, "frequencies"
+                ):
                     method = "direct_frequencies"
                 elif has_calculator_property(self.calculator, "hessian"):
                     method = "direct"
                 elif (
                     not self.richardson
-                    and hasattr(self.calculator, "supports_batch_evaluation")
-                    and self.calculator.supports_batch_evaluation
+                    and getattr(raw_calc, "supports_batch_evaluation", False) is True
                 ):
                     method = "batch"
                 else:
@@ -275,7 +281,10 @@ class FrequencyAnalysis:
 
         assert self._hessian is not None
         warn = not self._hessian_validation_warned
-        kwargs: dict[str, Any] = {"warn_on_issues": warn}
+        kwargs: dict[str, Any] = {
+            "warn_on_issues": warn,
+            "tolerance_symmetry": HESSIAN_ASYMMETRY_WARN_THRESHOLD,
+        }
         if len(self.indices) == len(self.atoms) and self._hessian.shape == (
             3 * len(self.atoms),
             3 * len(self.atoms),
@@ -295,10 +304,8 @@ class FrequencyAnalysis:
 
     def _calculate_hessian_batch(self) -> np.ndarray:
         """Calculate Hessian using batch evaluation for improved performance."""
-        if not (
-            hasattr(self.calculator, "supports_batch_evaluation")
-            and self.calculator.supports_batch_evaluation
-        ):
+        raw_calculator = unwrap_symmetry_calculator(self.calculator)
+        if getattr(raw_calculator, "supports_batch_evaluation", False) is not True:
             msg = "Calculator does not support batch evaluation"
             raise RuntimeError(msg)
 
@@ -328,27 +335,35 @@ class FrequencyAnalysis:
                 batch=True,
             )
 
-        displaced_structures = self._generate_displaced_structures()
-
-        raw_calculator = unwrap_symmetry_calculator(self.calculator)
-        batch_results = raw_calculator.calculate_batch(
-            displaced_structures,
-            properties=["forces"],
-        )
+        batch_results: list[dict[str, Any]] = []
+        for chunk in self._iter_displaced_structure_chunks(chunk_size=64):
+            batch_results.extend(
+                raw_calculator.calculate_batch(
+                    chunk,
+                    properties=["forces"],
+                )
+            )
 
         return self._construct_hessian_from_batch(batch_results)
 
-    def _generate_displaced_structures(self) -> list[Atoms]:
-        displaced_structures = []
-
+    def _iter_displaced_structure_chunks(self, chunk_size: int = 64) -> list[list[Atoms]]:
+        chunks: list[list[Atoms]] = []
+        current: list[Atoms] = []
         for i in self.indices:
             for j in range(3):
-                displaced_structures.append(displaced_atoms(self.atoms, i, j, self.delta))
-                displaced_structures.append(displaced_atoms(self.atoms, i, j, -self.delta))
-
-        logger.debug("Generated %s structures for batch calculation", len(displaced_structures))
-
-        return displaced_structures
+                for sign in (1.0, -1.0):
+                    current.append(displaced_atoms(self.atoms, i, j, sign * self.delta))
+                    if len(current) >= chunk_size:
+                        chunks.append(current)
+                        current = []
+        if current:
+            chunks.append(current)
+        logger.debug(
+            "Generated %s structures across %s batch chunk(s)",
+            6 * len(self.indices),
+            len(chunks),
+        )
+        return chunks
 
     def _construct_hessian_from_batch(self, batch_results: list[dict[str, Any]]) -> np.ndarray:
         n_atoms = len(self.indices)
@@ -453,7 +468,12 @@ class FrequencyAnalysis:
                         )
                     else:
                         logger.info("Using analytical Hessian")
-                        return analytical_hessian
+                        return finalize_assembled_hessian(
+                            self.atoms,
+                            analytical_hessian,
+                            calculator=self.calculator,
+                            indices=self.indices,
+                        )
             except CALCULATION_ERRORS as e:
                 logger.warning("Analytical Hessian failed: %s, falling back to FD", e)
 
@@ -524,8 +544,9 @@ class FrequencyAnalysis:
             msg = "Hessian not calculated. Call calculate_hessian() first."
             raise FAMEXError(msg)
 
+        project_tr = len(self.indices) == len(self.atoms)
         self._frequencies, self._normal_modes = frequencies_from_hessian(
-            self._hessian, self.atoms, self.indices, project_tr=True
+            self._hessian, self.atoms, self.indices, project_tr=project_tr
         )
         self._is_calculated = True
 
@@ -569,14 +590,21 @@ class FrequencyAnalysis:
 
         if self._direct_frequencies is not None:
             freq_all = normalize_frequencies_cm1(self._direct_frequencies)
+            if not np.all(np.isfinite(freq_all)):
+                raise FAMEXError("Calculator returned non-finite direct frequencies")
+            expected_vib = 3 * len(self.indices) - self.nfree
+            if len(freq_all) == expected_vib and self.nfree > 0:
+                keep_idx = np.arange(len(freq_all), dtype=int)
+            else:
+                keep_idx = select_vibrational_indices(freq_all, self.nfree, imag_threshold)
         else:
             if self._frequencies is None:
                 msg = "Frequencies not calculated"
                 raise FAMEXError(msg)
 
             freq_all = self._frequencies
+            keep_idx = select_vibrational_indices(freq_all, self.nfree, imag_threshold)
 
-        keep_idx = select_vibrational_indices(freq_all, self.nfree, imag_threshold)
         self._keep_indices = keep_idx
         frequencies = freq_all[keep_idx]
 
@@ -627,6 +655,17 @@ class FrequencyAnalysis:
 
         return self._normal_modes[:, self._keep_indices]
 
+    def _get_frequencies_preserving_keep_indices(
+        self,
+        *,
+        imag_threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
+    ) -> np.ndarray:
+        saved_keep = self._keep_indices
+        try:
+            return self.get_frequencies(imag_threshold=imag_threshold)
+        finally:
+            self._keep_indices = saved_keep
+
     def is_transition_state(
         self,
         threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
@@ -657,7 +696,7 @@ class FrequencyAnalysis:
             - ``assessment``: Assessment string (str)
 
         """
-        frequencies = self.get_frequencies(imag_threshold=threshold)
+        frequencies = self._get_frequencies_preserving_keep_indices(imag_threshold=threshold)
 
         # Negative frequencies indicate imaginary modes
         imaginary_freqs = frequencies[frequencies < -threshold]
@@ -726,7 +765,7 @@ class FrequencyAnalysis:
             - ``assessment``: Assessment string (str)
 
         """
-        frequencies = self.get_frequencies(imag_threshold=threshold)
+        frequencies = self._get_frequencies_preserving_keep_indices(imag_threshold=threshold)
 
         # Partition all negative frequencies exhaustively without gaps or overlap:
         #   (-inf, -threshold)                         -> significant_imaginary
@@ -812,7 +851,7 @@ class FrequencyAnalysis:
         if self._zero_point_energy is not None:
             return self._zero_point_energy
 
-        frequencies = self.get_frequencies()
+        frequencies = self._get_frequencies_preserving_keep_indices()
         real_frequencies = filter_positive_frequencies(frequencies)
         zpe = harmonic_zero_point_energy_ev(real_frequencies)
 
@@ -890,7 +929,7 @@ class FrequencyAnalysis:
             - ``frequencies_cm_1``: Those frequencies in cm⁻¹
 
         """
-        frequencies = self.get_frequencies()
+        frequencies = self._get_frequencies_preserving_keep_indices()
         real_frequencies = filter_positive_frequencies(frequencies)
 
         thermo_props = ThermodynamicProperties(

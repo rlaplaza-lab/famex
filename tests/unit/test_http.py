@@ -145,14 +145,20 @@ def test_get_with_retries_wraps_exhausted_mid_stream_errors_as_download_error(
 ) -> None:
     monkeypatch.setattr("famex.io.http.time.sleep", lambda _delay: None)
 
+    class _FailingIterator:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise requests.ConnectionError("stream dropped")
+
     class _FailingStreamResponse:
         status_code = 200
         headers: dict[str, str] = {}
 
         def iter_content(self, chunk_size: int = 65536):
             _ = chunk_size
-            raise requests.ConnectionError("stream dropped")
-            yield b""  # pragma: no cover
+            return _FailingIterator()
 
         def close(self) -> None:
             pass
@@ -165,3 +171,46 @@ def test_get_with_retries_wraps_exhausted_mid_stream_errors_as_download_error(
             "https://example.com/stream", session=session, retry_delays=(0.0,), max_bytes=1024
         )
     assert session.get.call_count == 2
+
+
+def test_get_with_retries_rejects_oversized_content_length_before_streaming() -> None:
+    closed = False
+    streamed = False
+
+    class _HeaderTooLargeResponse:
+        status_code = 200
+        headers = {"Content-Length": "2048"}
+
+        def iter_content(self, chunk_size: int = 65536):
+            _ = chunk_size
+            nonlocal streamed
+            streamed = True
+            return iter([b"payload"])
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    session = MagicMock()
+    session.get.return_value = _HeaderTooLargeResponse()
+
+    with pytest.raises(DownloadError, match="exceeds maximum allowed size of 512 bytes"):
+        get_with_retries("https://example.com/huge", session=session, max_bytes=512)
+    assert closed is True
+    assert streamed is False
+
+
+def test_get_with_retries_closes_owned_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    created_sessions: list[MagicMock] = []
+
+    def _fake_create_session() -> MagicMock:
+        sess = MagicMock()
+        sess.get.return_value = MagicMock(status_code=200, content=b"ok")
+        created_sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr("famex.io.http.create_session", _fake_create_session)
+    resp = get_with_retries("https://example.com/ok", session=None)
+    assert resp.status_code == 200
+    assert len(created_sessions) == 1
+    created_sessions[0].close.assert_called_once()

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from ase import Atoms
 
-from famex.core.charge_spin import ensure_atoms_charge_spin
+from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
 from famex.interpolation.strategies import get_interpolation_strategy
 from famex.io.geometry import Geometry
 from famex.utils.calculation_errors import CALCULATION_ERRORS
@@ -21,28 +22,18 @@ if TYPE_CHECKING:
 logger = get_famex_logger(__name__)
 
 
+def _additive_constraint_energy(atoms: Atoms) -> float:
+    """Return total additive restraint energy from constraints on ``atoms``."""
+    total = 0.0
+    for constraint in getattr(atoms, "constraints", ()) or ():
+        adjust_fn = getattr(constraint, "adjust_potential_energy", None)
+        if callable(adjust_fn):
+            total += float(adjust_fn(atoms))
+    return total
+
+
 class PathManager:
-    """Reaction path built from two or more structures.
-
-    Holds the reactant, optional intermediates and product, generates
-    interpolated paths between them, and provides helpers to pick a TS guess,
-    compare structures and remove duplicates.
-
-    Parameters
-    ----------
-    structures : Sequence[Atoms] or Atoms
-        At least two structures with the same atoms, in path order.
-    calculator : Any, optional
-        Calculator attached to every structure and interpolated image.
-    name : str, optional
-        Label for the path; ``"PathManager"`` when omitted.
-
-    Raises
-    ------
-    ValueError
-        If fewer than two structures are given or they are not compatible.
-
-    """
+    """Reaction path built from two or more structures."""
 
     def __init__(
         self,
@@ -63,10 +54,13 @@ class PathManager:
 
         self.structures: list[Geometry] = []
         for struct in structures_list:
-            if isinstance(struct, Atoms) and not isinstance(struct, Geometry):
-                geom = Geometry(ase_atoms=struct)
+            if not isinstance(struct, Atoms):
+                raise TypeError(f"PathManager expects Atoms objects, got {type(struct).__name__}")
+            if isinstance(struct, Geometry):
+                geom = struct.copy()
+                geom.calc = struct.calc
             else:
-                geom = struct
+                geom = Geometry(ase_atoms=struct)
             self.structures.append(geom)
 
         for i in range(len(self.structures) - 1):
@@ -97,29 +91,7 @@ class PathManager:
         npoints: int = 10,
         method: str = "linear",
     ) -> list[Geometry]:
-        """Interpolate a path through all structures.
-
-        With intermediates, the points are split between the segments and the
-        shared end points are not repeated.
-
-        Parameters
-        ----------
-        npoints : int, default 10
-            Total number of images, including the end points.
-        method : {"linear", "geodesic", "idpp"}, default "linear"
-            Interpolation method.
-
-        Returns
-        -------
-        list[Geometry]
-            Interpolated images from reactant to product.
-
-        Raises
-        ------
-        ValueError
-            If ``npoints`` is smaller than 2.
-
-        """
+        """Interpolate a path through all structures."""
         if npoints < 2:
             msg = "Need at least 2 points for interpolation"
             raise ValueError(msg)
@@ -185,17 +157,28 @@ class PathManager:
         symbols = list(start.get_chemical_symbols())
         cell = start.get_cell()
         pbc = start.get_pbc()
+        charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
+            start, return_presence=True
+        )
         for coords in path_coords:
             geom = Geometry(
                 atoms=symbols,
                 positions=coords,
-                charge=start.charge,
-                mult=start.mult,
+                charge=charge if charge_present else None,
+                mult=spin if spin_present else None,
                 cell=cell,
                 pbc=pbc,
             )
-
-            ensure_atoms_charge_spin(geom, start.charge, start.mult, overwrite=False)
+            if charge_present or spin_present:
+                ensure_atoms_charge_spin(
+                    geom,
+                    charge,
+                    spin,
+                    overwrite_charge=charge_present,
+                    overwrite_spin=spin_present,
+                )
+            if start.constraints:
+                geom.set_constraint([copy.deepcopy(c) for c in start.constraints])
 
             if self.calculator is not None:
                 geom.calc = self.calculator
@@ -209,9 +192,12 @@ class PathManager:
         if not path_list:
             raise RuntimeError("Path is empty; cannot select extrema")
 
-        calculator = next((atoms.calc for atoms in path_list if atoms.calc is not None), None)
+        calculator = path_list[0].calc
+        same_calculator = calculator is not None and all(
+            atoms.calc is calculator for atoms in path_list
+        )
         supports_batch = (
-            calculator is not None
+            same_calculator
             and hasattr(calculator, "calculate_batch")
             and hasattr(calculator, "supports_batch_evaluation")
             and calculator.supports_batch_evaluation
@@ -219,7 +205,10 @@ class PathManager:
         if supports_batch and calculator is not None:
             try:
                 batch_results = calculator.calculate_batch(path_list, properties=["energy"])
-                batch_energies = [float(result["energy"]) for result in batch_results]
+                batch_energies = [
+                    float(result["energy"]) + _additive_constraint_energy(atoms)
+                    for atoms, result in zip(path_list, batch_results, strict=False)
+                ]
                 if len(batch_energies) == len(path_list):
                     return batch_energies
             except CALCULATION_ERRORS as exc:
@@ -239,31 +228,31 @@ class PathManager:
 
     @staticmethod
     def find_ts_guess(path: Sequence[Atoms]) -> tuple[Atoms, int]:
-        """Return the highest-energy image of a path as a TS guess.
+        """Return the best TS guess image of a path.
 
-        Parameters
-        ----------
-        path : Sequence[Atoms]
-            Images with calculators attached.
-
-        Returns
-        -------
-        tuple[Atoms, int]
-            The highest-energy image and its index.
-
-        Raises
-        ------
-        RuntimeError
-            If the path is empty or an energy cannot be evaluated.
-
+        When ``len(path) >= 3``, interior images ``path[1:-1]`` are searched first
+        (preferring interior local maxima over monotonic endpoints) so an
+        endothermic product minimum is not mistaken for a transition state.
         """
-        energies = PathManager.path_energies(path)
+        path_list = list(path)
+        energies = PathManager.path_energies(path_list)
         for index, energy in enumerate(energies):
             if not np.isfinite(energy):
                 msg = f"Non-finite energy ({energy}) encountered for path image {index}"
                 raise RuntimeError(msg)
+        if len(path_list) >= 3:
+            local_peaks = [
+                idx
+                for idx in range(1, len(path_list) - 1)
+                if energies[idx] >= energies[idx - 1] and energies[idx] >= energies[idx + 1]
+            ]
+            if local_peaks:
+                ts_index = max(local_peaks, key=lambda idx: energies[idx])
+            else:
+                ts_index = 1 + int(np.argmax(energies[1:-1]))
+            return path_list[ts_index], ts_index
         ts_index = energies.index(max(energies))
-        return path[ts_index], ts_index
+        return path_list[ts_index], ts_index
 
     @staticmethod
     def calculate_rmsd(
@@ -271,21 +260,7 @@ class PathManager:
         atoms2: Atoms,
         align: bool = True,
     ) -> float:
-        """Root-mean-square deviation between two structures, in Å.
-
-        Parameters
-        ----------
-        atoms1, atoms2 : Atoms
-            Structures to compare, with atoms in the same order.
-        align : bool, default True
-            Superimpose the structures (Kabsch) before computing the RMSD.
-
-        Returns
-        -------
-        float
-            RMSD in Å, or ``inf`` if the atom counts differ.
-
-        """
+        """Root-mean-square deviation between two structures, in Å."""
         if len(atoms1) != len(atoms2):
             return float("inf")
 
@@ -309,49 +284,21 @@ class PathManager:
         min_spacing: int = 1,
         align_rmsd: bool = True,
     ) -> tuple[list[Atoms], list[int], list[str]]:
-        """Remove structures that duplicate an earlier one.
-
-        A structure is redundant when it is within ``rmsd_threshold`` and
-        ``energy_threshold`` of a structure already kept.
-
-        Parameters
-        ----------
-        structures : list[Atoms]
-            Structures to filter, in order.
-        input_structures : list[Atoms], optional
-            Original inputs; a warning is added if the results only reproduce them.
-        rmsd_threshold : float, default 0.1
-            RMSD in Å below which structures may be duplicates.
-        energy_threshold : float, default 0.001
-            Energy difference in eV below which structures may be duplicates.
-        strategy_name : str, default "strategy"
-            Name used in warning messages.
-        preserve_path_continuity : bool, default False
-            Also drop structures closer than ``min_spacing`` positions to the last
-            kept one.
-        min_spacing : int, default 1
-            Minimum index spacing when ``preserve_path_continuity`` is set.
-        align_rmsd : bool, default True
-            Superimpose structures before computing the RMSD.
-
-        Returns
-        -------
-        tuple[list[Atoms], list[int], list[str]]
-            Kept structures, indices of removed structures, and warning messages.
-
-        """
+        """Remove structures that duplicate an earlier one."""
         if not structures:
             return [], [], []
 
         filtered_structures: list[Atoms] = []
-        removed_indices = []
-        warning_messages = []
+        removed_indices: list[int] = []
+        warning_messages: list[str] = []
+        n_duplicate_removed = 0
+        n_spacing_removed = 0
 
         energies: list[float | None] = []
         for i, atoms in enumerate(structures):
             try:
-                energy = atoms.get_potential_energy()
-                energies.append(energy)
+                energy = float(atoms.get_potential_energy())
+                energies.append(energy if np.isfinite(energy) else None)
             except CALCULATION_ERRORS:
                 energies.append(None)
                 logger.debug("Energy unavailable for structure %s", i + 1)
@@ -373,6 +320,7 @@ class PathManager:
                 )
 
         kept_indices: list[int] = []
+        last_index = len(structures) - 1
 
         for i, atoms in enumerate(structures):
             is_redundant = False
@@ -380,14 +328,15 @@ class PathManager:
             best_rmsd: float = float("inf")
             best_energy_diff: float = 0.0
             energy_i = energies[i]
+            is_protected_endpoint = preserve_path_continuity and i in (0, last_index)
 
-            if energy_i is not None:
+            if energy_i is not None and not is_protected_endpoint:
                 for filtered_idx in kept_indices:
                     energy_j = energies[filtered_idx]
                     if energy_j is None:
                         continue
                     energy_diff = abs(energy_i - energy_j)
-                    if energy_diff >= energy_threshold:
+                    if not (energy_diff < energy_threshold):
                         continue
 
                     rmsd = PathManager.calculate_rmsd(
@@ -395,7 +344,7 @@ class PathManager:
                         structures[filtered_idx],
                         align=align_rmsd,
                     )
-                    if rmsd >= rmsd_threshold:
+                    if not (np.isfinite(rmsd) and rmsd < rmsd_threshold):
                         continue
 
                     is_redundant = True
@@ -404,12 +353,18 @@ class PathManager:
                     best_energy_diff = energy_diff
                     break
 
-            if preserve_path_continuity and not is_redundant and kept_indices:
+            if (
+                preserve_path_continuity
+                and not is_redundant
+                and not is_protected_endpoint
+                and kept_indices
+            ):
                 last_kept = kept_indices[-1]
                 spacing = i - last_kept
                 if spacing < min_spacing:
                     is_redundant = True
                     removed_indices.append(i)
+                    n_spacing_removed += 1
                     warning_messages.append(
                         f"Removed structure {i + 1} to maintain path continuity "
                         f"(spacing: {spacing}, minimum: {min_spacing})",
@@ -418,6 +373,7 @@ class PathManager:
 
             if is_redundant and best_match_idx is not None:
                 removed_indices.append(i)
+                n_duplicate_removed += 1
                 warning_messages.append(
                     f"Removed redundant structure {i + 1} "
                     f"(RMSD: {best_rmsd:.3f} Å, ΔE: {best_energy_diff:.3f} eV)",
@@ -427,46 +383,43 @@ class PathManager:
                 kept_indices.append(i)
 
         if removed_indices:
+            if n_spacing_removed and not n_duplicate_removed:
+                summary_label = "continuity-spaced structures"
+            elif n_spacing_removed and n_duplicate_removed:
+                summary_label = "redundant/continuity-spaced structures"
+            else:
+                summary_label = "redundant structures"
             warning_messages.insert(
                 0,
-                f"{strategy_name} removed {len(removed_indices)} redundant structures "
+                f"{strategy_name} removed {len(removed_indices)} {summary_label} "
                 f"out of {len(structures)} total structures.",
             )
 
         return filtered_structures, removed_indices, warning_messages
 
     @staticmethod
-    def attach_calculators(explorer: Any, structures: Sequence[Atoms] | Atoms) -> Any | None:
-        """Attach the Explorer's calculator and constraints to structures.
-
-        Missing ``charge``/``spin`` entries in ``info`` are filled from the
-        Explorer defaults.
-
-        Parameters
-        ----------
-        explorer : Explorer
-            Explorer that creates the calculators.
-        structures : Sequence[Atoms] or Atoms
-            Structures to set up (modified in place).
-
-        Returns
-        -------
-        Any or None
-            Calculator of the first structure, or ``None`` if there are none.
-
-        """
+    def attach_calculators(
+        explorer: Any,
+        structures: Sequence[Atoms] | Atoms,
+        *,
+        needs_hessian: bool = False,
+    ) -> Any | None:
+        """Attach the Explorer's calculator and constraints to structures."""
         struct_list = [structures] if isinstance(structures, Atoms) else list(structures)
 
         if not struct_list:
             return None
 
         for struct in struct_list:
-            ensure_atoms_charge_spin(
-                struct, explorer.default_charge, explorer.default_spin, overwrite=False
+            resolved_c, resolved_s = extract_charge_spin_from_atoms(
+                struct,
+                default_charge=explorer.default_charge,
+                default_spin=explorer.default_spin,
             )
+            ensure_atoms_charge_spin(struct, resolved_c, resolved_s, overwrite=False)
 
         for struct in struct_list:
-            explorer._create_and_attach_calculator(struct)
+            explorer._create_and_attach_calculator(struct, needs_hessian=needs_hessian)
             explorer._apply_constraints(struct)
 
         return struct_list[0].calc

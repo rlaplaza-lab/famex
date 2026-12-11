@@ -7,11 +7,12 @@ for semi-empirical quantum chemistry calculations with xTB methods.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import os
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -30,19 +31,13 @@ _TBLITE_OUTPUT_LOCK = threading.Lock()
 
 
 @contextlib.contextmanager
-def suppress_tblite_output() -> Any:
-    """Context manager to suppress TBLite stdout/stderr.
-
-    Redirects stdout and stderr at the file descriptor level using os.dup2()
-    to catch output from TBLite's Fortran/C backend that bypasses Python's
-    stdout/stderr redirection. A lock serializes FD redirection under concurrency.
-    """
+def suppress_tblite_output() -> Iterator[None]:
+    """Context manager to suppress TBLite stdout/stderr at the OS FD level."""
     with _TBLITE_OUTPUT_LOCK:
         try:
             stdout_fd = sys.stdout.fileno()
             stderr_fd = sys.stderr.fileno()
         except (AttributeError, OSError, io.UnsupportedOperation):
-            # Captured/virtual streams (pytest, Jupyter) have no OS file descriptor.
             yield
             return
 
@@ -68,12 +63,7 @@ def suppress_tblite_output() -> Any:
 
 
 class TBLitePotential(BasePotential):
-    """TBLite semi-empirical quantum chemistry calculator.
-
-    This calculator provides access to TBLite's xTB methods (GFN1-xTB, GFN2-xTB)
-    for fast semi-empirical quantum chemistry calculations. TBLite is particularly
-    useful for large systems and rapid screening calculations.
-    """
+    """TBLite semi-empirical quantum chemistry calculator."""
 
     implemented_properties = [
         "energy",
@@ -96,25 +86,27 @@ class TBLitePotential(BasePotential):
         electronic_temperature: float = 300.0,
         max_iterations: int = 250,
         initial_guess: str = "sad",
+        guess: str | None = None,
         mixer_damping: float = 0.4,
         electric_field: list[float] | None = None,
         spin_polarization: float | None = None,
         solvation: tuple[str, ...] | None = None,
         cache_api: bool = True,
-        verbosity: int = 0,
+        verbosity: int | None = None,
+        verbose: int | None = None,
         **kwargs: Any,
     ) -> None:
-        """Initialize TBLite potential calculator.
-
-        Level of theory is ``method`` / ``model_name`` (default ``GFN2-xTB``),
-        matching how PySCF uses ``model_name="xc/basis"``.
-        ``mult`` is the factory name; ``multiplicity`` is a TBLite-style alias.
-        """
         if mult is not None and multiplicity is not None and mult != multiplicity:
             msg = f"Conflicting spin values: mult={mult}, multiplicity={multiplicity}"
             raise ValueError(msg)
 
         resolved = method or model_name or DEFAULT_TBLITE_MODEL
+        resolved_guess = guess if guess is not None else initial_guess
+        resolved_verbosity = (
+            int(verbosity)
+            if verbosity is not None
+            else (int(verbose) if verbose is not None else 0)
+        )
         self.method = resolved
         self.charge = charge
         self.mult = mult if mult is not None else multiplicity
@@ -123,20 +115,27 @@ class TBLitePotential(BasePotential):
         self.accuracy = accuracy
         self.electronic_temperature = electronic_temperature
         self.max_iterations = max_iterations
-        self.initial_guess = initial_guess
+        self.initial_guess = resolved_guess
         self.mixer_damping = mixer_damping
         self.electric_field = electric_field
         self.spin_polarization = spin_polarization
         self.solvation = solvation
         self.cache_api = cache_api
-        self.verbosity = verbosity
+        self.verbosity = resolved_verbosity
         self._calc: Any | None = None
 
         super().__init__(backend=BACKEND_TBLITE, model_name=resolved, **kwargs)
 
+    @contextlib.contextmanager
+    def _output_context(self) -> Iterator[None]:
+        if self.verbosity > 0:
+            yield
+            return
+        with suppress_tblite_output():
+            yield
+
     def _load_calculator(self) -> None:
         """Load the TBLite calculator implementation."""
-        # Skip if already loaded
         if self._calc is not None:
             return
 
@@ -153,11 +152,20 @@ class TBLitePotential(BasePotential):
                 "accuracy": self.accuracy,
                 "electronic_temperature": self.electronic_temperature,
                 "max_iterations": self.max_iterations,
-                "initial_guess": self.initial_guess,
                 "mixer_damping": self.mixer_damping,
                 "cache_api": self.cache_api,
                 "verbosity": self.verbosity,
             }
+
+            tblite_params: Mapping[str, Any]
+            try:
+                tblite_params = inspect.signature(TBLite).parameters
+            except (TypeError, ValueError):
+                tblite_params = {}
+            if "guess" in tblite_params or "initial_guess" not in tblite_params:
+                calc_kwargs["guess"] = self.initial_guess
+            else:
+                calc_kwargs["initial_guess"] = self.initial_guess
 
             if self.electric_field is not None:
                 calc_kwargs["electric_field"] = self.electric_field
@@ -175,9 +183,8 @@ class TBLitePotential(BasePotential):
         system_changes: Any = all_changes,
     ) -> None:
         """Calculate properties using the TBLite calculator."""
-        props = list(properties) if properties is not None else list(self.implemented_properties)
+        props = list(properties) if properties is not None else ["energy", "forces"]
         changes = all_changes if system_changes is None else system_changes
-        # Common setup
         super().calculate(atoms, props, changes)
 
         target = self._require_atoms()
@@ -186,7 +193,7 @@ class TBLitePotential(BasePotential):
         calc.set(charge=charge, multiplicity=mult)
 
         try:
-            with suppress_tblite_output():
+            with self._output_context():
                 calc.calculate(target, props, changes)
         except (AttributeError, RuntimeError) as e:
             logger.debug("TBLite calculation failed", exc_info=True)
@@ -216,7 +223,7 @@ class TBLitePotential(BasePotential):
         charge, mult = self._resolve_charge_mult(target)
         calc.set(charge=charge, multiplicity=mult)
         if hasattr(calc, "get_potential_energy"):
-            with suppress_tblite_output():
+            with self._output_context():
                 energy = float(calc.get_potential_energy(target, force_consistent))
             self._record_results(target, energy=energy)
             return energy
@@ -233,17 +240,15 @@ class TBLitePotential(BasePotential):
         calc.set(charge=charge, multiplicity=mult)
         forces: Any = None
         if hasattr(calc, "get_forces"):
-            with suppress_tblite_output():
+            with self._output_context():
                 forces = calc.get_forces(target)
         if forces is None:
-            # Calculate forces if not already calculated
             self.calculate(target, properties=["forces"], system_changes=all_changes)
             forces = self.results.get("forces")
             if forces is None:
                 msg = "Failed to calculate forces"
                 raise RuntimeError(msg)
-        # Ensure we return a numpy array
-        forces_arr = forces if isinstance(forces, np.ndarray) else np.asarray(forces)
+        forces_arr = np.asarray(forces, dtype=np.float64)
         self._record_results(target, forces=forces_arr)
         return forces_arr
 
@@ -261,12 +266,12 @@ class TBLitePotential(BasePotential):
         }
         getter = getattr(calc, name, None)
         if getter is not None:
-            with suppress_tblite_output():
-                value = getter(target)
+            with self._output_context():
+                value = np.asarray(getter(target), dtype=np.float64)
             result_key = result_keys.get(name)
             if result_key is not None:
                 self._record_results(target, **{result_key: value})
-            return value  # type: ignore[no-any-return]
+            return value
         labels = {
             "get_charges": "Charge",
             "get_dipole_moment": "Dipole moment",
@@ -291,22 +296,7 @@ class TBLitePotential(BasePotential):
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
-        """Get a property from the calculator.
-
-        Parameters
-        ----------
-        name : str
-            Property name ('energy', 'forces', 'charges', etc.)
-        atoms : Atoms, optional
-            Atoms object
-        allow_calculation : bool, default True
-            Whether to allow calculation if property not cached
-
-        Returns
-        -------
-        Any
-            The requested property
-        """
+        """Get a property from the calculator."""
         if not allow_calculation:
             if self._results_are_stale(atoms):
                 return None
@@ -314,9 +304,6 @@ class TBLitePotential(BasePotential):
 
         if atoms is not None:
             self.atoms = atoms
-        if name not in self.implemented_properties:
-            msg = f"Property '{name}' not available from TBLite calculator"
-            raise KeyError(msg)
         target = self._require_atoms()
 
         if name == "energy":
@@ -329,16 +316,6 @@ class TBLitePotential(BasePotential):
             return self.get_dipole_moment(target)
         if name == "stress":
             return self.get_stress(target)
-
-        calc = self._require_calc()
-        charge, mult = self._resolve_charge_mult(target)
-        calc.set(charge=charge, multiplicity=mult)
-        get_property = getattr(calc, "get_property", None)
-        if get_property is not None:
-            with suppress_tblite_output():
-                value = get_property(name, target, allow_calculation)
-            self._record_results(target, **{name: value})
-            return value
 
         msg = f"Property '{name}' not available from TBLite calculator"
         raise KeyError(msg)

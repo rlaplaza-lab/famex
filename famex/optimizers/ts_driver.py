@@ -52,6 +52,7 @@ def run_ts_optimization_loop(
     max_trust_radius: float,
     previous_energy: float | None,
     update_rfo_alpha: Callable[[float], None] | None = None,
+    accept_transition_mode: Callable[[np.ndarray], None] | None = None,
     stop_message_steps: int | None = None,
     max_consecutive_rejections: int = DEFAULT_MAX_CONSECUTIVE_REJECTIONS,
 ) -> tuple[bool, np.ndarray, float, float | None]:
@@ -113,6 +114,8 @@ def run_ts_optimization_loop(
             prev_energy = new_energy
             if update_rfo_alpha is not None:
                 update_rfo_alpha(step_result.alpha)
+            if accept_transition_mode is not None:
+                accept_transition_mode(step_result.transition_mode)
 
             optimizer.nsteps += 1
             forces = atoms.get_forces()

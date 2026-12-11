@@ -105,12 +105,16 @@ class SolvationHandler:
             Gas-phase pressure in pascal. Ignored when ``concentration`` is set
             and ignored in solution.
         """
-        if not math.isfinite(temperature) or temperature <= 0.0:
-            raise ValueError(f"temperature must be positive and finite, got {temperature}")
-        if not math.isfinite(pressure) or pressure <= 0.0:
-            raise ValueError(f"pressure must be positive and finite, got {pressure}")
-        if concentration is not None and (not math.isfinite(concentration) or concentration <= 0.0):
-            raise ValueError(f"concentration must be positive and finite, got {concentration}")
+        if isinstance(temperature, bool) or not math.isfinite(temperature) or temperature <= 0.0:
+            raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
+        if isinstance(pressure, bool) or not math.isfinite(pressure) or pressure <= 0.0:
+            raise ValueError(f"pressure must be positive and finite, got {pressure!r}")
+        if concentration is not None and (
+            isinstance(concentration, bool)
+            or not math.isfinite(concentration)
+            or concentration <= 0.0
+        ):
+            raise ValueError(f"concentration must be positive and finite, got {concentration!r}")
         self.solvent = solvent
         if concentration is not None:
             self.concentration = concentration

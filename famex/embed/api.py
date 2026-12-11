@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Literal, overload
+from typing import Literal, cast, overload
 
 import numpy as np
 
-from famex.embed.dgeom import embed_coordinates, geometry_score, prepare_embed_context
-from famex.embed.mapping import AtomMapSpec, shared_atom_orders, split_reaction_smiles
+from famex.embed.dgeom import (
+    _chiral_violations,
+    _ez_penalty,
+    embed_coordinates,
+    geometry_score,
+    prepare_embed_context,
+)
 from famex.embed.parse import MolGraph, parse_smiles
 from famex.embed.typing import assign_parameters
 from famex.io.geometry import Geometry
 from famex.io.reaction_policy import forbid_reaction_smiles_split_sides
+from famex.io.reaction_smiles import split_reaction_smiles
 from famex.utils.hessian_ops import bond_key
 from famex.utils.logging import get_famex_logger
 
@@ -59,6 +65,7 @@ def _to_geometry(
     )
     geom.info["charge"] = graph_charge
     geom.info["spin"] = graph_mult
+    geom.info["spin_inferred"] = True
     geom.info["smiles"] = smiles
     geom.info["embedder"] = embedder
     if atom_maps is not None:
@@ -106,7 +113,7 @@ def _embed_pysmiles(
     n_trials = max(4, n_conf * 3)
     ranked: list[tuple[float, np.ndarray]] = []
     for attempt in range(n_trials):
-        rng = np.random.default_rng(seed + attempt)
+        rng = np.random.default_rng((seed, attempt))
         try:
             coords = embed_coordinates(
                 graph,
@@ -129,13 +136,23 @@ def _embed_pysmiles(
             f"requested {n_conf}"
         )
     ranked.sort(key=lambda item: item[0])
-    best_score = ranked[0][0]
+    best_score, best_coords = ranked[0]
     if best_score > 0.5 * max(graph.n_atoms, 1):
         logger.warning(
             "Distance-geometry embedding for %s is a rough guess (score %.3f). "
             "Relax it with UMA or PET before production use.",
             smiles,
             best_score,
+        )
+    chiral_bad = _chiral_violations(best_coords, graph)
+    ez_bad = _ez_penalty(best_coords, graph)
+    if chiral_bad > 0 or ez_bad > 0.1:
+        logger.warning(
+            "Distance-geometry embedding for %s could not satisfy all stereo annotations "
+            "(chiral_violations=%d, ez_penalty=%.3f).",
+            smiles,
+            chiral_bad,
+            ez_bad,
         )
     chosen = ranked[:n_conf]
     bonds = _bond_pairs(graph.bond_orders)
@@ -218,59 +235,30 @@ def embed_smiles_pair(
     add_h: bool = True,
     embedder: str = DEFAULT_EMBEDDER,
 ) -> tuple[Geometry, Geometry]:
-    """Embed reactant and product SMILES onto one shared atom index.
+    """Embed reactant and product SMILES onto one shared atom index and aligned 3D pose.
 
-    Uses explicit OpenSMILES maps when present, otherwise MCS on heavy atoms.
-    See :func:`~famex.embed.mapping.shared_atom_orders`.
+    Uses explicit OpenSMILES atom-map numbers when present, otherwise 3D-aware
+    maximum-conserved-bond atom mapping and rigid-molecule pre-reactive docking
+    via :func:`~famex.io.reaction_align.align_endpoints`.
     """
-    if seed < 0:
-        raise ValueError(f"seed must be >= 0, got {seed}")
-    chosen = normalize_embedder(embedder)
-    reactant_text = reactant.strip()
-    product_text = product.strip()
-    if chosen == "pysmiles":
-        reactant_graph = parse_smiles(reactant_text, add_h=add_h)
-        product_graph = parse_smiles(product_text, add_h=add_h)
-        reactant_order, product_order = shared_atom_orders(
-            AtomMapSpec.from_mol_graph(reactant_graph),
-            AtomMapSpec.from_mol_graph(product_graph),
-        )
-        reactant_geom = _embed_pysmiles(
-            reactant_text, n_conf=1, seed=seed, add_h=add_h, graph=reactant_graph
-        )[0]
-        product_geom = _embed_pysmiles(
-            product_text, n_conf=1, seed=seed, add_h=add_h, graph=product_graph
-        )[0]
-    else:
-        from famex.embed.rdkit_embed import (
-            _prepare_rdkit_mol,
-            embed_with_rdkit,
-            map_spec_from_rdkit_mol,
-        )
+    from famex.io.reaction_align import align_endpoints
 
-        reactant_mol = _prepare_rdkit_mol(reactant_text, add_h=add_h)
-        product_mol = _prepare_rdkit_mol(product_text, add_h=add_h)
-        reactant_order, product_order = shared_atom_orders(
-            map_spec_from_rdkit_mol(reactant_mol),
-            map_spec_from_rdkit_mol(product_mol),
-        )
-        reactant_geom = embed_with_rdkit(
-            reactant_text,
-            n_conf=1,
-            seed=seed,
-            add_h=add_h,
-            to_geometry=_rdkit_to_geometry,
-            mol=reactant_mol,
-        )[0]
-        product_geom = embed_with_rdkit(
-            product_text,
-            n_conf=1,
-            seed=seed,
-            add_h=add_h,
-            to_geometry=_rdkit_to_geometry,
-            mol=product_mol,
-        )[0]
-    return reactant_geom.reorder_atoms(reactant_order), product_geom.reorder_atoms(product_order)
+    reactant_geom = embed_smiles(
+        reactant.strip(),
+        n_conf=1,
+        seed=seed,
+        add_h=add_h,
+        embedder=embedder,
+    )[0]
+    product_geom = embed_smiles(
+        product.strip(),
+        n_conf=1,
+        seed=seed,
+        add_h=add_h,
+        embedder=embedder,
+    )[0]
+    aligned_r, aligned_p = align_endpoints([reactant_geom, product_geom])
+    return cast(Geometry, aligned_r), cast(Geometry, aligned_p)
 
 
 @overload

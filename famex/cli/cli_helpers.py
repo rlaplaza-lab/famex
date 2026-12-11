@@ -66,6 +66,8 @@ def input_stem(text: str) -> str:
     """File stem for an existing geometry, or a filesystem-safe SMILES slug."""
     path = Path(text)
     if _path_is_file(path):
+        if ".." in path.parts:
+            return path.stem or "output"
         return os.path.splitext(text)[0]
     slug = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
     return (slug or "smiles")[:48]
@@ -75,8 +77,10 @@ def load_path_structures(
     structures: tuple[str, ...],
     *,
     embedder: str = "pysmiles",
-    charge: int = 0,
-    spin: int = 1,
+    charge: int | None = None,
+    spin: int | None = None,
+    overwrite_charge: bool = False,
+    overwrite_spin: bool = False,
 ) -> list[Atoms]:
     """Load path endpoints from files, PubChem IDs, or SMILES strings.
 
@@ -96,13 +100,32 @@ def load_path_structures(
                 raise click.BadParameter(
                     f"Failed to read XYZ path structure {structures[0]}: {exc}"
                 ) from exc
-            if isinstance(geom_result, list):
-                return list(geom_result)
-            return [geom_result]
+            frames: list[Atoms] = (
+                list(geom_result) if isinstance(geom_result, list) else [geom_result]
+            )
+            if overwrite_charge or overwrite_spin:
+                from famex.core.charge_spin import ensure_atoms_charge_spin
+
+                for frame in frames:
+                    ensure_atoms_charge_spin(
+                        frame,
+                        0 if charge is None else charge,
+                        1 if spin is None else spin,
+                        overwrite_charge=overwrite_charge,
+                        overwrite_spin=overwrite_spin,
+                    )
+            return frames
 
     try:
         atoms_list = [
-            load_complex((text,), embedder=embedder, charge=charge, spin=spin)
+            load_complex(
+                (text,),
+                embedder=embedder,
+                charge=charge,
+                spin=spin,
+                overwrite_charge=overwrite_charge,
+                overwrite_spin=overwrite_spin,
+            )
             for text in structures
         ]
         if len(atoms_list) == 2:
@@ -119,8 +142,10 @@ def load_reaction_endpoints(
     products: tuple[str, ...] | list[str] | None = None,
     *,
     embedder: str = "pysmiles",
-    charge: int = 0,
-    spin: int = 1,
+    charge: int | None = None,
+    spin: int | None = None,
+    overwrite_charge: bool = False,
+    overwrite_spin: bool = False,
 ) -> list[Atoms]:
     """CLI wrapper around :func:`famex.io.reaction.load_reaction_endpoints`."""
     try:
@@ -130,6 +155,8 @@ def load_reaction_endpoints(
             embedder=embedder,
             charge=charge,
             spin=spin,
+            overwrite_charge=overwrite_charge,
+            overwrite_spin=overwrite_spin,
         )
     except ImportError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -526,8 +553,10 @@ def save_results_json(
 ) -> None:
     """Save complete results dictionary to JSON file atomically."""
     validated_output = validate_output_path(output_path)
-    json_path = validate_output_path(f"{os.path.splitext(str(validated_output))[0]}.json")
-    if json_path.is_symlink():
+    stem_str, ext_str = os.path.splitext(str(validated_output))
+    json_target = f"{stem_str}_results.json" if ext_str.lower() == ".json" else f"{stem_str}.json"
+    json_path = validate_output_path(json_target)
+    if json_path.is_symlink() or json_path.parent.is_symlink():
         raise PathSecurityError(f"Refusing to overwrite symlink: {json_path}")
 
     if not isinstance(results, dict):

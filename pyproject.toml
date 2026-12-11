@@ -27,6 +27,7 @@ classifiers = [
 dependencies = [
     "ase>=3.26.0",
     "numpy>=2.0.0",
+    "scipy>=1.11.0",
     "click>=8.0.0",
     "requests>=2.25.0",
     "sella>=2.0.0",
@@ -34,8 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Development dependencies only
-# ML backends must be installed separately - see README for details
+# Optional machine learning, cheminformatics, and quantum chemistry backends
 uma = ["fairchem-core>=2.25.0"]
 # Official aimnet package for AIMNet2-2025 / NSE / rxn checkpoints.
 aimnet = ["aimnet[ase]"]
@@ -103,10 +103,6 @@ omit = [
     "*/.*egg-info/*",
     "*/examples/*",
     "*/example_utils/*",
-    # Optional backend potentials with low/no test coverage
-    "*/potentials/orb_potential.py",
-    "*/potentials/so3lr_potential.py",
-    "*/potentials/tblite_potential.py",
 ]
 branch = true
 
@@ -208,10 +204,8 @@ exclude = [
 # Ignore missing imports for external libraries without stubs
 [[tool.mypy.overrides]]
 module = [
-    "e3nn.*",
     "orb_models.*",
     "fairchem.*",
-    "so3lr.*",
     "mace.*",
     "aimnet.*",
     "sella.*",
@@ -231,13 +225,5 @@ module = [
     "torch.*",
     "scipy.*",
     "psutil.*",
-    "pytest.*",
 ]
 ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = [
-    "famex.optimizers.ase_wrappers",
-    "famex.optimizers.rfo_optimizer",
-]
-disable_error_code = ["override"]

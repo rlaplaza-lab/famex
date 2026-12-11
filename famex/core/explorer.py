@@ -30,6 +30,7 @@ from famex.io.modes import write_vibrational_modes
 from famex.io.reaction import load_reaction_endpoints
 from famex.strategies.helpers import (
     SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES,
+    SELLA_ANALYTICAL_ALIASES,
     TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
 )
 from famex.utils.device import resolve_backend_device
@@ -51,13 +52,17 @@ def compute_needs_hessian(
     *,
     calculate_frequencies: bool = False,
     cleanup_frequencies: bool = False,
+    force_finite_diff_hessian: bool = False,
 ) -> bool:
     """Whether the calculator should load Hessian-capable inference settings."""
-    if calculate_frequencies or cleanup_frequencies:
-        return True
-
     target_norm = (target or "minima").strip().lower()
     opt = (local_optimizer or "").strip().lower()
+
+    if force_finite_diff_hessian:
+        return target_norm == "ts" and opt in SELLA_ANALYTICAL_ALIASES
+
+    if calculate_frequencies or cleanup_frequencies:
+        return True
 
     if target_norm == "ts" and opt in SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES:
         return True
@@ -230,7 +235,8 @@ class Explorer:
         self.verbose = verbose
 
         # Initialize performance profiler if requested
-        self.profiler = PerformanceProfiler() if profile else None
+        self._profile_enabled = bool(profile)
+        self.profiler = PerformanceProfiler() if self._profile_enabled else None
 
         from famex.utils.logging import setup_famex_logging
 
@@ -243,9 +249,14 @@ class Explorer:
         self.ts_kwargs = dict(ts_kwargs or {})
         self.force_finite_diff_hessian = force_finite_diff_hessian
         self.cleanup_frequencies = cleanup_frequencies
-        if self.force_finite_diff_hessian and self.target == "ts":
-            if "hessian_method" not in self.ts_kwargs:
-                self.ts_kwargs["hessian_method"] = "finite_differences"
+        if self.force_finite_diff_hessian:
+            if self.target == "ts":
+                self.ts_kwargs.setdefault("hessian_method", "finite_differences")
+            elif (
+                self.target in ("minima", "")
+                and self._get_effective_optimizer() in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
+            ):
+                self.optimizer_kwargs.setdefault("hessian_method", "finite_differences")
 
         self.initial_hessian = initial_hessian
 
@@ -278,6 +289,11 @@ class Explorer:
 
     # --- Calculator & Constraints Management ---
 
+    @property
+    def constraints(self) -> str | list[Any] | None:
+        """Active constraint specification configured on this Explorer."""
+        return self.constraint_manager.constraints_spec
+
     def _get_effective_optimizer(self) -> str:
         """Get effective optimizer name after applying defaults."""
         if self.local_optimizer_name != "default":
@@ -293,14 +309,16 @@ class Explorer:
         cleanup_frequencies: bool | None = None,
         local_optimizer_name: str | None = None,
         require_ts: bool | None = None,
+        stationary_point_target: str | None = None,
     ) -> bool:
         """Decide whether the calculator should load Hessian-capable settings."""
         cleanup = self.cleanup_frequencies if cleanup_frequencies is None else cleanup_frequencies
-        target = (
-            ("ts" if require_ts else "minima")
-            if require_ts is not None
-            else (self.target or "minima")
-        )
+        if stationary_point_target is not None:
+            target = stationary_point_target
+        elif require_ts is not None:
+            target = "ts" if require_ts else "minima"
+        else:
+            target = self.target or "minima"
         opt_raw = (
             self.local_optimizer_name if local_optimizer_name is None else local_optimizer_name
         )
@@ -313,6 +331,7 @@ class Explorer:
             local_optimizer=effective_optimizer,
             calculate_frequencies=calculate_frequencies,
             cleanup_frequencies=cleanup,
+            force_finite_diff_hessian=self.force_finite_diff_hessian,
         )
 
     def _create_and_attach_calculator(
@@ -333,6 +352,10 @@ class Explorer:
 
     # --- Strategy Management ---
 
+    def _ensure_strategies_registered(self) -> None:
+        if not REGISTRY._strategies:
+            import famex.strategies  # noqa: F401
+
     def list_strategies(self, kind: str | None = None) -> dict[str, dict[str, str]]:
         """List the registered strategies.
 
@@ -348,6 +371,7 @@ class Explorer:
             ``multi-structure``) and ``description``.
 
         """
+        self._ensure_strategies_registered()
         out: dict[str, dict[str, str]] = {}
         for name, metadata in REGISTRY.list_strategies(target=kind).items():
             entry = {
@@ -362,8 +386,14 @@ class Explorer:
     # --- Execution ---
 
     def _resolve_strategy_name(self) -> str:
+        self._ensure_strategies_registered()
         if self.target and self.strategy:
-            return f"{self.target}:{self.strategy}"
+            candidate = f"{self.target}:{self.strategy}"
+            if candidate not in REGISTRY._strategies and self.strategy in REGISTRY._strategies:
+                aliased_cls = REGISTRY._strategies[self.strategy]
+                if aliased_cls.metadata.target == self.target:
+                    return aliased_cls.metadata.name
+            return candidate
         if self.target or self.strategy:
             msg = (
                 f"Incomplete strategy selection: target={self.target!r}, strategy={self.strategy!r}"
@@ -389,6 +419,12 @@ class Explorer:
         strategy_class = REGISTRY.get(strategy_name)
         metadata = strategy_class.metadata
         effective_optimizer = self._get_effective_optimizer()
+        if metadata.name == "path:interpolate":
+            notes = "Path interpolation only (no local optimizer)"
+        elif metadata.name in {"path:neb", "path:cineb"}:
+            notes = "Will use Band FIRE path optimizer"
+        else:
+            notes = f"Will use {effective_optimizer} optimizer"
 
         return {
             "target": metadata.target,
@@ -400,7 +436,7 @@ class Explorer:
                 "multi-structure" if metadata.requires_multiple_structures else "local"
             ),
             "description": metadata.description,
-            "notes": f"Will use {effective_optimizer} optimizer",
+            "notes": notes,
         }
 
     def run(
@@ -461,6 +497,10 @@ class Explorer:
         >>> result = explorer.run(fmax=0.01)
 
         """
+        if self._profile_enabled:
+            if self.profiler is None or self.profiler.has_recorded_activity():
+                self.profiler = PerformanceProfiler()
+
         if record_history:
             kwargs["record_history"] = True
 
@@ -493,7 +533,28 @@ class Explorer:
             kwargs.setdefault("cleanup_frequencies", self.cleanup_frequencies)
         return strategy_instance.run(self.atoms_list, **kwargs)
 
-    # --- File I/O Methods ---
+    @staticmethod
+    def _coerce_single_loaded_atoms(
+        geom: Atoms | Sequence[Atoms],
+        *,
+        source_label: str,
+        warn_multi_frame: bool = True,
+    ) -> Atoms:
+        if not isinstance(geom, Atoms):
+            if not geom:
+                raise ValueError(f"Loaded geometry from '{source_label}' is empty")
+            if warn_multi_frame and len(geom) > 1:
+                logger.warning(
+                    "%s received %d frames; using the last frame only",
+                    source_label,
+                    len(geom),
+                )
+            atoms_result: Atoms = geom[-1]
+        else:
+            atoms_result = geom
+        if len(atoms_result) == 0:
+            raise ValueError(f"Loaded structure from '{source_label}' has no atoms")
+        return atoms_result
 
     @classmethod
     def _from_geometry(
@@ -600,18 +661,13 @@ class Explorer:
 
         """
         geom = read_geometry(str(filename))
-        if isinstance(geom, list):
-            if not geom:
-                raise ValueError(f"Loaded geometry file '{filename}' is empty")
-            if len(geom) > 1:
-                logger.warning(
-                    "Explorer.from_file(%s) received %d frames; using the last frame only",
-                    filename,
-                    len(geom),
-                )
-            geom = geom[-1]
-        return cls._from_geometry(
+        single_geom = cls._coerce_single_loaded_atoms(
             geom,
+            source_label=f"Explorer.from_file({filename})",
+            warn_multi_frame=True,
+        )
+        return cls._from_geometry(
+            single_geom,
             backend=backend,
             model_name=model_name,
             model_path=model_path,
@@ -706,8 +762,8 @@ class Explorer:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int | None = None,
+        default_spin: int | None = None,
         verbose: int = 1,
         profile: bool = False,
         *,
@@ -717,8 +773,10 @@ class Explorer:
         """Create an Explorer from reactant/product fragments or reaction SMILES.
 
         ``products`` is optional when ``reactants`` is a reaction SMILES with
-        ``>>``. Overall ``default_charge`` / ``default_spin`` apply to assembled
-        complexes. Remaining keyword arguments go to :class:`Explorer`.
+        ``>>``. When ``default_charge`` or ``default_spin`` is omitted
+        (``None``), multi-fragment formal charges and spins are summed across
+        fragments automatically; passing an explicit value overrides them.
+        Remaining keyword arguments go to :class:`Explorer`.
         """
         reactant_tokens = (reactants,) if isinstance(reactants, str) else tuple(reactants)
         if products is None:
@@ -733,6 +791,8 @@ class Explorer:
             embedder=embedder,
             charge=default_charge,
             spin=default_spin,
+            overwrite_charge=default_charge is not None,
+            overwrite_spin=default_spin is not None,
         )
         return cls(
             atoms=atoms_list,
@@ -740,8 +800,8 @@ class Explorer:
             model_name=model_name,
             model_path=model_path,
             device=device,
-            default_charge=default_charge,
-            default_spin=default_spin,
+            default_charge=0 if default_charge is None else default_charge,
+            default_spin=1 if default_spin is None else default_spin,
             verbose=verbose,
             profile=profile,
             **kwargs,
@@ -850,15 +910,11 @@ class Explorer:
         else:
             raise TypeError(f"Expected str, Path, or Atoms, got {type(filename_or_geom).__name__}")
 
-        if isinstance(geom, list):
-            if not geom:
-                raise ValueError("Loaded geometry list is empty")
-            geom = geom[-1]
-
-        atoms_result: Atoms = geom
-
-        if len(atoms_result) == 0:
-            raise ValueError("Loaded structure has no atoms")
+        atoms_result = self._coerce_single_loaded_atoms(
+            geom,
+            source_label=f"Explorer.load_structure({filename_or_geom})",
+            warn_multi_frame=True,
+        )
         self.atoms_list = [atoms_result]
         self.molecular_symmetry = MolecularSymmetry(
             self._symmetry_policy,

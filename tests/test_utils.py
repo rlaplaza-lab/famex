@@ -5,7 +5,6 @@ import warnings
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import molecule
 
 from tests.test_constants import HARMONIC_TOL
 
@@ -46,11 +45,6 @@ class TestMoleculeFactory:
                 [-0.3623333220, 0.5124167161, 0.8875317869],  # H
             ],
         )
-
-    @staticmethod
-    def get_benzene():
-        """Benzene molecule for testing."""
-        return molecule("C6H6")
 
     @staticmethod
     def get_water_dissociation_ts_guess():
@@ -99,18 +93,6 @@ def get_available_backends(include_mock=False):
     from famex.backends.availability import get_available_backends as get_famex_backends
 
     return get_famex_backends(include_mock=include_mock)
-
-
-def check_backend_availability(backend):
-    """Check if a backend is truly available for testing."""
-    if backend == "mock":
-        return True
-
-    # Use the sophisticated backend availability checker
-    # which handles dependency conflicts and version issues
-    from famex.backends.availability import is_backend_available
-
-    return is_backend_available(backend)
 
 
 class TestResultHandler:
@@ -390,12 +372,6 @@ class BackendTestRunner:
                 f"Not enough backends succeeded. Required: {min_successful}, "
                 f"Got: {len(successful)}\nFailed backends:\n{error_summary}",
             )
-
-        # Log warnings for failed backends
-        for backend, result in results.items():
-            if not result["success"]:
-                warning_msg = f"Backend '{backend}' failed: {result['error']}"
-                warnings.warn(warning_msg, UserWarning, stacklevel=2)
 
         return successful, failed
 

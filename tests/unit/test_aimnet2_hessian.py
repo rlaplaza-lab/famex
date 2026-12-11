@@ -30,11 +30,19 @@ class _SimpleHarmonicModel:
         self.cutoff = 5.0
         self.cutoff_lr = float("inf")
 
+    def eval(self) -> _SimpleHarmonicModel:
+        return self
+
+    def parameters(self) -> tuple[Any, ...]:
+        return ()
+
     def __call__(self, data: dict[str, Any]) -> dict[str, Any]:
+        import torch
+
         coord = data["coord"]
         n = coord.shape[0] - 1 if "nbmat" in data and data["nbmat"].shape[0] > 1 else coord.shape[0]
-        data["energy"] = 0.5 * (coord[:n] ** 2).sum()
-        data["forces"] = -coord[:n]
+        data["energy"] = 0.5 * (coord[:n] ** 2).sum().unsqueeze(0)
+        data["charges"] = torch.zeros_like(coord[:, 0])
         return data
 
 
@@ -48,43 +56,20 @@ def _torch_available() -> bool:
 
 
 @pytest.mark.skipif(not _torch_available(), reason="PyTorch not installed")
-def test_hessian_sign_convention_on_harmonic_potential() -> None:
-    """H = d2E/dx2 should equal the identity for E = 0.5 * sum(r2)."""
+def test_hessian_sign_convention_on_harmonic_potential(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NativeAIMNet2Calculator.calculate_hessian should yield I for E = 0.5 * sum(r^2)."""
     import torch
 
-    from famex.potentials.aimnet2_potential import generate_neighbor_list_numpy, maybe_pad_dim0
+    from famex.potentials.aimnet2_potential import NativeAIMNet2Calculator
 
-    model = _SimpleHarmonicModel()
+    monkeypatch.setattr(torch.jit, "load", lambda *_args, **_kwargs: _SimpleHarmonicModel())
+    calc = NativeAIMNet2Calculator("dummy.jpt", device="cpu")
     pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    numbers = np.array([8, 1, 1], dtype=np.int64)
 
-    nbmat = torch.as_tensor(generate_neighbor_list_numpy(pos, 5.0, 128), dtype=torch.int32)
-
-    coord = torch.tensor(pos, dtype=torch.float32, requires_grad=True)
-    n = coord.shape[0]
-    coord_padded = maybe_pad_dim0(coord, nbmat.shape[0])
-    coord_padded.requires_grad_(True)
-
-    with torch.jit.optimized_execution(False):
-        model_out = model({"coord": coord_padded, "nbmat": nbmat})
-
-    energy = model_out["energy"].sum()
-    forces = -torch.autograd.grad(energy, coord_padded, create_graph=True)[0][:n]
-
-    nf = 3 * n
-    rows = []
-    for i in range(nf):
-        (g,) = torch.autograd.grad(
-            forces.reshape(-1)[i].sum(),
-            coord_padded,
-            retain_graph=True,
-            allow_unused=True,
-        )
-        if g is None:
-            g = torch.zeros_like(coord_padded)
-        rows.append((-g[:n]).reshape(-1))
-
-    H = torch.stack(rows).detach().numpy()
-    expected = np.eye(3 * n)
+    out = calc({"coord": pos, "numbers": numbers, "charge": 0.0, "mult": 1.0}, hessian=True)
+    H = out["hessian"].detach().cpu().numpy()
+    expected = np.eye(3 * len(pos))
     np.testing.assert_allclose(H, expected, atol=1e-6)
 
 
@@ -183,7 +168,7 @@ class TestAIMNet2AnalyticalHessian:
                 forces=True,
             )
             fm = res["forces"].detach().cpu().numpy()
-            Hfd[:, a] = (fp - fm).ravel() / (2 * delta)
+            Hfd[:, a] = -(fp - fm).ravel() / (2 * delta)
 
         return 0.5 * (Hfd + Hfd.T)
 
@@ -203,22 +188,21 @@ class TestAIMNet2AnalyticalHessian:
         assert asym < 1e-4, f"Water Hessian symmetry error: {asym}"
 
     def test_hessian_agrees_with_fd_h2(self) -> None:
-        """Analytical Hessian for H2 should approximately agree with finite differences.
-
-        H2 is a clean 1D system ideal for FD comparison.
-        """
+        """Analytical Hessian for H2 should agree elementwise with finite differences."""
         pos = np.array([[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]])
         numbers = np.array([1, 1])
         H_analytical = self._analytical_hessian(pos, numbers)
-        H_fd = self._fd_hessian(pos, numbers, delta=0.005)
+        H_fd = self._fd_hessian(pos, numbers, delta=0.002)
 
-        diff = np.abs(H_analytical - H_fd)
-        median_diff = np.median(diff)
-        max_diff = diff.max()
+        np.testing.assert_allclose(H_analytical, H_fd, atol=5e-2, rtol=1e-2)
 
-        assert median_diff < 0.5, (
-            f"H2: Analytical vs FD Hessian: median diff {median_diff:.3e} (max diff {max_diff:.3e})"
-        )
+    def test_hessian_agrees_with_fd_water(self) -> None:
+        """Analytical Hessian for 3D water should agree elementwise with finite differences."""
+        pos, numbers = _water_equilibrium()
+        H_analytical = self._analytical_hessian(pos, numbers)
+        H_fd = self._fd_hessian(pos, numbers, delta=0.002)
+
+        np.testing.assert_allclose(H_analytical, H_fd, atol=5e-2, rtol=1e-2)
 
     def test_h2_frequencies_sensible(self) -> None:
         """H2 Hessian should produce a stretching mode near 4270 cm-1."""

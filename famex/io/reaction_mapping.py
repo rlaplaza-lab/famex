@@ -13,9 +13,16 @@ from famex.core.charge_spin import extract_charge_spin_from_atoms
 from famex.io.geometry import Geometry
 from famex.io.reaction_assemble import formula, get_atom_map, get_bonds
 from famex.utils.hessian_ops import bond_key
-from famex.utils.kabsch import kabsch_transform
+from famex.utils.kabsch import kabsch_transform, proper_rotation_about_origin
+from famex.utils.logging import get_famex_logger
+
+logger = get_famex_logger(__name__)
 
 _MAP_NODE_BUDGET = 250_000
+
+
+class _MappingBudgetExceededError(RuntimeError):
+    """Internal signal when heavy-atom backtracking reaches ``_MAP_NODE_BUDGET``."""
 
 
 def hydrogen_counts(symbols: Sequence[str], bonds: Sequence[tuple[int, int]]) -> list[int]:
@@ -136,21 +143,77 @@ def subfragment_rmsd(
     return float(np.sqrt(sq_sum / count)) if count else 0.0
 
 
-def _aligned_product_positions(
+def _aligned_product_positions_per_component(
     mapping: Sequence[int],
     r_symbols: Sequence[str],
+    r_bonds: Sequence[tuple[int, int]],
+    p_bonds: Sequence[tuple[int, int]],
     r_pos: np.ndarray,
     p_pos: np.ndarray,
 ) -> np.ndarray:
-    """Kabsch-align product onto reactant using already-mapped heavy atoms."""
+    """Align product coordinates onto reactant per conserved heavy component.
+
+    Aligning each conserved heavy subfragment independently (together with its
+    attached product hydrogens) prevents global multi-fragment Kabsch rotations
+    from inverting local tetrahedral ``CH2`` frames when fragments rotate relative
+    to one another.
+    """
+    n = len(r_symbols)
     heavy_r = [i for i, sym in enumerate(r_symbols) if sym != "H" and mapping[i] >= 0]
-    if len(heavy_r) < 1:
+    if not heavy_r:
         return np.asarray(p_pos, dtype=float, copy=True)
-    rotation, translation, _rmsd = kabsch_transform(
+
+    # Global Kabsch fallback for atoms without a conserved multi-heavy component
+    glob_rot, glob_trans, _ = kabsch_transform(
         r_pos[heavy_r],
         p_pos[[mapping[i] for i in heavy_r]],
     )
-    aligned = np.asarray(p_pos, dtype=float) @ rotation + translation
+    aligned = np.asarray(p_pos, dtype=float) @ glob_rot + glob_trans
+
+    p_neigh: list[list[int]] = [[] for _ in range(n)]
+    for i, j in p_bonds:
+        p_neigh[i].append(j)
+        p_neigh[j].append(i)
+
+    r_neigh: list[list[int]] = [[] for _ in range(n)]
+    for i, j in r_bonds:
+        r_neigh[i].append(j)
+        r_neigh[j].append(i)
+
+    heavy_comps = conserved_components(n, mapping, r_bonds, p_bonds, atom_indices=heavy_r)
+    for comp in heavy_comps:
+        p_heavy = [mapping[i] for i in comp]
+        # Collect product atoms belonging to this heavy component (the heavy atoms + attached Hs)
+        affected_p: set[int] = set(p_heavy)
+        for ph in p_heavy:
+            for nb in p_neigh[ph]:
+                if nb not in affected_p and all(mapping[r_i] != nb for r_i in heavy_r):
+                    affected_p.add(nb)
+        affected_idx = sorted(affected_p)
+
+        if len(comp) >= 3:
+            rot, trans, _ = kabsch_transform(
+                r_pos[np.asarray(comp, dtype=int)],
+                p_pos[np.asarray(p_heavy, dtype=int)],
+            )
+            aligned[affected_idx] = p_pos[affected_idx] @ rot + trans
+        elif len(comp) == 2:
+            # Align the 2-heavy-atom bond vector and any conserved heavy neighbors if present,
+            # otherwise align the bond vector with proper SO(3) rotation about midpoint.
+            r_mid = 0.5 * (r_pos[comp[0]] + r_pos[comp[1]])
+            p_mid = 0.5 * (p_pos[p_heavy[0]] + p_pos[p_heavy[1]])
+            rot = proper_rotation_about_origin(
+                r_pos[np.asarray(comp, dtype=int)] - r_mid,
+                p_pos[np.asarray(p_heavy, dtype=int)] - p_mid,
+            )
+            aligned[affected_idx] = (p_pos[affected_idx] - p_mid) @ rot + r_mid
+        elif len(comp) == 1:
+            r_anchor = comp[0]
+            p_anchor = p_heavy[0]
+            aligned[affected_idx] = (p_pos[affected_idx] - p_pos[p_anchor]) @ glob_rot + r_pos[
+                r_anchor
+            ]
+
     return np.asarray(aligned, dtype=float)
 
 
@@ -187,12 +250,7 @@ def assign_hydrogens(
     r_pos: np.ndarray,
     p_pos: np.ndarray,
 ) -> None:
-    """Fill unmapped hydrogens by shared heavy parent, then distance.
-
-    Hydrogens that keep the same mapped parent are paired within that parent.
-    Only hydrogens that change parent (or have no unique parent) are matched by
-    distance. ``p_pos`` should already be Kabsch-aligned onto the reactant.
-    """
+    """Fill unmapped hydrogens by shared heavy parent, then element-grouped distance."""
     n = len(r_symbols)
     r_neigh: list[list[int]] = [[] for _ in range(n)]
     for i, j in r_bonds:
@@ -263,7 +321,14 @@ def assign_hydrogens(
             f"{formula([p_symbols[i] for i in leftover_p])})"
         )
     if leftover_r:
-        _pair_by_distance(leftover_r, leftover_p, r_pos, p_pos, mapping, used_p)
+        r_by_el: dict[str, list[int]] = defaultdict(list)
+        p_by_el: dict[str, list[int]] = defaultdict(list)
+        for i in leftover_r:
+            r_by_el[r_symbols[i]].append(i)
+        for j in leftover_p:
+            p_by_el[p_symbols[j]].append(j)
+        for el in sorted(r_by_el):
+            _pair_by_distance(r_by_el[el], p_by_el[el], r_pos, p_pos, mapping, used_p)
 
 
 def mapping_from_atom_maps(
@@ -286,9 +351,11 @@ def mapping_from_atom_maps(
     r_labeled = {num: i for i, num in enumerate(r_map) if num is not None}
     p_labeled = {num: i for i, num in enumerate(p_map) if num is not None}
     if set(r_labeled) != set(p_labeled):
+        only_r = sorted(set(r_labeled) - set(p_labeled))
+        only_p = sorted(set(p_labeled) - set(r_labeled))
         raise ValueError(
             f"Atom-map id sets differ between reactant {sorted(r_labeled)} and "
-            f"product {sorted(p_labeled)}"
+            f"product {sorted(p_labeled)} (only on reactant {only_r}, only on product {only_p})"
         )
     if not r_labeled:
         raise ValueError(
@@ -317,7 +384,9 @@ def mapping_from_atom_maps(
 
     r_pos = np.asarray(reactant.get_positions(), dtype=float)
     p_pos = np.asarray(product.get_positions(), dtype=float)
-    aligned_p = _aligned_product_positions(mapping, r_symbols, r_pos, p_pos)
+    aligned_p = _aligned_product_positions_per_component(
+        mapping, r_symbols, r_bonds, p_bonds, r_pos, p_pos
+    )
     assign_hydrogens(
         mapping,
         used_p,
@@ -333,12 +402,47 @@ def mapping_from_atom_maps(
     return mapping
 
 
-def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
-    """Return product indices for each reactant atom.
+def _build_connected_heavy_order(
+    heavy_r: Sequence[int],
+    classes: dict[tuple[str, int], list[int]],
+    heavy_bonds: Sequence[tuple[int, int]],
+) -> list[int]:
+    """Order heavy atoms greedily by connectivity to already-ordered atoms for early branch pruning."""
+    if not heavy_r:
+        return []
+    key_of = {idx: key for key, vals in classes.items() for idx in vals}
+    class_size = {idx: len(classes[key_of[idx]]) for idx in heavy_r}
+    adj: dict[int, list[int]] = {idx: [] for idx in heavy_r}
+    for u, v in heavy_bonds:
+        adj[u].append(v)
+        adj[v].append(u)
 
-    Without OpenSMILES maps, maximize conserved bonds, then hydrogen-count
-    agreement, then per-subfragment Kabsch RMSD.
-    """
+    remaining = set(heavy_r)
+    placed_neighbors = dict.fromkeys(heavy_r, 0)
+    order: list[int] = []
+    while remaining:
+        # Maximize already-mapped neighbors first (so edge upper-bound pruning fires immediately),
+        # then minimize candidate class size, then maximize total heavy degree.
+        nxt = min(
+            remaining,
+            key=lambda idx: (
+                0 if not order or placed_neighbors[idx] > 0 else 1,
+                -placed_neighbors[idx],
+                class_size[idx],
+                -len(adj[idx]),
+                idx,
+            ),
+        )
+        remaining.remove(nxt)
+        order.append(nxt)
+        for nb in adj[nxt]:
+            if nb in remaining:
+                placed_neighbors[nb] += 1
+    return order
+
+
+def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
+    """Return product indices for each reactant atom."""
     r_symbols = list(reactant.get_chemical_symbols())
     p_symbols = list(product.get_chemical_symbols())
     check_same_formula(r_symbols, p_symbols)
@@ -400,9 +504,15 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     ) -> None:
         nonlocal best_heavy, best_score, best_hmatch, best_rmsd, nodes
 
-        order_keys = sorted(classes.keys(), key=lambda key: (len(classes[key]), key[0], key[1]))
-        r_order = [idx for key in order_keys for idx in classes[key]]
+        r_order = _build_connected_heavy_order(heavy_r, classes, heavy_bonds)
         n_heavy = len(r_order)
+        if n_heavy == 0:
+            best_heavy = []
+            best_score = 0
+            best_hmatch = 0
+            best_rmsd = 0.0
+            return
+
         pos_in_order = {r_idx: depth for depth, r_idx in enumerate(r_order)}
         key_of = {idx: key for key, vals in classes.items() for idx in vals}
         candidates_for = [list(p_classes[key_of[r_idx]]) for r_idx in r_order]
@@ -442,43 +552,78 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
                 best_rmsd = rmsd
                 best_heavy = heavy_map
 
-        def search(depth: int, cur_score: int, cur_hmatch: int) -> None:
-            nonlocal nodes
-            nodes += 1
-            if nodes > _MAP_NODE_BUDGET:
-                raise ValueError(
-                    "Atom mapping search exceeded its budget; add OpenSMILES atom-map "
-                    "numbers like [C:1] to disambiguate the correspondence"
-                )
-            if depth == n_heavy:
-                consider_heavy(cur_score, cur_hmatch)
-                return
-            r_idx = r_order[depth]
-            prev_nbs = prev_neighbors[depth]
-            rem_after = rem_bonds[depth + 1]
-            rem_heavy_after = n_heavy - (depth + 1)
-            r_h = r_hcounts[r_idx]
-            for p_idx in candidates_for[depth]:
-                if used[p_idx]:
-                    continue
-                added = 0
-                for nb in prev_nbs:
-                    if bond_key(p_idx, mapping[nb]) in heavy_p_bond_set:
-                        added += 1
-                next_score = cur_score + added
-                upper_score = min(next_score + rem_after, max_possible_heavy)
-                if upper_score < best_score:
-                    continue
-                next_hmatch = cur_hmatch + (1 if r_h == p_hcounts[p_idx] else 0)
-                if upper_score == best_score and next_hmatch + rem_heavy_after < best_hmatch:
-                    continue
-                used[p_idx] = True
-                mapping[r_idx] = p_idx
-                search(depth + 1, next_score, next_hmatch)
-                mapping[r_idx] = -1
-                used[p_idx] = False
+        # Iterative explicit-stack DFS prevents RecursionError on large systems
+        for i in heavy_r:
+            mapping[i] = -1
+        for i in range(n):
+            used[i] = False
 
-        search(0, 0, 0)
+        # Stack frames: (depth, cand_idx, cur_score, cur_hmatch, assigned_p)
+        stack: list[list[int]] = [[0, 0, 0, 0, -1]]
+        try:
+            while stack:
+                frame = stack[-1]
+                depth, cand_pos, cur_score, cur_hmatch, prev_assigned = frame
+                if prev_assigned >= 0:
+                    mapping[r_order[depth]] = -1
+                    used[prev_assigned] = False
+                    frame[4] = -1
+
+                cands = candidates_for[depth]
+                if cand_pos == 0:
+                    nodes += 1
+                    if nodes > _MAP_NODE_BUDGET:
+                        raise _MappingBudgetExceededError
+
+                advanced = False
+                r_idx = r_order[depth]
+                prev_nbs = prev_neighbors[depth]
+                rem_after = rem_bonds[depth + 1]
+                rem_heavy_after = n_heavy - (depth + 1)
+                r_h = r_hcounts[r_idx]
+
+                while cand_pos < len(cands):
+                    p_idx = cands[cand_pos]
+                    cand_pos += 1
+                    if used[p_idx]:
+                        continue
+                    added = 0
+                    for nb in prev_nbs:
+                        if bond_key(p_idx, mapping[nb]) in heavy_p_bond_set:
+                            added += 1
+                    next_score = cur_score + added
+                    upper_score = min(next_score + rem_after, max_possible_heavy)
+                    if upper_score < best_score:
+                        continue
+                    next_hmatch = cur_hmatch + (1 if r_h == p_hcounts[p_idx] else 0)
+                    if upper_score == best_score and next_hmatch + rem_heavy_after < best_hmatch:
+                        continue
+
+                    frame[1] = cand_pos
+                    used[p_idx] = True
+                    mapping[r_idx] = p_idx
+                    if depth + 1 == n_heavy:
+                        nodes += 1
+                        if nodes > _MAP_NODE_BUDGET:
+                            mapping[r_idx] = -1
+                            used[p_idx] = False
+                            raise _MappingBudgetExceededError
+                        consider_heavy(next_score, next_hmatch)
+                        mapping[r_idx] = -1
+                        used[p_idx] = False
+                    else:
+                        frame[4] = p_idx
+                        stack.append([depth + 1, 0, next_score, next_hmatch, -1])
+                        advanced = True
+                        break
+
+                if not advanced:
+                    stack.pop()
+        finally:
+            for i in heavy_r:
+                mapping[i] = -1
+            for i in range(n):
+                used[i] = False
 
     h_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
     h_p_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
@@ -490,12 +635,19 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
         len(h_classes[key]) == len(h_p_classes[key]) for key in h_classes
     )
 
-    if h_classes_match:
-        _run_heavy_search(h_classes, h_p_classes)
+    budget_msg = (
+        "Atom mapping search exceeded its budget; add OpenSMILES atom-map "
+        "numbers like [C:1] to disambiguate the correspondence"
+    )
 
-    # Fall back to element-only classes if hcount classes didn't match OR if not
-    # all heavy bonds were conserved (e.g., H-shift / tautomerization where two
-    # atoms of the same element exchange H counts).
+    if h_classes_match:
+        try:
+            _run_heavy_search(h_classes, h_p_classes)
+        except _MappingBudgetExceededError as exc:
+            if best_heavy is None:
+                raise ValueError(budget_msg) from exc
+            logger.debug("Hydrogen-count heavy mapping truncated at budget; keeping incumbent")
+
     if not h_classes_match or best_score < max_possible_heavy:
         el_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
         el_p_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
@@ -503,7 +655,14 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
             el_classes[(r_symbols[i], -1)].append(i)
         for i in heavy_p:
             el_p_classes[(p_symbols[i], -1)].append(i)
-        _run_heavy_search(el_classes, el_p_classes)
+        try:
+            _run_heavy_search(el_classes, el_p_classes)
+        except _MappingBudgetExceededError as exc:
+            if best_heavy is None:
+                raise ValueError(budget_msg) from exc
+            logger.debug(
+                "Element-only fallback mapping truncated at budget; keeping incumbent mapping"
+            )
 
     if best_heavy is None:
         raise ValueError("Could not find an atom mapping between reactant and product")
@@ -511,7 +670,9 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     for r_idx, p_idx in zip(heavy_r, best_heavy, strict=True):
         mapping[r_idx] = p_idx
     used_p = set(best_heavy)
-    aligned_p = _aligned_product_positions(mapping, r_symbols, r_pos, p_pos)
+    aligned_p = _aligned_product_positions_per_component(
+        mapping, r_symbols, r_bonds, p_bonds, r_pos, p_pos
+    )
     assign_hydrogens(mapping, used_p, r_symbols, p_symbols, r_bonds, p_bonds, r_pos, aligned_p)
     complete = list(mapping)
     if any(m < 0 for m in complete):
@@ -550,16 +711,22 @@ def check_same_formula(
 
 def permute_atoms(atoms: Atoms, product_indices_for_reactant: Sequence[int]) -> Atoms:
     """Reorder ``atoms`` so index ``i`` comes from ``product_indices_for_reactant[i]``."""
-    charge, spin = extract_charge_spin_from_atoms(atoms)
+    charge, spin, c_present, s_present = extract_charge_spin_from_atoms(atoms, return_presence=True)
     base = (
         atoms.copy()
         if isinstance(atoms, Geometry)
-        else Geometry(ase_atoms=atoms, charge=charge, mult=spin)
+        else Geometry(
+            ase_atoms=atoms,
+            charge=charge if c_present else None,
+            mult=spin if s_present else None,
+        )
     )
-    base.charge = charge
-    base.mult = spin
-    base.info["charge"] = charge
-    base.info["spin"] = spin
+    if c_present:
+        base.charge = charge
+        base.info["charge"] = charge
+    if s_present:
+        base.mult = spin
+        base.info["spin"] = spin
     base.info["bonds"] = [list(pair) for pair in get_bonds(atoms)]
     old_map = get_atom_map(atoms)
     if old_map is not None:

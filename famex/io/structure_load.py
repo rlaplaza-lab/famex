@@ -27,35 +27,36 @@ _GEOM_SUFFIXES = {
 }
 
 
+def _has_explicit_pubchem_prefix(text: str) -> bool:
+    return text.strip().lower().startswith(("pubchem:", "cid:"))
+
+
 def _is_pubchem_query(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
-    lowered = stripped.lower()
-    return lowered.startswith(("pubchem:", "cid:")) or (stripped.isascii() and stripped.isdigit())
+    return _has_explicit_pubchem_prefix(stripped) or (stripped.isascii() and stripped.isdigit())
 
 
 def load_atoms_from_path(path: str | Path) -> Atoms:
     """Load atoms from a structure file (XYZ uses FAMEX metadata-aware I/O)."""
     geom = read_geometry(path)
     if isinstance(geom, list):
+        if not geom:
+            raise ValueError(f"Structure file {path} contains no frames")
         geom = geom[-1]
     return geom
 
 
 def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
-    """Load a geometry file, PubChem compound, or SMILES string.
-
-    Raises
-    ------
-    ValueError
-        On missing geometry paths or invalid SMILES / PubChem queries.
-    ImportError
-        When an optional embedder or PubChem dependency is missing.
-    """
+    """Load a geometry file, PubChem compound, or SMILES string."""
     stripped = text.strip()
     if not stripped:
         raise ValueError("Structure input cannot be empty")
+
+    if _has_explicit_pubchem_prefix(stripped):
+        return pubchem.fetch_pubchem(stripped, embedder=embedder)
+
     path = Path(stripped)
     try:
         is_existing_file = path.is_file()

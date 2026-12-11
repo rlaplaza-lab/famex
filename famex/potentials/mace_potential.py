@@ -6,6 +6,9 @@ foundation model for molecular systems, transition metals, and cations.
 
 from __future__ import annotations
 
+import contextlib
+import inspect
+import os
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -14,7 +17,6 @@ from ase.calculators.calculator import all_changes
 from famex.backends.constants import BACKEND_MACE, DEFAULT_MACE_MODEL
 from famex.backends.dependencies import deps
 from famex.backends.mace_compat import format_mace_e3nn_conflict_message, is_mace_e3nn_error
-from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.core.exceptions import FAMEXError
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
@@ -23,11 +25,13 @@ from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
     from ase import Atoms
 
 logger = get_famex_logger(__name__)
+
+_WEIGHTS_ONLY_ENV = "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"
 
 _MACE_MP_SIZES = frozenset(
     {
@@ -49,14 +53,21 @@ _MACE_MP_SIZES = frozenset(
 _MACE_OFF_SIZES = frozenset({"small", "medium", "large"})
 
 
-def parse_mace_model_name(model_name: str | None) -> tuple[str, str | None]:
-    """Parse a MACE model identifier into ``(family, size)``.
+@contextlib.contextmanager
+def _preserve_torch_weights_only_env() -> Iterator[None]:
+    """Restore ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`` after MACE imports/loads."""
+    prev = os.environ.get(_WEIGHTS_ONLY_ENV)
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(_WEIGHTS_ONLY_ENV, None)
+        else:
+            os.environ[_WEIGHTS_ONLY_ENV] = prev
 
-    Supported families:
-    - ``mace-omol`` / ``mace-omol-0`` (and ``mace-omol-*`` variants)
-    - ``mace-mp`` / ``mace-mp-0`` / ``mace-mp-<size>`` / ``mace-mp-0-<size>``
-    - ``mace-off`` / ``mace-off23`` / ``mace-off-<size>`` / ``mace-off23-<size>``
-    """
+
+def parse_mace_model_name(model_name: str | None) -> tuple[str, str | None]:
+    """Parse a MACE model identifier into ``(family, size)``."""
     raw = (model_name or DEFAULT_MACE_MODEL).strip()
     lowered = raw.lower()
 
@@ -98,14 +109,7 @@ def parse_mace_model_name(model_name: str | None) -> tuple[str, str | None]:
 
 
 class MACEPotential(TorchSimBatchMixin, BasePotential):
-    """MACE potential calculator using foundation models.
-
-    This calculator provides access to MACE foundation models, particularly
-    the MACE-OMOL-0 model which is excellent for molecules, transition metals,
-    and cations with charge/spin embedding capabilities.
-
-    Supports analytical Hessian calculations for efficient frequency analysis.
-    """
+    """MACE potential calculator using foundation models."""
 
     implemented_properties = ["energy", "forces", "hessian"]
 
@@ -119,30 +123,6 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         default_spin: int = 1,
         **kwargs: Any,
     ) -> None:
-        """Initialize MACE potential calculator.
-
-        Parameters
-        ----------
-        model_name : str, optional
-            MACE model to use. Defaults to ``DEFAULT_MACE_MODEL``.
-            Available options:
-            - "mace-omol-0": Large model for molecules/transition metals/cations
-            - "mace-mp-0": Materials Project models (small, medium, large)
-            - "mace-off23": Organic chemistry models (small, medium, large)
-        device : str, optional
-            Device to run computations on ('cpu', 'cuda'). Auto-detected if None.
-        charge : int, optional
-            Explicit total charge (overrides ``atoms.info`` when provided).
-        mult : int, optional
-            Explicit spin multiplicity (overrides ``atoms.info`` when provided).
-        default_charge : int, default 0
-            Fallback charge when neither explicit ``charge`` nor ``atoms.info`` is set.
-        default_spin : int, default 1
-            Fallback spin multiplicity when neither explicit ``mult`` nor ``atoms.info`` is set.
-        **kwargs : dict
-            Additional arguments passed to Calculator
-
-        """
         if model_name is None:
             model_name = DEFAULT_MACE_MODEL
         self._calc: Any | None = None
@@ -158,19 +138,6 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             device=device,
             **kwargs,
         )
-
-    def _prepare_atoms_charge_spin(self, atoms: Atoms) -> None:
-        charge, mult = self._resolve_charge_mult(atoms)
-        overwrite_charge = getattr(self, "charge", None) is not None
-        overwrite_spin = getattr(self, "mult", None) is not None
-        if overwrite_charge and overwrite_spin:
-            ensure_atoms_charge_spin(atoms, charge, mult, overwrite=True)
-        else:
-            ensure_atoms_charge_spin(atoms, charge, mult, overwrite=False)
-            if overwrite_charge:
-                atoms.info["charge"] = charge
-            if overwrite_spin:
-                atoms.info["spin"] = mult
 
     def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
         for atoms in atoms_list:
@@ -190,32 +157,33 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             return
 
         try:
-            deps.require("torch", purpose="MACE backend")
-            deps.require(BACKEND_MACE, purpose="MACE backend")
+            with _preserve_torch_weights_only_env():
+                deps.require("torch", purpose="MACE backend")
+                deps.require(BACKEND_MACE, purpose="MACE backend")
 
-            family, model_size = parse_mace_model_name(self.model_name)
-            with quiet_backend_loading(
-                BACKEND_MACE,
-                self.model_name,
-                None,
-                self.device,
-                show_model_info=False,
-            ):
-                if family == "mp":
-                    from mace.calculators import mace_mp
+                family, model_size = parse_mace_model_name(self.model_name)
+                with quiet_backend_loading(
+                    BACKEND_MACE,
+                    self.model_name,
+                    None,
+                    self.device,
+                    show_model_info=False,
+                ):
+                    if family == "mp":
+                        from mace.calculators import mace_mp
 
-                    self._calc = mace_mp(model=model_size or "medium", device=self.device)
-                elif family == "off":
-                    from mace.calculators import mace_off
+                        self._calc = mace_mp(model=model_size or "medium", device=self.device)
+                    elif family == "off":
+                        from mace.calculators import mace_off
 
-                    self._calc = mace_off(model=model_size or "medium", device=self.device)
-                else:
-                    from mace.calculators import mace_omol
-
-                    if model_size is None:
-                        self._calc = mace_omol(device=self.device)
+                        self._calc = mace_off(model=model_size or "medium", device=self.device)
                     else:
-                        self._calc = mace_omol(model=model_size, device=self.device)
+                        from mace.calculators import mace_omol
+
+                        if model_size is None:
+                            self._calc = mace_omol(device=self.device)
+                        else:
+                            self._calc = mace_omol(model=model_size, device=self.device)
         except FAMEXError:
             raise
         except AttributeError as exc:
@@ -247,14 +215,28 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
                 f"TorchSim batching does not support multi-model MACE ensembles "
                 f"(got {len(models)} models)"
             )
-        # TorchSim stubs mark ModelInterface.forward abstract; runtime MaceModel is concrete.
         model_cls: Any = MaceModel
-        return model_cls(
-            model=models[0],
-            device=torch.device(self.device),
-            compute_forces=True,
-            compute_stress=False,
-        )
+        init_kwargs: dict[str, Any] = {
+            "model": models[0],
+            "device": torch.device(self.device),
+            "compute_forces": True,
+            "compute_stress": False,
+        }
+        sig_params: Mapping[str, Any]
+        try:
+            sig_params = inspect.signature(model_cls).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        calc_dtype = getattr(calc, "default_dtype", None)
+        if "dtype" in sig_params and calc_dtype is not None:
+            if calc_dtype == "float64":
+                init_kwargs["dtype"] = torch.float64
+            elif calc_dtype == "float32":
+                init_kwargs["dtype"] = torch.float32
+        calc_head = getattr(calc, "head", None)
+        if "head" in sig_params and isinstance(calc_head, str) and calc_head:
+            init_kwargs["head"] = calc_head
+        return model_cls(**init_kwargs)
 
     def calculate(
         self,
@@ -271,15 +253,18 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         self._prepare_atoms_charge_spin(target)
         calc = self._require_calc()
 
-        try:
-            calc.calculate(target, props, changes)
-        except (AttributeError, RuntimeError) as e:
-            if is_mace_e3nn_error(e):
-                self._raise_e3nn_conflict(e, context="calculation")
-            logger.debug("Unexpected error during MACE calculation", exc_info=True)
-            raise
-
-        self._record_results(target, **calc.results)
+        ef_props = [p for p in props if p != "hessian"]
+        if ef_props:
+            try:
+                calc.calculate(target, ef_props, changes)
+            except (AttributeError, RuntimeError) as e:
+                if is_mace_e3nn_error(e):
+                    self._raise_e3nn_conflict(e, context="calculation")
+                logger.debug("Unexpected error during MACE calculation", exc_info=True)
+                raise
+            self._record_results(target, **calc.results)
+        if "hessian" in props:
+            self.get_hessian(target)
 
     def get_potential_energy(
         self, atoms: Atoms | None = None, force_consistent: bool = False
@@ -312,24 +297,10 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             raise
         if forces is None:
             raise RuntimeError("MACE calculator did not return forces")
-        return forces
+        return np.asarray(forces, dtype=np.float64)
 
-    def get_hessian(self, atoms: Atoms | None = None) -> Any:
-        """Get analytical Hessian matrix.
-
-        Returns the Hessian matrix (3N x 3N) from MACE's analytical implementation.
-        This is much faster and more accurate than finite differences.
-
-        Parameters
-        ----------
-        atoms : Atoms, optional
-            Atoms object to calculate Hessian for
-
-        Returns
-        -------
-        np.ndarray
-            Hessian matrix of shape (3N, 3N) where N is the number of atoms
-        """
+    def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
+        """Get analytical Hessian matrix (3N x 3N, eV/Å²)."""
         if atoms is not None:
             self.atoms = atoms
         target = self._require_atoms()
@@ -348,7 +319,16 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
 
         try:
             hessian = calc.get_hessian(atoms=target)
-            return self._finalize_hessian(np.asarray(hessian, dtype=np.float64))
+            if isinstance(hessian, list):
+                hessian_arr = np.mean(
+                    [np.asarray(member, dtype=np.float64) for member in hessian],
+                    axis=0,
+                )
+            else:
+                if hasattr(hessian, "detach"):
+                    hessian = hessian.detach().cpu().numpy()
+                hessian_arr = np.asarray(hessian, dtype=np.float64)
+            return self._finalize_hessian(hessian_arr)
         except (AttributeError, RuntimeError) as e:
             if is_mace_e3nn_error(e):
                 self._raise_e3nn_conflict(e, hessian=True, context="Hessian calculation")

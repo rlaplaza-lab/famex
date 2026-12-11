@@ -44,6 +44,7 @@ NEB_OPTIMIZER_KEYS: frozenset[str] = frozenset(
 
 NEB_FILTER_KEYS: frozenset[str] = frozenset(
     {
+        "filter_redundant",
         "rmsd_threshold",
         "energy_threshold",
     }

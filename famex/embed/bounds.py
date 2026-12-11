@@ -67,6 +67,9 @@ def _torsion_window(
     ang_b: float,
     ang_c: float,
     stereo: str | None,
+    *,
+    cn_b: int = 0,
+    cn_c: int = 0,
 ) -> tuple[float, float]:
     if stereo == "cis":
         phis = (0.0, 25.0)
@@ -74,39 +77,73 @@ def _torsion_window(
         phis = (155.0, 180.0)
     else:
         phis = (0.0, 180.0)
-    dists = [torsion_distance(r_ab, r_bc, r_cd, ang_b, ang_c, math.radians(phi)) for phi in phis]
+    ang_b_opts = (80.0, 180.0) if cn_b >= 5 else (ang_b,)
+    ang_c_opts = (80.0, 180.0) if cn_c >= 5 else (ang_c,)
+    dists = [
+        torsion_distance(r_ab, r_bc, r_cd, ab, ac, math.radians(phi))
+        for ab in ang_b_opts
+        for ac in ang_c_opts
+        for phi in phis
+    ]
     lo = min(dists) * 0.97
     hi = max(dists) * 1.03
     return lo, max(hi, lo + 1e-3)
 
 
-def _ez_lookup(ez: list[EZBond]) -> dict[tuple[int, int, int, int], str]:
+def _opposite_ez(kind: str) -> str:
+    return "trans" if kind == "cis" else "cis"
+
+
+def expand_ez_lookup(
+    ez: Sequence[EZBond],
+    neigh: Sequence[Sequence[int]],
+) -> dict[tuple[int, int, int, int], str]:
+    """Expand annotated E/Z labels to all four substituent pairs around sp2 double bonds."""
     lookup: dict[tuple[int, int, int, int], str] = {}
+
+    def _record(a: int, j: int, k: int, b: int, kind: str) -> None:
+        lookup.setdefault((a, j, k, b), kind)
+        lookup.setdefault((b, k, j, a), kind)
+
     for spec in ez:
         lookup[(spec.ligand_a, spec.anchor_a, spec.anchor_b, spec.ligand_b)] = spec.kind
         lookup[(spec.ligand_b, spec.anchor_b, spec.anchor_a, spec.ligand_a)] = spec.kind
+
+    for spec in ez:
+        ja, kb = spec.anchor_a, spec.anchor_b
+        others_a = [nb for nb in neigh[ja] if nb != kb and nb != spec.ligand_a]
+        others_b = [nb for nb in neigh[kb] if nb != ja and nb != spec.ligand_b]
+        if len(others_a) > 1 or len(others_b) > 1:
+            continue
+        opp = _opposite_ez(spec.kind)
+        if others_a:
+            _record(others_a[0], ja, kb, spec.ligand_b, opp)
+        if others_b:
+            _record(spec.ligand_a, ja, kb, others_b[0], opp)
+        if others_a and others_b:
+            _record(others_a[0], ja, kb, others_b[0], spec.kind)
     return lookup
 
 
 def _smooth(lower: np.ndarray, upper: np.ndarray) -> None:
-    """Triangle-inequality smoothing. Upper bounds use Floyd-Warshall."""
+    """Triangle-inequality smoothing.
+
+    Upper bounds use Floyd-Warshall; once ``upper`` satisfies the triangle
+    inequality globally, a single reverse triangle-inequality pass brings
+    ``lower`` to its exact fixed point.
+    """
     n = int(lower.shape[0])
     for k in range(n):
         via = upper[:, k][:, None] + upper[k, :][None, :]
         np.minimum(upper, via, out=upper)
     np.fill_diagonal(upper, 0.0)
 
-    for _pass in range(4):
-        before = lower.copy()
-        for k in range(n):
-            column = lower[:, k].copy()
-            cand = column[:, None] - upper[k, :][None, :]
-            np.maximum(lower, cand, out=lower)
-            cand = column[None, :] - upper[:, k][:, None]
-            np.maximum(lower, cand, out=lower)
-            np.fill_diagonal(lower, 0.0)
-        if np.array_equal(lower, before):
-            break
+    for k in range(n):
+        column = lower[:, k].copy()
+        cand = column[:, None] - upper[k, :][None, :]
+        np.maximum(lower, cand, out=lower)
+        cand = column[None, :] - upper[:, k][:, None]
+        np.maximum(lower, cand, out=lower)
     np.fill_diagonal(lower, 0.0)
 
 
@@ -177,12 +214,15 @@ def distance_bounds(
                 upper[a, b] = upper[b, a] = new_hi
                 kind[a, b] = kind[b, a] = 2
 
-    stereo = _ez_lookup(graph.ez)
-    for j, k, _order in graph.bonds:
+    stereo = expand_ez_lookup(graph.ez, neigh)
+    for j, k, order in graph.bonds:
         if j not in g2l or k not in g2l:
             continue
         edge = (j, k)
         r_jk = ideal[edge]
+        is_planar_pi = (
+            order >= 1.4 and 105.0 <= params[j].theta <= 135.0 and 105.0 <= params[k].theta <= 135.0
+        )
         for atom_a in neigh[j]:
             if atom_a == k or atom_a not in g2l:
                 continue
@@ -207,6 +247,8 @@ def distance_bounds(
                     params[j].theta,
                     params[k].theta,
                     label,
+                    cn_b=0 if is_planar_pi else params[j].cn,
+                    cn_c=0 if is_planar_pi else params[k].cn,
                 )
                 if kind[a, b] == 3:
                     new_lo = max(float(lower[a, b]), new_lo)

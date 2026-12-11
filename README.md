@@ -22,7 +22,7 @@ Install a machine learning backend separately. When `--model-name` is omitted, e
 | Backend | Installation | Default checkpoint | Notes |
 |---------|--------------|--------------------|-------|
 | `aimnet2` | `pip install torch`; `famex[aimnet]` for `aimnet2-2025` / `nse` / `rxn` | `aimnet2` → `aimnet2_wb97m_0` | torch only for default; no `e3nn` conflict; analytical Hessian |
-| `uma` | `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian; see [UMA tasks](https://famex.readthedocs.io/en/latest/USER_GUIDE.html#uma-task-heads-and-fine-tunes) |
+| `uma` | `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian (plus D3 dispersion Hessian when `--dftd3-functional` is set); see [UMA tasks](https://famex.readthedocs.io/en/latest/USER_GUIDE.html#uma-task-heads-and-fine-tunes) |
 | `mace` | `pip install mace-torch` | `mace-omol-0` | Conflicts with UMA; analytical Hessian |
 | `orb` | `pip install "orb-models>=0.7.0"` or `pip install famex[orb]` | `orb-v3-conservative-omol` | Also `orbmol-v2`; Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise |
 | `so3lr` | `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .` | `so3lr.So3lrCalculator` | Not on PyPI. Analytical Hessian via JAX. `--model-name` and `--model-path` are not passed through |
@@ -81,7 +81,7 @@ print(f"Final energy: {result['optimized_atoms'].get_potential_energy():.6f} eV"
 - Frequency analysis, thermodynamics, and vibrational-mode XYZ animations
 - Command-line and Python API
 - Geometry files via the Atomic Simulation Environment (ASE): XYZ, CIF, PDB, and others
-- SMILES / PubChem as structure inputs (`pip install famex[smiles]` or `famex[rdkit]`; use `pubchem:NAME`, `cid:`, or a numeric CID)
+- SMILES / PubChem as structure and reaction inputs (`pip install famex[smiles]` or `famex[rdkit]`; use `pubchem:NAME`, `cid:`, numeric CIDs, or reaction SMILES `A.B>>C` with automatic fragment charge/spin summation and rigid-molecule pre-reactive docking)
 
 ## Examples
 

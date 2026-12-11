@@ -43,11 +43,11 @@ def ideal_gas_concentration(temperature: float, pressure: float = ATMOS_PA) -> f
     ``pressure`` is in pascal. Dividing by 1000 converts it to kPa so that
     ``P / (R T)`` has units of mol/L when ``R`` is in J/(mol·K).
     """
-    if not np.isfinite(temperature) or temperature <= 0:
-        raise ValueError(f"temperature must be positive and finite, got {temperature}")
-    if not np.isfinite(pressure) or pressure <= 0:
-        raise ValueError(f"pressure must be positive and finite, got {pressure}")
-    return (pressure / 1000.0) / (GAS_CONSTANT * temperature)
+    if isinstance(temperature, bool) or not np.isfinite(temperature) or temperature <= 0:
+        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
+    if isinstance(pressure, bool) or not np.isfinite(pressure) or pressure <= 0:
+        raise ValueError(f"pressure must be positive and finite, got {pressure!r}")
+    return (float(pressure) / 1000.0) / (GAS_CONSTANT * float(temperature))
 
 
 def gas_phase_concentration_1atm(temperature: float) -> float:

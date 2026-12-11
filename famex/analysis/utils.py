@@ -59,9 +59,13 @@ def validate_adaptive_delta_params(
     max_iterations: int,
 ) -> tuple[float, float]:
     """Validate adaptive-delta search settings and return ``(min_delta, max_delta)``."""
+    if not isinstance(delta_range, (tuple, list)) or len(delta_range) != 2:
+        raise ValueError(f"Invalid delta_range: expected 2-element sequence, got {delta_range!r}")
     min_delta, max_delta = delta_range
     if (
-        not np.isfinite(min_delta)
+        isinstance(min_delta, bool)
+        or isinstance(max_delta, bool)
+        or not np.isfinite(min_delta)
         or not np.isfinite(max_delta)
         or min_delta <= 0
         or max_delta <= 0
@@ -78,8 +82,8 @@ def validate_adaptive_delta_params(
         or int(max_iterations) < 1
     ):
         raise ValueError(f"max_iterations must be >= 1, got {max_iterations!r}")
-    if not np.isfinite(target_noise) or target_noise < 0:
-        raise ValueError(f"target_noise must be non-negative and finite, got {target_noise}")
+    if isinstance(target_noise, bool) or not np.isfinite(target_noise) or target_noise < 0:
+        raise ValueError(f"target_noise must be non-negative and finite, got {target_noise!r}")
     return float(min_delta), float(max_delta)
 
 

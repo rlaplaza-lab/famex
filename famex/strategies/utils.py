@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from famex.core.charge_spin import ensure_atoms_charge_spin
+from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
 from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.logging import get_famex_logger
 
@@ -17,16 +17,25 @@ logger = get_famex_logger(__name__)
 class StrategyUtils:
     @staticmethod
     def ensure_charge_spin_info(atoms: Atoms, charge: int = 0, spin: int = 1) -> None:
-        ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
+        resolved_charge, resolved_spin = extract_charge_spin_from_atoms(
+            atoms,
+            default_charge=charge,
+            default_spin=spin,
+        )
+        ensure_atoms_charge_spin(atoms, resolved_charge, resolved_spin, overwrite=False)
 
     @staticmethod
     def get_step_count(optimizer: Any) -> int | None:
         if hasattr(optimizer, "get_number_of_steps"):
             steps = optimizer.get_number_of_steps()
-            return int(steps) if isinstance(steps, int | float) else None
+            return (
+                int(steps)
+                if isinstance(steps, int | float) and not isinstance(steps, bool)
+                else None
+            )
 
         nsteps = getattr(optimizer, "nsteps", None)
-        if isinstance(nsteps, int | float):
+        if isinstance(nsteps, int | float) and not isinstance(nsteps, bool):
             return int(nsteps)
 
         return None
@@ -50,9 +59,8 @@ class StrategyUtils:
     def check_batch_support(calculator: Any) -> bool:
         return (
             calculator is not None
-            and hasattr(calculator, "calculate_batch")
-            and hasattr(calculator, "supports_batch_evaluation")
-            and calculator.supports_batch_evaluation
+            and callable(getattr(calculator, "calculate_batch", None))
+            and getattr(calculator, "supports_batch_evaluation", False) is True
         )
 
     @staticmethod
@@ -61,24 +69,29 @@ class StrategyUtils:
         calculator: Any,
         supports_batch: bool,
     ) -> tuple[list[float], list[np.ndarray], bool]:
-        energies = []
-        forces_list = []
+        energies: list[float] = []
+        forces_list: list[np.ndarray] = []
         batch_ok = supports_batch
 
         if batch_ok:
             try:
                 batch_results = calculator.calculate_batch(path, properties=["energy", "forces"])
+                if len(batch_results) != len(path):
+                    raise ValueError(
+                        f"Batch result length {len(batch_results)} != path length {len(path)}"
+                    )
 
-                for result in batch_results:
+                for atoms, result in zip(path, batch_results, strict=True):
                     if "energy" not in result or "forces" not in result:
                         raise KeyError("Batch result missing energy or forces")
-                    energies.append(result["energy"])
-                    forces_list.append(result["forces"])
-
-                if len(energies) != len(path):
-                    raise ValueError(
-                        f"Batch result length {len(energies)} != path length {len(path)}"
-                    )
+                    energy_val = float(result["energy"])
+                    force_arr = np.asarray(result["forces"], dtype=np.float64).copy()
+                    for constraint in atoms.constraints:
+                        adjust_forces = getattr(constraint, "adjust_forces", None)
+                        if callable(adjust_forces):
+                            adjust_forces(atoms, force_arr)
+                    energies.append(energy_val)
+                    forces_list.append(force_arr)
 
             except CALCULATION_ERRORS as e:
                 logger.warning(
@@ -91,7 +104,7 @@ class StrategyUtils:
 
         if not batch_ok:
             for atoms in path:
-                forces_list.append(atoms.get_forces())
-                energies.append(atoms.get_potential_energy())
+                forces_list.append(np.asarray(atoms.get_forces(), dtype=np.float64))
+                energies.append(float(atoms.get_potential_energy()))
 
         return energies, forces_list, batch_ok

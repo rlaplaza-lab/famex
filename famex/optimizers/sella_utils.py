@@ -48,15 +48,16 @@ def validate_calculator_supports_hessian(calculator: Any) -> None:
 
 
 def make_analytical_hessian_function() -> Callable[[Atoms], np.ndarray]:
-    """Return a Sella-compatible callback that reads Hessians from atoms.calc."""
+    """Return a Sella-compatible callback that reads symmetric Hessians from atoms.calc."""
 
     def hessian_function(atoms: Atoms) -> np.ndarray:
         from famex.analysis.utils import get_calculator_property
-        from famex.utils.hessian_ops import coerce_square_hessian_shape
+        from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 
         calc = atoms.calc
         validate_calculator_supports_hessian(calc)
         hessian = get_calculator_property(calc, "hessian", atoms)
-        return coerce_square_hessian_shape(np.asarray(hessian, dtype=float), len(atoms))
+        coerced = coerce_square_hessian_shape(np.asarray(hessian, dtype=float), len(atoms))
+        return symmetrize_hessian(coerced)
 
     return hessian_function

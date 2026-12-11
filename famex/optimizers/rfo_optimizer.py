@@ -6,6 +6,7 @@ with trans/rot projection and mode-following via the shared ``ts_step`` module.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import IO, Any
 
 import numpy as np
@@ -23,7 +24,9 @@ from famex.optimizers.constants import (
 )
 from famex.optimizers.hessian_optimizer_base import (
     ProjectedHessianOptimizerMixin,
+    extract_linear_frozen_dofs,
     normalize_hessian_update_freq,
+    validate_initial_hessian_shape,
 )
 from famex.optimizers.messages import (
     MSG_CONVERGENCE_CRITERION_FMAX,
@@ -32,7 +35,6 @@ from famex.optimizers.messages import (
     MSG_STARTING_RFO,
     log_converged,
 )
-from famex.optimizers.ts_driver import TSDriverOptions, run_ts_optimization_loop
 from famex.optimizers.ts_step import TSStepResult, compute_restricted_prfo_step
 from famex.utils.logging import get_famex_logger
 
@@ -51,8 +53,8 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
     def __init__(
         self,
         atoms: Atoms,
-        logfile: IO | str | None = "-",
-        trajectory: str | None = None,
+        logfile: IO[Any] | str | Path | None = "-",
+        trajectory: str | Path | None = None,
         hessian_update_freq: int | None = 1,
         hessian_method: str = "auto",
         hessian_delta: float = DEFAULT_FD_HESSIAN_DELTA,
@@ -66,24 +68,35 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         if atoms.calc is None:
             raise ValueError("Atoms object must have a calculator attached")
 
+        extract_linear_frozen_dofs(atoms, optimizer_name="RFOTransitionState")
+        validated_initial_hessian = validate_initial_hessian_shape(initial_hessian, len(atoms))
+        trust_radius, max_trust_radius = resolve_trust_radii(
+            "rfo",
+            trust_radius,
+            max_trust_radius,
+            min_trust_radius=min_trust_radius,
+        )
+
         validate_optimizer_path(logfile, "logfile")
         validate_optimizer_path(trajectory, "trajectory")
+        logfile_arg: Any = str(logfile) if isinstance(logfile, Path) else logfile
+        trajectory_arg: Any = str(trajectory) if isinstance(trajectory, Path) else trajectory
 
         self.verbose = verbose
         if verbose == 0:
-            logfile = None
+            logfile_arg = None
 
+        restart = kwargs.pop("restart", None)
         profiler = kwargs.pop("profiler", None)
         self.profiler = profiler
-        Optimizer.__init__(self, atoms, None, logfile, trajectory, **kwargs)
+        Optimizer.__init__(self, atoms, restart, logfile_arg, trajectory_arg, **kwargs)
         wrap_calculator_with_profiler(self.atoms, self.profiler)
 
-        trust_radius, max_trust_radius = resolve_trust_radii("rfo", trust_radius, max_trust_radius)
         self.hessian_update_freq = normalize_hessian_update_freq(hessian_update_freq)
         self.hessian_method = hessian_method
         self.trust_radius = trust_radius
         self.max_trust_radius = max_trust_radius
-        self.min_trust_radius = min_trust_radius
+        self.min_trust_radius = float(min_trust_radius)
 
         self.freq_analysis = FrequencyAnalysis(
             atoms=atoms,
@@ -92,18 +105,21 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
             verbose=verbose,
         )
 
-        self.hessian = (
-            np.asarray(initial_hessian, dtype=float).copy() if initial_hessian is not None else None
+        self.hessian = validated_initial_hessian
+        self._raw_hessian = (
+            validated_initial_hessian.copy() if validated_initial_hessian is not None else None
         )
         self.hessian_calls = 0
-        self._last_full_hessian_step = 0 if initial_hessian is not None else -1
+        self._last_full_hessian_step = 0 if validated_initial_hessian is not None else -1
         self._hessian_is_projected = False
         self._transition_mode: np.ndarray | None = None
         self._rfo_alpha = 1.0
         self._previous_energy: float | None = None
         existing_fmax = getattr(self, "fmax", None)
-        self.fmax: float = DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)  # type: ignore[assignment]
+        resolved_fmax = DEFAULT_FMAX if existing_fmax is None else float(existing_fmax)
+        self.fmax = resolved_fmax  # type: ignore[assignment]
         self.max_steps: int = 0
+        self._init_ts_step_cache()
 
         logger.debug(MSG_INITIALIZED_RFO)
         if self.hessian_update_freq is None:
@@ -115,9 +131,9 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
             )
         logger.debug("Initial trust radius: %.4f Å", trust_radius)
 
-    def run(self, fmax: float = DEFAULT_FMAX, steps: int = 100) -> bool:
+    def run(self, fmax: float = DEFAULT_FMAX, steps: int = 100) -> bool:  # type: ignore[override]
         """Run the RFO optimization."""
-        self.fmax = float(fmax)
+        self.fmax = float(fmax)  # type: ignore[assignment]
         self.max_steps = int(steps + self.nsteps)
         x = self._positions_to_x()
         self._previous_energy = float(self.atoms.get_potential_energy())
@@ -134,34 +150,16 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         logger.debug(MSG_CONVERGENCE_CRITERION_FMAX, fmax)
 
         def compute_step(pos: np.ndarray) -> TSStepResult:
-            step_result = compute_restricted_prfo_step(
-                gradient=self._get_ts_gradient(pos),
-                hessian=self._refresh_projected_hessian(pos, log_reuse=True),
-                trust_radius=self.trust_radius,
-                previous_mode=self._transition_mode,
-                alpha=self._rfo_alpha,
+            return self._compute_cached_dense_ts_step(
+                pos,
+                log_reuse=True,
+                prfo_fn=compute_restricted_prfo_step,
             )
-            self._transition_mode = step_result.transition_mode
-            return step_result
 
-        converged, x, self.trust_radius, self._previous_energy = run_ts_optimization_loop(
-            self,
-            x,
+        return self._run_projected_ts_loop(
+            x0=x,
             compute_step=compute_step,
-            x_to_positions=self._x_to_positions,
-            atoms=self.atoms,
-            options=TSDriverOptions(
-                converged_error_message=MSG_OPTIMIZATION_CONVERGED,
-                log_converged_after_loop=True,
-                log_stopped_without_converging=True,
-            ),
-            max_steps=self.max_steps,
-            trust_radius=self.trust_radius,
-            min_trust_radius=self.min_trust_radius,
-            max_trust_radius=self.max_trust_radius,
-            previous_energy=self._previous_energy,
-            update_rfo_alpha=lambda alpha: setattr(self, "_rfo_alpha", alpha),
-            stop_message_steps=steps,
+            converged_message=MSG_OPTIMIZATION_CONVERGED,
+            steps=steps,
+            update_alpha=True,
         )
-        self.atoms.set_positions(self._x_to_positions(x))
-        return converged

@@ -12,6 +12,7 @@ while maintaining ease of use and integration with existing FAMEX workflows.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -31,38 +32,108 @@ if TYPE_CHECKING:
 logger = get_famex_logger(__name__)
 
 
+def _validate_force_constant(force_constant: float) -> float:
+    val = float(force_constant)
+    if isinstance(force_constant, bool) or not np.isfinite(val) or val <= 0.0:
+        msg = f"Force constant must be finite and positive, got {force_constant!r}"
+        raise ValueError(msg)
+    return val
+
+
+def _normalize_indices(atom_indices: Sequence[int], *, distinct: bool = True) -> list[int]:
+    normalized: list[int] = []
+    for raw in atom_indices:
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            raise ValueError(f"Atom index must be an integer, got {raw!r}")
+        normalized.append(int(raw))
+    if distinct and len(set(normalized)) != len(normalized):
+        raise ValueError(f"Duplicate atom indices in constraint: {normalized}")
+    return normalized
+
+
+def _validate_atom_indices(
+    atom_indices: Sequence[int],
+    n_atoms: int | None = None,
+    *,
+    distinct: bool = True,
+) -> list[int]:
+    indices = _normalize_indices(atom_indices, distinct=distinct)
+    for idx in indices:
+        if idx < 0 or (n_atoms is not None and idx >= n_atoms):
+            if n_atoms is not None:
+                msg = f"Atom index {idx} out of range for structure with {n_atoms} atoms"
+            else:
+                msg = f"Atom index {idx} must be non-negative"
+            raise ValueError(msg)
+    return indices
+
+
+def _bond_angle_from_vectors(
+    r1: np.ndarray,
+    r2: np.ndarray,
+) -> tuple[float, float, np.ndarray, np.ndarray, float, float] | None:
+    n1 = float(np.linalg.norm(r1))
+    n2 = float(np.linalg.norm(r2))
+    if n1 < 1e-12 or n2 < 1e-12:
+        return None
+    cos_theta = float(np.clip(np.dot(r1, r2) / (n1 * n2), -1.0, 1.0))
+    theta = float(np.arccos(cos_theta))
+    return theta, cos_theta, r1, r2, n1, n2
+
+
 def bond_angle_geometry(
     pos_i: np.ndarray,
     pos_j: np.ndarray,
     pos_k: np.ndarray,
 ) -> tuple[float, float, np.ndarray, np.ndarray, float, float] | None:
-    """Return (theta, cos_theta, r1, r2, n1, n2) or None if degenerate."""
-    r1 = pos_i - pos_j
-    r2 = pos_k - pos_j
-    n1 = float(np.linalg.norm(r1))
-    n2 = float(np.linalg.norm(r2))
-    if n1 < 1e-12 or n2 < 1e-12:
-        return None
+    """Return ``(theta, cos_theta, r1, r2, n1, n2)`` or ``None`` if degenerate."""
+    r1 = np.asarray(pos_i, dtype=np.float64) - np.asarray(pos_j, dtype=np.float64)
+    r2 = np.asarray(pos_k, dtype=np.float64) - np.asarray(pos_j, dtype=np.float64)
+    return _bond_angle_from_vectors(r1, r2)
 
-    cos_theta = float(np.dot(r1, r2) / (n1 * n2))
-    cos_theta = float(np.clip(cos_theta, -1.0 + 1e-12, 1.0 - 1e-12))
-    theta = float(np.arccos(cos_theta))
-    return theta, cos_theta, r1, r2, n1, n2
+
+def _atoms_angle_geometry(
+    atoms: Atoms,
+    indices: Sequence[int],
+) -> tuple[float, float, np.ndarray, np.ndarray, float, float] | None:
+    i, j, k = int(indices[0]), int(indices[1]), int(indices[2])
+    if bool(np.any(atoms.pbc)):
+        r1 = np.asarray(atoms.get_distance(j, i, mic=True, vector=True), dtype=np.float64)
+        r2 = np.asarray(atoms.get_distance(j, k, mic=True, vector=True), dtype=np.float64)
+        return _bond_angle_from_vectors(r1, r2)
+    positions = atoms.get_positions()
+    return bond_angle_geometry(positions[i], positions[j], positions[k])
 
 
 class HarmonicBondASEConstraint(FixConstraint):
     """Symmetric two-sided harmonic bond restraint: E = 0.5 * k * (r - r0)²."""
 
-    def __init__(self, indices: list[int], r0: float, k: float) -> None:
+    def __init__(self, indices: Sequence[int], r0: float, k: float) -> None:
         if len(indices) != 2:
             msg = "HarmonicBondASEConstraint requires exactly 2 atom indices"
             raise ValueError(msg)
-        self.indices = list(indices)
-        self.r0 = float(r0)
-        self.k = float(k)
+        self.indices = _validate_atom_indices(indices, distinct=True)
+        r0_val = float(r0)
+        if isinstance(r0, bool) or not np.isfinite(r0_val) or r0_val < 0.0:
+            raise ValueError(f"r0 must be finite and non-negative, got {r0!r}")
+        self.r0 = r0_val
+        self.k = _validate_force_constant(k)
 
     def adjust_positions(self, _atoms: Atoms, _newpositions: np.ndarray) -> None:
         return
+
+    def adjust_momenta(self, _atoms: Atoms, _momenta: np.ndarray) -> None:
+        return
+
+    def get_removed_dof(self, _atoms: Atoms) -> int:
+        return 0
+
+    def copy(self) -> HarmonicBondASEConstraint:
+        cloned = HarmonicBondASEConstraint(list(self.indices), self.r0, self.k)
+        for attr in ("_famex_managed", "_famex_manager_id"):
+            if hasattr(self, attr):
+                setattr(cloned, attr, getattr(self, attr))
+        return cloned
 
     def _bond_vector(self, atoms: Atoms) -> tuple[np.ndarray, float]:
         i, j = self.indices
@@ -90,7 +161,7 @@ class HarmonicBondASEConstraint(FixConstraint):
         return {
             "name": "HarmonicBondASEConstraint",
             "kwargs": {
-                "indices": self.indices,
+                "indices": list(self.indices),
                 "r0": self.r0,
                 "k": self.k,
             },
@@ -100,24 +171,38 @@ class HarmonicBondASEConstraint(FixConstraint):
 class HarmonicAngleASEConstraint(FixConstraint):
     """Soft harmonic angle restraint: E = 0.5 * k * (θ - θ0)²."""
 
-    def __init__(self, indices: list[int], theta0: float, k: float) -> None:
+    def __init__(self, indices: Sequence[int], theta0: float, k: float) -> None:
         if len(indices) != 3:
             msg = "HarmonicAngleASEConstraint requires exactly 3 atom indices"
             raise ValueError(msg)
-        self.indices = list(indices)
-        self.theta0 = float(theta0)
-        self.k = float(k)
+        self.indices = _validate_atom_indices(indices, distinct=True)
+        theta0_val = float(theta0)
+        if isinstance(theta0, bool) or not np.isfinite(theta0_val):
+            raise ValueError(f"theta0 must be finite, got {theta0!r}")
+        self.theta0 = theta0_val
+        self.k = _validate_force_constant(k)
 
     def adjust_positions(self, _atoms: Atoms, _newpositions: np.ndarray) -> None:
         return
+
+    def adjust_momenta(self, _atoms: Atoms, _momenta: np.ndarray) -> None:
+        return
+
+    def get_removed_dof(self, _atoms: Atoms) -> int:
+        return 0
+
+    def copy(self) -> HarmonicAngleASEConstraint:
+        cloned = HarmonicAngleASEConstraint(list(self.indices), self.theta0, self.k)
+        for attr in ("_famex_managed", "_famex_manager_id"):
+            if hasattr(self, attr):
+                setattr(cloned, attr, getattr(self, attr))
+        return cloned
 
     def _angle_geometry(
         self,
         atoms: Atoms,
     ) -> tuple[float, float, np.ndarray, np.ndarray, float, float] | None:
-        i, j, k = self.indices
-        positions = atoms.get_positions()
-        return bond_angle_geometry(positions[i], positions[j], positions[k])
+        return _atoms_angle_geometry(atoms, self.indices)
 
     def adjust_potential_energy(self, atoms: Atoms) -> float:
         geom = self._angle_geometry(atoms)
@@ -132,7 +217,7 @@ class HarmonicAngleASEConstraint(FixConstraint):
             return
         theta, cos_theta, r1, r2, n1, n2 = geom
         sin_theta = float(np.sin(theta))
-        if abs(sin_theta) < 1e-12:
+        if abs(sin_theta) < 1e-8:
             return
 
         i, j, k = self.indices
@@ -154,7 +239,7 @@ class HarmonicAngleASEConstraint(FixConstraint):
         return {
             "name": "HarmonicAngleASEConstraint",
             "kwargs": {
-                "indices": self.indices,
+                "indices": list(self.indices),
                 "theta0": self.theta0,
                 "k": self.k,
             },
@@ -177,14 +262,7 @@ class FAMEXConstraintManager:
         self.constraints: list[Any] = []
 
     def add_fixed_atoms(self, atom_indices: list[int]) -> None:
-        """Fix the positions of the given atoms.
-
-        Parameters
-        ----------
-        atom_indices : list[int]
-            Indices of the atoms to fix.
-
-        """
+        """Fix the positions of the given atoms."""
         logger.debug("Adding fixed atoms constraint for indices: %s", atom_indices)
         constraint = FixedAtomsConstraint(atom_indices, self.reference_atoms)
         self.constraints.append(constraint)
@@ -195,29 +273,14 @@ class FAMEXConstraintManager:
         atom_indices: list[int],
         force_constant: float | None = None,
     ) -> None:
-        """Add a harmonic restraint toward the reference geometry.
-
-        Parameters
-        ----------
-        constraint_type : {"position", "bond", "angle"}
-            Quantity to restrain.
-        atom_indices : list[int]
-            Atoms involved: any number for ``position``, 2 for ``bond``, 3 for ``angle``.
-        force_constant : float, optional
-            eV/Å² (eV/rad² for angle). Defaults: 10.0 position/bond, 5.0 angle.
-
-        Raises
-        ------
-        ValueError
-            If ``constraint_type`` is unknown or the number of atoms is wrong.
-
-        """
+        """Add a harmonic restraint toward the reference geometry."""
         if force_constant is None:
             force_constant = (
                 DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT
                 if constraint_type == "angle"
                 else DEFAULT_HARMONIC_FORCE_CONSTANT
             )
+        force_constant = _validate_force_constant(force_constant)
         if constraint_type == "position":
             constraint: Any = HarmonicPositionConstraint(
                 atom_indices,
@@ -246,19 +309,7 @@ class FAMEXConstraintManager:
         atom_indices: list[int],
         target_value: float | None = None,
     ) -> None:
-        """Hold an internal coordinate at a fixed value with ASE ``FixInternals``.
-
-        Parameters
-        ----------
-        constraint_type : {"bond", "angle", "dihedral"}
-            Internal coordinate to fix.
-        atom_indices : list[int]
-            2, 3 or 4 atom indices, matching ``constraint_type``.
-        target_value : float, optional
-            Value to hold, in Å for bonds and degrees for angles and dihedrals.
-            ``None`` keeps the current value.
-
-        """
+        """Hold an internal coordinate at a fixed value with ASE ``FixInternals``."""
         constraint = FixInternalsConstraint(constraint_type, atom_indices, target_value)
         logger.debug(
             "Adding FixInternals constraint: type=%s, atoms=%s, value=%s",
@@ -272,26 +323,17 @@ class FAMEXConstraintManager:
         """Attach all collected constraints to a structure.
 
         Constraints already on ``atoms`` are kept.
-
-        Parameters
-        ----------
-        atoms : Atoms
-            Structure to constrain (modified in place).
-
-        Returns
-        -------
-        list
-            All ASE constraints now set on ``atoms``.
-
         """
         logger.debug("Applying %d constraints to atoms object", len(self.constraints))
+        n_atoms = len(atoms)
         ase_constraints: list[Any] = []
         fi_bonds: list[Any] = []
         fi_angles: list[Any] = []
         fi_dihedrals: list[Any] = []
         for constraint in self.constraints:
+            _validate_atom_indices(constraint.atom_indices, n_atoms, distinct=True)
             if isinstance(constraint, FixInternalsConstraint):
-                internal_coord = [constraint.target_value, constraint.atom_indices]
+                internal_coord = [constraint.target_value, list(constraint.atom_indices)]
                 if constraint.constraint_type == "bond":
                     fi_bonds.append(internal_coord)
                 elif constraint.constraint_type == "angle":
@@ -311,9 +353,14 @@ class FAMEXConstraintManager:
                 fi_kwargs["dihedrals_deg"] = fi_dihedrals
             ase_constraints.append(FixInternals(**fi_kwargs))
 
-        # Combine with any existing constraints
+        # Combine with any existing constraints; apply soft spring restraints BEFORE
+        # holonomic projection constraints so fixed DOFs remain strictly zero-force.
         existing_constraints = list(getattr(atoms, "constraints", []) or [])
-        all_constraints = existing_constraints + ase_constraints
+        raw_constraints = existing_constraints + ase_constraints
+        soft_types = (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)
+        all_constraints = [c for c in raw_constraints if isinstance(c, soft_types)] + [
+            c for c in raw_constraints if not isinstance(c, soft_types)
+        ]
         atoms.set_constraint(all_constraints)
         logger.debug(
             "Applied %d total constraints (%d existing, %d new)",
@@ -324,15 +371,7 @@ class FAMEXConstraintManager:
         return all_constraints
 
     def get_constraint_info(self) -> dict[str, Any]:
-        """Summarize the collected constraints.
-
-        Returns
-        -------
-        dict[str, Any]
-            Keys ``fixed_atoms``, ``harmonic_constraints`` and
-            ``fixinternals_constraints``.
-
-        """
+        """Summarize the collected constraints."""
         info: dict[str, Any] = {
             "fixed_atoms": [],
             "harmonic_constraints": [],
@@ -346,7 +385,7 @@ class FAMEXConstraintManager:
                 info["fixinternals_constraints"].append(
                     {
                         "type": constraint.constraint_type,
-                        "atoms": constraint.atom_indices,
+                        "atoms": list(constraint.atom_indices),
                         "target_value": constraint.target_value,
                     },
                 )
@@ -354,7 +393,7 @@ class FAMEXConstraintManager:
                 info["harmonic_constraints"].append(
                     {
                         "type": constraint.constraint_type,
-                        "atoms": constraint.atom_indices,
+                        "atoms": list(constraint.atom_indices),
                         "force_constant": constraint.force_constant,
                         "reference_value": constraint.reference_value,
                     },
@@ -364,57 +403,41 @@ class FAMEXConstraintManager:
 
 
 class FixedAtomsConstraint:
-    """Fix atoms in place (wraps ASE ``FixAtoms``).
+    """Fix atoms in place (wraps ASE ``FixAtoms``)."""
 
-    Parameters
-    ----------
-    atom_indices : list[int]
-        Indices of the atoms to fix.
-    _reference_atoms : Atoms
-        Accepted for API parity with other constraint classes; unused.
+    def __init__(self, atom_indices: Sequence[int], reference_atoms: Atoms) -> None:
+        self.atom_indices = _validate_atom_indices(
+            atom_indices, len(reference_atoms), distinct=True
+        )
 
-    """
-
-    def __init__(self, atom_indices: list[int], _reference_atoms: Atoms) -> None:
-        self.atom_indices = atom_indices
-
-    def to_ase_constraints(self) -> list:
+    def to_ase_constraints(self) -> list[FixConstraint]:
         """Return the equivalent ASE constraint objects."""
-        return [FixAtoms(indices=self.atom_indices)]
+        return [FixAtoms(indices=list(self.atom_indices))]
 
 
 class HarmonicPositionConstraint:
-    """Restrain atoms to their reference positions with harmonic springs.
-
-    Parameters
-    ----------
-    atom_indices : list[int]
-        Indices of the restrained atoms.
-    reference_atoms : Atoms
-        Structure that provides the reference positions.
-    force_constant : float, default 10.0
-        Force constant in eV/Å².
-
-    """
+    """Restrain atoms to their reference positions with harmonic springs."""
 
     def __init__(
         self,
-        atom_indices: list[int],
+        atom_indices: Sequence[int],
         reference_atoms: Atoms,
         force_constant: float = DEFAULT_HARMONIC_FORCE_CONSTANT,
     ) -> None:
-        self.atom_indices = atom_indices
-        self.reference_positions = reference_atoms.positions[atom_indices].copy()
-        self.force_constant = force_constant
+        self.atom_indices = _validate_atom_indices(
+            atom_indices, len(reference_atoms), distinct=True
+        )
+        self.force_constant = _validate_force_constant(force_constant)
+        self.reference_positions = reference_atoms.positions[self.atom_indices].copy()
         self.constraint_type = "position"
         self.reference_value = self.reference_positions.copy()
 
-    def to_ase_constraints(self) -> list:
+    def to_ase_constraints(self) -> list[FixConstraint]:
         """Return the equivalent ASE constraint objects."""
         return [
             Hookean(
                 a1=atom_idx,
-                a2=tuple(self.reference_positions[local_i]),
+                a2=tuple(float(v) for v in self.reference_positions[local_i]),
                 k=self.force_constant,
                 rt=0.0,
             )
@@ -423,22 +446,11 @@ class HarmonicPositionConstraint:
 
 
 class HarmonicBondConstraint:
-    """Restrain a bond length to its reference value with a harmonic spring.
-
-    Parameters
-    ----------
-    atom_indices : list[int]
-        The two bonded atoms.
-    reference_atoms : Atoms
-        Structure that provides the reference bond length.
-    force_constant : float, default 10.0
-        Force constant in eV/Å².
-
-    """
+    """Restrain a bond length to its reference value with a harmonic spring."""
 
     def __init__(
         self,
-        atom_indices: list[int],
+        atom_indices: Sequence[int],
         reference_atoms: Atoms,
         force_constant: float = DEFAULT_HARMONIC_FORCE_CONSTANT,
     ) -> None:
@@ -446,16 +458,18 @@ class HarmonicBondConstraint:
             msg = "Bond constraint requires exactly 2 atoms"
             raise ValueError(msg)
 
-        self.atom_indices = atom_indices
-        self.force_constant = force_constant
+        self.atom_indices = _validate_atom_indices(
+            atom_indices, len(reference_atoms), distinct=True
+        )
+        self.force_constant = _validate_force_constant(force_constant)
         self.constraint_type = "bond"
 
         use_mic = bool(np.any(reference_atoms.pbc))
         self.reference_value = float(
-            reference_atoms.get_distance(atom_indices[0], atom_indices[1], mic=use_mic)
+            reference_atoms.get_distance(self.atom_indices[0], self.atom_indices[1], mic=use_mic)
         )
 
-    def to_ase_constraints(self) -> list:
+    def to_ase_constraints(self) -> list[FixConstraint]:
         """Return the equivalent ASE constraint objects."""
         return [
             HarmonicBondASEConstraint(
@@ -467,22 +481,11 @@ class HarmonicBondConstraint:
 
 
 class HarmonicAngleConstraint:
-    """Restrain a bond angle to its reference value with a harmonic term.
-
-    Parameters
-    ----------
-    atom_indices : list[int]
-        The three atoms of the angle; the middle one is the vertex.
-    reference_atoms : Atoms
-        Structure that provides the reference angle.
-    force_constant : float, default 5.0
-        Force constant in eV/rad².
-
-    """
+    """Restrain a bond angle to its reference value with a harmonic term."""
 
     def __init__(
         self,
-        atom_indices: list[int],
+        atom_indices: Sequence[int],
         reference_atoms: Atoms,
         force_constant: float = DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT,
     ) -> None:
@@ -490,20 +493,19 @@ class HarmonicAngleConstraint:
             msg = "Angle constraint requires exactly 3 atoms"
             raise ValueError(msg)
 
-        self.atom_indices = atom_indices
-        self.force_constant = force_constant
+        self.atom_indices = _validate_atom_indices(
+            atom_indices, len(reference_atoms), distinct=True
+        )
+        self.force_constant = _validate_force_constant(force_constant)
         self.constraint_type = "angle"
 
-        pos1 = reference_atoms.positions[atom_indices[0]]
-        pos2 = reference_atoms.positions[atom_indices[1]]
-        pos3 = reference_atoms.positions[atom_indices[2]]
-        geom = bond_angle_geometry(pos1, pos2, pos3)
+        geom = _atoms_angle_geometry(reference_atoms, self.atom_indices)
         if geom is None:
             msg = "Angle constraint reference geometry is degenerate"
             raise ValueError(msg)
         self.reference_value = geom[0]
 
-    def to_ase_constraints(self) -> list:
+    def to_ase_constraints(self) -> list[FixConstraint]:
         """Return the equivalent ASE constraint objects."""
         return [
             HarmonicAngleASEConstraint(
@@ -515,24 +517,12 @@ class HarmonicAngleConstraint:
 
 
 class FixInternalsConstraint:
-    """Hold a bond, angle or dihedral at a fixed value (wraps ASE ``FixInternals``).
-
-    Parameters
-    ----------
-    constraint_type : {"bond", "angle", "dihedral"}
-        Internal coordinate to fix.
-    atom_indices : list[int]
-        2, 3 or 4 atom indices, matching ``constraint_type``.
-    target_value : float, optional
-        Value to hold, in Å for bonds and degrees for angles and dihedrals.
-        ``None`` keeps the current value.
-
-    """
+    """Hold a bond, angle or dihedral at a fixed value (wraps ASE ``FixInternals``)."""
 
     def __init__(
         self,
         constraint_type: str,
-        atom_indices: list[int],
+        atom_indices: Sequence[int],
         target_value: float | None = None,
     ) -> None:
         expected_atoms = {"bond": 2, "angle": 3, "dihedral": 4}
@@ -548,13 +538,26 @@ class FixInternalsConstraint:
             )
             raise ValueError(msg)
 
+        self.atom_indices = _validate_atom_indices(atom_indices, distinct=True)
+        if target_value is not None:
+            if isinstance(target_value, bool) or not np.isfinite(float(target_value)):
+                raise ValueError(
+                    f"Target value for FixInternals {constraint_type} must be finite, "
+                    f"got {target_value!r}"
+                )
+            target_value = float(target_value)
+            if constraint_type == "bond" and target_value <= 0.0:
+                raise ValueError(
+                    f"Target bond length for FixInternals bond must be positive, "
+                    f"got {target_value!r}"
+                )
+
         self.constraint_type = constraint_type
-        self.atom_indices = atom_indices
         self.target_value = target_value
 
-    def to_ase_constraints(self) -> list:
+    def to_ase_constraints(self) -> list[FixConstraint]:
         """Return the equivalent ASE constraint objects."""
-        internal_coordinate = [self.target_value, self.atom_indices]
+        internal_coordinate = [self.target_value, list(self.atom_indices)]
 
         if self.constraint_type == "bond":
             return [FixInternals(bonds=[internal_coordinate])]
@@ -565,40 +568,18 @@ class FixInternalsConstraint:
         raise RuntimeError(f"Unhandled FixInternals constraint type: {self.constraint_type}")
 
 
-def _validate_atom_indices(atom_indices: list[int], n_atoms: int) -> None:
-    for idx in atom_indices:
-        if idx < 0 or idx >= n_atoms:
-            msg = f"Atom index {idx} out of range for structure with {n_atoms} atoms"
-            raise ValueError(msg)
+def _parse_index_token(token: str, n_atoms: int) -> list[int]:
+    items = [x.strip() for x in token.split(",")]
+    if any(not item for item in items):
+        raise ValueError(f"Malformed atom index list: {token!r}")
+    return _validate_atom_indices([int(x) for x in items], n_atoms, distinct=True)
 
 
 def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAMEXConstraintManager:
-    """Build a constraint manager from a CLI-style constraint string.
-
-    Parameters
-    ----------
-    constraint_str : str
-        Semicolon-separated specifications, for example
-        ``"fix 0,1; harmonic_bond 2,3 k=5.0; fixinternals_bond 4,5 value=1.25"``.
-        Supported types: ``fix``, ``harmonic_position``, ``harmonic_bond``,
-        ``harmonic_angle``, ``fixinternals_bond``, ``fixinternals_angle`` and
-        ``fixinternals_dihedral``.
-    reference_atoms : Atoms
-        Structure that defines the reference values.
-
-    Returns
-    -------
-    FAMEXConstraintManager
-        Manager holding the parsed constraints.
-
-    Raises
-    ------
-    ValueError
-        If a specification is malformed or its type is unknown.
-
-    """
+    """Build a constraint manager from a CLI-style constraint string."""
     constraint_manager = FAMEXConstraintManager(reference_atoms)
     constraint_specs = [spec.strip() for spec in constraint_str.split(";") if spec.strip()]
+    n_atoms = len(reference_atoms)
 
     for spec in constraint_specs:
         parts = spec.strip().split()
@@ -622,14 +603,12 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
             if len(parts) > 2:
                 msg = f"Unexpected extra tokens for 'fix' constraint: {' '.join(parts[2:])}"
                 raise ValueError(msg)
-            atom_indices = [int(x.strip()) for x in parts[1].split(",")]
-            _validate_atom_indices(atom_indices, len(reference_atoms))
+            atom_indices = _parse_index_token(parts[1], n_atoms)
             constraint_manager.add_fixed_atoms(atom_indices)
 
         elif constraint_type.startswith("harmonic_"):
             harmonic_type = constraint_type.removeprefix("harmonic_")
-            atom_indices = [int(x.strip()) for x in parts[1].split(",")]
-            _validate_atom_indices(atom_indices, len(reference_atoms))
+            atom_indices = _parse_index_token(parts[1], n_atoms)
             force_constant: float = (
                 DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT
                 if harmonic_type == "angle"
@@ -639,24 +618,26 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
                 if part.startswith("k="):
                     force_constant = float(part.removeprefix("k="))
                 else:
-                    msg = f"Unknown option {part!r} for '{constraint_type}' constraint (expected 'k=<float>')"
+                    msg = (
+                        f"Unknown option {part!r} for '{constraint_type}' constraint "
+                        "(expected 'k=<float>')"
+                    )
                     raise ValueError(msg)
-            if not np.isfinite(force_constant) or force_constant <= 0.0:
-                msg = f"Force constant must be finite and positive, got {force_constant!r}"
-                raise ValueError(msg)
-
+            force_constant = _validate_force_constant(force_constant)
             constraint_manager.add_harmonic_constraint(harmonic_type, atom_indices, force_constant)
 
         elif constraint_type.startswith("fixinternals_"):
             fixinternals_type = constraint_type.removeprefix("fixinternals_")
-            atom_indices = [int(x.strip()) for x in parts[1].split(",")]
-            _validate_atom_indices(atom_indices, len(reference_atoms))
+            atom_indices = _parse_index_token(parts[1], n_atoms)
             target_value: float | None = None
             for part in parts[2:]:
                 if part.startswith("value="):
                     target_value = float(part.removeprefix("value="))
                 else:
-                    msg = f"Unknown option {part!r} for '{constraint_type}' constraint (expected 'value=<float>')"
+                    msg = (
+                        f"Unknown option {part!r} for '{constraint_type}' constraint "
+                        "(expected 'value=<float>')"
+                    )
                     raise ValueError(msg)
             if target_value is not None:
                 if not np.isfinite(target_value):

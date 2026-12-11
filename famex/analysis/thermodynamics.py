@@ -48,9 +48,14 @@ def read_free_energy_correction(
     if not isinstance(thermo, dict):
         return None
     correction = thermo.get("free_energy_correction")
-    if isinstance(correction, bool) or not isinstance(correction, int | float):
+    if isinstance(correction, bool) or not isinstance(
+        correction, (int, float, np.integer, np.floating)
+    ):
         return None
-    return float(correction)
+    val = float(correction)
+    if not np.isfinite(val):
+        return None
+    return val
 
 
 class ThermodynamicProperties:
@@ -118,32 +123,37 @@ class ThermodynamicProperties:
         solvent: str = "none",
         concentration: float | None = None,
     ) -> None:
-        if not np.isfinite(temperature) or temperature <= 0.0:
-            raise ValueError(f"temperature must be positive and finite, got {temperature}")
-        if not np.isfinite(pressure) or pressure <= 0.0:
-            raise ValueError(f"pressure must be positive and finite, got {pressure}")
+        if len(atoms) == 0:
+            raise ValueError("Atoms object must contain at least one atom")
+        if isinstance(temperature, bool) or not np.isfinite(temperature) or temperature <= 0.0:
+            raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
+        if isinstance(pressure, bool) or not np.isfinite(pressure) or pressure <= 0.0:
+            raise ValueError(f"pressure must be positive and finite, got {pressure!r}")
         self.frequencies = filter_positive_frequencies(frequencies)
         self.atoms = atoms
-        self.temperature = temperature
+        self.temperature = float(temperature)
 
         self.qh_handler = QuasiHarmonicHandler(method, freq_cutoff, freq_scale_factor)
         self.solvation_handler = SolvationHandler(
             solvent,
             concentration=concentration,
-            temperature=temperature,
-            pressure=pressure,
+            temperature=self.temperature,
+            pressure=float(pressure),
         )
         self.symmetry_handler = SymmetryHandler(
             symmetry_number=symmetry_number,
             point_group=point_group,
-            atoms=atoms if symmetry_number is None and point_group is None else None,
+            atoms=atoms,
         )
+        effective_linear = linear
+        if effective_linear is None and self.symmetry_handler.point_group in {"Cinfv", "Dinfh"}:
+            effective_linear = True
         self.stat_thermo = StatisticalThermodynamics(
             atoms,
             rotational_temperatures,
             rotational_constants,
             self.symmetry_handler.symmetry_number,
-            linear,
+            effective_linear,
             multiplicity,
         )
 
@@ -201,6 +211,16 @@ class ThermodynamicProperties:
             if hasattr(calc, "get_potential_energy"):
                 energy = self.atoms.get_potential_energy()
             elif hasattr(calc, "results") and "energy" in calc.results:
+                calc_atoms = getattr(calc, "atoms", None)
+                if calc_atoms is not None and (
+                    len(calc_atoms) != len(self.atoms)
+                    or not np.array_equal(calc_atoms.numbers, self.atoms.numbers)
+                    or not np.allclose(calc_atoms.positions, self.atoms.positions)
+                ):
+                    raise ValueError(
+                        "Calculator cached results belong to a different geometry; "
+                        "pass energy=... explicitly or use a calculator with get_potential_energy()."
+                    )
                 energy = calc.results["energy"]
             else:
                 raise ValueError(
@@ -209,6 +229,12 @@ class ThermodynamicProperties:
             if energy is None:
                 raise ValueError("Calculator returned no electronic energy for thermochemistry.")
             energy = float(energy)
+        else:
+            if isinstance(energy, bool) or not np.isfinite(energy):
+                raise ValueError(f"energy must be a finite number, got {energy!r}")
+            energy = float(energy)
+        if not np.isfinite(energy):
+            raise ValueError(f"Electronic energy must be finite, got {energy!r}")
 
         energy_J_per_mol = energy / J_PER_MOL_TO_EV
         zpe_harmonic = self.calculate_zero_point_energy()

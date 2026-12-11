@@ -10,6 +10,7 @@ for additional accuracy improvements.
 
 from __future__ import annotations
 
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
@@ -114,6 +115,10 @@ class CopyableCalculator(CalculatorProtocol, Protocol):
     """Calculator that can produce an independent instance for parallel FD."""
 
     def copy(self) -> CalculatorProtocol: ...
+
+
+class _DeterministicForceError(RuntimeError):
+    """Non-transient force failure (NaN/Inf or ValueError) that must not be retried."""
 
 
 class HessianCalculator:
@@ -237,8 +242,8 @@ class HessianCalculator:
             raise ValueError(msg)
 
         # Validate delta
-        if not np.isfinite(delta) or delta <= 0:
-            msg = f"delta must be positive, got {delta}"
+        if isinstance(delta, bool) or not np.isfinite(delta) or delta <= 0:
+            msg = f"delta must be positive, got {delta!r}"
             raise ValueError(msg)
 
         if adaptive_delta:
@@ -250,7 +255,7 @@ class HessianCalculator:
         self.calculator = calculator
         self.atoms.calc = calculator
 
-        self.delta = delta
+        self.delta = float(delta)
         self.richardson = richardson
         self.delta2 = delta2
         self.verbose = verbose
@@ -260,11 +265,12 @@ class HessianCalculator:
         self.max_iterations = max_iterations
 
         # Parallelization settings
-        if n_workers is not None and n_workers < 1:
-            msg = f"n_workers must be >= 1, got {n_workers}"
+        if n_workers is not None and (isinstance(n_workers, bool) or n_workers < 1):
+            msg = f"n_workers must be >= 1, got {n_workers!r}"
             raise ValueError(msg)
         self.n_workers = n_workers
         self._in_parallel_execution: bool | None = None
+        self._worker_local: threading.local | None = None
 
         # Cache for reference forces (computed once, reused)
         self._reference_forces: np.ndarray | None = None
@@ -327,9 +333,10 @@ class HessianCalculator:
                 raise ValueError(msg)
             if self.delta2 is None:
                 self.delta2 = self.delta / 2.0
-            if not np.isfinite(self.delta2) or self.delta2 <= 0:
-                msg = f"delta2 must be positive when using Richardson extrapolation, got {self.delta2}"
+            if isinstance(self.delta2, bool) or not np.isfinite(self.delta2) or self.delta2 <= 0:
+                msg = f"delta2 must be positive when using Richardson extrapolation, got {self.delta2!r}"
                 raise ValueError(msg)
+            self.delta2 = float(self.delta2)
             if np.isclose(self.delta2, self.delta, rtol=1e-10) or self.delta2 >= self.delta:
                 msg = (
                     f"Richardson requires 0 < delta2 < delta; "
@@ -565,7 +572,9 @@ class HessianCalculator:
         for attempt in range(self.max_retries):
             try:
                 return self._get_forces_displaced(atom_index, direction, displacement)
-            except (RuntimeError, ValueError, OSError) as e:
+            except _DeterministicForceError as e:
+                raise RuntimeError(str(e)) from (e.__cause__ or e)
+            except (RuntimeError, OSError) as e:
                 last_error = e
                 if attempt < self.max_retries - 1:
                     coord_name = COORD_NAMES[direction]
@@ -608,10 +617,13 @@ class HessianCalculator:
             unique_displacement_count(displacement_set),
         )
 
+        raw_calculator = unwrap_symmetry_calculator(self.calculator)
+        use_batch = getattr(raw_calculator, "supports_batch_evaluation", False) is True
         return evaluate_symmetry_reduced_hessian(
             self.atoms,
             displacement_set,
             calculator=self.calculator,
+            batch=use_batch,
         )
 
     def _supports_parallel_workers(self) -> bool:
@@ -629,6 +641,12 @@ class HessianCalculator:
         else:
             clone = self.n_workers is not None and self.n_workers > 1
         if clone and isinstance(raw_calculator, CopyableCalculator):
+            if self._worker_local is not None:
+                cached = getattr(self._worker_local, "calc", None)
+                if cached is None:
+                    cached = raw_calculator.copy()
+                    self._worker_local.calc = cached
+                return cast(CalculatorProtocol, cached)
             return raw_calculator.copy()
         return cast(CalculatorProtocol, raw_calculator)
 
@@ -668,7 +686,13 @@ class HessianCalculator:
 
         try:
             forces = atoms_displaced.get_forces()
-        except (RuntimeError, ValueError, OSError) as e:
+        except ValueError as e:
+            msg = (
+                f"Force calculation failed for atom {atom_index}, "
+                f"{coord_name}-displacement {displacement:+.4f} Å: {e}"
+            )
+            raise _DeterministicForceError(msg) from e
+        except (RuntimeError, OSError) as e:
             msg = (
                 f"Force calculation failed for atom {atom_index}, "
                 f"{coord_name}-displacement {displacement:+.4f} Å: {e}"
@@ -683,7 +707,7 @@ class HessianCalculator:
                 f"{coord_name}-displacement {displacement:+.4f} Å: "
                 f"{nan_count} NaN, {inf_count} Inf values"
             )
-            raise RuntimeError(msg)
+            raise _DeterministicForceError(msg)
 
         return np.asarray(forces[self.indices].flatten())
 
@@ -861,7 +885,7 @@ class HessianCalculator:
         if isinstance(self.scheme, ForwardDifferenceScheme):
             forces_ref = self._get_reference_forces()
 
-        want_parallel = self.n_workers is not None and self.n_workers > 1 and not self.richardson
+        want_parallel = self.n_workers is not None and self.n_workers > 1
         use_parallel = want_parallel and self._supports_parallel_workers()
         if use_parallel:
             logger.debug("Using %s parallel workers", self.n_workers)
@@ -872,6 +896,7 @@ class HessianCalculator:
         start_time = time.perf_counter()
 
         self._in_parallel_execution = use_parallel
+        self._worker_local = threading.local() if use_parallel else None
         try:
             if use_parallel:
                 assert self.n_workers is not None
@@ -932,6 +957,7 @@ class HessianCalculator:
                         )
         finally:
             self._in_parallel_execution = None
+            self._worker_local = None
 
         symmetrized = finalize_assembled_hessian(
             self.atoms,

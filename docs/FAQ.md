@@ -54,7 +54,7 @@ No. Both embedders only produce a starting geometry — run `famex minima` (or t
 
 ### How do I specify charge and spin?
 
-CLI: `--default-charge` and `--default-spin`. Python: `Explorer(..., default_charge=0, default_spin=1)`. Values are written to `atoms.info` when missing. Used across charge/spin-aware backends (`uma`, `aimnet2`, `mace`, `orb`, `so3lr`, `tblite`, `pyscf`) for consistent results on charged or open-shell systems. For non-`omol` UMA tasks (`omat`, `oc20`, …), use `--default-spin 0`.
+CLI: `--default-charge` and `--default-spin`. Python: `Explorer(..., default_charge=0, default_spin=1)` or `Explorer.from_reaction(..., default_charge=None, default_spin=None)`. Multi-fragment SMILES/XYZ inputs automatically sum fragment formal charges and unpaired-electron spins unless an explicit override is passed; values are written to `atoms.info` and forwarded across charge/spin-aware backends (`uma`, `aimnet2`, `mace`, `orb`, `so3lr`, `tblite`, `pyscf`). Non-`omol` UMA tasks (`omat`, `oc20`, …) automatically default to spin `0` when spin is unspecified.
 
 ### How do I choose a UMA task or fine-tune?
 

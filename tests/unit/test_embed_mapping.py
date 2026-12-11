@@ -1,14 +1,15 @@
-"""Tests for atom-mapped and MCS-aligned SMILES pair embedding."""
+"""Tests for unified atom-mapped and 3D-aligned SMILES pair embedding."""
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from click.testing import CliRunner
 
 from famex.cli.cli import main
 from famex.embed.api import embed_smiles_pair, smiles_pair_to_atoms
-from famex.embed.mapping import AtomMapSpec, shared_atom_orders, split_reaction_smiles
-from famex.embed.parse import parse_smiles
+from famex.io.geometry import Geometry
+from famex.io.reaction import get_bonds, split_reaction_smiles
 
 pytest.importorskip("pysmiles")
 
@@ -21,112 +22,101 @@ _EPOXIDE_P_UNMAPPED = "CC(O)CO"
 _EPOXIDE_P_UNMAPPED_SCRAMBLED = "OCC(C)O"
 
 
-def _n_h(spec: AtomMapSpec, index: int) -> int:
-    return sum(1 for n in spec.neighbors[index] if spec.elements[n] == "H")
+def _n_h(geom: Geometry, index: int) -> int:
+    symbols = geom.get_chemical_symbols()
+    bonds = get_bonds(geom)
+    return sum(
+        1
+        for i, j in bonds
+        if (i == index and symbols[j] == "H") or (j == index and symbols[i] == "H")
+    )
 
 
-def _spec(smiles: str) -> AtomMapSpec:
-    return AtomMapSpec.from_mol_graph(parse_smiles(smiles))
-
-
-def _orders_match(reactant_smi: str, product_smi: str) -> list[str]:
-    reactant = _spec(reactant_smi)
-    product = _spec(product_smi)
-    reactant_order, product_order = shared_atom_orders(reactant, product)
-    reactant_elements = [reactant.elements[i] for i in reactant_order]
-    assert reactant_elements == [product.elements[i] for i in product_order]
-    return reactant_elements
-
-
-def _parent_map(spec: AtomMapSpec, index: int) -> int:
-    parents = [nb for nb in spec.neighbors[index] if spec.elements[nb] != "H"]
+def _parent_map(geom: Geometry, index: int) -> int:
+    symbols = geom.get_chemical_symbols()
+    bonds = get_bonds(geom)
+    parents = [
+        (j if i == index else i)
+        for i, j in bonds
+        if index in (i, j) and symbols[j if i == index else i] != "H"
+    ]
     assert len(parents) == 1
-    return spec.atom_maps[parents[0]]
+    return int(geom.info["atom_maps"][parents[0]])
 
 
-class TestSharedAtomOrders:
-    def test_explicit_maps_and_mcs(self) -> None:
-        assert _orders_match("[CH3:1][CH2:2][OH:3]", "[OH:3][CH2:2][CH3:1]")[:3] == [
-            "C",
-            "C",
-            "O",
-        ]
-        _orders_match("CCO", "OCC")
-        elements = _orders_match("CCO", "COC")
+def _pair_symbols(reactant_smi: str, product_smi: str) -> tuple[Geometry, Geometry, list[str]]:
+    r_geom, p_geom = embed_smiles_pair(reactant_smi, product_smi, seed=0)
+    r_sym = list(r_geom.get_chemical_symbols())
+    p_sym = list(p_geom.get_chemical_symbols())
+    assert r_sym == p_sym
+    return r_geom, p_geom, r_sym
+
+
+class TestUnifiedPairMapping:
+    def test_explicit_maps_and_unmapped_graph_mapping(self) -> None:
+        _r, _p, syms = _pair_symbols("[CH3:1][CH2:2][OH:3]", "[OH:3][CH2:2][CH3:1]")
+        assert syms.count("C") == 2 and syms.count("O") == 1
+        _pair_symbols("CCO", "OCC")
+        _r2, _p2, elements = _pair_symbols("CCO", "COC")
         assert elements.count("C") == 2 and elements.count("O") == 1
 
-    def test_map_errors(self) -> None:
-        with pytest.raises(ValueError, match="heavy atom"):
-            shared_atom_orders(_spec("[C:1]CO"), _spec("[C:1]CO"))
-        with pytest.raises(ValueError, match="maps C on the reactant to O"):
-            shared_atom_orders(_spec("[C:1][O:2]"), _spec("[O:1][C:2]"))
-        with pytest.raises(ValueError, match="Element composition differs"):
-            shared_atom_orders(_spec("O"), _spec("C"))
-        with pytest.raises(ValueError, match="Element composition differs"):
-            shared_atom_orders(_spec("[O:1]"), _spec("[C:1]"))
+    def test_map_and_charge_errors(self) -> None:
+        with pytest.raises(ValueError, match="Partial atom maps|non-hydrogen"):
+            embed_smiles_pair("[C:1]CO", "[C:1]CO")
+        with pytest.raises(ValueError, match="maps C to O"):
+            embed_smiles_pair("[C:1][O:2]", "[O:1][C:2]")
+        with pytest.raises(ValueError, match="formulas do not match"):
+            embed_smiles_pair("O", "C")
+        with pytest.raises(ValueError, match="formulas do not match"):
+            embed_smiles_pair("[O:1]", "[C:1]")
+        with pytest.raises(ValueError, match="Charge mismatch"):
+            embed_smiles_pair("[CH3+]", "[CH3-]")
 
-    def test_mcs_tied_optimal_mapping_reports_ambiguous_and_respects_budget(self) -> None:
-        from famex.embed.mapping import _maximum_common_induced_mapping
-
-        # Two symmetric edges: both ((0,0),(1,1)) and ((0,1),(1,0)) are optimal.
-        best, ambiguous = _maximum_common_induced_mapping(
-            ["C", "C"],
-            [{1}, {0}],
-            ["C", "C"],
-            [{1}, {0}],
-        )
-        assert len(best) == 2
-        assert ambiguous is True
-
-        # Large disconnected identical graph must terminate quickly within node budget.
-        n = 12
-        empty_adj: list[set[int]] = [set() for _ in range(n)]
-        budget_map, budget_ambiguous = _maximum_common_induced_mapping(
-            ["C"] * n,
-            empty_adj,
-            ["C"] * n,
-            empty_adj,
-            max_nodes=500,
-        )
-        assert len(budget_map) == n
-        assert budget_ambiguous is True
+    def test_diels_alder_maximizes_conserved_bonds_and_docks_3d(self) -> None:
+        r_geom, p_geom = embed_smiles_pair("C=CC=C.C=C", "C1CCC=CC1", seed=0)
+        assert list(r_geom.symbols) == list(p_geom.symbols)
+        r_bonds = set(get_bonds(r_geom))
+        p_bonds = set(get_bonds(p_geom))
+        symbols = r_geom.get_chemical_symbols()
+        conserved_cc = [
+            (i, j) for i, j in r_bonds & p_bonds if symbols[i] == "C" and symbols[j] == "C"
+        ]
+        # Butadiene (3 C-C bonds) + ethene (1 C-C bond) = 4 conserved C-C bonds in cyclohexene!
+        assert len(conserved_cc) == 4
+        formed_cc = [
+            pair
+            for pair in r_geom.info["formed_bonds"]
+            if symbols[pair[0]] == "C" and symbols[pair[1]] == "C"
+        ]
+        assert len(formed_cc) == 2
+        for i, j in formed_cc:
+            dist = float(np.linalg.norm(r_geom.positions[i] - r_geom.positions[j]))
+            assert 1.8 <= dist <= 3.5
 
     def test_substituted_epoxide_opening(self) -> None:
-        mapped = _orders_match(_EPOXIDE_R, _EPOXIDE_P)
+        r_mapped, p_mapped, mapped = _pair_symbols(_EPOXIDE_R, _EPOXIDE_P)
         assert len(mapped) == 13
         assert mapped.count("C") == 3 and mapped.count("O") == 2
-        assert _orders_match(_EPOXIDE_R, _EPOXIDE_P_SCRAMBLED) == mapped
+        assert r_mapped.info["atom_maps"] == p_mapped.info["atom_maps"]
 
-        mcs = _orders_match(_EPOXIDE_R_UNMAPPED, _EPOXIDE_P_UNMAPPED)
+        r_unmapped, p_unmapped, mcs = _pair_symbols(
+            _EPOXIDE_R_UNMAPPED, _EPOXIDE_P_UNMAPPED_SCRAMBLED
+        )
         assert len(mcs) == 13
-        assert _orders_match(_EPOXIDE_R_UNMAPPED, _EPOXIDE_P_UNMAPPED_SCRAMBLED) == mcs
-
-        reactant = _spec(_EPOXIDE_R_UNMAPPED)
-        product = _spec(_EPOXIDE_P_UNMAPPED_SCRAMBLED)
-        reactant_order, product_order = shared_atom_orders(reactant, product)
         # Methyl carbon (CH3) on the reactant must pair with a CH3 on the product.
-        for r_index, p_index in zip(reactant_order, product_order, strict=True):
-            if reactant.elements[r_index] == "C" and _n_h(reactant, r_index) == 3:
-                assert product.elements[p_index] == "C"
-                assert _n_h(product, p_index) == 3
+        for idx, sym in enumerate(mcs):
+            if sym == "C" and _n_h(r_unmapped, idx) == 3:
+                assert _n_h(p_unmapped, idx) == 3
                 break
         else:
             pytest.fail("no methyl carbon found on reactant")
 
     def test_mapped_migrating_hydrogen_parents(self) -> None:
-        reactant = _spec(_EPOXIDE_R)
-        product = _spec(_EPOXIDE_P_SCRAMBLED)
-        reactant_order, product_order = shared_atom_orders(reactant, product)
-        migrating = None
-        for r_index, p_index in zip(reactant_order, product_order, strict=True):
-            if reactant.atom_maps[r_index] == 6:
-                migrating = (r_index, p_index)
-                break
-        assert migrating is not None
-        r_index, p_index = migrating
-        assert reactant.atom_maps[r_index] == product.atom_maps[p_index] == 6
-        assert _parent_map(reactant, r_index) == 5
-        assert _parent_map(product, p_index) == 4
+        reactant, product = embed_smiles_pair(_EPOXIDE_R, _EPOXIDE_P_SCRAMBLED, seed=0)
+        idx = reactant.info["atom_maps"].index(6)
+        assert product.info["atom_maps"][idx] == 6
+        assert _parent_map(reactant, idx) == 5
+        assert _parent_map(product, idx) == 4
 
 
 class TestEmbedAndCLI:
@@ -199,16 +189,13 @@ class TestEmbedAndCLI:
         assert "single string" in mixed.output
 
     def test_unmapped_h2_and_proton_hydrogens_pair_via_leftovers(self) -> None:
-        # H2 addition to ethene: hydrogens in [H][H] have 0 heavy parents.
-        elements = _orders_match("C=C.[H][H]", "CC")
+        _r, _p, elements = _pair_symbols("C=C.[H][H]", "CC")
         assert elements.count("C") == 2
         assert elements.count("H") == 6
 
-        # Pure H2 -> H2.
-        h2_elements = _orders_match("[H][H]", "[H][H]")
+        _r2, _p2, h2_elements = _pair_symbols("[H][H]", "[H][H]")
         assert h2_elements == ["H", "H"]
 
-        # Free proton transfer: [H+] has 0 heavy parents.
-        proton_elements = _orders_match("O.[H+]", "[OH3+]")
+        _r3, _p3, proton_elements = _pair_symbols("O.[H+]", "[OH3+]")
         assert proton_elements.count("O") == 1
         assert proton_elements.count("H") == 3

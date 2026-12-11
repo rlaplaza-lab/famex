@@ -83,21 +83,23 @@ def compare_hessian_methods(
     timings = {}
     metrics = {}
     validated_indices = validate_indices(atoms, indices)
-    positions = atoms.get_positions()[validated_indices]
-    masses = atoms.get_masses()[validated_indices]
+    full_system = len(validated_indices) == len(atoms)
+    positions = atoms.get_positions()[validated_indices] if full_system else None
+    masses = atoms.get_masses()[validated_indices] if full_system else None
 
     for method in methods:
-        logger.info("Testing method: %s", method)
+        if verbose >= 1:
+            logger.info("Testing method: %s", method)
 
         try:
             start_time = time.perf_counter()
-            hessian = _compute_hessian_method(atoms, calculator, method, delta, indices)
+            hessian = _compute_hessian_method(atoms, calculator, method, delta, validated_indices)
             elapsed_time = time.perf_counter() - start_time
 
             hessians[method] = hessian
             timings[method] = elapsed_time
 
-            # Compute quality metrics (project out rigid modes when geometry known)
+            # Compute quality metrics (project out rigid modes only for full-system Hessians)
             metric = _compute_quality_metrics(
                 hessian,
                 positions=positions,
@@ -105,9 +107,10 @@ def compare_hessian_methods(
             )
             metrics[method] = metric
 
-            logger.info("  %s Completed in %.3f s", MARK_OK, elapsed_time)
-            logger.info("  RMS value: %.6e eV/Å²", metric["rms_value"])
-            logger.info("  Max asymmetry: %.6e eV/Å²", metric["max_asymmetry"])
+            if verbose >= 1:
+                logger.info("  %s Completed in %.3f s", MARK_OK, elapsed_time)
+                logger.info("  RMS value: %.6e eV/Å²", metric["rms_value"])
+                logger.info("  Max asymmetry: %.6e eV/Å²", metric["max_asymmetry"])
 
         except (
             RuntimeError,
@@ -120,7 +123,7 @@ def compare_hessian_methods(
             continue
 
     # Generate recommendations
-    recommendations = _generate_recommendations(hessians, timings, metrics)
+    recommendations = _generate_recommendations(hessians, timings, metrics, verbose=verbose)
 
     return {
         "methods": list(hessians.keys()),
@@ -191,6 +194,8 @@ def _generate_recommendations(
     hessians: dict[str, np.ndarray],
     timings: dict[str, float],
     metrics: dict[str, dict[str, float]],
+    *,
+    verbose: int = 1,
 ) -> list[str]:
     """Generate recommendations based on comparison results.
 
@@ -250,7 +255,7 @@ def _generate_recommendations(
     # Filter out methods with negative scores
     valid_methods = [method for method, score in sorted_methods if score >= 0]
 
-    if len(valid_methods) > 0:
+    if len(valid_methods) > 0 and verbose >= 1:
         logger.info("\nMethod recommendations (best to worst):")
         for i, method in enumerate(valid_methods, 1):
             logger.info("  %s. %s (score: %.1f)", i, method, scores[method])
@@ -321,13 +326,21 @@ class HessianComparisonReport:
             logger.warning("Cannot compare frequencies: atoms not available")
             return
 
+        from famex.analysis.frequency import select_vibrational_indices
+        from famex.analysis.molecular_properties import determine_degrees_of_freedom
+
         frequencies_dict = {}
         indices = self.indices if self.indices else list(range(len(atoms)))
+        full_system = len(indices) == len(atoms)
+        nfree = determine_degrees_of_freedom(atoms, indices) if full_system else 0
 
         for method, hessian in self.hessians.items():
             try:
-                frequencies, _ = frequencies_from_hessian(hessian, atoms, indices, project_tr=True)
-                frequencies_dict[method] = frequencies
+                frequencies, _ = frequencies_from_hessian(
+                    hessian, atoms, indices, project_tr=full_system
+                )
+                keep_idx = select_vibrational_indices(frequencies, nfree)
+                frequencies_dict[method] = np.sort(frequencies[keep_idx])
             except (
                 RuntimeError,
                 ValueError,

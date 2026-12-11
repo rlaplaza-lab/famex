@@ -68,10 +68,8 @@ class TestPerformanceProfiler:
         profiler = PerformanceProfiler()
 
         assert len(profiler._timings) == 0
-        assert len(profiler._memory_snapshots) > 0
-        assert len(profiler._active_timings) == 0
-        assert profiler._start_time > 0
         assert len(profiler._memory_snapshots) == 1
+        assert profiler._start_time > 0
 
     def test_snapshot_memory(self):
         profiler = PerformanceProfiler()
@@ -132,7 +130,6 @@ class TestPerformanceProfiler:
             time.sleep(0.01)
 
         assert len(profiler._timings["outer"]) == 2
-        assert profiler._active_timings == {}
 
     def test_get_summary(self):
         profiler = PerformanceProfiler()
@@ -227,7 +224,10 @@ class TestPerformanceProfiler:
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = True
         mock_torch.cuda.memory_allocated.return_value = 100 * 1024 * 1024
-        mock_torch.cuda.max_memory_allocated.return_value = 200 * 1024 * 1024
+        mock_torch.cuda.current_device.return_value = 0
+        mock_torch.cuda.get_device_properties.return_value = MagicMock(
+            total_memory=200 * 1024 * 1024
+        )
         monkeypatch.setitem(sys.modules, "torch", mock_torch)
 
         with patch.object(profiler, "_gpu_available", True):

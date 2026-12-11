@@ -101,8 +101,17 @@ class PySCFPotential(BasePotential):
             self._pyscf_dft = dft
             self._calc = dft
 
+    @staticmethod
+    def _reject_periodic(atoms: Atoms) -> None:
+        if bool(np.any(atoms.pbc)):
+            raise NotImplementedError(
+                "PySCFPotential only supports molecular (non-periodic) systems; "
+                "use a periodic MLIP backend for crystals/slabs."
+            )
+
     def _run_scf(self, atoms: Atoms, charge: int, mult: int) -> tuple[Any, float]:
         """Run SCF; return ``(mf, energy_eV)`` without computing nuclear gradients."""
+        self._reject_periodic(atoms)
         gto = self._pyscf_gto
         dft = self._pyscf_dft
         if gto is None or dft is None:
@@ -131,8 +140,10 @@ class PySCFPotential(BasePotential):
         mf = dft.RKS(mol) if spin == 0 else dft.UKS(mol)
         mf.xc = self.xc
         mf.verbose = verbose
+        mf.chkfile = None
         if self.density_fit:
             mf = mf.density_fit()
+            mf.chkfile = None
 
         energy_ha = float(mf.kernel())
         if not mf.converged:
@@ -166,14 +177,13 @@ class PySCFPotential(BasePotential):
         self._require_calc()
         charge, mult = self._resolve_charge_mult(target)
         mf, energy = self._run_scf(target, charge, mult)
-        recorded: dict[str, Any] = {}
-        if "energy" in props:
-            recorded["energy"] = energy
+        recorded: dict[str, Any] = {"energy": energy}
         if "forces" in props:
             recorded["forces"] = self._compute_forces(mf)
-        if "hessian" in props:
-            recorded["hessian"] = self._hessian_from_mf(mf, len(target))
         self._record_results(target, **recorded)
+        if "hessian" in props:
+            hessian = self._hessian_from_mf(mf, len(target))
+            self._finalize_hessian(hessian)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical Hessian ``(3N, 3N)`` in eV/Å²."""
@@ -185,8 +195,8 @@ class PySCFPotential(BasePotential):
         charge, mult = self._resolve_charge_mult(target)
         mf, energy = self._run_scf(target, charge, mult)
         hessian = self._hessian_from_mf(mf, len(target))
-        self._record_results(target, energy=energy, hessian=hessian)
-        return hessian
+        self._record_results(target, energy=energy)
+        return self._finalize_hessian(hessian)
 
     @staticmethod
     def _hessian_from_mf(mf: Any, n_atoms: int) -> np.ndarray:

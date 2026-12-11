@@ -24,30 +24,7 @@ def pytest_configure(config):
 
 
 # Import test utilities after path setup
-from tests.test_utils import (  # noqa: E402
-    BackendTestRunner,
-    BackendTestWarning,
-    HarmonicCalculator,
-    NoisyCalculator,
-    StandardTestAssertions,
-    TestMoleculeFactory,
-    assert_error_contains,
-    parametrize_backends,
-    requires_backend,
-)
-
-# Re-export for easy access in tests
-__all__ = [
-    "BackendTestRunner",
-    "BackendTestWarning",
-    "HarmonicCalculator",
-    "NoisyCalculator",
-    "StandardTestAssertions",
-    "TestMoleculeFactory",
-    "assert_error_contains",
-    "parametrize_backends",
-    "requires_backend",
-]
+from tests.test_utils import TestMoleculeFactory  # noqa: E402
 
 # ============================================================================
 # Common Test Fixtures
@@ -161,25 +138,29 @@ def water_molecule_with_mock(water_molecule, mock_backend):
 
 @pytest.fixture
 def clear_famex_logger():
-    """Clear FAMEX logger handlers before test, restore after."""
+    """Clear FAMEX logger handlers before test, restore logger/ase/ml_warnings state after."""
     import logging
 
-    import famex.utils.logging as famex_logging
+    from famex.utils.ml_warnings import pop_ml_warnings_context, push_ml_warnings_context
 
+    ml_token = push_ml_warnings_context()
     logger = logging.getLogger("famex")
+    ase_logger = logging.getLogger("ase")
     original_handlers = logger.handlers[:]
     original_level = logger.level
     original_propagate = logger.propagate
-    original_famex_level = famex_logging._famex_log_level
+    original_ase_level = ase_logger.level
 
     logger.handlers.clear()
 
-    yield logger
-
-    logger.handlers[:] = original_handlers
-    logger.level = original_level
-    logger.propagate = original_propagate
-    famex_logging._famex_log_level = original_famex_level
+    try:
+        yield logger
+    finally:
+        logger.handlers[:] = original_handlers
+        logger.level = original_level
+        logger.propagate = original_propagate
+        ase_logger.level = original_ase_level
+        pop_ml_warnings_context(ml_token)
 
 
 @pytest.fixture(autouse=True)

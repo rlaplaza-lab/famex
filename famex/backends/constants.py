@@ -4,6 +4,10 @@ This module provides centralized backend name constants to ensure consistency
 across the codebase and avoid magic strings.
 """
 
+from __future__ import annotations
+
+import sys
+
 # Backend name constants
 BACKEND_MOCK = "mock"
 BACKEND_AIMNET2 = "aimnet2"
@@ -26,6 +30,7 @@ DEFAULT_PET_MODEL = "pet-mad-s"
 DEFAULT_TBLITE_MODEL = "GFN2-xTB"
 DEFAULT_PYSCF_MODEL = "b3lyp-d3bj/def2-svp"
 FAIRCHEM_INSTALL = "fairchem-core>=2.25.0"
+ORB_INSTALL = "orb-models>=0.7.0" if sys.version_info >= (3, 12) else "orb-models"
 
 # Backend categorization constants
 ALL_BACKENDS = [
@@ -65,10 +70,10 @@ BACKEND_REQUIREMENTS: dict[str, tuple[str, ...]] = {
 
 BACKEND_PACKAGE_NAMES: dict[str, tuple[str, ...]] = {
     BACKEND_AIMNET2: ("torch",),
-    BACKEND_UMA: ("fairchem-core", "torch"),
+    BACKEND_UMA: (FAIRCHEM_INSTALL, "torch"),
     BACKEND_SO3LR: ("so3lr",),
     BACKEND_MACE: ("mace-torch", "torch"),
-    BACKEND_ORB: ("orb-models>=0.7.0", "torch"),
+    BACKEND_ORB: (ORB_INSTALL, "torch"),
     BACKEND_TBLITE: ("tblite",),
     BACKEND_PET: ("upet", "torch"),
     BACKEND_PYSCF: ("pyscf",),
@@ -78,14 +83,17 @@ BACKEND_PACKAGE_NAMES: dict[str, tuple[str, ...]] = {
 INSTALL_COMMANDS: dict[str, str] = {
     "torch": "torch",
     "sella": "sella",
+    "pysmiles": "famex[smiles]",
+    "smiles": "famex[smiles]",
+    "rdkit": "famex[rdkit]",
     BACKEND_AIMNET2: "torch",
     "aimnet": "famex[aimnet]",
     "fairchem": f'"{FAIRCHEM_INSTALL}"',
     BACKEND_UMA: f'"{FAIRCHEM_INSTALL}"',
     BACKEND_MACE: "mace-torch",
     BACKEND_SO3LR: "so3lr",
-    "orb_models": "orb-models",
-    BACKEND_ORB: '"orb-models>=0.7.0"',
+    "orb_models": f'"{ORB_INSTALL}"' if ">=" in ORB_INSTALL else ORB_INSTALL,
+    BACKEND_ORB: f'"{ORB_INSTALL}"' if ">=" in ORB_INSTALL else ORB_INSTALL,
     BACKEND_TBLITE: "tblite",
     "upet": "upet",
     BACKEND_PET: "upet",

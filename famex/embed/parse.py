@@ -13,14 +13,18 @@ from famex.core.charge_spin import multiplicity_from_electron_count
 from famex.core.exceptions import DependencyError
 from famex.utils.hessian_ops import bond_key
 
+MAX_SMILES_ATOMS = 1000
+
 
 @dataclass(frozen=True)
 class ChiralCenter:
     """Tetrahedral stereo as an ordered neighbor tuple.
 
     ``neighbors`` follows the pysmiles ``@`` convention (``@@`` is already
-    swapped into that order). The signed volume of the first three
-    neighbors around ``center`` should be positive.
+    swapped into that order). The signed volume of the four vertices should
+    be positive. When ``add_h=False`` on a ``@H`` / ``@@H`` stereocenter, one
+    entry in ``neighbors`` may be ``center`` itself standing in for the
+    implicit hydrogen.
     """
 
     center: int
@@ -163,7 +167,12 @@ def _guess_multiplicity(numbers: list[int], implicit_h: list[int], charge: int) 
     return multiplicity_from_electron_count(n_electrons)
 
 
-def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
+def parse_smiles(
+    smiles: str,
+    *,
+    add_h: bool = True,
+    max_atoms: int = MAX_SMILES_ATOMS,
+) -> MolGraph:
     """Parse an OpenSMILES string into a :class:`MolGraph`.
 
     Parameters
@@ -173,6 +182,8 @@ def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
     add_h : bool, default True
         Materialize implicit hydrogens as atoms. Metals do not receive
         implicit hydrogens unless the SMILES writes them.
+    max_atoms : int, default 1000
+        Maximum allowed atom count after optional hydrogen addition.
 
     Returns
     -------
@@ -180,19 +191,26 @@ def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
 
     Raises
     ------
-    ImportError
+    DependencyError
         If ``pysmiles`` is not installed.
     ValueError
-        If ``smiles`` is empty, contains a wildcard, or is not valid SMILES.
+        If ``smiles`` is empty, exceeds ``max_atoms``, contains a wildcard, or
+        is not valid SMILES.
     """
     text = smiles.strip()
     if not text:
         raise ValueError("SMILES string is empty")
+    if len(text) > max_atoms * 16:
+        raise ValueError(f"SMILES length {len(text)} exceeds limit for max_atoms={max_atoms}")
 
     mol = _load_mol(text, explicit_hydrogen=add_h)
     raw_ids = sorted(int(node) for node in mol.nodes)
     if not raw_ids:
         raise ValueError(f"Invalid SMILES {text!r}: no atoms")
+    if len(raw_ids) > max_atoms:
+        raise ValueError(
+            f"SMILES {text[:40]!r} expands to {len(raw_ids)} atoms, exceeding max_atoms={max_atoms}"
+        )
     id_map = {old: new for new, old in enumerate(raw_ids)}
 
     elements: list[str] = []
@@ -245,7 +263,8 @@ def parse_smiles(smiles: str, *, add_h: bool = True) -> MolGraph:
             mapped = tuple(id_map[n] for n in neighs)
         except KeyError:
             continue
-        if len(set(mapped)) != 4 or center in mapped:
+        allow_implicit_h_center = not add_h and implicit_h[center] == 1
+        if len(set(mapped)) != 4 or (center in mapped and not allow_implicit_h_center):
             continue
         chiral.append(
             ChiralCenter(center=center, neighbors=(mapped[0], mapped[1], mapped[2], mapped[3]))

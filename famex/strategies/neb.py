@@ -48,7 +48,7 @@ class MultiStructureNEBStrategy(BaseStrategy):
         spring_constant: float = 5.0,
         climb: bool | None = None,
         **kwargs: Any,
-    ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
+    ) -> dict[str, Any]:
         """Run NEB or CI-NEB path optimization.
 
         Parameters
@@ -100,6 +100,11 @@ class MultiStructureNEBStrategy(BaseStrategy):
             NEB_OPTIMIZER_KEYS | NEB_FILTER_KEYS,
             context=self.metadata.name,
         )
+        explicit_filter = (
+            bool(neb_extra.pop("filter_redundant", False))
+            or "rmsd_threshold" in neb_extra
+            or "energy_threshold" in neb_extra
+        )
         rmsd_threshold = float(neb_extra.pop("rmsd_threshold", 0.1))
         energy_threshold = float(neb_extra.pop("energy_threshold", 0.001))
         if self.profiler is not None:
@@ -120,7 +125,7 @@ class MultiStructureNEBStrategy(BaseStrategy):
             self.profiler.increment_call("optimizer_steps", neb_opt.steps_taken)
         iteration_frames = list(neb_opt.iteration_frames)
 
-        if optimized_path:
+        if optimized_path and explicit_filter:
             filtered_path, _removed_indices, warnings_list = (
                 PathManager.filter_redundant_structures(
                     optimized_path,

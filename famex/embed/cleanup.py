@@ -1,45 +1,24 @@
-"""Short UFF-like relaxation: harmonic bonds and angles plus a Lennard-Jones wall.
+"""Short vectorized UFF-like relaxation: bonds, angles, planar pi torsions, impropers, and LJ wall.
 
 This is a coordinate cleanup, not a replacement for a UMA or PET minimization.
-Torsions are not parameterized per element; cis/trans restraints are applied
-geometrically after this step.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import minimize
 
+from famex.embed.bounds import expand_ez_lookup
 from famex.embed.parse import MolGraph
 from famex.embed.typing import (
     AtomParams,
     angle_force_constant,
     bond_force_constant,
     bond_length,
-    preferred_angle,
 )
-
-
-@dataclass(frozen=True)
-class _BondTerm:
-    i: int
-    j: int
-    r0: float
-    k: float
-
-
-@dataclass(frozen=True)
-class _AngleTerm:
-    i: int
-    j: int
-    k: int
-    theta0: float
-    k_ang: float
-    cn: int
 
 
 def _topo_distance(neigh: Sequence[Sequence[int]], start: int, *, max_depth: int = 4) -> list[int]:
@@ -59,10 +38,6 @@ def _topo_distance(neigh: Sequence[Sequence[int]], start: int, *, max_depth: int
                 dist[nb] = next_d
                 queue.append(nb)
     return dist
-
-
-def _length3(vec: np.ndarray) -> float:
-    return math.hypot(float(vec[0]), float(vec[1]), float(vec[2]))
 
 
 def _nonbonded_energy(
@@ -108,49 +83,225 @@ def _nonbonded_energy(
     return float(np.sum(energy))
 
 
+def _torsion_energy(
+    coords: np.ndarray,
+    grad: np.ndarray,
+    tor_i: np.ndarray,
+    tor_j: np.ndarray,
+    tor_k: np.ndarray,
+    tor_l: np.ndarray,
+    tor_v2: np.ndarray,
+    tor_v1: np.ndarray,
+    tor_v1_sign: np.ndarray,
+) -> float:
+    """Vectorized 2-fold planar pi barrier + 1-fold E/Z restraint with Blondel-Karplus gradients.
+
+    ``E(phi) = 0.5 * V2 * (1 - cos(2*phi)) + 0.5 * V1 * (1 + sign * cos(phi))``
+    where ``sign = -1`` selects ``cis`` (``phi = 0``) and ``sign = +1`` selects ``trans`` (``phi = pi``).
+    """
+    if tor_i.size == 0:
+        return 0.0
+    b0 = coords[tor_j] - coords[tor_i]
+    b1 = coords[tor_k] - coords[tor_j]
+    b2 = coords[tor_l] - coords[tor_k]
+
+    n1 = np.cross(b0, b1)
+    n2 = np.cross(b1, b2)
+    n1_sq = np.einsum("ij,ij->i", n1, n1)
+    n2_sq = np.einsum("ij,ij->i", n2, n2)
+    b1_sq = np.einsum("ij,ij->i", b1, b1)
+    valid = (n1_sq > 1e-14) & (n2_sq > 1e-14) & (b1_sq > 1e-14)
+    if not np.any(valid):
+        return 0.0
+
+    idx_i = tor_i[valid]
+    idx_j = tor_j[valid]
+    idx_k = tor_k[valid]
+    idx_l = tor_l[valid]
+    b0_v = b0[valid]
+    b1_v = b1[valid]
+    b2_v = b2[valid]
+    n1_v = n1[valid]
+    n2_v = n2[valid]
+    n1_sq_v = n1_sq[valid]
+    n2_sq_v = n2_sq[valid]
+    b1_sq_v = b1_sq[valid]
+    b1_norm_v = np.sqrt(b1_sq_v)
+    v2_v = tor_v2[valid]
+    v1_v = tor_v1[valid]
+    s1_v = tor_v1_sign[valid]
+
+    n1_hat = n1_v / np.sqrt(n1_sq_v)[:, None]
+    n2_hat = n2_v / np.sqrt(n2_sq_v)[:, None]
+    b1_hat = b1_v / b1_norm_v[:, None]
+    m1 = np.cross(n1_hat, b1_hat)
+    cos_phi = np.clip(np.einsum("ij,ij->i", n1_hat, n2_hat), -1.0, 1.0)
+    sin_phi = np.clip(np.einsum("ij,ij->i", m1, n2_hat), -1.0, 1.0)
+    cos_2phi = cos_phi * cos_phi - sin_phi * sin_phi
+    sin_2phi = 2.0 * sin_phi * cos_phi
+
+    energy_terms = 0.5 * v2_v * (1.0 - cos_2phi) + 0.5 * v1_v * (1.0 + s1_v * cos_phi)
+    d_e_d_phi = v2_v * sin_2phi - 0.5 * v1_v * s1_v * sin_phi
+
+    dphi_dri = (b1_norm_v / n1_sq_v)[:, None] * n1_v
+    dphi_drl = -(b1_norm_v / n2_sq_v)[:, None] * n2_v
+    c01 = np.einsum("ij,ij->i", b0_v, b1_v) / b1_sq_v
+    c21 = np.einsum("ij,ij->i", b2_v, b1_v) / b1_sq_v
+    dphi_drj = (-1.0 - c01)[:, None] * dphi_dri + c21[:, None] * dphi_drl
+    dphi_drk = -(dphi_dri + dphi_drj + dphi_drl)
+
+    scale = d_e_d_phi[:, None]
+    np.add.at(grad, idx_i, scale * dphi_dri)
+    np.add.at(grad, idx_j, scale * dphi_drj)
+    np.add.at(grad, idx_k, scale * dphi_drk)
+    np.add.at(grad, idx_l, scale * dphi_drl)
+    return float(np.sum(energy_terms))
+
+
+def _improper_planar_energy(
+    coords: np.ndarray,
+    grad: np.ndarray,
+    imp_c: np.ndarray,
+    imp_a: np.ndarray,
+    imp_b: np.ndarray,
+    imp_d: np.ndarray,
+    k_oop: float = 25.0,
+) -> float:
+    """Singularity-free polynomial out-of-plane restraint ``0.5 * k_oop * ((u . (v x w)))^2``."""
+    if imp_c.size == 0:
+        return 0.0
+    u = coords[imp_a] - coords[imp_c]
+    v = coords[imp_b] - coords[imp_c]
+    w = coords[imp_d] - coords[imp_c]
+    vw = np.cross(v, w)
+    wu = np.cross(w, u)
+    uv = np.cross(u, v)
+    vol = np.einsum("ij,ij->i", u, vw)
+    energy = 0.5 * k_oop * float(np.sum(vol * vol))
+    scale = (k_oop * vol)[:, None]
+    ga = scale * vw
+    gb = scale * wu
+    gd = scale * uv
+    gc = -(ga + gb + gd)
+    np.add.at(grad, imp_a, ga)
+    np.add.at(grad, imp_b, gb)
+    np.add.at(grad, imp_d, gd)
+    np.add.at(grad, imp_c, gc)
+    return energy
+
+
 class _UFFModel:
-    """Cached bond, angle, and nonbonded terms for one graph."""
+    """Cached vectorized bond, angle, torsion, improper, and nonbonded terms for one graph."""
 
     def __init__(self, graph: MolGraph, params: Sequence[AtomParams]) -> None:
         self.n_atoms = graph.n_atoms
-        self.bonds: list[_BondTerm] = []
+
+        bond_i: list[int] = []
+        bond_j: list[int] = []
+        bond_r0: list[float] = []
+        bond_k: list[float] = []
+        ideal: dict[tuple[int, int], float] = {}
         for i, j, order in graph.bonds:
             length = bond_length(params[i], params[j], order)
-            self.bonds.append(
-                _BondTerm(
-                    i=i,
-                    j=j,
-                    r0=length,
-                    k=bond_force_constant(params[i], params[j], length),
-                )
-            )
+            bond_i.append(i)
+            bond_j.append(j)
+            bond_r0.append(length)
+            bond_k.append(bond_force_constant(params[i], params[j], length))
+            ideal[(i, j)] = length
+            ideal[(j, i)] = length
+        self.bond_i = np.asarray(bond_i, dtype=np.intp)
+        self.bond_j = np.asarray(bond_j, dtype=np.intp)
+        self.bond_r0 = np.asarray(bond_r0, dtype=float)
+        self.bond_k = np.asarray(bond_k, dtype=float)
 
-        self.angles: list[_AngleTerm] = []
-        ideal = {(term.i, term.j): term.r0 for term in self.bonds}
-        ideal.update({(term.j, term.i): term.r0 for term in self.bonds})
+        ang_i: list[int] = []
+        ang_j: list[int] = []
+        ang_k: list[int] = []
+        ang_theta0: list[float] = []
+        ang_kang: list[float] = []
+        ang_cn: list[int] = []
         for i, j, k in graph.angle_indices():
             r_ij = ideal.get((i, j))
             r_jk = ideal.get((j, k))
             if r_ij is None or r_jk is None:
                 continue
-            self.angles.append(
-                _AngleTerm(
-                    i=i,
-                    j=j,
-                    k=k,
-                    theta0=math.radians(params[j].theta),
-                    k_ang=angle_force_constant(
-                        params[i].zstar,
-                        params[k].zstar,
-                        r_ij,
-                        r_jk,
-                        params[j].theta,
-                    ),
-                    cn=params[j].cn,
+            ang_i.append(i)
+            ang_j.append(j)
+            ang_k.append(k)
+            ang_theta0.append(math.radians(params[j].theta))
+            ang_kang.append(
+                angle_force_constant(
+                    params[i].zstar,
+                    params[k].zstar,
+                    r_ij,
+                    r_jk,
+                    params[j].theta,
                 )
             )
+            ang_cn.append(params[j].cn)
+        self.ang_i = np.asarray(ang_i, dtype=np.intp)
+        self.ang_j = np.asarray(ang_j, dtype=np.intp)
+        self.ang_k = np.asarray(ang_k, dtype=np.intp)
+        self.ang_theta0 = np.asarray(ang_theta0, dtype=float)
+        self.ang_kang = np.asarray(ang_kang, dtype=float)
+        self.ang_cn = np.asarray(ang_cn, dtype=int)
 
         neigh = graph.neighbor_lists
+        stereo = expand_ez_lookup(graph.ez, neigh)
+        tor_i: list[int] = []
+        tor_j: list[int] = []
+        tor_k: list[int] = []
+        tor_l: list[int] = []
+        tor_v2: list[float] = []
+        tor_v1: list[float] = []
+        tor_v1_sign: list[float] = []
+
+        for j, k, order in graph.bonds:
+            is_planar_pi = (
+                order >= 1.4
+                and 105.0 <= params[j].theta <= 135.0
+                and 105.0 <= params[k].theta <= 135.0
+            )
+            quartets = [(a, b) for a in neigh[j] if a != k for b in neigh[k] if b not in {j, a}]
+            if not quartets:
+                continue
+            base_v2 = (40.0 if order >= 1.75 else 24.0) / len(quartets) if is_planar_pi else 0.0
+            for a, b in quartets:
+                label = stereo.get((a, j, k, b))
+                v1 = 20.0 if label in {"cis", "trans"} else 0.0
+                if base_v2 <= 0.0 and v1 <= 0.0:
+                    continue
+                tor_i.append(a)
+                tor_j.append(j)
+                tor_k.append(k)
+                tor_l.append(b)
+                tor_v2.append(base_v2)
+                tor_v1.append(v1)
+                tor_v1_sign.append(-1.0 if label == "cis" else (1.0 if label == "trans" else 0.0))
+
+        self.tor_i = np.asarray(tor_i, dtype=np.intp)
+        self.tor_j = np.asarray(tor_j, dtype=np.intp)
+        self.tor_k = np.asarray(tor_k, dtype=np.intp)
+        self.tor_l = np.asarray(tor_l, dtype=np.intp)
+        self.tor_v2 = np.asarray(tor_v2, dtype=float)
+        self.tor_v1 = np.asarray(tor_v1, dtype=float)
+        self.tor_v1_sign = np.asarray(tor_v1_sign, dtype=float)
+
+        imp_c: list[int] = []
+        imp_a: list[int] = []
+        imp_b: list[int] = []
+        imp_d: list[int] = []
+        for center, nbs in enumerate(neigh):
+            if len(nbs) == 3 and params[center].cn == 3 and 115.0 <= params[center].theta <= 125.0:
+                imp_c.append(center)
+                imp_a.append(nbs[0])
+                imp_b.append(nbs[1])
+                imp_d.append(nbs[2])
+        self.imp_c = np.asarray(imp_c, dtype=np.intp)
+        self.imp_a = np.asarray(imp_a, dtype=np.intp)
+        self.imp_b = np.asarray(imp_b, dtype=np.intp)
+        self.imp_d = np.asarray(imp_d, dtype=np.intp)
+
         n = graph.n_atoms
         topo = np.asarray([_topo_distance(neigh, i) for i in range(n)], dtype=int)
         i_idx, j_idx = np.triu_indices(n, k=1)
@@ -181,43 +332,85 @@ class _UFFModel:
         grad = np.zeros_like(coords)
         energy = 0.0
 
-        for bond in self.bonds:
-            vec = coords[bond.j] - coords[bond.i]
-            dist = _length3(vec)
-            if dist < 1e-8:
-                hat = np.array([1.0, 0.0, 0.0])
-                dist = 1e-8
-            else:
-                hat = vec / dist
-            diff = dist - bond.r0
-            energy += 0.5 * bond.k * diff * diff
-            d_e = bond.k * diff
-            grad[bond.j] += d_e * hat
-            grad[bond.i] -= d_e * hat
+        if self.bond_i.size > 0:
+            vec = coords[self.bond_j] - coords[self.bond_i]
+            dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
+            tiny = dist < 1e-8
+            dist_use = np.where(tiny, 1e-8, dist)
+            hat = np.zeros_like(vec)
+            safe = ~tiny
+            hat[safe] = vec[safe] / dist_use[safe, None]
+            hat[tiny, 0] = 1.0
+            diff = dist_use - self.bond_r0
+            energy += 0.5 * float(np.sum(self.bond_k * diff * diff))
+            b_force = (self.bond_k * diff)[:, None] * hat
+            np.add.at(grad, self.bond_j, b_force)
+            np.add.at(grad, self.bond_i, -b_force)
 
-        for angle in self.angles:
-            v1 = coords[angle.i] - coords[angle.j]
-            v2 = coords[angle.k] - coords[angle.j]
-            n1 = _length3(v1)
-            n2 = _length3(v2)
-            if n1 < 1e-8 or n2 < 1e-8:
-                continue
-            u1 = v1 / n1
-            u2 = v2 / n2
-            cos_t = float(np.clip(np.dot(u1, u2), -1.0, 1.0))
-            theta = math.acos(cos_t)
-            target = preferred_angle(theta, angle.theta0, angle.cn)
-            delta = theta - target
-            energy += 0.5 * angle.k_ang * delta * delta
-            sin_t = math.sin(theta)
-            sin_use = math.copysign(max(abs(sin_t), 1e-8), sin_t if sin_t != 0.0 else 1.0)
-            d_theta = angle.k_ang * delta
-            g1 = d_theta * (cos_t * u1 - u2) / (n1 * sin_use)
-            g2 = d_theta * (cos_t * u2 - u1) / (n2 * sin_use)
-            grad[angle.i] += g1
-            grad[angle.k] += g2
-            grad[angle.j] -= g1 + g2
+        if self.ang_i.size > 0:
+            v1 = coords[self.ang_i] - coords[self.ang_j]
+            v2 = coords[self.ang_k] - coords[self.ang_j]
+            n1 = np.sqrt(np.einsum("ij,ij->i", v1, v1))
+            n2 = np.sqrt(np.einsum("ij,ij->i", v2, v2))
+            valid = (n1 >= 1e-8) & (n2 >= 1e-8)
+            if np.any(valid):
+                ai = self.ang_i[valid]
+                aj = self.ang_j[valid]
+                ak = self.ang_k[valid]
+                n1_v = n1[valid]
+                n2_v = n2[valid]
+                u1 = v1[valid] / n1_v[:, None]
+                u2 = v2[valid] / n2_v[:, None]
+                cos_t = np.clip(np.einsum("ij,ij->i", u1, u2), -1.0, 1.0)
+                theta = np.arccos(cos_t)
+                target = self.ang_theta0[valid].copy()
+                cn_v = self.ang_cn[valid]
+                if np.any(cn_v >= 5):
+                    half_pi = 0.5 * math.pi
+                    two_third_pi = 2.0 * math.pi / 3.0
+                    mask6 = cn_v >= 6
+                    if np.any(mask6):
+                        t6 = theta[mask6]
+                        target[mask6] = np.where(
+                            np.abs(t6 - half_pi) <= np.abs(t6 - math.pi), half_pi, math.pi
+                        )
+                    mask5 = cn_v == 5
+                    if np.any(mask5):
+                        t5 = theta[mask5]
+                        opts5 = np.array([half_pi, two_third_pi, math.pi])
+                        best5 = np.argmin(np.abs(t5[:, None] - opts5[None, :]), axis=1)
+                        target[mask5] = opts5[best5]
 
+                kang_v = self.ang_kang[valid]
+                delta = theta - target
+                energy += 0.5 * float(np.sum(kang_v * delta * delta))
+                sin_use = np.maximum(np.sin(theta), 1e-8)
+                d_theta = kang_v * delta
+                g1 = (d_theta / (n1_v * sin_use))[:, None] * (cos_t[:, None] * u1 - u2)
+                g2 = (d_theta / (n2_v * sin_use))[:, None] * (cos_t[:, None] * u2 - u1)
+                np.add.at(grad, ai, g1)
+                np.add.at(grad, ak, g2)
+                np.add.at(grad, aj, -(g1 + g2))
+
+        energy += _torsion_energy(
+            coords,
+            grad,
+            self.tor_i,
+            self.tor_j,
+            self.tor_k,
+            self.tor_l,
+            self.tor_v2,
+            self.tor_v1,
+            self.tor_v1_sign,
+        )
+        energy += _improper_planar_energy(
+            coords,
+            grad,
+            self.imp_c,
+            self.imp_a,
+            self.imp_b,
+            self.imp_d,
+        )
         energy += _nonbonded_energy(
             coords, grad, self.pair_i, self.pair_j, self.pair_x, self.pair_d, self.pair_w
         )

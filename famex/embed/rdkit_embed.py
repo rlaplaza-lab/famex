@@ -14,12 +14,12 @@ import numpy as np
 from ase.data import vdw_radii
 
 from famex.core.exceptions import DependencyError
-from famex.embed.mapping import AtomMapSpec
-from famex.embed.parse import _guess_multiplicity
+from famex.embed.parse import MAX_SMILES_ATOMS, _guess_multiplicity
 from famex.io.geometry import Geometry
 from famex.utils.hessian_ops import bond_key
 
 ToGeometry = Callable[..., Geometry]
+_RDKIT_MAX_SEED = 2**31 - 1
 
 
 def _import_rdkit() -> tuple[Any, Any, Any]:
@@ -91,31 +91,39 @@ def _pack_rdkit_fragments(coords: np.ndarray, mol: Any, chem: Any) -> np.ndarray
     return packed
 
 
-def _prepare_rdkit_mol(smiles: str, *, add_h: bool) -> Any:
+def _prepare_rdkit_mol(
+    smiles: str,
+    *,
+    add_h: bool,
+    max_atoms: int = MAX_SMILES_ATOMS,
+) -> Any:
     chem, _allchem, rdlogger = _import_rdkit()
     rdlogger.DisableLog("rdApp.*")
     text = smiles.strip()
     if not text:
         raise ValueError("SMILES string is empty")
-    mol = chem.MolFromSmiles(text)
+    if len(text) > max_atoms * 16:
+        raise ValueError(f"SMILES length {len(text)} exceeds limit for max_atoms={max_atoms}")
+
+    parser_params = chem.SmilesParserParams()
+    parser_params.removeHs = False
+    mol = chem.MolFromSmiles(text, parser_params)
     if mol is None:
         raise ValueError(f"Invalid SMILES {text!r}")
     if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
         raise ValueError(f"SMILES {text!r} contains a wildcard atom; every atom needs an element")
     if add_h:
         mol = chem.AddHs(mol)
+    else:
+        remove_params = chem.RemoveHsParameters()
+        remove_params.removeMapped = False
+        mol = chem.RemoveHs(mol, remove_params)
+    if mol.GetNumAtoms() > max_atoms:
+        raise ValueError(
+            f"SMILES {text[:40]!r} expands to {mol.GetNumAtoms()} atoms, "
+            f"exceeding max_atoms={max_atoms}"
+        )
     return mol
-
-
-def map_spec_from_rdkit_mol(mol: Any) -> AtomMapSpec:
-    """Build an :class:`AtomMapSpec` from a prepared RDKit molecule."""
-    return AtomMapSpec(
-        elements=tuple(atom.GetSymbol() for atom in mol.GetAtoms()),
-        atom_maps=tuple(int(atom.GetAtomMapNum()) for atom in mol.GetAtoms()),
-        neighbors=tuple(
-            tuple(sorted(int(nb.GetIdx()) for nb in atom.GetNeighbors())) for atom in mol.GetAtoms()
-        ),
-    )
 
 
 def embed_with_rdkit(
@@ -134,9 +142,13 @@ def embed_with_rdkit(
     """
     chem, allchem, _rdlogger = _import_rdkit()
     active_mol = mol if mol is not None else _prepare_rdkit_mol(smiles, add_h=add_h)
+    if active_mol.GetNumAtoms() > MAX_SMILES_ATOMS:
+        raise ValueError(
+            f"Molecule has {active_mol.GetNumAtoms()} atoms, exceeding max_atoms={MAX_SMILES_ATOMS}"
+        )
 
     params = allchem.ETKDGv3()
-    params.randomSeed = int(seed)
+    params.randomSeed = int(seed % _RDKIT_MAX_SEED)
     params.numThreads = 1
     params.enableSequentialRandomSeeds = True
     conf_ids = list(allchem.EmbedMultipleConfs(active_mol, numConfs=int(n_conf), params=params))

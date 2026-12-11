@@ -7,10 +7,12 @@ the selected SMILES embedder.
 
 from __future__ import annotations
 
+import re
 from io import StringIO
 from typing import Any, Literal
 from urllib.parse import quote
 
+import numpy as np
 import requests
 from ase.io import read as ase_read
 
@@ -19,6 +21,7 @@ from famex.core.exceptions import DownloadError
 from famex.embed.api import smiles_to_atoms
 from famex.io.geometry import Geometry
 from famex.io.http import TRANSIENT_STATUS_CODES, create_session, get_with_retries
+from famex.utils.hessian_ops import bond_key
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -28,7 +31,14 @@ _MAX_NAME_LENGTH = 1024
 _MAX_CID_DIGITS = 12
 _MAX_PUBCHEM_BYTES = 16 * 1024 * 1024
 _PUBCHEM_RETRY_STATUSES = frozenset(TRANSIENT_STATUS_CODES | {202})
+_SDF_ISOTOPE_LINE_RE = re.compile(
+    r"^(\s*[+-]?\d+\.\d+\s+[+-]?\d+\.\d+\s+[+-]?\d+\.\d+\s+)([DT])(\s+.*)$"
+)
 QueryKind = Literal["cid", "name"]
+
+
+def _clean_single_line(text: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
 
 
 def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
@@ -49,7 +59,9 @@ def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
     if text.isascii() and text.isdigit():
         if len(text) > _MAX_CID_DIGITS:
             raise ValueError(f"PubChem CID must be at most {_MAX_CID_DIGITS} digits")
-        return "cid", text
+        if int(text) <= 0:
+            raise ValueError(f"PubChem CID must be a positive integer, got {text!r}")
+        return "cid", str(int(text))
     if explicit_cid:
         raise ValueError(f"PubChem CID must contain only ASCII digits, got {text!r}")
     if text in {".", ".."}:
@@ -60,21 +72,7 @@ def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
 
 
 def fetch_pubchem(query: str, *, embedder: str = "pysmiles") -> Geometry:
-    """Download a PubChem compound by name or CID.
-
-    Parameters
-    ----------
-    query : str
-        Compound name, numeric CID, or a ``pubchem:`` / ``cid:`` prefixed form.
-    embedder : {"pysmiles", "rdkit"}, default "pysmiles"
-        Used only when PubChem has no computed 3D conformer.
-
-    Returns
-    -------
-    Geometry
-        PubChem 3D coordinates when available. ``info['coordinates']`` is
-        ``pubchem-3d`` or ``embedded``.
-    """
+    """Download a PubChem compound by name or CID."""
     kind, value = parse_pubchem_query(query)
     session = create_session()
     try:
@@ -86,8 +84,8 @@ def fetch_pubchem(query: str, *, embedder: str = "pysmiles") -> Geometry:
     finally:
         session.close()
 
-    title = str(props.get("Title") or "")
-    smiles = _smiles_from_properties(props)
+    title = _clean_single_line(str(props.get("Title") or ""))
+    smiles = _clean_single_line(_smiles_from_properties(props))
     charge = int(props.get("Charge") or 0)
     if sdf is not None:
         geom = _geometry_from_sdf(sdf, cid=cid, charge=charge)
@@ -115,7 +113,8 @@ def _resolve_cid(session: requests.Session, kind: QueryKind, value: str) -> int:
         raise ValueError(f"PubChem has no compound named {value!r}")
     _raise_for_status(response, value)
     payload = _json_object(response)
-    cids = payload.get("IdentifierList", {}).get("CID", [])
+    id_list = payload.get("IdentifierList")
+    cids = id_list.get("CID", []) if isinstance(id_list, dict) else []
     if not isinstance(cids, list) or not cids:
         raise ValueError(f"PubChem has no compound named {value!r}")
     if len(cids) > 1:
@@ -135,7 +134,8 @@ def _properties(session: requests.Session, cid: int) -> dict[str, Any]:
         raise ValueError(f"PubChem has no compound with CID {cid}")
     _raise_for_status(response, str(cid))
     payload = _json_object(response)
-    rows = payload.get("PropertyTable", {}).get("Properties", [])
+    prop_table = payload.get("PropertyTable")
+    rows = prop_table.get("Properties", []) if isinstance(prop_table, dict) else []
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         raise ValueError(f"PubChem returned no properties for CID {cid}")
     row: dict[str, Any] = rows[0]
@@ -162,10 +162,65 @@ def _smiles_from_properties(props: dict[str, Any]) -> str:
     return ""
 
 
-def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
+def _normalize_sdf_and_extract_bonds(sdf: str) -> tuple[str, list[list[int]] | None, list[float]]:
+    """Normalize V2000 ``D``/``T`` isotope symbols to ``H`` (preserving masses) and parse bonds."""
+    lines = sdf.splitlines()
+    if len(lines) < 4:
+        return sdf, None, []
+    counts_line = lines[3]
     try:
-        loaded = ase_read(StringIO(sdf), format="sdf")
-    except (OSError, ValueError, IndexError) as exc:
+        n_atoms = int(counts_line[0:3].strip())
+        n_bonds = int(counts_line[3:6].strip())
+    except ValueError:
+        parts = counts_line.split()
+        if len(parts) < 2:
+            return sdf, None, []
+        try:
+            n_atoms, n_bonds = int(parts[0]), int(parts[1])
+        except ValueError:
+            return sdf, None, []
+
+    if n_atoms <= 0 or len(lines) < 4 + n_atoms:
+        return sdf, None, []
+
+    isotope_masses: dict[int, float] = {}
+    out_lines = list(lines)
+    for atom_idx in range(n_atoms):
+        line_idx = 4 + atom_idx
+        match = _SDF_ISOTOPE_LINE_RE.match(out_lines[line_idx])
+        if match:
+            sym = match.group(2)
+            isotope_masses[atom_idx] = 2.01410177811 if sym == "D" else 3.01604928199
+            out_lines[line_idx] = f"{match.group(1)}H{match.group(3)}"
+
+    bonds: list[tuple[int, int]] = []
+    if n_bonds >= 0 and len(out_lines) >= 4 + n_atoms + n_bonds:
+        for bond_idx in range(n_bonds):
+            bline = out_lines[4 + n_atoms + bond_idx]
+            try:
+                a1 = int(bline[0:3].strip()) - 1
+                a2 = int(bline[3:6].strip()) - 1
+            except ValueError:
+                bparts = bline.split()
+                if len(bparts) < 2:
+                    continue
+                try:
+                    a1, a2 = int(bparts[0]) - 1, int(bparts[1]) - 1
+                except ValueError:
+                    continue
+            if 0 <= a1 < n_atoms and 0 <= a2 < n_atoms and a1 != a2:
+                bonds.append(bond_key(a1, a2))
+
+    masses = [isotope_masses.get(i, 0.0) for i in range(n_atoms)] if isotope_masses else []
+    bond_lists = [list(pair) for pair in sorted(set(bonds))] if bonds else None
+    return "\n".join(out_lines) + "\n", bond_lists, masses
+
+
+def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
+    normalized_sdf, sdf_bonds, isotope_masses = _normalize_sdf_and_extract_bonds(sdf)
+    try:
+        loaded = ase_read(StringIO(normalized_sdf), format="sdf")
+    except (OSError, ValueError, IndexError, KeyError) as exc:
         raise ValueError(f"Could not read the PubChem 3D record for CID {cid}") from exc
     if isinstance(loaded, list):
         if not loaded:
@@ -175,9 +230,21 @@ def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
         atoms = loaded
     if atoms is None or len(atoms) == 0:
         raise ValueError(f"PubChem 3D record for CID {cid} is empty")
+    if not np.all(np.isfinite(atoms.get_positions())):
+        raise ValueError(f"PubChem 3D record for CID {cid} contains non-finite coordinates")
+    if isotope_masses and len(isotope_masses) == len(atoms):
+        cur_masses = atoms.get_masses()
+        for idx, iso_m in enumerate(isotope_masses):
+            if iso_m > 0.0:
+                cur_masses[idx] = iso_m
+        atoms.set_masses(cur_masses)
     numbers = [int(number) for number in atoms.get_atomic_numbers()]
     mult = multiplicity_from_electron_count(sum(numbers) - charge)
-    return Geometry(ase_atoms=atoms, charge=charge, mult=mult)
+    geom = Geometry(ase_atoms=atoms, charge=charge, mult=mult)
+    geom.info["spin_inferred"] = True
+    if sdf_bonds is not None:
+        geom.info["bonds"] = sdf_bonds
+    return geom
 
 
 def _stamp(geom: Geometry, *, cid: int, title: str, smiles: str, coordinates: str) -> None:
@@ -187,6 +254,7 @@ def _stamp(geom: Geometry, *, cid: int, title: str, smiles: str, coordinates: st
     geom.info["coordinates"] = coordinates
     geom.info["charge"] = int(geom.charge)
     geom.info["spin"] = int(geom.mult)
+    geom.info["spin_inferred"] = True
     if smiles:
         geom.info["smiles"] = smiles
 

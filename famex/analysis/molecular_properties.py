@@ -16,7 +16,6 @@ from famex.analysis.physics_constants import (
     HBAR,
     LINEARITY_MOMENT_THRESHOLD_AMU_ANG2,
     MOMENT_OF_INERTIA_FLOOR_KG_M2,
-    ROTATIONAL_TEMPERATURE_FLOOR,
 )
 
 __all__ = [
@@ -42,6 +41,8 @@ def is_linear_molecule(atoms: Atoms, indices: list[int]) -> bool:
         True if molecule is linear, False otherwise
 
     """
+    if len(atoms) == 0:
+        raise ValueError("Atoms object must contain at least one atom")
     if len(indices) <= 2:
         return True
 
@@ -49,39 +50,11 @@ def is_linear_molecule(atoms: Atoms, indices: list[int]) -> bool:
 
 
 def _check_linearity_inertia(atoms: Atoms, indices: list[int]) -> bool:
-    """Check linearity using moment of inertia tensor.
-
-    Parameters
-    ----------
-    atoms : Atoms
-        ASE Atoms object
-    indices : list[int]
-        Indices of atoms to consider
-
-    Returns
-    -------
-    bool
-        True if molecule is linear (smallest eigenvalue of inertia tensor is near zero)
-
-    """
+    """Check linearity using principal moments of inertia."""
     atoms_subset = atoms[indices]
-    masses = atoms_subset.get_masses()
-    positions = atoms_subset.positions
-
-    # Center of mass
-    com = atoms_subset.get_center_of_mass()
-    positions_centered = positions - com
-
-    # Moment of inertia tensor
-    r_sq = np.sum(positions_centered * positions_centered, axis=1)
-    inertia_tensor = (float(np.sum(masses * r_sq)) * np.eye(3)) - (
-        positions_centered.T * masses
-    ) @ positions_centered
-
-    # Eigenvalues of symmetric moment of inertia tensor (returned sorted ascending)
-    eigenvalues = np.linalg.eigvalsh(inertia_tensor)
-
-    return bool(eigenvalues[0] < LINEARITY_MOMENT_THRESHOLD_AMU_ANG2)
+    moments = np.sort(np.asarray(atoms_subset.get_moments_of_inertia(vectors=False), dtype=float))
+    threshold = max(LINEARITY_MOMENT_THRESHOLD_AMU_ANG2, 1e-6 * float(moments[-1]))
+    return bool(moments[0] < threshold)
 
 
 def determine_degrees_of_freedom(atoms: Atoms, indices: list[int]) -> int:
@@ -103,6 +76,8 @@ def determine_degrees_of_freedom(atoms: Atoms, indices: list[int]) -> int:
         - 6 for non-linear molecules (3 translation + 3 rotation)
 
     """
+    if len(atoms) == 0:
+        raise ValueError("Atoms object must contain at least one atom")
     if len(indices) == 0:
         return 0
     if len(indices) == 1:
@@ -116,25 +91,30 @@ def determine_degrees_of_freedom(atoms: Atoms, indices: list[int]) -> int:
 
 def rotational_temperatures_from_atoms(atoms: Atoms, linear: bool) -> np.ndarray:
     """Compute rotational temperatures (K) from principal moments of inertia."""
+    if len(atoms) == 0:
+        raise ValueError("Atoms object must contain at least one atom")
     if len(atoms) == 1:
-        return np.array([0.0, 0.0, 0.0])
+        return np.array([0.0, 0.0, 0.0], dtype=np.float64)
 
-    moments_amu_ang2 = np.sort(atoms.get_moments_of_inertia(vectors=False))
+    moments_amu_ang2 = np.sort(np.asarray(atoms.get_moments_of_inertia(vectors=False), dtype=float))
     moments_kg_m2 = moments_amu_ang2 * AMU_ANGSTROM2_TO_KG_M2
 
+    if linear:
+        perp_moments = moments_kg_m2[1:]
+        valid_perp = perp_moments[perp_moments > MOMENT_OF_INERTIA_FLOOR_KG_M2]
+        if valid_perp.size == 0:
+            return np.array([0.0], dtype=np.float64)
+        perp_thetas = (HBAR**2) / (2.0 * valid_perp * BOLTZMANN_CONSTANT)
+        return np.array([float(np.mean(perp_thetas))], dtype=np.float64)
+
     with np.errstate(divide="ignore", invalid="ignore"):
-        thetas = (HBAR**2) / (2 * moments_kg_m2 * BOLTZMANN_CONSTANT)
+        thetas = (HBAR**2) / (2.0 * moments_kg_m2 * BOLTZMANN_CONSTANT)
 
     thetas = np.where(moments_kg_m2 > MOMENT_OF_INERTIA_FLOOR_KG_M2, thetas, 0.0)
-    positive_thetas = thetas[thetas > ROTATIONAL_TEMPERATURE_FLOOR]
-
-    if linear:
-        if len(positive_thetas) == 0:
-            return np.array([0.0])
-        return np.array([positive_thetas[-1]])
+    positive_thetas = thetas[thetas > 0.0]
 
     if len(positive_thetas) >= 3:
-        return positive_thetas[-3:]
+        return np.asarray(positive_thetas[-3:], dtype=np.float64)
     if len(positive_thetas) >= 1:
-        return positive_thetas
-    return np.array([0.0, 0.0, 0.0])
+        return np.asarray(positive_thetas, dtype=np.float64)
+    return np.array([0.0, 0.0, 0.0], dtype=np.float64)

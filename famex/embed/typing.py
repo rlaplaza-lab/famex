@@ -66,8 +66,10 @@ def uff_type_name(element: str, aromatic: bool, orders: list[float], cn: int) ->
     if element == "N":
         if aromatic:
             return "N_R"
-        if n_triple or cn <= 1:
+        if n_triple or n_double >= 2 or cn <= 1:
             return "N_1"
+        if n_double and cn >= 3:
+            return "N_R"
         if n_double or cn == 2:
             return "N_2"
         return "N_3"
@@ -80,17 +82,17 @@ def uff_type_name(element: str, aromatic: bool, orders: list[float], cn: int) ->
             return "O_2"
         return "O_3"
     if element == "S":
-        if cn > 3:
+        if cn > 3 or (cn == 3 and n_double >= 1):
             return None
         return "S_3"
     if element == "P":
-        if cn > 3:
+        if cn > 3 or (cn == 3 and n_double >= 1):
             return None
         return "P_3"
     if element == "B":
         return "B_2" if cn <= 3 else "B_3"
     if element == "Si":
-        return "Si3" if cn >= 4 else None
+        return "Si3" if cn == 4 else None
     if element == "F":
         return "F_"
     if element == "Cl":

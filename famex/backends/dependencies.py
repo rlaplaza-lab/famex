@@ -28,6 +28,9 @@ from famex.utils.validation import DependencyError
 PACKAGE_NAME_MAP: dict[str, str] = {
     "torch": "torch",
     "sella": "sella",
+    "pysmiles": "pysmiles",
+    "smiles": "pysmiles",
+    "rdkit": "rdkit",
     BACKEND_AIMNET2: "torch",
     "aimnet": "aimnet",
     "fairchem": "fairchem.core",
@@ -56,6 +59,26 @@ _FAIRCHEM_ALIASES: frozenset[str] = frozenset(
 _MISSING = object()
 
 
+def _find_sub_spec_via_meta_path(fullname: str, locations: Any) -> Any:
+    """Query ``PathFinder`` first, then custom ``sys.meta_path`` finders (e.g. PEP 660)."""
+    part = fullname.rsplit(".", 1)[-1]
+    sub_spec = importlib.machinery.PathFinder.find_spec(part, locations)
+    if sub_spec is not None:
+        return sub_spec
+    for finder in sys.meta_path:
+        if finder is importlib.machinery.PathFinder:
+            continue
+        find_spec = getattr(finder, "find_spec", None)
+        if callable(find_spec):
+            try:
+                spec = find_spec(fullname, locations)
+            except (ImportError, TypeError, ValueError, AttributeError):
+                spec = None
+            if spec is not None:
+                return spec
+    return None
+
+
 class DependencyManager:
     """Manages optional dependencies with lazy loading and consistent error handling.
 
@@ -69,23 +92,15 @@ class DependencyManager:
         self._cache: dict[str, Any] = {}
         self._availability_cache: dict[str, bool] = {}
 
+    def clear_failed_cache(self) -> None:
+        """Clear availability cache and purge failed ``_MISSING`` import sentinels."""
+        self._availability_cache.clear()
+        failed_keys = [key for key, value in self._cache.items() if value is _MISSING]
+        for key in failed_keys:
+            del self._cache[key]
+
     def _check_availability_lazy(self, package_name: str) -> bool:
-        """Lazily check if a package is available without importing it.
-
-        This uses importlib.util.find_spec to check package availability
-        without actually importing the module, avoiding heavy imports.
-
-        Parameters
-        ----------
-        package_name : str
-            Name of the package to check
-
-        Returns
-        -------
-        bool
-            True if package is available, False otherwise
-
-        """
+        """Lazily check if a package is available without importing it."""
         if package_name not in self._availability_cache:
             try:
                 if not package_name or any(not part for part in package_name.split(".")):
@@ -94,25 +109,39 @@ class DependencyManager:
                     available = sys.modules[package_name] is not None
                 elif "." in package_name:
                     parts = package_name.split(".")
-                    top_spec = importlib.util.find_spec(parts[0])
-                    if top_spec is None:
+                    if parts[0] in sys.modules and sys.modules[parts[0]] is None:
                         available = False
                     else:
-                        spec = top_spec
-                        available = True
-                        for part in parts[1:]:
-                            locations = spec.submodule_search_locations
-                            if locations is None:
-                                available = False
-                                break
-                            sub_spec = importlib.machinery.PathFinder.find_spec(part, locations)
-                            if sub_spec is None:
-                                if parts[0] in sys.modules:
-                                    available = importlib.util.find_spec(package_name) is not None
-                                else:
+                        top_spec = importlib.util.find_spec(parts[0])
+                        if top_spec is None:
+                            available = False
+                        else:
+                            spec = top_spec
+                            available = True
+                            for idx in range(1, len(parts)):
+                                prefix = ".".join(parts[: idx + 1])
+                                if prefix in sys.modules:
+                                    if sys.modules[prefix] is None:
+                                        available = False
+                                        break
+                                    mod_spec = getattr(sys.modules[prefix], "__spec__", None)
+                                    if mod_spec is not None:
+                                        spec = mod_spec
+                                        continue
+                                locations = spec.submodule_search_locations
+                                if locations is None:
                                     available = False
-                                break
-                            spec = sub_spec
+                                    break
+                                sub_spec = _find_sub_spec_via_meta_path(prefix, locations)
+                                if sub_spec is None:
+                                    if parts[0] in sys.modules:
+                                        available = (
+                                            importlib.util.find_spec(package_name) is not None
+                                        )
+                                    else:
+                                        available = False
+                                    break
+                                spec = sub_spec
                 else:
                     available = importlib.util.find_spec(package_name) is not None
                 self._availability_cache[package_name] = available
@@ -121,21 +150,7 @@ class DependencyManager:
         return self._availability_cache[package_name]
 
     def _load_dependency(self, name: str, fallback_value: Any = None) -> Any:
-        """Load a dependency only when it's actually needed.
-
-        Parameters
-        ----------
-        name : str
-            Name of the dependency to load
-        fallback_value : Any, optional
-            Value to return if import fails
-
-        Returns
-        -------
-        Any
-            The loaded module or fallback value
-
-        """
+        """Load a dependency only when it's actually needed."""
         if name not in self._cache:
             try:
                 if name == "sella":
@@ -165,7 +180,6 @@ class DependencyManager:
 
                     self._cache["fairchem_inference_settings"] = InferenceSettings
                 else:
-                    # Generic import
                     module = importlib.import_module(name)
                     self._cache[name] = module
             except ImportError:

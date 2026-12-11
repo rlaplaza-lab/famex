@@ -15,12 +15,55 @@ def get_e3nn_version() -> str:
         return "unknown"
 
 
+def mace_accepts_installed_e3nn(e3nn_version: str | None = None) -> bool | None:
+    """Return whether installed ``mace-torch`` metadata accepts ``e3nn_version``.
+
+    Returns ``None`` when ``mace-torch`` or ``packaging`` metadata is unavailable.
+    """
+    resolved_e3nn = get_e3nn_version() if e3nn_version is None else e3nn_version
+    if resolved_e3nn == "unknown":
+        return None
+    try:
+        reqs = importlib_metadata.requires("mace-torch")
+    except importlib_metadata.PackageNotFoundError:
+        return None
+    if not reqs:
+        return None
+    try:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        ver = Version(resolved_e3nn)
+    except Exception:
+        return None
+
+    for raw in reqs:
+        try:
+            req = Requirement(raw)
+        except Exception:
+            continue
+        if req.name.lower() != "e3nn":
+            continue
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+        if not req.specifier:
+            return True
+        return ver in req.specifier
+    return None
+
+
 def is_mace_e3nn_error(exc: BaseException) -> bool:
     message = str(exc)
-    return any(
-        phrase in message
-        for phrase in ("too many values to unpack", "_compiled_main", "tensor size")
+    if "_compiled_main" in message:
+        return True
+    e3nn_version = get_e3nn_version()
+    has_conflict_e3nn = e3nn_version != "unknown" and (
+        mace_accepts_installed_e3nn(e3nn_version) is False
+        or e3nn_version.startswith(E3NN_FAIRCHEM_CONFLICT_PREFIXES)
     )
+    if not has_conflict_e3nn:
+        return False
+    return any(phrase in message for phrase in ("too many values to unpack", "tensor size"))
 
 
 def format_mace_e3nn_conflict_message(exc: BaseException, *, hessian: bool = False) -> str:

@@ -11,10 +11,19 @@ Available strategies:
 - ``idpp``: Image-Dependent Pair Potential interpolation
 """
 
+from __future__ import annotations
+
+import math
 from abc import ABC, abstractmethod
 
 import numpy as np
 from scipy.spatial.distance import cdist
+
+from famex.interpolation.band_fire import (
+    _FIREBandStepper,
+    compute_neb_forces,
+    run_interior_fire_relaxation,
+)
 
 
 def _require_npoints(npoints: int, method_name: str) -> None:
@@ -35,7 +44,47 @@ def _validate_endpoints(
             f"got {start.shape} and {end.shape}"
         )
         raise ValueError(msg)
+    if not (np.all(np.isfinite(start)) and np.all(np.isfinite(end))):
+        raise ValueError("start_coords and end_coords must contain finite numbers")
     return start, end
+
+
+def _break_collinear_symmetry(
+    path: list[np.ndarray],
+    targets: list[np.ndarray],
+    *,
+    compression_ratio: float = 0.85,
+) -> None:
+    """Apply a coherent half-sine arc perturbation when linear interpolation compresses distances.
+
+    Collinear or coplanar 180-degree rotations keep all force vectors trapped
+    inside the lower-dimensional linear subspace even for even ``npoints`` where
+    interatomic distances remain above ``1e-6``. Applying one consistent smooth
+    ``sin(pi * alpha)`` transverse profile nudges all interior images onto the
+    same side of the rotation arc while leaving rigid translations untouched.
+    """
+    npoints = len(path)
+    if npoints <= 2 or path[0].shape[0] < 2:
+        return
+
+    compressed = False
+    for idx in range(1, npoints - 1):
+        dmat = cdist(path[idx], path[idx], metric="euclidean")
+        target = targets[idx]
+        off_diag = target > 1e-8
+        if np.any(dmat[off_diag] < compression_ratio * target[off_diag]):
+            compressed = True
+            break
+
+    if not compressed:
+        return
+
+    rng = np.random.default_rng(1000)
+    template = rng.normal(scale=0.025, size=path[0].shape)
+    template -= template.mean(axis=0, keepdims=True)
+    for idx in range(1, npoints - 1):
+        alpha = idx / (npoints - 1)
+        path[idx] = path[idx] + math.sin(math.pi * alpha) * template
 
 
 class InterpolationStrategy(ABC):
@@ -80,21 +129,17 @@ class LinearInterpolation(InterpolationStrategy):
         _require_npoints(npoints, "Linear")
         start, end = _validate_endpoints(start_coords, end_coords)
         n_atoms, n_dims = start.shape
-        path_coords_array = np.empty((npoints, n_atoms, n_dims))
+        path_coords_array = np.empty((npoints, n_atoms, n_dims), dtype=float)
 
         for i in range(npoints):
             alpha = i / (npoints - 1)
-            path_coords_array[i] = (1 - alpha) * start + alpha * end
+            path_coords_array[i] = (1.0 - alpha) * start + alpha * end
 
         return [path_coords_array[i] for i in range(npoints)]
 
 
 class GeodesicInterpolation(InterpolationStrategy):
-    """Geodesic interpolation with better bond length preservation.
-
-    Uses distance geometry principles to create more chemically reasonable
-    intermediate structures, similar to approaches in NEB methods.
-    """
+    """Geodesic-like short-range distance-preserving coordinate interpolation."""
 
     def interpolate(
         self,
@@ -102,35 +147,29 @@ class GeodesicInterpolation(InterpolationStrategy):
         end_coords: np.ndarray,
         npoints: int,
     ) -> list[np.ndarray]:
-        """Perform geodesic interpolation with bond length preservation."""
+        """Perform distance-weighted coordinate interpolation preserving covalent distances."""
         _require_npoints(npoints, "Geodesic")
         start, end = _validate_endpoints(start_coords, end_coords)
-        n_atoms, n_dims = start.shape
+        n_atoms, _n_dims = start.shape
+        path = [
+            np.asarray(c, dtype=float).copy()
+            for c in LinearInterpolation().interpolate(start, end, npoints)
+        ]
         if npoints == 2 or n_atoms < 2:
-            return LinearInterpolation().interpolate(start, end, npoints)
+            return path
 
-        path_coords_array = np.empty((npoints, n_atoms, n_dims))
-        path_coords_array[0] = start
-        path_coords_array[npoints - 1] = end
-
-        # Get all pairwise distances at start and end
         start_dists = self._get_distance_matrix(start)
         end_dists = self._get_distance_matrix(end)
+        targets = [
+            (1.0 - (i / (npoints - 1))) * start_dists + (i / (npoints - 1)) * end_dists
+            for i in range(npoints)
+        ]
+        _break_collinear_symmetry(path, targets)
 
         for i in range(1, npoints - 1):
-            alpha = i / (npoints - 1)
+            path[i] = self._refine_coordinates(path[i], targets[i])
 
-            # Interpolate distances rather than coordinates
-            target_dists = (1 - alpha) * start_dists + alpha * end_dists
-
-            # Use linear interpolation as starting guess
-            linear_coords = (1 - alpha) * start + alpha * end
-
-            # Refine coordinates to better match target distances
-            refined_coords = self._refine_coordinates(linear_coords, target_dists)
-            path_coords_array[i] = refined_coords
-
-        return [path_coords_array[i] for i in range(npoints)]
+        return path
 
     def _get_distance_matrix(self, coords: np.ndarray) -> np.ndarray:
         """Get pairwise distance matrix using vectorized operations."""
@@ -140,20 +179,17 @@ class GeodesicInterpolation(InterpolationStrategy):
         self,
         coords: np.ndarray,
         target_dists: np.ndarray,
-        max_iter: int = 10,
+        max_iter: int = 35,
     ) -> np.ndarray:
-        """Refine coordinates to better match target distance matrix.
-
-        Uses simple iterative coordinate adjustment to improve bond lengths.
-        """
+        """Refine coordinates to match target pairwise distances with short-range weighting."""
         coords = np.asarray(coords, dtype=float).copy()
         n_atoms = coords.shape[0]
         if n_atoms < 2:
             return coords
-        step_scale = 1.0 / max(n_atoms, 1)
-        max_atom_step = 0.2
+        max_atom_step = 0.25
 
         for _iteration in range(max_iter):
+            # diffs[i, j] = coords[j] - coords[i]
             diffs = coords[np.newaxis, :, :] - coords[:, np.newaxis, :]
             current_dists = np.linalg.norm(diffs, axis=2)
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -161,16 +197,23 @@ class GeodesicInterpolation(InterpolationStrategy):
                     diffs,
                     current_dists[..., np.newaxis],
                     out=np.zeros_like(diffs),
-                    where=current_dists[..., np.newaxis] > 1e-6,
+                    where=current_dists[..., np.newaxis] > 1e-8,
                 )
-            force_mag = (target_dists - current_dists) * 0.1
-            np.fill_diagonal(force_mag, 0.0)
-            pair_forces = force_mag[..., np.newaxis] * direction
-            forces = pair_forces.sum(axis=0)
-            step = forces * step_scale
+            ref_dist = np.maximum(np.minimum(current_dists, target_dists), 0.4)
+            weights = 1.0 / (ref_dist**4)
+            np.fill_diagonal(weights, 0.0)
+            err = target_dists - current_dists
+            np.fill_diagonal(err, 0.0)
+
+            weighted_forces = ((weights * err)[..., np.newaxis] * direction).sum(axis=0)
+            weight_norm = np.maximum(weights.sum(axis=0)[:, np.newaxis], 1e-8)
+            step = 0.5 * (weighted_forces / weight_norm)
             step_norms = np.linalg.norm(step, axis=1, keepdims=True)
             clip = np.minimum(1.0, max_atom_step / np.maximum(step_norms, 1e-12))
-            coords += step * clip
+            delta = step * clip
+            coords += delta
+            if float(np.max(np.linalg.norm(delta, axis=1))) < 1e-5:
+                break
 
         return coords
 
@@ -241,6 +284,12 @@ class IDPPInterpolation(InterpolationStrategy):
         if npoints == 2 or natoms < 2:
             return path
 
+        d1 = cdist(start, start, metric="euclidean")
+        d2 = cdist(end, end, metric="euclidean")
+        d_step = (d2 - d1) / (npoints - 1)
+        targets = [d1 + i * d_step for i in range(npoints)]
+
+        _break_collinear_symmetry(path, targets)
         for idx in range(1, npoints - 1):
             dmat = cdist(path[idx], path[idx], metric="euclidean")
             np.fill_diagonal(dmat, np.inf)
@@ -248,24 +297,13 @@ class IDPPInterpolation(InterpolationStrategy):
                 rng = np.random.default_rng(1000 + idx)
                 path[idx] = path[idx] + rng.normal(scale=1e-3, size=path[idx].shape)
 
-        d1 = cdist(start, start, metric="euclidean")
-        d2 = cdist(end, end, metric="euclidean")
-        d_step = (d2 - d1) / (npoints - 1)
-        targets = [d1 + i * d_step for i in range(npoints)]
         self._relax_path(path, targets)
         return path
 
     def _relax_path(self, path: list[np.ndarray], targets: list[np.ndarray]) -> None:
-        # Deferred import: PathManager (used by strategies) imports this module.
-        from famex.strategies.neb_optimizer import (
-            _FIREBandStepper,
-            compute_neb_forces,
-            run_interior_fire_relaxation,
-        )
-
-        fire = _FIREBandStepper()
         npoints = len(path)
         natoms, ndim = path[0].shape
+        fire = _FIREBandStepper(ndim=ndim)
         ncoords = natoms * ndim
         zero_forces = np.zeros((natoms, ndim), dtype=float)
 

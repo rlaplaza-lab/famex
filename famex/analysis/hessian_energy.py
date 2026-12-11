@@ -100,8 +100,8 @@ class EnergyBasedHessianCalculator:
             raise ValueError(msg)
 
         # Validate delta
-        if not np.isfinite(delta) or delta <= 0:
-            msg = f"delta must be positive, got {delta}"
+        if isinstance(delta, bool) or not np.isfinite(delta) or delta <= 0:
+            msg = f"delta must be positive, got {delta!r}"
             raise ValueError(msg)
 
         self.indices = validate_indices(atoms, indices)
@@ -110,9 +110,11 @@ class EnergyBasedHessianCalculator:
         self.calculator = calculator
         self.atoms.calc = calculator
 
-        self.delta = delta
+        self.delta = float(delta)
         self.verbose = verbose
         self._reference_energy = 0.0
+        self._scratch_atoms: Atoms | None = None
+        self._base_positions: np.ndarray | None = None
 
     def calculate_energy_hessian(self) -> np.ndarray:
         """Calculate Hessian matrix using energy-based finite differences.
@@ -152,51 +154,60 @@ class EnergyBasedHessianCalculator:
         hessian = np.zeros((n_coords, n_coords))
         # Off-diagonal: 4 * n*(n-1)/2 = 2n² - 2n; diagonal: 2n; plus 1 shared E0 => 2n² + 1.
         expected_evals = 2 * n_coords * n_coords + 1
-        self._reference_energy = self._get_reference_energy()
+        scratch = self.atoms.copy()
+        scratch.set_constraint()
+        scratch.calc = unwrap_symmetry_calculator(self.calculator)
+        self._scratch_atoms = scratch
+        self._base_positions = np.asarray(self.atoms.positions, dtype=np.float64).copy()
+        try:
+            self._reference_energy = self._get_reference_energy()
 
-        if n_atoms > 20:
-            logger.warning(
-                "Energy-based Hessian for %s atoms will require ~%.0f energy evaluations. This may be slow.",
-                n_atoms,
-                expected_evals,
-            )
+            if n_atoms > 20:
+                logger.warning(
+                    "Energy-based Hessian for %s atoms will require ~%.0f energy evaluations. This may be slow.",
+                    n_atoms,
+                    expected_evals,
+                )
 
-        if self.verbose >= 1:
-            logger.info(
-                "Calculating energy-based Hessian for %s atoms (%s energy evaluations)",
-                n_atoms,
-                expected_evals,
-            )
+            if self.verbose >= 1:
+                logger.info(
+                    "Calculating energy-based Hessian for %s atoms (%s energy evaluations)",
+                    n_atoms,
+                    expected_evals,
+                )
 
-        # Compute upper triangle (Hessian is symmetric)
-        total_elements = n_coords * (n_coords + 1) // 2
-        completed = 0
+            # Compute upper triangle (Hessian is symmetric)
+            total_elements = n_coords * (n_coords + 1) // 2
+            completed = 0
 
-        for i in range(n_coords):
-            for j in range(i, n_coords):
-                try:
-                    val = self._compute_cross_derivative(i, j)
-                    hessian[i, j] = val
-                    hessian[j, i] = val
-                    completed += 1
+            for i in range(n_coords):
+                for j in range(i, n_coords):
+                    try:
+                        val = self._compute_cross_derivative(i, j)
+                        hessian[i, j] = val
+                        hessian[j, i] = val
+                        completed += 1
 
-                    if self.verbose >= 2 and completed % 10 == 0:
-                        logger.debug("Completed %s/%s elements", completed, total_elements)
+                        if self.verbose >= 2 and completed % 10 == 0:
+                            logger.debug("Completed %s/%s elements", completed, total_elements)
 
-                except (
-                    RuntimeError,
-                    ValueError,
-                    OSError,
-                    np.linalg.LinAlgError,
-                    FloatingPointError,
-                ) as e:
-                    coord_i_name = f"atom {self.indices[i // 3]}, coord {i % 3}"
-                    coord_j_name = f"atom {self.indices[j // 3]}, coord {j % 3}"
-                    msg = (
-                        f"Failed to compute Hessian element H[{i},{j}] "
-                        f"({coord_i_name} <-> {coord_j_name}): {e}"
-                    )
-                    raise RuntimeError(msg) from e
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        OSError,
+                        np.linalg.LinAlgError,
+                        FloatingPointError,
+                    ) as e:
+                        coord_i_name = f"atom {self.indices[i // 3]}, coord {i % 3}"
+                        coord_j_name = f"atom {self.indices[j // 3]}, coord {j % 3}"
+                        msg = (
+                            f"Failed to compute Hessian element H[{i},{j}] "
+                            f"({coord_i_name} <-> {coord_j_name}): {e}"
+                        )
+                        raise RuntimeError(msg) from e
+        finally:
+            self._scratch_atoms = None
+            self._base_positions = None
 
         symmetrized = finalize_assembled_hessian(
             self.atoms,
@@ -212,9 +223,13 @@ class EnergyBasedHessianCalculator:
 
     def _get_reference_energy(self) -> float:
         """Equilibrium energy used for diagonal stencil reuse."""
-        atoms = self.atoms.copy()
-        atoms.set_constraint()
-        atoms.calc = unwrap_symmetry_calculator(self.calculator)
+        if self._scratch_atoms is not None and self._base_positions is not None:
+            atoms = self._scratch_atoms
+            atoms.positions[:] = self._base_positions
+        else:
+            atoms = self.atoms.copy()
+            atoms.set_constraint()
+            atoms.calc = unwrap_symmetry_calculator(self.calculator)
         energy = float(atoms.get_potential_energy())
         if not np.isfinite(energy):
             msg = "Calculator returned non-finite reference energy"
@@ -222,19 +237,19 @@ class EnergyBasedHessianCalculator:
         return energy
 
     def _compute_cross_derivative(self, i: int, j: int) -> float:
-        """Compute H_ij via 4-point energy stencil; diagonal reuses E0."""
+        """Compute H_ij via 4-point cross stencil (off-diagonal) or ±δ central stencil (diagonal)."""
         atom_i = self.indices[i // 3]
         coord_i = i % 3
+        if i == j:
+            energy_p = self._get_energy_displaced(atom_i, coord_i, atom_i, coord_i, +1, 0)
+            energy_m = self._get_energy_displaced(atom_i, coord_i, atom_i, coord_i, -1, 0)
+            return (energy_p - 2.0 * self._reference_energy + energy_m) / (self.delta * self.delta)
+
         atom_j = self.indices[j // 3]
         coord_j = j % 3
-        denom = 4 * self.delta * self.delta
-
+        denom = 4.0 * self.delta * self.delta
         energy_pp = self._get_energy_displaced(atom_i, coord_i, atom_j, coord_j, +1, +1)
         energy_mm = self._get_energy_displaced(atom_i, coord_i, atom_j, coord_j, -1, -1)
-        if i == j:
-            e0 = self._reference_energy
-            return (energy_pp - 2.0 * e0 + energy_mm) / denom
-
         energy_pm = self._get_energy_displaced(atom_i, coord_i, atom_j, coord_j, +1, -1)
         energy_mp = self._get_energy_displaced(atom_i, coord_i, atom_j, coord_j, -1, +1)
         return (energy_pp - energy_pm - energy_mp + energy_mm) / denom
@@ -249,11 +264,17 @@ class EnergyBasedHessianCalculator:
         disp_j: int,
     ) -> float:
         """Energy at ±δ displacements along coordinates i and j."""
-        atoms_displaced = self.atoms.copy()
-        atoms_displaced.set_constraint()
-        atoms_displaced.positions[atom_i, coord_i] += disp_i * self.delta
-        atoms_displaced.positions[atom_j, coord_j] += disp_j * self.delta
-        atoms_displaced.calc = unwrap_symmetry_calculator(self.calculator)
+        if self._scratch_atoms is not None and self._base_positions is not None:
+            atoms_displaced = self._scratch_atoms
+            atoms_displaced.positions[:] = self._base_positions
+        else:
+            atoms_displaced = self.atoms.copy()
+            atoms_displaced.set_constraint()
+            atoms_displaced.calc = unwrap_symmetry_calculator(self.calculator)
+        if disp_i != 0:
+            atoms_displaced.positions[atom_i, coord_i] += disp_i * self.delta
+        if disp_j != 0:
+            atoms_displaced.positions[atom_j, coord_j] += disp_j * self.delta
         energy = float(atoms_displaced.get_potential_energy())
         if not np.isfinite(energy):
             msg = "Calculator returned non-finite energy at displacement"

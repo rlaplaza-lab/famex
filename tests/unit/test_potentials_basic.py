@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -627,3 +628,151 @@ class TestPotentialRegressionFixes:
         assert FAIRCHEM_INSTALL in install_package_spec(BACKEND_UMA)
         assert FAIRCHEM_INSTALL in install_package_spec("fairchem")
         assert FAIRCHEM_INSTALL in format_install_command(BACKEND_UMA)
+
+
+class TestOrbSO3LRTBLiteCoverage:
+    def test_orb_load_calculate_forces_energy_and_analytical_hessian(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import sys
+        from types import SimpleNamespace
+
+        pytest.importorskip("torch")
+        import torch
+
+        from famex.potentials.orb_potential import OrbPotential
+
+        mock_orbff = MagicMock()
+        mock_calc_instance = MagicMock()
+        mock_calc_instance.conservative = True
+        mock_calc_instance.results = {"energy": -4.2, "forces": np.zeros((2, 3))}
+        mock_calc_instance.get_potential_energy.return_value = -4.2
+        mock_calc_instance.get_forces.return_value = np.zeros((2, 3))
+        mock_calc_cls = MagicMock(return_value=mock_calc_instance)
+        pretrained_mod = SimpleNamespace(
+            orb_v3_conservative_omol=MagicMock(return_value=mock_orbff)
+        )
+        ase_calc_mod = SimpleNamespace(ORBCalculator=mock_calc_cls)
+        inference_mod = SimpleNamespace(calculator=ase_calc_mod)
+        reg_mod = SimpleNamespace(compute_gradient_forces_and_stress=lambda *a, **kw: (a, kw))
+        models_pkg = SimpleNamespace(conservative_regressor=reg_mod)
+        ff_init_mod = SimpleNamespace(
+            pretrained=pretrained_mod,
+            inference=inference_mod,
+            models=models_pkg,
+        )
+        orb_pkg = SimpleNamespace(forcefield=ff_init_mod)
+        for mod_name, mod_obj in {
+            "orb_models": orb_pkg,
+            "orb_models.forcefield": ff_init_mod,
+            "orb_models.forcefield.pretrained": pretrained_mod,
+            "orb_models.forcefield.inference": inference_mod,
+            "orb_models.forcefield.inference.calculator": ase_calc_mod,
+            "orb_models.forcefield.models": models_pkg,
+            "orb_models.forcefield.models.conservative_regressor": reg_mod,
+        }.items():
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+        with patch("famex.potentials.orb_potential.deps") as mock_deps:
+            mock_deps.require.return_value = MagicMock()
+            mock_deps.has.return_value = True
+            pot = OrbPotential(model_name="omol", device="cpu", charge=0, mult=1)
+            atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+            assert pot.get_potential_energy(atoms) == pytest.approx(-4.2)
+            assert pot.get_forces(atoms).shape == (2, 3)
+            pot.calculate(atoms, properties=["energy", "forces"])
+            assert pot.get_property("energy", atoms, allow_calculation=False) == pytest.approx(-4.2)
+
+            # Analytical Hessian via autograd through mocked conservative Orb regressor
+            class _FakeBatch:
+                def __init__(self) -> None:
+                    self.node_features = {
+                        "positions": torch.tensor(
+                            [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+                            dtype=torch.float32,
+                            requires_grad=True,
+                        )
+                    }
+
+            class _FakeConservativeModel:
+                training = False
+                grad_forces_name = "grad_forces"
+
+                def eval(self) -> None:
+                    self.training = False
+
+                def train(self, mode: bool = True) -> None:
+                    self.training = mode
+
+                def __call__(self, batch: Any) -> dict[str, Any]:
+                    pos = batch.node_features["positions"]
+                    energy = 0.5 * (pos**2).sum()
+                    (grad,) = torch.autograd.grad(energy, pos, create_graph=True)
+                    return {"grad_forces": -grad}
+
+            pot._compile_model = False
+            pot._calc.model = _FakeConservativeModel()
+            pot._calc.adapter = SimpleNamespace(from_ase_atoms=lambda **_kw: _FakeBatch())
+            pot._calc.max_num_neighbors = 20
+            pot._calc.edge_method = "knn"
+            pot._calc.half_supercell = False
+            pot._calc.device = "cpu"
+            hess = pot.get_hessian(atoms)
+            np.testing.assert_allclose(hess, np.eye(6), atol=1e-5)
+
+    def test_so3lr_load_energy_forces_hessian_and_custom_model_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import sys
+        from types import SimpleNamespace
+
+        from famex.potentials.so3lr_potential import SO3LRPotential
+
+        mock_inner = MagicMock()
+        mock_inner.results = {
+            "energy": -5.5,
+            "forces": np.ones((2, 3)),
+            "hessian": np.eye(6).reshape(2, 3, 2, 3),
+        }
+        mock_inner.get_potential_energy.return_value = -5.5
+        mock_inner.get_forces.return_value = np.ones((2, 3))
+        mock_cls = MagicMock(return_value=mock_inner)
+
+        so3lr_mod = SimpleNamespace(So3lrCalculator=mock_cls)
+        monkeypatch.setitem(sys.modules, "so3lr", so3lr_mod)
+        with patch("famex.potentials.so3lr_potential.deps") as mock_deps:
+            mock_deps.has.return_value = True
+            mock_deps.require.return_value = so3lr_mod
+            pot = SO3LRPotential(device="cpu", charge=0, mult=1)
+            atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+            assert pot.get_potential_energy(atoms) == pytest.approx(-5.5)
+            np.testing.assert_allclose(pot.get_forces(atoms), np.ones((2, 3)))
+            hess = pot.get_hessian(atoms)
+            np.testing.assert_allclose(hess, np.eye(6))
+            assert pot.get_property("hessian", atoms, allow_calculation=False) is not None
+
+            pot_custom = SO3LRPotential(model_path="custom_so3lr.params", device="cpu")
+            pot_custom._load_calculator()
+            assert mock_cls.called
+
+    def test_tblite_full_properties_and_calculate(self):
+        from famex.potentials.tblite_potential import TBLitePotential
+
+        pot = TBLitePotential(model_name="GFN2-xTB", charge=0, mult=1)
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        mock_calc = MagicMock()
+        mock_calc.results = {"energy": -1.1, "forces": np.zeros((2, 3))}
+        mock_calc.get_potential_energy.return_value = -1.1
+        mock_calc.get_forces.return_value = np.zeros((2, 3))
+        mock_calc.get_dipole_moment.return_value = np.array([0.0, 0.0, 0.5])
+        mock_calc.get_charges.return_value = np.array([-0.1, 0.1])
+        mock_calc.get_stress.return_value = np.zeros(6)
+        pot._calc = mock_calc
+
+        pot.calculate(atoms, properties=["energy", "forces"])
+        assert pot.results["energy"] == pytest.approx(-1.1)
+        np.testing.assert_allclose(pot.get_property("dipole", atoms), [0.0, 0.0, 0.5])
+        np.testing.assert_allclose(pot.get_property("charges", atoms), [-0.1, 0.1])
+        np.testing.assert_allclose(pot.get_property("stress", atoms), np.zeros(6))
+        assert pot.get_property("energy", atoms) == pytest.approx(-1.1)
+        assert pot.get_property("forces", atoms).shape == (2, 3)

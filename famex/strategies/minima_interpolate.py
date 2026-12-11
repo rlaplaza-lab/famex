@@ -8,13 +8,12 @@ from typing import Any, cast
 from ase import Atoms
 
 from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
-from famex.analysis.symmetry import molecular_symmetry_from_calculator
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
-from famex.strategies.helpers import force_fd_frequency_kwargs
+from famex.strategies.helpers import can_use_batched_lbfgs, force_fd_frequency_kwargs
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.minima import LocalMinimaStrategy
 
@@ -219,22 +218,13 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         run_extra: dict[str, Any],
     ) -> bool:
         """Return True only when TorchSim batched LBFGS matches serial semantics."""
-        optimizer_key = local_optimizer_name.lower().replace("-", "").replace("_", "")
-        if optimizer_key != "lbfgs" or record_history or cleanup_frequencies:
-            return False
-        calc = next((atoms.calc for atoms in path if atoms.calc is not None), None)
-        sym = molecular_symmetry_from_calculator(calc)
-        if sym is not None and sym.should_project:
-            return False
-        if any(getattr(atoms, "constraints", None) for atoms in path):
-            return False
-        if getattr(self.explorer, "constraints", None):
-            return False
-        if getattr(self.explorer, "optimizer_kwargs", None):
-            return False
-        return (
-            run_extra.get("initial_hessian") is None
-            and getattr(self.explorer, "initial_hessian", None) is None
+        return can_use_batched_lbfgs(
+            self.explorer,
+            path,
+            local_optimizer_name=local_optimizer_name,
+            record_history=record_history,
+            cleanup_frequencies=cleanup_frequencies,
+            initial_hessian=run_extra.get("initial_hessian"),
         )
 
     def _try_batched_lbfgs(

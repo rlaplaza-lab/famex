@@ -32,18 +32,38 @@ def bond_key(i: int, j: int) -> tuple[int, int]:
 
 
 def symmetrize_hessian(hessian: NDArray[np.floating]) -> NDArray[np.float64]:
-    """Return (H + Hᵀ) / 2."""
-    return np.asarray(0.5 * (hessian + hessian.T), dtype=np.float64)
+    """Return (H + Hᵀ) / 2 for a 2D square Hessian matrix."""
+    arr = np.asarray(hessian, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
+        raise ValueError(f"Expected square 2D Hessian, got shape {arr.shape}")
+    return np.asarray(0.5 * (arr + arr.T), dtype=np.float64)
 
 
 def coerce_square_hessian_shape(hessian: np.ndarray, n_atoms: int) -> np.ndarray:
-    """Reshape ``hessian`` to ``(3N, 3N)`` when the element count matches."""
-    expected_shape = (3 * n_atoms, 3 * n_atoms)
-    if hessian.shape == expected_shape:
-        return hessian
-    if hessian.size == expected_shape[0] * expected_shape[1]:
-        return hessian.reshape(expected_shape)
-    msg = f"Hessian has unexpected shape {hessian.shape}, expected {expected_shape}"
+    """Reshape ``hessian`` to ``(3N, 3N)`` when the tensor layout is compatible."""
+    arr = np.asarray(hessian)
+    expected_dim = 3 * n_atoms
+    expected_shape = (expected_dim, expected_dim)
+    if arr.shape == expected_shape:
+        return arr
+
+    # Squeeze leading singleton batch dimensions (e.g. (1, 3N, 3N) or (1, N, 3, N, 3))
+    squeezed = arr
+    while squeezed.ndim > 2 and squeezed.shape[0] == 1:
+        squeezed = squeezed[0]
+
+    if squeezed.shape == expected_shape:
+        return squeezed
+    if squeezed.shape in (
+        (n_atoms, 3, n_atoms, 3),
+        (expected_dim, n_atoms, 3),
+        (n_atoms, 3, expected_dim),
+    ):
+        return squeezed.reshape(expected_shape)
+    if squeezed.ndim == 1 and squeezed.size == expected_dim * expected_dim:
+        return squeezed.reshape(expected_shape)
+
+    msg = f"Hessian has unexpected shape {arr.shape}, expected {expected_shape} or ({n_atoms}, 3, {n_atoms}, 3)"
     raise ValueError(msg)
 
 
@@ -51,10 +71,26 @@ def autograd_hessian_rows_from_forces(forces: Any, positions: Any) -> list[Any]:
     """Build Hessian rows from force components via ``torch.autograd.grad``."""
     import torch
 
-    return [
-        (-torch.autograd.grad(component, positions, retain_graph=True)[0]).reshape(-1)
-        for component in forces.reshape(-1)
-    ]
+    flat_forces = forces.reshape(-1)
+    total = int(flat_forces.numel())
+    zero_row = torch.zeros_like(positions).reshape(-1).detach()
+    rows: list[Any] = []
+    for idx in range(total):
+        component = flat_forces[idx]
+        if not getattr(component, "requires_grad", False):
+            rows.append(zero_row.clone())
+            continue
+        grad: Any = torch.autograd.grad(
+            component,
+            positions,
+            retain_graph=(idx < total - 1),
+            allow_unused=True,
+        )[0]
+        if grad is None:
+            rows.append(zero_row.clone())
+        else:
+            rows.append((-grad).reshape(-1).detach())
+    return rows
 
 
 def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) -> np.ndarray:
@@ -82,12 +118,9 @@ def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) 
 
     if n_atoms >= 2:
         for axis in range(3):
-            rot = np.zeros(n_coords)
             axis_vec = np.zeros(3)
             axis_vec[axis] = 1.0
-            for i in range(n_atoms):
-                disp = np.cross(axis_vec, rel[i])
-                rot[3 * i : 3 * i + 3] = disp
+            rot = np.cross(axis_vec, rel).reshape(-1)
             norm = np.linalg.norm(rot)
             if norm > _TR_BASIS_RANK_TOL:
                 modes.append(rot / norm)
@@ -108,11 +141,11 @@ def project_gradient(gradient: np.ndarray, basis: np.ndarray) -> np.ndarray:
 
 
 def project_hessian(hessian: np.ndarray, basis: np.ndarray) -> np.ndarray:
-    """Project Hessian onto subspace orthogonal to translation/rotation."""
+    """Project Hessian onto subspace orthogonal to ``basis`` in O(k * N^2) time."""
     if basis.size == 0:
         return hessian
-    projector = np.eye(hessian.shape[0]) - basis @ basis.T
-    return cast(np.ndarray, projector @ hessian @ projector)
+    tmp = hessian - basis @ (basis.T @ hessian)
+    return cast(np.ndarray, tmp - (tmp @ basis) @ basis.T)
 
 
 def compute_hessian_metrics(
@@ -121,7 +154,8 @@ def compute_hessian_metrics(
     masses: np.ndarray | None = None,
 ) -> dict[str, float | bool]:
     """Return RMS, asymmetry, condition number, and NaN/Inf flags for a Hessian."""
-    if hessian.size == 0:
+    arr = np.asarray(hessian)
+    if arr.size == 0:
         return {
             "rms_value": 0.0,
             "max_asymmetry": 0.0,
@@ -129,9 +163,11 @@ def compute_hessian_metrics(
             "has_nan": False,
             "has_inf": False,
         }
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
+        raise ValueError(f"Expected square 2D Hessian, got shape {arr.shape}")
 
-    has_nan = bool(np.any(np.isnan(hessian)))
-    has_inf = bool(np.any(np.isinf(hessian)))
+    has_nan = bool(np.any(np.isnan(arr)))
+    has_inf = bool(np.any(np.isinf(arr)))
     if has_nan or has_inf:
         return {
             "rms_value": float("nan"),
@@ -142,11 +178,12 @@ def compute_hessian_metrics(
         }
 
     condition_number, _vibrational, _n_null = condition_number_and_vibrational_eigenvalues(
-        hessian, positions=positions, masses=masses
+        arr, positions=positions, masses=masses
     )
+    arr_f64 = np.asarray(arr, dtype=np.float64)
     return {
-        "rms_value": float(np.sqrt(np.mean(np.asarray(hessian, dtype=np.float64) ** 2))),
-        "max_asymmetry": float(np.max(np.abs(hessian - hessian.T))),
+        "rms_value": float(np.sqrt(np.mean(arr_f64**2))),
+        "max_asymmetry": float(np.max(np.abs(arr_f64 - arr_f64.T))),
         "condition_number": condition_number,
         "has_nan": False,
         "has_inf": False,
@@ -190,10 +227,10 @@ def condition_number_and_vibrational_eigenvalues(
     else:
         vibrational = eigenvalues
 
-    if n_null > 0 and np.any(vibrational == 0):
+    if np.any(vibrational == 0):
         return float("inf"), vibrational, n_null
 
-    eigenvalues_abs = np.abs(vibrational[vibrational != 0])
+    eigenvalues_abs = np.abs(vibrational)
     if len(eigenvalues_abs) == 0:
         return float("inf"), vibrational, n_null
     condition_number = float(np.max(eigenvalues_abs) / np.min(eigenvalues_abs))

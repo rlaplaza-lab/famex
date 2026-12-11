@@ -507,3 +507,65 @@ class TestExampleUtilsRegressions:
         monkeypatch.setenv("DISPLAY", ":99")
         assert inner() == ""
         assert os.environ["DISPLAY"] == ":99"
+
+
+class TestKabschAndNormalModeAtoms:
+    def test_kabsch_rotation_proper_rotation_and_reflection_rejection(self):
+        import numpy as np
+
+        from famex.utils.kabsch import (
+            kabsch_rmsd,
+            kabsch_transform,
+            proper_rotation_about_origin,
+        )
+
+        ref = np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.2, 1.1, 0.0], [0.3, 0.4, 0.9]])
+        # 90-degree rotation around z-axis plus translation
+        rot_z = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        mobile = ref @ rot_z.T + np.array([3.5, -2.0, 1.25])
+
+        r_opt, t_opt, rmsd = kabsch_transform(ref, mobile)
+        assert rmsd == pytest.approx(0.0, abs=1e-12)
+        np.testing.assert_allclose(mobile @ r_opt + t_opt, ref, atol=1e-12)
+        assert kabsch_rmsd(ref, mobile) == pytest.approx(0.0, abs=1e-12)
+
+        # Pure reflection (improper orthogonal matrix) must still return det(R) == +1
+        reflected = ref.copy()
+        reflected[:, 2] *= -1.0
+        r_mat = proper_rotation_about_origin(
+            ref - ref.mean(axis=0), reflected - reflected.mean(axis=0)
+        )
+        assert np.linalg.det(r_mat) == pytest.approx(1.0, abs=1e-12)
+
+        empty = np.zeros((0, 3))
+        r_e, t_e, rmsd_e = kabsch_transform(empty, empty)
+        np.testing.assert_allclose(r_e, np.eye(3))
+        np.testing.assert_allclose(t_e, np.zeros(3))
+        assert rmsd_e == 0.0
+        assert kabsch_rmsd(ref[:2], ref[:3]) == float("inf")
+
+        with pytest.raises(ValueError, match="matching point counts"):
+            proper_rotation_about_origin(ref[:2], ref[:3])
+
+    def test_fixed_and_mode_atom_indices(self):
+        import numpy as np
+        from ase import Atoms
+        from ase.constraints import FixAtoms
+
+        from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
+
+        atoms = Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+        assert len(fixed_atom_indices(atoms)) == 0
+        atoms.set_constraint([FixAtoms(indices=[2, 0]), FixAtoms(indices=[0])])
+        np.testing.assert_array_equal(fixed_atom_indices(atoms), [0, 2])
+
+        full_modes = np.zeros((9, 3))
+        assert mode_atom_indices(3, full_modes, {}) == [0, 1, 2]
+
+        sub_modes = np.zeros((6, 6))
+        assert mode_atom_indices(3, sub_modes, {"indices": [0, 2]}) == [0, 2]
+        # Duplicate, out-of-range, bool, or mismatched shape returns None
+        assert mode_atom_indices(3, sub_modes, {"indices": [0, 0]}) is None
+        assert mode_atom_indices(3, sub_modes, {"indices": [0, 5]}) is None
+        assert mode_atom_indices(3, sub_modes, {"indices": [True, 2]}) is None
+        assert mode_atom_indices(3, full_modes, {"indices": [0, 2]}) is None

@@ -10,53 +10,68 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms, FixInternals
 from ase.data import chemical_symbols
 from ase.io import read
 
 from famex.core.file_io import write_atoms_safely
-from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
+from famex.io.xyz_io import parse_xyz_comment, read_xyz_with_metadata, write_xyz_with_metadata
+from famex.utils.hessian_ops import optional_int
+
+
+def _remap_constraints_for_order(constraints: Sequence[Any], inverse: list[int]) -> list[Any]:
+    """Remap supported atom-index constraints through ``inverse[old] = new``."""
+    remapped: list[Any] = []
+    for constraint in constraints:
+        if isinstance(constraint, FixAtoms):
+            new_indices = sorted(inverse[int(idx)] for idx in constraint.get_indices())
+            remapped.append(FixAtoms(indices=new_indices))
+        elif isinstance(constraint, FixInternals):
+            bonds = [
+                [val, [inverse[int(i)] for i in idxs]] for val, idxs in (constraint.bonds or [])
+            ]
+            angles = [
+                [val, [inverse[int(i)] for i in idxs]] for val, idxs in (constraint.angles or [])
+            ]
+            dihedrals = [
+                [val, [inverse[int(i)] for i in idxs]] for val, idxs in (constraint.dihedrals or [])
+            ]
+            remapped.append(
+                FixInternals(
+                    bonds=bonds or None,
+                    angles_deg=None,
+                    dihedrals_deg=None,
+                    angles=angles or None,
+                    dihedrals=dihedrals or None,
+                    epsilon=getattr(constraint, "epsilon", 1e-7),
+                )
+            )
+        elif hasattr(constraint, "indices") and hasattr(constraint, "copy"):
+            cloned = copy.deepcopy(constraint)
+            with_new = [inverse[int(i)] for i in cloned.indices]
+            cloned.indices = with_new
+            remapped.append(cloned)
+    return remapped
 
 
 class Geometry(Atoms):
-    """Molecular geometry: an ASE ``Atoms`` object with charge and spin multiplicity.
-
-    Build it from an existing ``Atoms`` object (``ase_atoms``) or from element
-    symbols plus coordinates (``atoms`` with ``coords`` or ``positions``).
-
-    Parameters
-    ----------
-    atoms : str or list[str], optional
-        Element symbols, e.g. ``["O", "H", "H"]``.
-    coords : np.ndarray, optional
-        Coordinates in Å, flat (3N) or shaped (N, 3).
-    positions : np.ndarray, optional
-        Coordinates in Å, shaped (N, 3). Used when ``coords`` is not given.
-    charge : int, default 0
-        Total charge. Overridden by ``ase_atoms.info["charge"]`` when present.
-    mult : int, default 1
-        Spin multiplicity. Overridden by ``ase_atoms.info["spin"]`` when present.
-    ase_atoms : Atoms, optional
-        Structure to copy symbols, positions, cell, calculator and ``info`` from.
-    **kwargs
-        Passed to :class:`ase.Atoms`.
-
-    Raises
-    ------
-    ValueError
-        If ``atoms`` is given without ``coords`` or ``positions``.
-
-    """
+    """Molecular geometry: an ASE ``Atoms`` object with charge and spin multiplicity."""
 
     def __init__(
         self,
         atoms: str | list[str] | None = None,
         coords: np.ndarray | None = None,
         positions: np.ndarray | None = None,
-        charge: int = 0,
-        mult: int = 1,
+        charge: int | None = None,
+        mult: int | None = None,
         ase_atoms: Atoms | None = None,
         **kwargs: Any,
     ) -> None:
+        charge_explicit = charge is not None
+        mult_explicit = mult is not None
+        resolved_charge = 0 if charge is None else int(charge)
+        resolved_mult = 1 if mult is None else int(mult)
+
         if ase_atoms is not None:
             super().__init__(
                 symbols=ase_atoms.get_chemical_symbols(),
@@ -71,17 +86,47 @@ class Geometry(Atoms):
             if ase_atoms.calc is not None:
                 self.calc = ase_atoms.calc
             if ase_atoms.constraints:
-                self.set_constraint(ase_atoms.constraints)
-            if hasattr(ase_atoms, "info") and ase_atoms.info:
+                self.set_constraint([copy.deepcopy(c) for c in ase_atoms.constraints])
+
+            if isinstance(ase_atoms, Geometry):
+                src_charge_explicit = bool(getattr(ase_atoms, "_charge_explicit", False))
+                src_mult_explicit = bool(getattr(ase_atoms, "_mult_explicit", False))
+                if (not charge_explicit or resolved_charge == 0) and src_charge_explicit:
+                    resolved_charge = ase_atoms.charge
+                    charge_explicit = True
+                if (not mult_explicit or resolved_mult == 1) and src_mult_explicit:
+                    resolved_mult = ase_atoms.mult
+                    mult_explicit = True
+
+            if hasattr(ase_atoms, "info") and isinstance(ase_atoms.info, dict) and ase_atoms.info:
                 self.info = copy.deepcopy(ase_atoms.info)
-                if "charge" in ase_atoms.info:
-                    charge = ase_atoms.info["charge"]
-                if "spin" in ase_atoms.info:
-                    mult = ase_atoms.info["spin"]
+                comment = ase_atoms.info.get("comment")
+                comment_meta = parse_xyz_comment(comment) if isinstance(comment, str) else {}
+
+                if not charge_explicit or resolved_charge == 0:
+                    info_charge = optional_int(ase_atoms.info.get("charge"))
+                    if info_charge is None and "charge" in comment_meta:
+                        info_charge = optional_int(comment_meta["charge"])
+                    if info_charge is not None:
+                        resolved_charge = info_charge
+                        charge_explicit = True
+
+                if not mult_explicit or resolved_mult == 1:
+                    info_spin: int | None = None
+                    for key in ("spin", "mult", "multiplicity"):
+                        if key in ase_atoms.info:
+                            info_spin = optional_int(ase_atoms.info.get(key))
+                            if info_spin is not None:
+                                break
+                    if info_spin is None and "spin" in comment_meta:
+                        info_spin = optional_int(comment_meta["spin"])
+                    if info_spin is not None:
+                        resolved_mult = info_spin
+                        mult_explicit = True
         elif atoms is not None:
             if coords is not None:
-                coords = np.array(coords)
-                positions = coords.reshape(-1, 3) if coords.ndim == 1 else coords
+                coords_arr = np.array(coords)
+                positions = coords_arr.reshape(-1, 3) if coords_arr.ndim == 1 else coords_arr
             elif positions is not None:
                 positions = np.array(positions)
             else:
@@ -91,10 +136,38 @@ class Geometry(Atoms):
         else:
             super().__init__(**kwargs)
 
-        self.charge = charge
-        self.mult = mult
+        self._charge = resolved_charge
+        self._mult = resolved_mult
+        self._charge_explicit = charge_explicit
+        self._mult_explicit = mult_explicit
         self._energy: float | None = None
         self._forces: np.ndarray | None = None
+
+    @property
+    def charge(self) -> int:
+        """Total molecular charge."""
+        return self._charge
+
+    @charge.setter
+    def charge(self, value: int) -> None:
+        parsed = optional_int(value)
+        if parsed is None:
+            raise ValueError(f"Invalid charge value: {value!r}")
+        self._charge = parsed
+        self._charge_explicit = True
+
+    @property
+    def mult(self) -> int:
+        """Spin multiplicity (2S + 1)."""
+        return self._mult
+
+    @mult.setter
+    def mult(self, value: int) -> None:
+        parsed = optional_int(value)
+        if parsed is None:
+            raise ValueError(f"Invalid spin multiplicity value: {value!r}")
+        self._mult = parsed
+        self._mult_explicit = True
 
     @property
     def coords3d(self) -> np.ndarray:
@@ -112,17 +185,12 @@ class Geometry(Atoms):
 
     @coords.setter
     def coords(self, coords: np.ndarray) -> None:
-        coords = np.array(coords)
-        self.coords3d = coords.reshape(-1, 3)
+        coords_arr = np.array(coords)
+        self.coords3d = coords_arr.reshape(-1, 3)
 
     @property
     def energy(self) -> float | None:
-        """Potential energy in eV; can be set.
-
-        Taken from the attached calculator when there is one, otherwise the stored
-        value (``None`` if never set).
-
-        """
+        """Potential energy in eV; can be set."""
         if self.calc is not None:
             energy_val = self.get_potential_energy()
             return float(energy_val) if energy_val is not None else None
@@ -133,24 +201,7 @@ class Geometry(Atoms):
         self._energy = value
 
     def get_forces(self, apply_constraint: bool = True, md: bool = False) -> np.ndarray | None:
-        """Return the forces in eV/Å.
-
-        Uses the attached calculator when there is one; otherwise returns the
-        stored forces. Calculator failures propagate.
-
-        Parameters
-        ----------
-        apply_constraint : bool, default True
-            Apply the structure's constraints to the forces.
-        md : bool, default False
-            Passed to :meth:`ase.Atoms.get_forces`.
-
-        Returns
-        -------
-        np.ndarray or None
-            Forces with shape (N, 3), or ``None`` if none are available.
-
-        """
+        """Return the forces in eV/Å."""
         if self.calc is not None:
             forces = super().get_forces(apply_constraint, md)
             return np.array(forces) if forces is not None else None
@@ -158,16 +209,22 @@ class Geometry(Atoms):
 
     def copy(self) -> Geometry:
         atoms_copy = super().copy()
-        new_geom = Geometry(ase_atoms=atoms_copy, charge=self.charge, mult=self.mult)
-        new_geom.charge = self.charge
-        new_geom.mult = self.mult
+        new_geom = Geometry(
+            ase_atoms=atoms_copy,
+            charge=self._charge if self._charge_explicit else None,
+            mult=self._mult if self._mult_explicit else None,
+        )
+        new_geom._charge = self._charge
+        new_geom._mult = self._mult
+        new_geom._charge_explicit = self._charge_explicit
+        new_geom._mult_explicit = self._mult_explicit
         new_geom._energy = self._energy
         new_geom._forces = None if self._forces is None else np.array(self._forces, copy=True)
         return new_geom
 
     def reorder_atoms(self, order: Sequence[int]) -> Geometry:
         """Return a copy with atoms reordered; ``order[new] = old``."""
-        order_list = list(order)
+        order_list = [int(i) for i in order]
         n_atoms = len(self)
         if sorted(order_list) != list(range(n_atoms)):
             raise ValueError(
@@ -178,15 +235,33 @@ class Geometry(Atoms):
         geom = Geometry(
             atoms=[symbols[old] for old in order_list],
             positions=positions[order_list],
-            charge=self.charge,
-            mult=self.mult,
+            charge=self._charge if self._charge_explicit else None,
+            mult=self._mult if self._mult_explicit else None,
             cell=self.get_cell(),
             pbc=self.get_pbc(),
         )
+        geom._charge = self._charge
+        geom._mult = self._mult
+        geom._charge_explicit = self._charge_explicit
+        geom._mult_explicit = self._mult_explicit
+        geom._energy = self._energy
+        if self._forces is not None:
+            geom._forces = np.array(self._forces[order_list], copy=True)
+
         for key, value in self.arrays.items():
             if key not in ("numbers", "positions"):
                 geom.arrays[key] = np.array(value[order_list], copy=True)
         geom.info.update(copy.deepcopy(self.info))
+
+        inverse = [0] * n_atoms
+        for new, old in enumerate(order_list):
+            inverse[old] = new
+
+        if self.constraints:
+            remapped_constraints = _remap_constraints_for_order(self.constraints, inverse)
+            if remapped_constraints:
+                geom.set_constraint(remapped_constraints)
+
         maps = geom.info.get("atom_maps")
         if maps is not None:
             geom.info["atom_maps"] = [maps[old] for old in order_list]
@@ -195,12 +270,11 @@ class Geometry(Atoms):
             geom.info["atom_map"] = [atom_map[old] for old in order_list]
         bonds = geom.info.get("bonds")
         if bonds is not None:
-            inverse = [0] * n_atoms
-            for new, old in enumerate(order_list):
-                inverse[old] = new
             remapped: list[list[int]] = []
             for pair in bonds:
                 i, j = int(pair[0]), int(pair[1])
+                if not (0 <= i < n_atoms and 0 <= j < n_atoms) or i == j:
+                    raise ValueError(f"Invalid bond atom indices {(i, j)!r} for {n_atoms} atoms")
                 a, b = inverse[i], inverse[j]
                 remapped.append([a, b] if a < b else [b, a])
             geom.info["bonds"] = sorted(remapped)
@@ -221,27 +295,7 @@ class Geometry(Atoms):
         add_h: bool = True,
         embedder: str = "pysmiles",
     ) -> Geometry:
-        """Build one 3D geometry from a SMILES string.
-
-        Parameters
-        ----------
-        smiles : str
-            OpenSMILES string.
-        seed : int, default 0
-            Seed for distance sampling.
-        add_h : bool, default True
-            Add implicit hydrogens before embedding.
-        embedder : {"pysmiles", "rdkit"}, default "pysmiles"
-            ``pysmiles`` is UFF distance geometry (``pip install famex[smiles]``).
-            ``rdkit`` is ETKDGv3 (``pip install famex[rdkit]``).
-
-        Returns
-        -------
-        Geometry
-            One conformer. Charge and multiplicity come from the SMILES graph
-            (odd electron counts use multiplicity 2).
-        """
-        # Circular: embed.api imports Geometry.
+        """Build one 3D geometry from a SMILES string."""
         from famex.embed.api import smiles_to_atoms
 
         return smiles_to_atoms(smiles, n_conf=1, seed=seed, add_h=add_h, embedder=embedder)
@@ -253,80 +307,43 @@ class Geometry(Atoms):
         *,
         embedder: str = "pysmiles",
     ) -> Geometry:
-        """Download one geometry from PubChem.
-
-        Parameters
-        ----------
-        query : str
-            Compound name, CID, or a ``pubchem:`` / ``cid:`` prefixed form.
-        embedder : {"pysmiles", "rdkit"}, default "pysmiles"
-            Used when PubChem has no computed 3D conformer.
-
-        Returns
-        -------
-        Geometry
-        """
-        # Circular: pubchem imports Geometry.
+        """Download one geometry from PubChem."""
         from famex.io.pubchem import fetch_pubchem
 
         return fetch_pubchem(query, embedder=embedder)
 
 
+def _validate_finite_positions(geom: Geometry, filename: str | Path) -> Geometry:
+    pos = geom.get_positions()
+    if pos.size and not np.all(np.isfinite(pos)):
+        raise ValueError(f"Structure file {filename} contains non-finite (NaN or Inf) coordinates")
+    return geom
+
+
 def read_geometry(filename: str | Path, **kwargs: Any) -> Geometry | list[Geometry]:
-    """Read a structure file into FAMEX geometries.
-
-    XYZ files are read with :func:`~famex.io.xyz_io.read_xyz_with_metadata`, which
-    also parses ``charge``/``spin`` from the comment line. Other formats are read
-    with :func:`ase.io.read`.
-
-    Parameters
-    ----------
-    filename : str or Path
-        Path to the structure file (any format supported by ASE).
-    **kwargs
-        Extra options. For XYZ files, ``frame`` selects ``"first"``, ``"last"``
-        (default; see :func:`~famex.io.xyz_io.read_xyz_with_metadata`), ``"all"``
-        or an integer index. Other keywords go to the reader.
-
-    Returns
-    -------
-    Geometry or list[Geometry]
-        One geometry, or a list when several frames are selected.
-
-    """
+    """Read a structure file into FAMEX geometries."""
     path = Path(filename)
     path_str = str(path)
+    lower_str = path_str.lower()
 
-    if path_str.lower().endswith(".xyz"):
+    if lower_str.endswith((".xyz", ".extxyz")):
         return read_xyz_with_metadata(path, **kwargs)
+
+    if lower_str.endswith((".gjf", ".com")) and not kwargs:
+        geom, _job_type = _parse_gaussian_input(path, require_opt_route=False)
+        return _validate_finite_positions(geom, path)
 
     atoms = read(path_str, **kwargs)
     if isinstance(atoms, list):
-        return [Geometry(ase_atoms=atom) for atom in atoms]
-    return Geometry(ase_atoms=atoms)
+        return [_validate_finite_positions(Geometry(ase_atoms=atom), path) for atom in atoms]
+    return _validate_finite_positions(Geometry(ase_atoms=atoms), path)
 
 
 def write_geometry(geometry: Geometry | Atoms, filename: str | Path, **kwargs: Any) -> None:
-    """Write a structure to a file.
-
-    XYZ files are written with :func:`~famex.io.xyz_io.write_xyz_with_metadata`,
-    so charge, spin and energy are stored in the comment line. Other formats use
-    :func:`~famex.core.file_io.write_atoms_safely`.
-
-    Parameters
-    ----------
-    geometry : Geometry or Atoms
-        Structure to write.
-    filename : str or Path
-        Output path; the format is taken from the extension.
-    **kwargs
-        Extra options. For XYZ files, ``energy`` (eV) is added to the comment line.
-        For other formats, ``format`` is forwarded to the safe writer.
-
-    """
+    """Write a structure to a file."""
     path = Path(filename)
 
-    if str(path).lower().endswith(".xyz"):
+    if str(path).lower().endswith((".xyz", ".extxyz")):
         energy = kwargs.pop("energy", None)
         write_xyz_with_metadata(geometry, path, energy=energy, **kwargs)
         return
@@ -340,14 +357,19 @@ def _is_charge_mult_line(line: str) -> bool:
         return False
     try:
         int(parts[0])
-        int(parts[1])
+        mult = int(parts[1])
     except ValueError:
         return False
-    return True
+    return mult >= 1
 
 
-def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
-    """Read a Gaussian input file and determine calculation type."""
+def _parse_gaussian_float(token: str) -> float:
+    return float(token.replace("D", "e").replace("d", "e"))
+
+
+def _parse_gaussian_input(
+    filename: str | Path, *, require_opt_route: bool = True
+) -> tuple[Geometry, str]:
     path = Path(filename)
     try:
         with open(path, encoding="utf-8") as f:
@@ -386,13 +408,12 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
         job_type = "transition_state"
     elif re.search(r"\bopt\b", route_line):
         job_type = "minimize"
+    elif not require_opt_route:
+        job_type = "single_point"
     else:
         msg = "Could not determine job type. Route line must contain 'opt' or 'opt=ts'."
         raise ValueError(msg)
 
-    # Advance past the title section and its terminating blank line before
-    # scanning for charge and multiplicity; fall back to scanning from
-    # route_end + 1 only if no blank line separates title and charge/mult.
     idx = route_end + 1
     while idx < len(lines) and not lines[idx].strip():
         idx += 1
@@ -416,6 +437,8 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
     parts = lines[charge_mult_line_index].strip().split()
     charge = int(parts[0])
     multiplicity = int(parts[1])
+    if multiplicity < 1:
+        raise ValueError(f"Invalid spin multiplicity in Gaussian input: {multiplicity}")
 
     coord_lines = lines[charge_mult_line_index + 1 :]
     symbols = []
@@ -444,9 +467,11 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
                 msg = f"Invalid atomic number in Gaussian input: {symbol_token!r}"
                 raise ValueError(msg)
         try:
-            pos = [float(p) for p in coord_tokens]
+            pos = [_parse_gaussian_float(p) for p in coord_tokens]
         except ValueError:
             break
+        if not all(np.isfinite(pos)):
+            raise ValueError("Gaussian input contains non-finite atomic coordinates.")
         symbols.append(symbol_token)
         positions.append(pos)
 
@@ -455,4 +480,12 @@ def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
         raise ValueError(msg)
 
     atoms = Atoms(symbols=symbols, positions=positions)
-    return Geometry(ase_atoms=atoms, charge=charge, mult=multiplicity), job_type
+    geom = Geometry(ase_atoms=atoms, charge=charge, mult=multiplicity)
+    geom.info["charge"] = charge
+    geom.info["spin"] = multiplicity
+    return geom, job_type
+
+
+def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:
+    """Read a Gaussian input file and determine calculation type."""
+    return _parse_gaussian_input(filename, require_opt_route=True)

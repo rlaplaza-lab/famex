@@ -9,7 +9,9 @@ from famex.constraints.constraints import (
     FAMEXConstraintManager,
     FixedAtomsConstraint,
     FixInternalsConstraint,
+    HarmonicAngleASEConstraint,
     HarmonicAngleConstraint,
+    HarmonicBondASEConstraint,
     HarmonicBondConstraint,
     HarmonicPositionConstraint,
 )
@@ -19,8 +21,10 @@ __all__ = [
     "FAMEXConstraintManager",
     "FixedAtomsConstraint",
     "FixInternalsConstraint",
-    "HarmonicPositionConstraint",
-    "HarmonicBondConstraint",
+    "HarmonicAngleASEConstraint",
     "HarmonicAngleConstraint",
+    "HarmonicBondASEConstraint",
+    "HarmonicBondConstraint",
+    "HarmonicPositionConstraint",
     "parse_constraints",
 ]

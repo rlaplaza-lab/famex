@@ -1,9 +1,6 @@
 """Normal mode calculations for frequency analysis.
 
-This module provides functions for diagonalizing Hessians, computing normal
-modes, and converting between frequency units.
-
-Uses ASE's VibrationsData for consistency with ASE conventions.
+Uses ASE's ``VibrationsData`` for consistency with ASE conventions.
 """
 
 from __future__ import annotations
@@ -14,7 +11,7 @@ from numpy.typing import NDArray
 
 from famex.analysis.ase_integration import frequencies_via_ase
 
-__all__ = ["diagonalize_mass_weighted_hessian", "convert_frequency_unit"]
+__all__ = ["convert_frequency_unit", "diagonalize_mass_weighted_hessian"]
 
 
 def diagonalize_mass_weighted_hessian(
@@ -22,69 +19,37 @@ def diagonalize_mass_weighted_hessian(
     atoms: Atoms,
     indices: list[int],
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Diagonalize mass-weighted Hessian to get normal modes and frequencies.
-
-    This function uses ASE's VibrationsData to ensure consistency with ASE's
-    conventions for frequency and mode calculations.
+    """Diagonalize mass-weighted Hessian to obtain frequencies and Cartesian normal modes.
 
     Parameters
     ----------
     hessian : np.ndarray
-        Hessian matrix (3N x 3N for N atoms)
+        Hessian matrix (3N x 3N for N selected atoms) in eV/Å².
     atoms : Atoms
-        ASE Atoms object
+        ASE Atoms object.
     indices : list[int]
-        Indices of atoms included in Hessian
+        Indices of atoms included in ``hessian``.
 
     Returns
     -------
     tuple[NDArray[np.float64], NDArray[np.float64]]
-        Frequencies in cm^-1 and normalized Cartesian normal mode vectors
-        (shape ``(3N, 3N)``, one mode per column).
-        Frequencies are signed: positive for real modes, negative for imaginary.
-
-    Notes
-    -----
-    - Uses ASE's VibrationsData.from_2d() for consistency
-    - Frequencies follow ASE's convention, normalized to signed real cm^-1 values
-    - Normal modes are normalized Cartesian displacement vectors obtained from
-      mass-weighted Hessian diagonalization (ASE convention)
-
+        ``(frequencies_cm1, modes)`` where ``frequencies_cm1`` are signed real
+        values in cm⁻¹ (negative for imaginary modes) and ``modes`` has shape
+        ``(3N, 3N)`` (one mode per column). Following ASE's ``VibrationsData``
+        convention, each Cartesian column ``u_k = M^{-1/2} q_k`` is mass-weighted
+        normalized (``u_k^T M u_k = 1``, units amu⁻¹/²) rather than Euclidean
+        unit-norm.
     """
-    # Use ASE's VibrationsData for consistency
-    frequencies, modes = frequencies_via_ase(hessian, atoms, indices)
-
-    return frequencies, modes
+    return frequencies_via_ase(hessian, atoms, indices)
 
 
 def convert_frequency_unit(frequencies: np.ndarray, unit: str) -> np.ndarray:
-    """Convert frequencies between different units.
-
-    Parameters
-    ----------
-    frequencies : np.ndarray
-        Frequencies in cm^-1
-    unit : str
-        Target unit: 'cm-1', 'meV', or 'THz'
-
-    Returns
-    -------
-    np.ndarray
-        Frequencies in requested unit
-
-    Raises
-    ------
-    ValueError
-        If unit is not recognized
-
-    """
+    """Convert frequencies from cm⁻¹ into ``'cm-1'``, ``'meV'``, or ``'THz'``."""
     if unit == "cm-1":
         return frequencies
     if unit == "meV":
-        # Convert cm^-1 to meV using ASE units
-        return frequencies * units.invcm * 1000  # Convert to meV
+        return frequencies * units.invcm * 1000
     if unit == "THz":
-        # Convert cm^-1 to THz using ASE units
         return frequencies * units._c * 100 / 1e12
     msg = f"Unknown frequency unit: {unit} (supported units: cm-1, meV, THz)"
     raise ValueError(msg)

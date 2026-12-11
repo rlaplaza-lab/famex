@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -19,10 +19,10 @@ from famex.optimizers.constants import (
 from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import (
     copy_labeled_frame,
-    finalize_ts_frequency_result,
-    take_optimization_trajectory,
+    refine_ts_guess_workflow,
 )
 from famex.strategies.kwargs_policy import DHS_RUN_KEYS, take_allowed_kwargs
+from famex.strategies.neb_optimizer import apply_holonomic_force_constraints
 from famex.strategies.ts import LocalTSStrategy
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
@@ -38,10 +38,20 @@ def _project_orthogonal_to_vector(force: np.ndarray, vector: np.ndarray) -> np.n
     vec = vector.ravel()
     norm = float(np.linalg.norm(vec))
     if norm < 1e-12:
-        return np.asarray(force, dtype=float)
+        return np.asarray(force, dtype=float).copy()
     unit = vec / norm
     f = np.asarray(force, dtype=float).ravel()
     return (f - float(np.dot(f, unit)) * unit).reshape(force.shape)
+
+
+def _constrained_tangential_force(
+    atoms: Atoms,
+    forces: np.ndarray,
+    radial_vec: np.ndarray,
+) -> np.ndarray:
+    tangential = _project_orthogonal_to_vector(forces, radial_vec)
+    apply_holonomic_force_constraints(atoms, tangential)
+    return tangential
 
 
 def distance_constrained_minimize(
@@ -70,7 +80,7 @@ def distance_constrained_minimize(
     energy = float(atoms.get_potential_energy())
 
     for _ in range(max_steps):
-        tangential = _project_orthogonal_to_vector(forces, atoms.positions - pivot_pos)
+        tangential = _constrained_tangential_force(atoms, forces, atoms.positions - pivot_pos)
         if max_atomic_force(tangential) < fmax:
             return True
 
@@ -113,7 +123,7 @@ def distance_constrained_minimize(
             atoms.set_positions(base_pos)
             return False
 
-    tangential = _project_orthogonal_to_vector(forces, atoms.positions - pivot_pos)
+    tangential = _constrained_tangential_force(atoms, forces, atoms.positions - pivot_pos)
     return max_atomic_force(tangential) < fmax
 
 
@@ -192,6 +202,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             search_path.append(copy_labeled_frame(right, iteration=iteration, image=1))
 
         _record_bracket(0)
+        left_energy, right_energy = self._pair_energies(left, right)
 
         for macro in range(max_macro):
             dist = _euclidean_distance(left, right)
@@ -201,8 +212,8 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 break
 
             step_size = large_step if dist > switch_thresh else small_step
-            left_energy, right_energy = self._pair_energies(left, right)
-            moving, pivot = (left, right) if left_energy <= right_energy else (right, left)
+            move_left = left_energy <= right_energy
+            moving, pivot = (left, right) if move_left else (right, left)
 
             direction = pivot.positions - moving.positions
             direction_norm = float(np.linalg.norm(direction))
@@ -219,6 +230,12 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 max_steps=constrain_steps,
                 trust_radius=min(actual_step, trust_radius),
             )
+            updated_energy = float(moving.get_potential_energy())
+            if move_left:
+                left_energy = updated_energy
+            else:
+                right_energy = updated_energy
+
             if not constrained_ok:
                 logger.warning(
                     "DHS constrained minimization failed to converge at macro step %d; "
@@ -239,11 +256,10 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 logger.info("DHS converged at distance %.4f Å", dist_after)
                 break
 
-        left_energy, right_energy = self._pair_energies(left, right)
         ts_guess = left if left_energy >= right_energy else right
-
-        local_optimizer_name = run_extra.get("local_optimizer_name", "rfo")
-        ts_kwargs = {
+        local_optimizer_name = str(run_extra.get("local_optimizer_name", "rfo"))
+        refinement_steps = int(run_extra.get("ts_refinement_steps", 500))
+        ts_run_kwargs: dict[str, Any] = {
             k: v
             for k, v in run_extra.items()
             if k
@@ -251,39 +267,29 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 "local_optimizer_name",
                 "max_macro_steps",
                 "ts_refinement_steps",
+                "record_history",
             }
         }
-        ts_result = LocalTSStrategy(self.explorer, profiler=self.profiler).run(
-            [ts_guess],
+        if cleanup_frequencies is not None:
+            ts_run_kwargs["cleanup_frequencies"] = cleanup_frequencies
+
+        return refine_ts_guess_workflow(
+            self,
+            ts_guess,
             fmax=fmax,
-            steps=int(run_extra.get("ts_refinement_steps", 500)),
+            steps=refinement_steps,
             local_optimizer_name=local_optimizer_name,
             calculate_frequencies=calculate_frequencies,
-            cleanup_frequencies=cleanup_frequencies,
-            **ts_kwargs,
+            validate_ts=validate_ts,
+            ts_run_kwargs=ts_run_kwargs,
+            prepare_result_kwargs={
+                "dhs_distance": _euclidean_distance(left, right),
+                "dhs_converged": converged_bracket,
+            },
+            record_history=record_history,
+            search_path=search_path if record_history and search_path else None,
+            ts_strategy_cls=LocalTSStrategy,
         )
-
-        optimized_atoms = cast(Atoms | list[Atoms], ts_result["optimized_atoms"])
-        raw_steps = ts_result.get("steps_taken")
-        steps_taken = int(raw_steps) if isinstance(raw_steps, int | float) else 0
-        result = self.prepare_result(
-            optimized_atoms,
-            steps_taken=steps_taken,
-            converged=bool(ts_result.get("converged", False)),
-            dhs_distance=_euclidean_distance(left, right),
-            dhs_converged=converged_bracket,
-        )
-        finalize_ts_frequency_result(
-            result,
-            optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
-            self.explorer,
-            ts_result=ts_result,
-            validate_ts=validate_ts and isinstance(optimized_atoms, Atoms),
-        )
-        if search_path:
-            result["search_path"] = search_path
-        take_optimization_trajectory(result, ts_result)
-        return self._merge_profiler_results(result)
 
 
 REGISTRY.register(MultiStructureTSDHSStrategy)

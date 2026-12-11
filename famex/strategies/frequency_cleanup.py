@@ -19,6 +19,7 @@ from famex.strategies.helpers import (
     _get_local_optimizer_class,
     optimizer_context,
     strip_cleanup_frequency_kwargs,
+    supports_initial_hessian,
 )
 from famex.strategies.kwargs_policy import inject_initial_hessian
 from famex.strategies.utils import StrategyUtils
@@ -204,13 +205,17 @@ def _perturb_along_modes(
     if not np.any(displacement):
         return False
 
+    before_positions = atoms.positions.copy()
     _apply_constrained_displacement(atoms, displacement)
-    return True
+    return not bool(np.allclose(atoms.positions, before_positions, atol=1e-12, rtol=0.0))
 
 
 def _perturb_random(atoms: Atoms, amplitude: float, rng: np.random.Generator) -> None:
-    """Apply a small random Cartesian kick to escape a stationary point."""
-    displacement = rng.normal(scale=amplitude, size=atoms.positions.shape)
+    """Apply a bounded random Cartesian kick (total 3N norm = ``amplitude``)."""
+    raw = rng.normal(scale=1.0, size=atoms.positions.shape)
+    _zero_fixed_displacements(raw, fixed_atom_indices(atoms))
+    norm = float(np.linalg.norm(raw))
+    displacement = (float(amplitude) * raw / norm) if norm > 1e-12 else np.zeros_like(raw)
     _apply_constrained_displacement(atoms, displacement)
 
 
@@ -262,7 +267,7 @@ def run_frequency_cleanup(
     frequency_result = cast(dict[str, Any], explorer.calculate_frequencies(**freq_kwargs))
     total_cleanup_steps = 0
     attempts: list[dict[str, Any]] = []
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(0)
 
     if stationary_point_is_clean(frequency_result, target):
         logger.info(
@@ -308,7 +313,11 @@ def run_frequency_cleanup(
 
         opt_class = _get_local_optimizer_class(cleanup_optimizer)
         opt_kwargs = prepare_optimizer_kwargs(cleanup_optimizer, explorer)
-        if attempt_idx > 1:
+        if attempt_idx == 1 and supports_initial_hessian(cleanup_optimizer):
+            init_h = frequency_result.get("hessian")
+            if isinstance(init_h, np.ndarray) and "initial_hessian" not in opt_kwargs:
+                opt_kwargs["initial_hessian"] = init_h
+        elif attempt_idx > 1:
             opt_kwargs.pop("initial_hessian", None)
         opt_kwargs.setdefault("verbose", verbose)
         if profiler is not None:
@@ -338,7 +347,7 @@ def run_frequency_cleanup(
             frequency_result = cast(dict[str, Any], explorer.calculate_frequencies(**freq_kwargs))
 
         n_imaginary_after = relevant_imaginary_count(frequency_result, target)
-        is_clean = stationary_point_is_clean(frequency_result, target)
+        is_clean = stationary_point_is_clean(frequency_result, target) and bool(attempt_converged)
         attempts.append(
             {
                 "attempt": attempt_idx,
@@ -381,10 +390,14 @@ def run_frequency_cleanup(
             logger.info("Frequency cleanup succeeded after %d attempt(s)", attempt_idx)
             break
 
-    if not stationary_point_is_clean(frequency_result, target):
+    is_final_clean = stationary_point_is_clean(frequency_result, target) and bool(best_converged)
+    if not is_final_clean:
         if best_freq_result is not frequency_result:
             atoms.set_positions(best_positions)
             frequency_result = best_freq_result
+            is_final_clean = stationary_point_is_clean(frequency_result, target) and bool(
+                best_converged
+            )
         final_imaginary_count = relevant_imaginary_count(frequency_result, target)
         logger.warning(
             "Frequency cleanup finished without reaching target "
@@ -402,7 +415,7 @@ def run_frequency_cleanup(
         "max_attempts": max_attempts,
         "target_imaginary_count": desired_count,
         "final_imaginary_count": final_imaginary_count,
-        "is_clean": stationary_point_is_clean(frequency_result, target),
+        "is_clean": is_final_clean,
     }
     if best_converged is not None:
         cleanup_summary["converged"] = best_converged

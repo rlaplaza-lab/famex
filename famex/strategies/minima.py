@@ -41,7 +41,7 @@ class LocalMinimaStrategy(BaseStrategy):
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
         **kwargs: Any,
-    ) -> dict[str, Atoms | list[Atoms] | bool | int | float | str]:
+    ) -> dict[str, Any]:
         run_extra = take_allowed_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:local")
         local_optimizer_name = run_extra.get("local_optimizer_name", "lbfgs")
         verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))

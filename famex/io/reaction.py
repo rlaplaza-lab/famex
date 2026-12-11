@@ -34,8 +34,10 @@ def load_reaction_endpoints(
     products: Sequence[str] | None = None,
     *,
     embedder: str = "pysmiles",
-    charge: int = 0,
-    spin: int = 1,
+    charge: int | None = None,
+    spin: int | None = None,
+    overwrite_charge: bool = False,
+    overwrite_spin: bool = False,
 ) -> list[Atoms]:
     """Load reactant (and optional product) complexes, then align atom indices.
 
@@ -56,8 +58,26 @@ def load_reaction_endpoints(
             reactant_tokens = [left]
             product_tokens = [right]
 
-    atoms_list = [load_complex(reactant_tokens, embedder=embedder, charge=charge, spin=spin)]
+    atoms_list = [
+        load_complex(
+            reactant_tokens,
+            embedder=embedder,
+            charge=charge,
+            spin=spin,
+            overwrite_charge=overwrite_charge,
+            overwrite_spin=overwrite_spin,
+        )
+    ]
     if product_tokens:
-        atoms_list.append(load_complex(product_tokens, embedder=embedder, charge=charge, spin=spin))
+        atoms_list.append(
+            load_complex(
+                product_tokens,
+                embedder=embedder,
+                charge=charge,
+                spin=spin,
+                overwrite_charge=overwrite_charge,
+                overwrite_spin=overwrite_spin,
+            )
+        )
         atoms_list = align_endpoints(atoms_list)
     return atoms_list

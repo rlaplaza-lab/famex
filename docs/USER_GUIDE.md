@@ -78,7 +78,7 @@ Bimolecular (and other multi-fragment) reactions can be given as:
 - A reaction SMILES with one `>>`, for example `C=C.C=C>>C1CCC1`
 - On `path` without `--product`, join several files for one endpoint with `::` (`r1.xyz::r2.xyz`)
 
-FAMEX assembles each side into one complex, then finds an atom correspondence (OpenSMILES `[C:1]` maps when present, otherwise a search that maximizes conserved bonds and hydrogen-count agreement) and reorders the product to that order. For SMILES-embedded or `::`-joined geometries, each conserved subfragment (bonds present on both sides) is rigidly docked onto the other endpoint so forming and breaking contacts are short: the reactant for associations, regroupings, and rearrangements; the product for dissociations. Prepared geometry files are only reordered. Explicit maps are optional for typical bimolecular cases such as Diels–Alder. `--default-charge` and `--default-spin` are the overall charge and multiplicity of each assembled complex; fragment charges and spins are not added.
+FAMEX assembles each side into one complex, finds an atom correspondence (OpenSMILES `[C:1]` maps when present, otherwise a search that maximizes conserved bonds and hydrogen-count agreement), and reorders the product to match. For SMILES-embedded or `::`-joined geometries, each intact covalent molecule is transformed strictly as one rigid body (never distorting covalent bond lengths): unimolecular (`1 -> 1`) rearrangements are globally Kabsch-aligned, while multi-molecule endpoints are oriented along reactive/backside vectors and backed off to pre-reactive van der Waals approach distances so substitution or bimolecular endpoints never collapse onto zero separation. Prepared single-complex geometry files are only reordered. Explicit maps are optional for typical bimolecular reactions such as Diels–Alder. When `--default-charge` / `--default-spin` (or `default_charge` / `default_spin` in `Explorer.from_reaction` and `load_complex`) are omitted, multi-fragment formal charges (`sum(q_i)`) and unpaired electrons (`1 + sum(s_i - 1)`) are summed automatically across fragments; passing an explicit value overrides them.
 
 ### Global Options
 
@@ -102,19 +102,19 @@ FAMEX assembles each side into one complex, then finds an atom correspondence (O
   - Path to local model file (supported by `aimnet2` and `pet`; ignored with a warning for other backends; `aimnet2` requires a safe relative path under the working directory)
 * - `--device`
   - `None`
-  - `cpu` or `cuda`. Omitted: CUDA when PyTorch sees a GPU, otherwise CPU. `tblite` and `pyscf` stay on CPU and reject CUDA
+  - `cpu`, `cuda`, or `cuda:<index>`. Omitted: CUDA when PyTorch sees a GPU, otherwise CPU. `tblite` and `pyscf` stay on CPU and reject CUDA
 * - `--task-name`
   - `omol` (UMA)
   - UMA task head: `omol`, `omat`, `omc`, `oc20`, `oc25`, `odac`, `oc22` (ignored for other backends)
 * - `--dftd3-functional`
   - `None`
-  - Optional FairChem DFT-D3(BJ) wrap for UMA: `r2scan` or `pbe`
+  - Optional FairChem DFT-D3(BJ) wrap for UMA: `r2scan` or `pbe` (analytical UMA Hessians automatically add the finite-difference D3 dispersion Hessian)
 * - `--default-charge`
   - `0`
-  - Overall molecular charge (used for assembled multi-fragment complexes)
+  - Default molecular charge when structure metadata is absent; multi-fragment charges are summed automatically unless `--default-charge` is explicitly passed on the CLI
 * - `--default-spin`
   - `1`
-  - Overall spin multiplicity (use `0` for non-`omol` UMA tasks). Fragment multiplicities are not summed
+  - Default spin multiplicity (`0` automatically for non-`omol` UMA tasks when unspecified); multi-fragment unpaired electrons are combined automatically unless `--default-spin` is explicitly passed on the CLI
 * - `--local-optimizer`
   - `default`
   - Local optimizer: `default`, `lbfgs`, `bfgs`, `fire`, `sella`, `sella-analytical`, `trust-krylov`, `trust-ncg`, `trust-exact`, `newton-cg`, `rfo`. `default` selects `lbfgs` for minima and path, and `rfo` for TS. `newton-cg` is minima-only.
@@ -302,7 +302,7 @@ Find and optimize transition state structures.
   - Growing-string image count. Overrides `--npoints`. When both are omitted, growing string uses 15
 * - `--distance-threshold`
   - strategy default
-  - growing_string: 0.1; dhs `dist_tol`: 0.5
+  - growing_string: 0.05; dhs `dist_tol`: 0.5
 * - `--step-size`
   - strategy default
   - growing_string: 0.1; dhs `large_step`: 0.2
@@ -620,7 +620,7 @@ Strategy results always include `optimized_atoms` and `strategy`. Common optiona
 
 ### Frequencies and Thermochemistry
 
-`--freq` and `calculate_frequencies=True` attach `frequency_analysis`. Translational and rotational modes are projected out in mass-weighted Eckart coordinates before diagonalization. Frequencies are in cm⁻¹, with imaginary modes negative; `FrequencyAnalysis.is_minima()` partitions negative modes into significant imaginary (`< -threshold`), moderate negative (`[-threshold, small_negative_cutoff]`), and small negative (`(small_negative_cutoff, 0)`). `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums.
+`--freq` and `calculate_frequencies=True` attach `frequency_analysis`. For full-system Hessians, translational and rotational modes are projected out in mass-weighted Eckart coordinates before diagonalization; for partial-Hessian subspace analyses (`indices=[...]`), rigid-body projection is skipped (`nfree=0`) so all `3 * len(indices)` localized modes are preserved. Frequencies are in cm⁻¹, with imaginary modes negative; `FrequencyAnalysis.is_minima()` partitions negative modes into significant imaginary (`< -threshold`), moderate negative (`[-threshold, small_negative_cutoff]`), and small negative (`(small_negative_cutoff, 0)`). `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums.
 
 `FrequencyAnalysis.calculate_hessian(method=...)` returns a Cartesian Hessian, or `None` when `method="direct_frequencies"` (frequencies only). Use `require_hessian` when a matrix is required. `Explorer.calculate_frequencies(save_hessian=True)` raises if no Hessian was produced.
 

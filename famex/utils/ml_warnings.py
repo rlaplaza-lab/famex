@@ -44,7 +44,6 @@ _NOISE_SUBSTRINGS: tuple[str, ...] = (
     "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",
     "cuequivariance",
     "weights_only",
-    "Environment variable",
     "Model is being compiled",
     "index_reduce()",
     "Profiler record function",
@@ -54,6 +53,7 @@ _NOISE_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _SUPPRESSED_LOGGER_NAMES = ("fairchem", "torch", "triton", "transformers", "e3nn")
+_PYTORCH_CHECKPOINT_BACKENDS = frozenset({"uma", "mace", "orb", "pet", "aimnet2"})
 
 
 @dataclass
@@ -88,7 +88,7 @@ def _allow_torch_legacy_checkpoint_globals() -> None:
 
 
 class VerboseFilter(logging.Filter):
-    """Filter to suppress verbose messages from ML backends."""
+    """Filter to suppress verbose non-error messages from ML backends."""
 
     SUPPRESSED_LOGGERS = [
         "numexpr.utils",
@@ -104,8 +104,11 @@ class VerboseFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         """Return True if the record should be shown."""
+        if record.levelno >= logging.ERROR:
+            return True
+
         for logger_name in self.SUPPRESSED_LOGGERS:
-            if record.name.startswith(logger_name):
+            if record.name == logger_name or record.name.startswith(f"{logger_name}."):
                 return False
 
         message = record.getMessage()
@@ -177,7 +180,7 @@ def _quiet_showwarning(
     file: TextIO | None = None,
     line: str | None = None,
 ) -> None:
-    """Drop known ML-backend noise while quiet; otherwise delegate to default."""
+    """Drop known ML-backend noise while quiet; otherwise delegate to active hook."""
     text = str(message)
     if _message_is_ml_noise(text):
         return
@@ -190,11 +193,19 @@ def _quiet_showwarning(
     if any(path in filename.replace("\\", "/") for path in noisy_paths):
         if category in (UserWarning, DeprecationWarning, FutureWarning):
             return
-    _original_showwarning(message, category, filename, lineno, file=file, line=line)
+    delegate = _original_showwarning
+    if (
+        _pre_quiet_snapshot is not None
+        and _pre_quiet_snapshot.showwarning is not _quiet_showwarning
+    ):
+        delegate = _pre_quiet_snapshot.showwarning
+    delegate(message, category, filename, lineno, file=file, line=line)
 
 
 def _silence_torch_structured_logging() -> None:
-    """Quiet torch._logging W… lines (Profiler record function, etc.)."""
+    """Quiet torch._logging W… lines once PyTorch is loaded (without eagerly importing torch)."""
+    if "torch" not in sys.modules:
+        return
     try:
         import torch._logging as torch_logging
     except ImportError:
@@ -253,6 +264,8 @@ def install_runtime_ml_filters(verbosity: int = 1) -> None:
     with _runtime_lock:
         quiet = verbosity < _ML_NOISE_VERBOSITY_THRESHOLD
         if _configured_quiet is quiet:
+            if quiet:
+                _silence_torch_structured_logging()
             return
 
         if quiet:
@@ -271,56 +284,60 @@ def install_runtime_ml_filters(verbosity: int = 1) -> None:
 @contextlib.contextmanager
 def suppress_ml_warnings() -> Generator[list[str], None, None]:
     """Context manager to suppress verbose warnings and info messages from ML backends."""
-    token = push_ml_warnings_context()
-    root_logger = logging.getLogger()
-    original_stderr = sys.stderr
-    captured_messages: list[str] = []
+    with _runtime_lock:
+        token = push_ml_warnings_context()
+        root_logger = logging.getLogger()
+        original_stderr = sys.stderr
+        captured_messages: list[str] = []
 
-    class FilteredStderr(io.TextIOBase):
-        """Filtered stderr that suppresses verbose backend messages."""
+        class FilteredStderr(io.TextIOBase):
+            """Filtered stderr that suppresses verbose backend messages."""
 
-        def __init__(self) -> None:
-            self._buffer = ""
-
-        def _emit_line(self, line: str) -> None:
-            if not _message_is_ml_noise(line):
-                if not getattr(original_stderr, "closed", False):
-                    original_stderr.write(line)
-                captured_messages.append(line)
-
-        def write(self, text: str) -> int:
-            if not text:
-                return 0
-            self._buffer += text
-            while "\n" in self._buffer:
-                line, self._buffer = self._buffer.split("\n", 1)
-                self._emit_line(line + "\n")
-            return len(text)
-
-        def flush(self) -> None:
-            if self._buffer:
-                pending = self._buffer
+            def __init__(self) -> None:
                 self._buffer = ""
-                self._emit_line(pending)
-            if not getattr(original_stderr, "closed", False):
-                original_stderr.flush()
 
-        def close(self) -> None:
-            if not self.closed:
-                self.flush()
-                super().close()
+            def _emit_line(self, line: str) -> None:
+                if not _message_is_ml_noise(line):
+                    if not getattr(original_stderr, "closed", False):
+                        original_stderr.write(line)
+                    captured_messages.append(line)
 
-    filtered_stderr = FilteredStderr()
-    try:
+            def write(self, text: str) -> int:
+                if not text:
+                    return 0
+                self._buffer += text
+                while "\n" in self._buffer:
+                    line, self._buffer = self._buffer.split("\n", 1)
+                    self._emit_line(line + "\n")
+                return len(text)
+
+            def flush(self) -> None:
+                if self._buffer:
+                    pending = self._buffer
+                    self._buffer = ""
+                    self._emit_line(pending)
+                if not getattr(original_stderr, "closed", False):
+                    original_stderr.flush()
+
+            def close(self) -> None:
+                if not self.closed:
+                    self.flush()
+                    super().close()
+
+        filtered_stderr = FilteredStderr()
         install_runtime_ml_filters(verbosity=0)
         if not any(isinstance(f, VerboseFilter) for f in root_logger.filters):
             root_logger.addFilter(VerboseFilter())
         sys.stderr = filtered_stderr
+
+    try:
         yield captured_messages
     finally:
-        filtered_stderr.flush()
-        sys.stderr = original_stderr
-        pop_ml_warnings_context(token)
+        with _runtime_lock:
+            filtered_stderr.flush()
+            if sys.stderr is filtered_stderr:
+                sys.stderr = original_stderr
+            pop_ml_warnings_context(token)
 
 
 @contextlib.contextmanager
@@ -342,7 +359,8 @@ def quiet_backend_loading(
 
     was_already_in_context = is_in_quiet_context()
     enter_quiet_context()
-    _allow_torch_legacy_checkpoint_globals()
+    if backend.lower() in _PYTORCH_CHECKPOINT_BACKENDS:
+        _allow_torch_legacy_checkpoint_globals()
 
     try:
         if show_model_info and not was_already_in_context:
@@ -352,3 +370,4 @@ def quiet_backend_loading(
             yield captured
     finally:
         exit_quiet_context()
+        _silence_torch_structured_logging()

@@ -155,7 +155,7 @@ result = explorer.run(npoints=15)
 
 ### Growing String (DE-GSM)
 
-Omitting `--npoints` and `--steps` uses 15 images and 200 steps, the same defaults as `Explorer.run` for `growing_string`. `--max-images` overrides `--npoints` when you set it.
+Omitting `--npoints` and `--steps` uses 15 images and 200 steps, the same defaults as `Explorer.run` for `growing_string` (`--distance-threshold` defaults to `0.05` for node-addition spacing and `--step-size` defaults to `0.1` for perpendicular relaxation). `--max-images` overrides `--npoints` when you set it.
 
 ```bash
 famex ts --strategy growing_string reactant.xyz --product product.xyz --npoints 20 --step-size 0.1

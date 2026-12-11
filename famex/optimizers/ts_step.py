@@ -142,6 +142,7 @@ def _restricted_prfo_step_from_eigen(
     tv_index: int,
     alpha: float,
     null_threshold: float = NULL_MODE_THRESHOLD,
+    target_radius: float | None = None,
 ) -> np.ndarray:
     """Compute RS-P-RFO step from precomputed eigenbasis gradient, skipping null modes."""
     n = len(eigenvalues)
@@ -162,6 +163,15 @@ def _restricted_prfo_step_from_eigen(
         valid = np.abs(denom) > 1e-12
         y_ot = np.zeros_like(omega_ot, dtype=float)
         y_ot[valid] = -g_ot[valid] / denom[valid]
+        # Hard case: secondary negative curvature orthogonal to gradient (denom ≈ 0).
+        if not np.all(valid):
+            degenerate = np.flatnonzero(~valid)
+            hard_idx = int(degenerate[int(np.argmin(omega_ot[degenerate]))])
+            if float(omega_ot[hard_idx]) < -null_threshold and target_radius is not None:
+                partial_sq = float(y_eigen[tv_index] ** 2 + np.dot(y_ot, y_ot))
+                rem_sq = target_radius * target_radius - partial_sq
+                if rem_sq > 0.0:
+                    y_ot[hard_idx] = float(np.sqrt(rem_sq))
         y_eigen[ot_mask] = y_ot
     return np.asarray(eigenvectors @ y_eigen, dtype=float)
 
@@ -187,13 +197,15 @@ def _alpha_for_trust_radius(
         tv_index,
         1.0,
         null_threshold=null_threshold,
+        target_radius=trust_radius,
     )
     if float(np.linalg.norm(unit_step)) <= trust_radius:
         return 1.0, unit_step
 
+    alpha_ceiling = 1e12
     alpha_min = 1.0
-    alpha_max = 1e4
-    alpha = float(np.clip(max(alpha, 1.5), alpha_min, alpha_max))
+    alpha_max: float | None = None
+    current_alpha = float(np.clip(max(alpha, 1.5), alpha_min, alpha_ceiling))
     tolerance = 0.05 * trust_radius
     best_alpha = 1.0
     best_step = unit_step
@@ -204,22 +216,27 @@ def _alpha_for_trust_radius(
             eigenvalues,
             eigenvectors,
             tv_index,
-            alpha,
+            current_alpha,
             null_threshold=null_threshold,
+            target_radius=trust_radius,
         )
-        best_alpha = alpha
+        best_alpha = current_alpha
         best_step = step
         step_norm = float(np.linalg.norm(step))
         if abs(step_norm - trust_radius) < tolerance:
             break
         if step_norm > trust_radius:
-            alpha_min = alpha
-            alpha = (alpha + alpha_max) / 2.0 if alpha_max < 1e4 else alpha * 1.5
+            alpha_min = current_alpha
+            if alpha_max is None:
+                if current_alpha >= alpha_ceiling:
+                    break
+                current_alpha = min(current_alpha * 2.0, alpha_ceiling)
+            else:
+                current_alpha = 0.5 * (current_alpha + alpha_max)
         else:
-            alpha_max = alpha
-            alpha = (alpha_min + alpha) / 2.0
-        alpha = float(np.clip(alpha, alpha_min, alpha_max))
-        if alpha_min >= alpha_max - 1e-10:
+            alpha_max = current_alpha
+            current_alpha = 0.5 * (alpha_min + current_alpha)
+        if alpha_max is not None and alpha_min >= alpha_max - 1e-10 * max(1.0, alpha_max):
             break
     return best_alpha, best_step
 
@@ -230,16 +247,15 @@ def compute_restricted_prfo_step(
     trust_radius: float,
     previous_mode: np.ndarray | None = None,
     alpha: float = 1.0,
-    max_alpha_iter: int = 20,
+    max_alpha_iter: int = 25,
+    eigendecomp: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> TSStepResult:
-    """RS-P-RFO step whose length stays within ``trust_radius``.
-
-    Uses the unrestricted P-RFO step (``alpha = 1``) when already inside the
-    trust sphere; otherwise scales ``alpha > 1`` to bring the step onto the
-    trust sphere, capping if the search still overshoots.
-    """
+    """RS-P-RFO step whose length stays within ``trust_radius``."""
     sym_hessian = symmetrize_hessian(hessian)
-    eigenvalues, eigenvectors = np.linalg.eigh(sym_hessian)
+    if eigendecomp is not None:
+        eigenvalues, eigenvectors = eigendecomp
+    else:
+        eigenvalues, eigenvectors = np.linalg.eigh(sym_hessian)
     tv_index, transition_mode, _omega_tv = select_transition_mode(
         eigenvalues,
         eigenvectors,
@@ -281,7 +297,7 @@ def compute_step_quality(actual_energy_change: float, predicted_energy_change: f
     if abs(predicted_energy_change) < 1e-12:
         if abs(actual_energy_change) < 1e-12:
             return 1.0
-        return -abs(actual_energy_change)
+        return float(1.0 - abs(actual_energy_change) / 1e-12)
     ratio = actual_energy_change / predicted_energy_change
     return float(1.0 - abs(ratio - 1.0))
 
@@ -313,20 +329,17 @@ def _assemble_dense_hessian(hessp: HessianVectorProduct, n: int) -> np.ndarray:
     return symmetrize_hessian(cols)
 
 
-def lowest_eigenpair(
+_NULL_SUBSPACE_SHIFT = 1000.0
+
+
+def _lowest_eigenpair_with_optional_dense(
     hessp: HessianVectorProduct,
     n: int,
     previous_mode: np.ndarray | None = None,
     n_iter: int = 30,
     null_threshold: float = NULL_MODE_THRESHOLD,
-) -> tuple[float, np.ndarray]:
-    """Lowest vibrational Hessian eigenpair, or the previous mode by overlap.
-
-    Uses dense diagonalization for small systems (``n <= 9``, including
-    diatomics) where ARPACK cannot separate rigid-body null modes reliably,
-    and Lanczos (``eigsh``) with ``ArpackNoConvergence`` recovery on larger
-    systems.
-    """
+    null_basis: np.ndarray | None = None,
+) -> tuple[float, np.ndarray, np.ndarray | None]:
     if n <= 0:
         raise ValueError(f"System dimension n must be positive, got {n}")
 
@@ -334,19 +347,45 @@ def lowest_eigenpair(
     if previous_mode is not None and np.linalg.norm(previous_mode) > 1e-12:
         previous = previous_mode / np.linalg.norm(previous_mode)
 
+    dense_h: np.ndarray | None = None
     if n <= _DENSE_EIGENPAIR_DIM_LIMIT:
         dense_h = _assemble_dense_hessian(hessp, n)
         eigenvalues, eigenvectors = np.linalg.eigh(dense_h)
     else:
-        op = LinearOperator((n, n), matvec=hessp, dtype=float)
-        if previous is not None:
-            v0 = previous
-        else:
-            v0 = np.random.default_rng(0).standard_normal(n)
-            v0 /= np.linalg.norm(v0)
+        has_null_basis = null_basis is not None and null_basis.size > 0
+        if has_null_basis:
+            assert null_basis is not None
 
-        # Six rigid-body modes plus the softest vibrations. eigsh needs k < n.
-        n_pairs = min(7, n - 1)
+            def _shifted_matvec(vec: np.ndarray) -> np.ndarray:
+                proj = null_basis @ (null_basis.T @ vec)
+                return np.asarray(hessp(vec) + _NULL_SUBSPACE_SHIFT * proj, dtype=float)
+
+            matvec_fn: HessianVectorProduct = _shifted_matvec
+            n_pairs = min(4, n - 1)
+        else:
+            matvec_fn = hessp
+            n_pairs = min(7, n - 1)
+
+        op = LinearOperator((n, n), matvec=matvec_fn, dtype=float)
+        v0: np.ndarray | None
+        if previous is not None:
+            v0 = previous.copy()
+            if has_null_basis:
+                assert null_basis is not None
+                v0 = project_gradient(v0, null_basis)
+                v0_norm = float(np.linalg.norm(v0))
+                v0 = v0 / v0_norm if v0_norm > 1e-12 else None
+        else:
+            v0 = None
+        if v0 is None:
+            v0 = np.random.default_rng(0).standard_normal(n)
+            if has_null_basis:
+                assert null_basis is not None
+                v0 = project_gradient(v0, null_basis)
+            v0_norm = float(np.linalg.norm(v0))
+            if v0_norm > 1e-12:
+                v0 /= v0_norm
+
         try:
             eigenvalues, eigenvectors = eigsh(
                 op, k=n_pairs, which="SA", tol=1e-4, maxiter=n_iter, v0=v0
@@ -359,6 +398,15 @@ def lowest_eigenpair(
             else:
                 dense_h = _assemble_dense_hessian(hessp, n)
                 eigenvalues, eigenvectors = np.linalg.eigh(dense_h)
+                has_null_basis = False
+        if has_null_basis:
+            assert null_basis is not None
+            # Strip any shifted null-space modes near +_NULL_SUBSPACE_SHIFT if all free modes were >= +1000
+            overlaps = np.linalg.norm(null_basis.T @ eigenvectors, axis=0)
+            free_cols = overlaps < 0.5
+            if np.any(free_cols):
+                eigenvalues = eigenvalues[free_cols]
+                eigenvectors = eigenvectors[:, free_cols]
         order = np.argsort(eigenvalues)
         eigenvalues = eigenvalues[order]
         eigenvectors = eigenvectors[:, order]
@@ -368,6 +416,26 @@ def lowest_eigenpair(
         eigenvectors,
         previous,
         null_threshold=null_threshold,
+    )
+    return eigenvalue, mode, dense_h
+
+
+def lowest_eigenpair(
+    hessp: HessianVectorProduct,
+    n: int,
+    previous_mode: np.ndarray | None = None,
+    n_iter: int = 30,
+    null_threshold: float = NULL_MODE_THRESHOLD,
+    null_basis: np.ndarray | None = None,
+) -> tuple[float, np.ndarray]:
+    """Lowest vibrational Hessian eigenpair, or the previous mode by overlap."""
+    eigenvalue, mode, _dense_h = _lowest_eigenpair_with_optional_dense(
+        hessp,
+        n,
+        previous_mode=previous_mode,
+        n_iter=n_iter,
+        null_threshold=null_threshold,
+        null_basis=null_basis,
     )
     return eigenvalue, mode
 
@@ -432,24 +500,52 @@ def compute_matrix_free_ts_step(
     trust_radius: float,
     previous_mode: np.ndarray | None = None,
     subproblem: str = "krylov",
+    null_basis: np.ndarray | None = None,
+    cached_eigenpair: tuple[float, np.ndarray, np.ndarray | None] | None = None,
 ) -> TSStepResult:
     """Matrix-free TS step via lowest eigenpair + image-Hessian trust-region solve."""
     n = len(gradient)
-    lambda_min, mode = lowest_eigenpair(hessp, n, previous_mode=previous_mode)
+    if cached_eigenpair is not None:
+        lambda_min, mode, dense_h = cached_eigenpair
+    else:
+        lambda_min, mode, dense_h = _lowest_eigenpair_with_optional_dense(
+            hessp, n, previous_mode=previous_mode, null_basis=null_basis
+        )
     mode_norm = np.linalg.norm(mode)
     if mode_norm > 1e-12:
         mode = mode / mode_norm
 
-    image_gradient, image_hessp = build_image_operators(hessp, gradient, lambda_min, mode)
+    effective_hessp: HessianVectorProduct = (
+        (lambda vec: dense_h @ vec) if dense_h is not None else hessp
+    )
+
+    # Shift null/frozen modes positively in the image trust-region subproblem so Krylov/CG
+    # never drifts along rigid-body or frozen directions.
+    if null_basis is not None and null_basis.size > 0:
+        nb = null_basis
+
+        def _tr_shifted_hessp(vec: np.ndarray) -> np.ndarray:
+            return np.asarray(
+                effective_hessp(vec) + _NULL_SUBSPACE_SHIFT * (nb @ (nb.T @ vec)),
+                dtype=float,
+            )
+
+        tr_base_hessp: HessianVectorProduct = _tr_shifted_hessp
+    else:
+        tr_base_hessp = effective_hessp
+
+    image_gradient, image_hessp = build_image_operators(tr_base_hessp, gradient, lambda_min, mode)
     step = solve_trust_region_subproblem(
         image_gradient,
         hessp=image_hessp,
         trust_radius=trust_radius,
         subproblem=subproblem,
     )
+    if null_basis is not None and null_basis.size > 0:
+        step = project_gradient(step, null_basis)
 
     # Predicted change uses the real (projected) quadratic model, not the image model.
-    predicted = _predict_energy_change(step, gradient, hessp)
+    predicted = _predict_energy_change(step, gradient, effective_hessp)
 
     return TSStepResult(
         step=step,

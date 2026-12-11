@@ -6,12 +6,13 @@ from pathlib import Path
 
 class TestPackageDependencies:
     def test_core_dependencies_importable(self):
-        # Core dependencies: ase, numpy, click, requests, sella, molsymm
+        # Core dependencies: ase, numpy, scipy, click, requests, sella, molsymm
         import ase  # noqa: F401
         import click  # noqa: F401
         import molsymm  # noqa: F401
         import numpy  # noqa: F401
         import requests  # noqa: F401
+        import scipy  # noqa: F401
         import sella  # noqa: F401
 
     def test_famex_package_importable(self):

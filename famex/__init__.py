@@ -31,9 +31,7 @@ __author__ = "FAMEX Development Team"
 import os as _os
 
 _os.environ.setdefault("MPLBACKEND", "Agg")
-# Some environments still try to connect to X; empty DISPLAY helps prevent that
-_os.environ.setdefault("DISPLAY", "")
-# Qt-based backends should also be disabled
+# Qt-based backends should also be headless when unset without forcing DISPLAY=""
 _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 # Quiet FairChem/torch/triton noise as soon as famex is imported (verbosity < 2).

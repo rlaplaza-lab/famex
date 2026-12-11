@@ -8,6 +8,8 @@ import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms
 
+from famex.utils.hessian_ops import optional_int
+
 
 def fixed_atom_indices(atoms: Atoms) -> np.ndarray:
     """Atom indices held fixed by any ``FixAtoms`` constraint on ``atoms``."""
@@ -24,10 +26,26 @@ def mode_atom_indices(
     frequency_result: dict[str, Any],
 ) -> list[int] | None:
     """Map normal-mode rows to atom indices, including partial Hessian analyses."""
-    indices = frequency_result.get("indices")
-    if indices is not None and normal_modes.shape[0] == 3 * len(indices):
-        return [int(index) for index in indices]
+    modes_arr = np.asarray(normal_modes)
+    if modes_arr.ndim != 2 or n_atoms < 0:
+        return None
 
-    if normal_modes.shape[0] == 3 * n_atoms:
+    indices = frequency_result.get("indices")
+    if indices is not None:
+        if not isinstance(indices, (list, tuple, np.ndarray)):
+            return None
+        if modes_arr.shape[0] != 3 * len(indices):
+            return None
+        resolved: list[int] = []
+        for raw_idx in indices:
+            parsed = optional_int(raw_idx)
+            if parsed is None or parsed < 0 or parsed >= n_atoms:
+                return None
+            resolved.append(parsed)
+        if len(set(resolved)) != len(resolved):
+            return None
+        return resolved
+
+    if modes_arr.shape[0] == 3 * n_atoms:
         return list(range(n_atoms))
     return None
