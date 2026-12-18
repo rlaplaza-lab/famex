@@ -52,7 +52,11 @@ def _constrained_tangential_force(
     forces: np.ndarray,
     radial_vec: np.ndarray,
 ) -> np.ndarray:
-    tangential = _project_orthogonal_to_vector(forces, radial_vec)
+    active_forces = np.asarray(forces, dtype=float).copy()
+    active_radial = np.asarray(radial_vec, dtype=float).copy()
+    apply_holonomic_force_constraints(atoms, active_forces)
+    apply_holonomic_force_constraints(atoms, active_radial)
+    tangential = _project_orthogonal_to_vector(active_forces, active_radial)
     apply_holonomic_force_constraints(atoms, tangential)
     return tangential
 

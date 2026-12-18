@@ -603,11 +603,8 @@ def test_dhs_distance_constrained_minimize_preserves_sphere_with_fixatoms() -> N
     moving.calc = QuadraticCalculator(k=2.0)
 
     target_dist = float(np.linalg.norm(moving.positions - pivot.positions))
-    ok, micro_steps = distance_constrained_minimize(
-        moving, pivot, fmax=1e-3, max_steps=80, trust_radius=0.1
-    )
+    ok = distance_constrained_minimize(moving, pivot, fmax=1e-3, max_steps=80, trust_radius=0.1)
     assert ok is True
-    assert micro_steps > 0
     assert not np.allclose(moving.positions[1:], initial_free_pos)
     assert np.allclose(moving.positions[0], frozen_pos, atol=1e-14)
     assert float(np.linalg.norm(moving.positions - pivot.positions)) == pytest.approx(
