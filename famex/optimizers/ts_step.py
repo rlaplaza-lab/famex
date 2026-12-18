@@ -454,7 +454,7 @@ def build_image_operators(
     def image_hessp(vec: np.ndarray) -> np.ndarray:
         hv = hessp(vec)
         v_dot = float(np.dot(vec, mode))
-        return hv - 2.0 * lambda_min * v_dot * mode
+        return np.asarray(hv - 2.0 * lambda_min * v_dot * mode, dtype=np.float64)
 
     return image_gradient, image_hessp
 

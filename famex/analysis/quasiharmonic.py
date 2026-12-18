@@ -85,13 +85,13 @@ def _as_frequency_array(frequencies: np.ndarray) -> np.ndarray:
 
 def _scale_frequencies(frequencies: np.ndarray, freq_scale_factor: float = 1.0) -> np.ndarray:
     scale = require_positive_float("freq_scale_factor", freq_scale_factor)
-    return _as_frequency_array(frequencies) * scale
+    return np.asarray(_as_frequency_array(frequencies) * scale, dtype=np.float64)
 
 
 def vibrational_thermal_factor(frequencies_cm1: np.ndarray, temperature: float) -> np.ndarray:
     """Return x = hν/kT for frequencies in cm^-1."""
     temp = require_positive_float("temperature", temperature)
-    return HC_OVER_KB * _as_frequency_array(frequencies_cm1) / temp
+    return np.asarray(HC_OVER_KB * _as_frequency_array(frequencies_cm1) / temp, dtype=np.float64)
 
 
 def _rrho_entropy_from_x(x: np.ndarray) -> np.ndarray:

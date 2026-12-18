@@ -573,7 +573,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
 
     def gradient(self, x: np.ndarray) -> np.ndarray:
         """Gradient of objective function (negative forces)."""
-        return self._cartesian_gradient(x) / self.alpha
+        return np.asarray(self._cartesian_gradient(x) / self.alpha, dtype=np.float64)
 
     def hessian_func(self, x: np.ndarray) -> np.ndarray:
         """Compute Hessian matrix with adaptive updates and BFGS approximation."""
@@ -689,8 +689,8 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             effective[frozen_dofs, :] = 0.0
             effective[:, frozen_dofs] = 0.0
             effective[frozen_dofs, frozen_dofs] = 1.0
-            return effective / self.alpha
-        return self.hessian / self.alpha
+            return np.asarray(effective / self.alpha, dtype=np.float64)
+        return np.asarray(self.hessian / self.alpha, dtype=np.float64)
 
     def _get_current_fmax(self) -> float:
         return max_atomic_force(self._constrained_forces())

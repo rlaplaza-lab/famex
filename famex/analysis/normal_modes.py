@@ -49,8 +49,8 @@ def convert_frequency_unit(frequencies: np.ndarray, unit: str) -> np.ndarray:
     if unit == "cm-1":
         return frequencies
     if unit == "meV":
-        return frequencies * units.invcm * 1000
+        return np.asarray(frequencies * units.invcm * 1000, dtype=np.float64)
     if unit == "THz":
-        return frequencies * SPEED_OF_LIGHT / 1e12
+        return np.asarray(frequencies * SPEED_OF_LIGHT / 1e12, dtype=np.float64)
     msg = f"Unknown frequency unit: {unit} (supported units: cm-1, meV, THz)"
     raise ValueError(msg)

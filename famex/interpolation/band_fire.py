@@ -213,7 +213,7 @@ class _FIREBandStepper:
         max_atom = float(np.max(np.linalg.norm(dr, axis=1))) if dr.size > 0 else 0.0
         if max_atom > self.maxstep:
             dr = self.maxstep * dr / max_atom
-        return (r + dr).ravel()
+        return np.asarray((r + dr).ravel(), dtype=np.float64)
 
 
 def run_interior_fire_relaxation(

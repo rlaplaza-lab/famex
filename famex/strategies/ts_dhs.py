@@ -44,7 +44,7 @@ def _project_orthogonal_to_vector(force: np.ndarray, vector: np.ndarray) -> np.n
         return np.asarray(force, dtype=float).copy()
     unit = vec / norm
     f = np.asarray(force, dtype=float).ravel()
-    return (f - float(np.dot(f, unit)) * unit).reshape(force.shape)
+    return np.asarray((f - float(np.dot(f, unit)) * unit).reshape(force.shape), dtype=np.float64)
 
 
 def _constrained_tangential_force(
