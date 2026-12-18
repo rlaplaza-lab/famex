@@ -8,15 +8,15 @@ from ase.io import read
 from click.testing import CliRunner
 
 import famex
+from famex.backends.availability import is_backend_available
 from famex.cli import main
-from famex.optimizers.ase_wrappers import VerboseSella
-from famex.potentials.mock_potential import MockCalculator
+from famex.io.structure_load import load_structure_or_smiles
 from famex.utils.logging import get_famex_log_level
-from tests.test_constants import COMPREHENSIVE_STEPS, DEFAULT_FMAX, LOOSE_FMAX, QUICK_STEPS
-from tests.test_utils import (
+from tests.constants import COMPREHENSIVE_STEPS, DEFAULT_FMAX, LOOSE_FMAX, QUICK_STEPS
+from tests.helpers import (
     BackendTestRunner,
+    ResultHandler,
     StandardTestAssertions,
-    TestResultHandler,
     requires_backend,
 )
 
@@ -476,7 +476,7 @@ class TestBackendMinimaIntegration:
                 fmax=DEFAULT_FMAX,
                 steps=COMPREHENSIVE_STEPS,
             )
-            processed = TestResultHandler.process_result(result, backend)
+            processed = ResultHandler.process_result(result, backend)
             StandardTestAssertions.assert_optimization_result(processed)
             StandardTestAssertions.assert_reasonable_geometry(processed["optimized_atoms"], backend)
 
@@ -493,22 +493,6 @@ class TestBackendMinimaIntegration:
 
 
 class TestBackendTransitionStateIntegration:
-    def test_ts_explorer_rejects_mock(self, water_dissociation_ts_guess):
-        atoms = water_dissociation_ts_guess.copy()
-        explorer = famex.Explorer(atoms=atoms, backend="mock", target="ts", strategy="local")
-        with pytest.raises(ValueError, match="not suitable"):
-            explorer.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
-
-    def test_sella_ts_optimizer_smoke(self, water_dissociation_ts_guess):
-        atoms = water_dissociation_ts_guess.copy()
-        atoms.calc = MockCalculator()
-        opt = VerboseSella(atoms, logfile=None, verbose=0)
-        opt.run(fmax=1e-6, steps=QUICK_STEPS)
-
-        assert np.isfinite(atoms.get_potential_energy())
-        assert np.all(np.isfinite(atoms.get_forces()))
-        assert opt.get_number_of_steps() >= 1
-
     @pytest.mark.slow
     @pytest.mark.integration
     @requires_backend("uma")
@@ -516,7 +500,7 @@ class TestBackendTransitionStateIntegration:
         atoms = water_dissociation_ts_guess.copy()
         explorer = famex.Explorer(atoms=atoms, backend="uma", target="ts", strategy="local")
         result = explorer.run(fmax=LOOSE_FMAX, steps=COMPREHENSIVE_STEPS)
-        processed = TestResultHandler.process_result(result, "uma")
+        processed = ResultHandler.process_result(result, "uma")
         StandardTestAssertions.assert_optimization_result(processed)
         StandardTestAssertions.assert_reasonable_geometry(processed["optimized_atoms"], "uma")
 
@@ -525,21 +509,39 @@ class TestBackendTransitionStateIntegration:
         assert oh1 > 0.5
         assert oh2 > 0.5
 
+    @pytest.mark.slow
+    @pytest.mark.integration
+    def test_minima_smiles_when_mlip_present(self, tmp_path) -> None:
+        pytest.importorskip("pysmiles")
+        if is_backend_available("uma"):
+            backend = "uma"
+        elif is_backend_available("pet"):
+            backend = "pet"
+        else:
+            pytest.skip("neither UMA nor PET is installed")
 
-class TestBackendPathIntegration:
-    def test_mock_neb_smoke(self, water_molecule):
-        reactant = water_molecule.copy()
-        product = water_molecule.copy()
-        product.positions[2] += (1.5, 0.0, 0.0)
-
-        explorer = famex.Explorer(
-            atoms=reactant,
-            backend="mock",
-            target="path",
-            strategy="neb",
+        out = tmp_path / "water.xyz"
+        result = CLI_RUNNER.invoke(
+            main,
+            [
+                "minima",
+                "--strategy",
+                "local",
+                "O",
+                "--output",
+                str(out),
+                "--backend",
+                backend,
+                "--device",
+                "cpu",
+                "--fmax",
+                str(DEFAULT_FMAX),
+                "--steps",
+                "100",
+            ],
         )
-        explanation = explorer.explain_run()
-        assert explanation["valid"] is True
-        assert explanation["strategy"] == "neb"
-        assert explanation["strategy_type"] == "multi-structure"
-        assert "runner" in explanation
+        assert result.exit_code == 0, result.output
+        loaded = load_structure_or_smiles(str(out))
+        assert len(loaded) == 3
+        oh = float(np.linalg.norm(loaded.positions[0] - loaded.positions[1]))
+        assert 0.85 < oh < 1.15

@@ -26,18 +26,6 @@ from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 
 
 @pytest.fixture
-def water_c2v() -> Atoms:
-    return Atoms(
-        "OHH",
-        positions=[
-            [0.0, 0.0, 0.1173],
-            [0.0, 0.7572, -0.4692],
-            [0.0, -0.7572, -0.4692],
-        ],
-    )
-
-
-@pytest.fixture
 def near_c2v_water() -> Atoms:
     return Atoms(
         "OHH",
@@ -428,3 +416,21 @@ def test_symmetry_fd_unconstrained_under_fix_atoms(water_c2v: Atoms) -> None:
         atoms_fixed, ds, calculator=EMT(), batch=False, molecular_symmetry=sym
     )
     np.testing.assert_allclose(h_fixed, h_free, atol=1e-10, rtol=1e-10)
+
+
+def test_explorer_load_structure_refreshes_symmetry(water_c2v: Atoms) -> None:
+    chiral = Atoms(
+        "CHClFBr",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.09],
+            [1.6, 0.0, -0.4],
+            [-0.7, 1.2, -0.4],
+            [-0.8, -1.5, -0.5],
+        ],
+    )
+    exp = Explorer(water_c2v.copy(), backend="mock", symmetry=True)
+    assert exp.molecular_symmetry.resolved_point_group == "C2v"
+    exp.load_structure(chiral)
+    assert exp.molecular_symmetry.resolved_point_group == "C1"
+    assert exp.calculator_manager.molecular_symmetry is exp.molecular_symmetry

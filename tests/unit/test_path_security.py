@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 
 import pytest
 
 from famex.utils.path_security import (
     PathSecurityError,
+    atomic_temp_path,
+    atomic_write_bytes,
+    atomic_write_text,
     has_unsafe_components,
     is_safe_relative_path,
     sanitize_filename,
@@ -123,112 +125,107 @@ class TestSanitizeFilename:
 class TestValidateSafePath:
     """Tests for validate_safe_path function."""
 
-    def test_valid_relative_path(self):
+    def test_valid_relative_path(self, tmp_path: Path):
         """Test that valid relative paths are accepted."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_file = Path(tmpdir) / "test.txt"
-            test_file.write_text("test")
+        test_file = tmp_path / "test.txt"
+        test_file.write_text("test")
 
-            # Should work with base_dir
-            result = validate_safe_path("test.txt", base_dir=tmpdir)
-            assert result == test_file.resolve()
-            assert result.exists()
+        result = validate_safe_path("test.txt", base_dir=tmp_path)
+        assert result == test_file.resolve()
+        assert result.exists()
 
     def test_rejects_null_bytes(self):
         """Test that null bytes are rejected."""
         with pytest.raises(PathSecurityError, match="null bytes"):
             validate_safe_path("file\x00name.txt")
 
-    def test_rejects_absolute_paths_by_default(self):
+    def test_rejects_absolute_paths_by_default(self, tmp_path: Path):
         """Test that absolute paths are rejected by default."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            abs_path = Path(tmpdir) / "test.txt"
-            abs_path.write_text("test")
+        abs_path = tmp_path / "test.txt"
+        abs_path.write_text("test")
 
-            with pytest.raises(PathSecurityError, match="Absolute paths not allowed"):
-                validate_safe_path(str(abs_path), allow_absolute=False)
+        with pytest.raises(PathSecurityError, match="Absolute paths not allowed"):
+            validate_safe_path(str(abs_path), allow_absolute=False)
 
-    def test_allows_absolute_paths_when_requested(self):
+    def test_allows_absolute_paths_when_requested(self, tmp_path: Path):
         """Test that absolute paths are allowed when requested."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_file = Path(tmpdir) / "test.txt"
-            test_file.write_text("test")
+        test_file = tmp_path / "test.txt"
+        test_file.write_text("test")
 
-            result = validate_safe_path(str(test_file), allow_absolute=True)
-            assert result == test_file.resolve()
+        result = validate_safe_path(str(test_file), allow_absolute=True)
+        assert result == test_file.resolve()
 
-    def test_path_traversal_within_base_dir(self):
+    def test_path_traversal_within_base_dir(self, tmp_path: Path):
         """Test that path traversal attempts are blocked."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base_dir = Path(tmpdir) / "base"
-            base_dir.mkdir()
-            (base_dir / "allowed.txt").write_text("test")
+        base_dir = tmp_path / "base"
+        base_dir.mkdir()
+        (base_dir / "allowed.txt").write_text("test")
 
-            # Valid path within base_dir
-            result = validate_safe_path("allowed.txt", base_dir=base_dir)
-            assert result.exists()
+        result = validate_safe_path("allowed.txt", base_dir=base_dir)
+        assert result.exists()
 
-            # Path traversal should be blocked
-            with pytest.raises(PathSecurityError, match="attempts to escape"):
-                validate_safe_path("../allowed.txt", base_dir=base_dir)
+        with pytest.raises(PathSecurityError, match="attempts to escape"):
+            validate_safe_path("../allowed.txt", base_dir=base_dir)
 
-            # Absolute path outside base_dir should be blocked
-            outside_file = Path(tmpdir) / "outside.txt"
-            outside_file.write_text("test")
-            with pytest.raises(PathSecurityError, match="attempts to escape"):
-                validate_safe_path(str(outside_file), base_dir=base_dir)
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("test")
+        with pytest.raises(PathSecurityError, match="attempts to escape"):
+            validate_safe_path(str(outside_file), base_dir=base_dir)
 
-    def test_must_exist_validation(self):
+    def test_symlink_escape_within_base_dir(self, tmp_path: Path):
+        """Test that symlinks escaping base_dir are rejected."""
+        base_dir = tmp_path / "base"
+        base_dir.mkdir()
+        outside = tmp_path / "outside.txt"
+        outside.write_text("secret")
+        link = base_dir / "evil_link"
+        link.symlink_to(outside)
+
+        with pytest.raises(PathSecurityError, match="attempts to escape"):
+            validate_safe_path(link, base_dir=base_dir, must_exist=False)
+
+    def test_must_exist_validation(self, tmp_path: Path):
         """Test must_exist parameter."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # Non-existent file should raise error when must_exist=True
-            with pytest.raises(PathSecurityError, match="does not exist"):
-                validate_safe_path("nonexistent.txt", base_dir=tmpdir, must_exist=True)
+        with pytest.raises(PathSecurityError, match="does not exist"):
+            validate_safe_path("nonexistent.txt", base_dir=tmp_path, must_exist=True)
 
-            # Should work when must_exist=False
-            result = validate_safe_path(
-                "nonexistent.txt",
-                base_dir=tmpdir,
-                must_exist=False,
-            )
-            assert result == (Path(tmpdir) / "nonexistent.txt").resolve()
+        result = validate_safe_path(
+            "nonexistent.txt",
+            base_dir=tmp_path,
+            must_exist=False,
+        )
+        assert result == (tmp_path / "nonexistent.txt").resolve()
 
-    def test_path_resolution(self):
+    def test_path_resolution(self, tmp_path: Path):
         """Test that paths are properly resolved."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base_dir = Path(tmpdir) / "base"
-            base_dir.mkdir()
-            subdir = base_dir / "subdir"
-            subdir.mkdir()
-            (subdir / "file.txt").write_text("test")
+        base_dir = tmp_path / "base"
+        subdir = base_dir / "subdir"
+        subdir.mkdir(parents=True)
+        (subdir / "file.txt").write_text("test")
 
-            # Using relative path should resolve correctly
-            result = validate_safe_path("subdir/file.txt", base_dir=base_dir)
-            assert result == (subdir / "file.txt").resolve()
-            assert result.exists()
+        result = validate_safe_path("subdir/file.txt", base_dir=base_dir)
+        assert result == (subdir / "file.txt").resolve()
+        assert result.exists()
 
     def test_invalid_path_type(self):
         """Test that invalid path types raise PathSecurityError."""
         with pytest.raises(PathSecurityError, match="Invalid path"):
             validate_safe_path(None)  # type: ignore[arg-type]
 
-    def test_path_with_base_dir_absolute(self):
+    def test_path_with_base_dir_absolute(self, tmp_path: Path):
         """Test validation with base_dir when path is absolute."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base_dir = Path(tmpdir) / "base"
-            base_dir.mkdir()
+        base_dir = tmp_path / "base"
+        base_dir.mkdir()
 
-            # Absolute path within base_dir should work
-            test_file = base_dir / "test.txt"
-            test_file.write_text("test")
-            result = validate_safe_path(str(test_file), base_dir=base_dir)
-            assert result == test_file.resolve()
+        test_file = base_dir / "test.txt"
+        test_file.write_text("test")
+        result = validate_safe_path(str(test_file), base_dir=base_dir)
+        assert result == test_file.resolve()
 
-            # Absolute path outside base_dir should fail
-            outside_file = Path(tmpdir) / "outside.txt"
-            outside_file.write_text("test")
-            with pytest.raises(PathSecurityError, match="attempts to escape"):
-                validate_safe_path(str(outside_file), base_dir=base_dir)
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("test")
+        with pytest.raises(PathSecurityError, match="attempts to escape"):
+            validate_safe_path(str(outside_file), base_dir=base_dir)
 
 
 class TestIsSafeRelativePath:
@@ -305,3 +302,36 @@ class TestPathSecurityError:
         """Test that exception message is correct."""
         error = PathSecurityError("Unsafe path detected")
         assert str(error) == "Unsafe path detected"
+
+
+class TestAtomicWrites:
+    def test_atomic_write_bytes_and_text_round_trip(self, tmp_path: Path):
+        bin_target = tmp_path / "payload.bin"
+        atomic_write_bytes(bin_target, b"first")
+        assert bin_target.read_bytes() == b"first"
+        atomic_write_bytes(bin_target, b"second")
+        assert bin_target.read_bytes() == b"second"
+
+        txt_target = tmp_path / "payload.json"
+        atomic_write_text(txt_target, '{"ok": true}')
+        assert txt_target.read_text(encoding="utf-8") == '{"ok": true}'
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_atomic_write_rejects_symlink_and_preserves_target(self, tmp_path: Path):
+        real = tmp_path / "real.txt"
+        real.write_text("untouched", encoding="utf-8")
+        link = tmp_path / "link.txt"
+        link.symlink_to(real)
+
+        with pytest.raises(PathSecurityError, match="symlink"):
+            atomic_write_text(link, "overwritten")
+        assert real.read_text(encoding="utf-8") == "untouched"
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_atomic_temp_path_cleans_up_temp_file_on_error(self, tmp_path: Path):
+        target = tmp_path / "out.xyz"
+        with pytest.raises(RuntimeError, match="boom"), atomic_temp_path(target) as tmp_file:
+            tmp_file.write_text("partial", encoding="utf-8")
+            raise RuntimeError("boom")
+        assert not target.exists()
+        assert list(tmp_path.glob("*.tmp")) == []

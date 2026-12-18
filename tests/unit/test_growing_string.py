@@ -6,12 +6,13 @@ from ase import Atoms
 
 from famex.core.explorer import Explorer
 from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
-from tests.test_constants import (
+from tests.constants import (
     COMPREHENSIVE_STEPS,
     DEFAULT_STEPS,
     QUICK_STEPS_EXTENDED,
     VERY_LOOSE_FMAX,
 )
+from tests.helpers import QuadraticCalculator
 
 
 class TestGrowingStringMethod:
@@ -529,3 +530,33 @@ class TestGrowingStringGeometry:
         explorer.calculate_frequencies.assert_called_once()
         assert result["free_energy_correction"] == pytest.approx(0.123)
         assert result["ts_validation"]["is_transition_state"] is True
+
+    def test_fully_grown_tangent_and_simultaneous_reparam_and_peak_ranking(self) -> None:
+        gs = MultiStructureGrowingStringStrategy(explorer=None)
+        gs.max_nodes = 5
+        gs.sk = 1.0 / (gs.max_nodes - 1)
+        imgs = [
+            Atoms("H2", positions=[[0.0, 0.0, 0.0], [float(x), 0.0, 0.0]])
+            for x in (0.0, 0.2, 0.9, 1.7, 2.0)
+        ]
+        for idx, e_val in enumerate((0.0, 0.4, 1.2, 0.5, 0.1)):
+            imgs[idx].calc = QuadraticCalculator(k=e_val + 0.1)
+        gs.left_string = [imgs[0], imgs[1], imgs[2]]
+        gs.right_string = [imgs[4], imgs[3]]
+        gs._set_images_from_strings()
+        assert gs.fully_grown is True
+
+        t2 = gs.get_tangent(2)
+        assert np.linalg.norm(t2) == pytest.approx(1.0)
+        assert abs(float(t2.reshape(-1, 3)[1, 0])) > 0.99
+
+        gs.reparam_cart(np.linspace(0.0, 1.0, len(gs.images)))
+        spacings = [
+            float(np.linalg.norm(gs.images[i + 1].positions - gs.images[i].positions))
+            for i in range(len(gs.images) - 1)
+        ]
+        np.testing.assert_allclose(spacings, [0.5, 0.5, 0.5, 0.5], atol=1e-12)
+
+        ranked = gs._rank_ts_guess_candidates(gs.images, [0.0, 0.9, 0.4, 0.85, 0.1])
+        assert ranked[0][0] == 1
+        assert ranked[1][0] == 3

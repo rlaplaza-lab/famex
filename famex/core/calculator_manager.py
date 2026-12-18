@@ -16,6 +16,7 @@ from famex.backends.constants import (
     BACKEND_SO3LR,
     BACKEND_TBLITE,
     BACKEND_UMA,
+    DEFAULT_AIMNET2_MODEL,
     DEFAULT_MACE_MODEL,
     DEFAULT_ORB_MODEL,
     DEFAULT_PET_MODEL,
@@ -23,11 +24,13 @@ from famex.backends.constants import (
     DEFAULT_SO3LR_MODEL,
     DEFAULT_TBLITE_MODEL,
     DEFAULT_UMA_MODEL,
-    DEFAULT_UMA_TASK,
 )
 from famex.backends.registry import calculator_registry, create_calculator
 from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
     check_electron_spin_parity,
+    effective_uma_default_spin,
     ensure_atoms_charge_spin,
     extract_charge_spin_from_atoms,
 )
@@ -47,8 +50,8 @@ class CalculatorManager:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         verbose: int = 1,
         task_name: str | None = None,
         dftd3_functional: str | None = None,
@@ -70,13 +73,8 @@ class CalculatorManager:
         self._created_calculators: list[Any] = []
 
     def _effective_default_spin(self) -> int:
-        if (
-            self.backend.lower() == BACKEND_UMA
-            and self.task_name is not None
-            and self.task_name.strip().lower() != DEFAULT_UMA_TASK
-            and self.default_spin == 1
-        ):
-            return 0
+        if self.backend.lower() == BACKEND_UMA and self.task_name is not None:
+            return effective_uma_default_spin(self.task_name, self.default_spin)
         return self.default_spin
 
     def get_effective_model_name(self) -> str:
@@ -87,7 +85,7 @@ class CalculatorManager:
         if backend_lower == BACKEND_UMA:
             return DEFAULT_UMA_MODEL
         if backend_lower == BACKEND_AIMNET2:
-            return self.model_path or BACKEND_AIMNET2
+            return self.model_path or DEFAULT_AIMNET2_MODEL
         if backend_lower == BACKEND_MACE:
             return DEFAULT_MACE_MODEL
         if backend_lower == BACKEND_ORB:

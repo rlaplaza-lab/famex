@@ -7,14 +7,15 @@ from typing import Any
 from ase import Atoms
 from ase.constraints import FixConstraint
 
+from famex.constraints.constants import (
+    MANAGED_CONSTRAINT_ATTR,
+    MANAGED_CONSTRAINT_TOKEN_ATTR,
+)
 from famex.constraints.parser import parse_constraints
-
-_MANAGED_ATTR = "_famex_managed"
-_MANAGED_TOKEN_ATTR = "_famex_manager_token"
 
 
 def _is_managed_constraint(constraint: Any) -> bool:
-    return getattr(constraint, _MANAGED_ATTR, False) is True
+    return getattr(constraint, MANAGED_CONSTRAINT_ATTR, False) is True
 
 
 class ConstraintManager:
@@ -55,7 +56,7 @@ class ConstraintManager:
         existing = list(getattr(atoms, "constraints", []) or [])
         managed_existing = [c for c in existing if _is_managed_constraint(c)]
         if managed_existing and all(
-            getattr(c, _MANAGED_TOKEN_ATTR, None) == spec_token for c in managed_existing
+            getattr(c, MANAGED_CONSTRAINT_TOKEN_ATTR, None) == spec_token for c in managed_existing
         ):
             return existing
 
@@ -68,8 +69,8 @@ class ConstraintManager:
             if id(constraint) in user_ids:
                 continue
             try:
-                setattr(constraint, _MANAGED_ATTR, True)
-                setattr(constraint, _MANAGED_TOKEN_ATTR, spec_token)
+                setattr(constraint, MANAGED_CONSTRAINT_ATTR, True)
+                setattr(constraint, MANAGED_CONSTRAINT_TOKEN_ATTR, spec_token)
             except AttributeError:
                 pass
         return all_constraints

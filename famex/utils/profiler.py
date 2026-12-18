@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, cast
 
-from famex.utils.device import is_cuda_available
+from famex.utils.device import BYTES_PER_MB, is_cuda_available
 
 
 def _psutil_error_types() -> tuple[type[BaseException], ...]:
@@ -141,7 +141,7 @@ class PerformanceProfiler:
             process = self._get_process()
             if process is not None:
                 ram_info = process.memory_info()
-                ram_mb = ram_info.rss / 1024 / 1024  # Convert to MB
+                ram_mb = ram_info.rss / BYTES_PER_MB  # Convert to MB
                 ram_percent = process.memory_percent()
         except _psutil_error_types():
             ram_mb = 0.0
@@ -156,7 +156,7 @@ class PerformanceProfiler:
 
                 if torch.cuda.is_available():
                     allocated = torch.cuda.memory_allocated()
-                    gpu_mb = allocated / 1024 / 1024  # Convert to MB
+                    gpu_mb = allocated / BYTES_PER_MB  # Convert to MB
                     props = torch.cuda.get_device_properties(torch.cuda.current_device())
                     raw_total = getattr(props, "total_memory", 0)
                     total_mem = (
@@ -291,7 +291,7 @@ class PerformanceProfiler:
 
             stats = {
                 "cpu_percent": cpu_percent,
-                "process_memory_mb": process.memory_info().rss / 1024 / 1024,
+                "process_memory_mb": process.memory_info().rss / BYTES_PER_MB,
                 "process_memory_percent": process.memory_percent(),
             }
 
@@ -299,8 +299,8 @@ class PerformanceProfiler:
             system_memory = psutil.virtual_memory()
             stats.update(
                 {
-                    "system_memory_total_mb": system_memory.total / 1024 / 1024,
-                    "system_memory_available_mb": system_memory.available / 1024 / 1024,
+                    "system_memory_total_mb": system_memory.total / BYTES_PER_MB,
+                    "system_memory_available_mb": system_memory.available / BYTES_PER_MB,
                     "system_memory_percent": system_memory.percent,
                 },
             )
@@ -311,8 +311,10 @@ class PerformanceProfiler:
 
                     stats.update(
                         {
-                            "gpu_memory_allocated_mb": torch.cuda.memory_allocated() / 1024 / 1024,
-                            "gpu_memory_cached_mb": torch.cuda.memory_reserved() / 1024 / 1024,
+                            "gpu_memory_allocated_mb": (
+                                torch.cuda.memory_allocated() / BYTES_PER_MB
+                            ),
+                            "gpu_memory_cached_mb": torch.cuda.memory_reserved() / BYTES_PER_MB,
                             "gpu_device_count": torch.cuda.device_count(),
                         },
                     )

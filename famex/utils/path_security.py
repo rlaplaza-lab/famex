@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import tempfile
+from collections.abc import Generator
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from famex.core.exceptions import FAMEXError
@@ -180,8 +183,68 @@ def validate_output_path(output_file: str | Path) -> Path:
     return output_path
 
 
+@contextlib.contextmanager
+def atomic_temp_path(
+    target: Path,
+    *,
+    symlink_error_msg: str | None = None,
+) -> Generator[Path, None, None]:
+    """Yield a sibling temp ``Path`` and atomically ``os.replace`` onto ``target``."""
+    err_msg = symlink_error_msg or f"Refusing to write through symlink: {target}"
+    if target.is_symlink():
+        raise PathSecurityError(err_msg)
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent,
+            prefix=f".{target.name[:160]}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+        yield Path(tmp_path)
+        if target.is_symlink():
+            raise PathSecurityError(err_msg)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+def atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    *,
+    symlink_error_msg: str | None = None,
+) -> None:
+    """Atomically write ``data`` to ``target`` via a sibling temp file."""
+    with atomic_temp_path(target, symlink_error_msg=symlink_error_msg) as tmp_path:
+        tmp_path.write_bytes(data)
+
+
+def atomic_write_text(
+    target: Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    symlink_error_msg: str | None = None,
+) -> None:
+    """Atomically write ``text`` to ``target`` via a sibling temp file."""
+    atomic_write_bytes(
+        target,
+        text.encode(encoding),
+        symlink_error_msg=symlink_error_msg,
+    )
+
+
 __all__ = [
     "PathSecurityError",
+    "atomic_temp_path",
+    "atomic_write_bytes",
+    "atomic_write_text",
     "has_unsafe_components",
     "sanitize_filename",
     "validate_safe_path",

@@ -12,7 +12,10 @@ from famex.analysis.molecular_properties import determine_degrees_of_freedom
 from famex.analysis.physics_constants import normalize_frequencies_cm1
 from famex.optimizers.ts_step import build_translation_rotation_basis, project_hessian
 from famex.potentials.mock_potential import MockCalculator
-from tests.test_constants import ASE_COMPARISON_TOL, FREQUENCY_COMPARE_TOL, TIGHT_TOL
+from tests.constants import TIGHT_TOL
+
+ASE_COMPARISON_TOL = (5e-3, 5e-3)
+FREQUENCY_COMPARE_TOL = (0.01, 5.0)
 
 
 class TestFAMEXvsASEHessian:

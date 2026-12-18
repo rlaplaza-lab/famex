@@ -1,152 +1,184 @@
+"""Boundary path-traversal security tests across CLI, Explorer, ModelCache, and potentials."""
+
 from __future__ import annotations
 
-import tempfile
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from famex import Explorer
 from famex.backends.cache import ModelCache
-from famex.utils.path_security import (
-    PathSecurityError,
-    is_safe_relative_path,
-    sanitize_filename,
-    validate_safe_path,
-)
-from tests.security.test_utils import (
-    EVIL_PATHS,
-    SAFE_PATHS,
-    SUSPICIOUS_PATTERNS,
-    WINDOWS_EVIL_PATHS,
-)
+from famex.cli.cache_commands import cache
+from famex.cli.cli import main
+from famex.cli.cli_helpers import save_results_json
+from famex.core.file_io import write_atoms_safely
+from famex.potentials.aimnet2_potential import get_model_path
+from famex.utils.path_security import PathSecurityError
+
+EVIL_TRAVERSAL_PATHS = [
+    "../../../etc/passwd",
+    "..\\..\\windows\\system32\\evil",
+    "../malicious.xyz",
+    "subdir/../../etc/passwd",
+]
+
+NULL_BYTE_PATHS = [
+    "output\x00.xyz",
+    "model\x00.jpt",
+    "file\x00name.txt",
+]
+
+SAFE_OUTPUT_PATHS = [
+    "output.xyz",
+    "subdir/output.xyz",
+    "path/to/output.xyz",
+]
+
+CACHE_UNSAFE_MODEL_NAMES = [
+    "../../../etc/evil_model",
+    "model\x00../../etc/passwd",
+    "..\\..\\windows\\system32\\evil",
+    "C:\\windows\\evil",
+    "\\\\?\\C:\\evil",
+    "~/malicious",
+    "$HOME/malicious",
+    "model~backup",
+    "model$backup",
+]
 
 
-class TestPathSanitization:
-    def test_sanitize_filename_basic(self):
-        assert sanitize_filename("model.jpt") == "model.jpt"
-        assert sanitize_filename("model-v2_final.jpt") == "model-v2_final.jpt"
+class TestOutputBoundaryTraversal:
+    @pytest.mark.parametrize("bad_path", [*EVIL_TRAVERSAL_PATHS, *NULL_BYTE_PATHS])
+    def test_output_writers_reject_traversal_and_null_bytes(
+        self, h2_equilibrium_molecule, bad_path: str
+    ) -> None:
+        exp_min = Explorer(h2_equilibrium_molecule, backend="mock", target="minima", symmetry=False)
+        exp_path = Explorer(
+            h2_equilibrium_molecule,
+            backend="mock",
+            target="path",
+            strategy="neb",
+            symmetry=False,
+        )
 
-    @pytest.mark.parametrize("evil_path", EVIL_PATHS[:4])
-    def test_sanitize_filename_removes_paths(self, evil_path):
-        result = sanitize_filename(evil_path)
-        assert "../" not in result
-        assert result  # non-empty sanitized name
+        with pytest.raises(PathSecurityError, match="Unsafe output path"):
+            write_atoms_safely(h2_equilibrium_molecule, bad_path)
+        with pytest.raises(PathSecurityError, match="Unsafe output path"):
+            save_results_json({"converged": True}, bad_path)
+        with pytest.raises(PathSecurityError, match="Unsafe output path"):
+            exp_min.save_structure(h2_equilibrium_molecule, bad_path)
+        with pytest.raises(PathSecurityError, match="Unsafe output path"):
+            exp_path.save_trajectory([h2_equilibrium_molecule, h2_equilibrium_molecule], bad_path)
 
-    def test_sanitize_filename_removes_paths_specific(self):
-        assert sanitize_filename("../model.jpt") == "model.jpt"
-        assert sanitize_filename("../../etc/passwd") == "passwd"
-        assert sanitize_filename("/etc/passwd") == "passwd"
-        assert sanitize_filename("dir/subdir/model.jpt") == "model.jpt"
+    @pytest.mark.parametrize("safe_path", SAFE_OUTPUT_PATHS)
+    def test_output_writers_allow_safe_paths(
+        self, tmp_path: Path, h2_equilibrium_molecule, safe_path: str
+    ) -> None:
+        exp_min = Explorer(h2_equilibrium_molecule, backend="mock", target="minima", symmetry=False)
+        exp_path = Explorer(
+            h2_equilibrium_molecule,
+            backend="mock",
+            target="path",
+            strategy="neb",
+            symmetry=False,
+        )
 
-    def test_sanitize_filename_removes_dangerous_chars(self):
-        assert sanitize_filename("model;rm -rf.txt") == "model_rm_-rf.txt"
-        assert sanitize_filename("model`whoami`.txt") == "model_whoami_.txt"
-        assert sanitize_filename("model$PATH.txt") == "model_PATH.txt"
+        direct_target = tmp_path / "direct" / safe_path
+        write_atoms_safely(h2_equilibrium_molecule, direct_target)
+        assert direct_target.is_file()
 
-    def test_sanitize_filename_null_byte(self):
-        result = sanitize_filename("model\x00.jpt")
-        assert "\x00" not in result
+        struct_target = tmp_path / "struct" / safe_path
+        exp_min.save_structure(h2_equilibrium_molecule, struct_target)
+        assert struct_target.is_file()
 
-    def test_sanitize_filename_unicode_attacks(self):
-        assert sanitize_filename("model\u202e.jpt") == "model_.jpt"  # Right-to-left override
-        assert sanitize_filename("model\ufeff.jpt") == "model_.jpt"  # Zero-width no-break space
+        traj_target = tmp_path / "traj" / safe_path
+        exp_path.save_trajectory([h2_equilibrium_molecule, h2_equilibrium_molecule], traj_target)
+        assert traj_target.is_file()
 
-    def test_sanitize_filename_empty_result_raises(self):
+    def test_save_results_json_rejects_symlink_target(self, tmp_path: Path) -> None:
+        target = tmp_path / "real.json"
+        target.write_text("original", encoding="utf-8")
+        link = tmp_path / "results.json"
+        link.symlink_to(target)
+
+        with pytest.raises(PathSecurityError, match="symlink"):
+            save_results_json({"converged": True}, tmp_path / "results.xyz")
+        assert target.read_text(encoding="utf-8") == "original"
+
+    def test_cli_output_option_rejects_traversal_early_on_dry_run(
+        self, tmp_path: Path, h2_equilibrium_molecule
+    ) -> None:
+        xyz_path = tmp_path / "mol.xyz"
+        h2_equilibrium_molecule.write(str(xyz_path))
+
+        runner = CliRunner()
+        result = runner.invoke(
+            main,
+            [
+                "minima",
+                str(xyz_path),
+                "--backend",
+                "mock",
+                "--dry-run",
+                "--output",
+                "../escape.xyz",
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "unsafe output path" in result.output.lower()
+
+
+class TestModelAndCacheBoundaryTraversal:
+    @pytest.mark.parametrize("evil_name", EVIL_TRAVERSAL_PATHS)
+    def test_aimnet2_get_model_path_rejects_traversal(self, evil_name: str) -> None:
         with pytest.raises(PathSecurityError):
-            sanitize_filename(".....")
-        with pytest.raises(PathSecurityError):
-            sanitize_filename("///")
+            get_model_path(evil_name)
 
-    def test_validate_safe_path_basic(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = Path(tmpdir)
-            safe_path = base / "subdir" / "file.txt"
-            validated = validate_safe_path(safe_path, base_dir=base)
-            assert validated.is_absolute()
-            assert validated.parent.parent == base
+    @pytest.mark.parametrize("evil_name", CACHE_UNSAFE_MODEL_NAMES)
+    def test_model_cache_confines_unsafe_model_names_within_cache_dir(
+        self, tmp_path: Path, evil_name: str
+    ) -> None:
+        model_cache = ModelCache(cache_dir=str(tmp_path))
+        cached_path = model_cache.cache_model(evil_name, "https://example.com/model", b"payload")
+        assert cached_path.parent == tmp_path
+        assert "\x00" not in str(cached_path)
+        assert "~" not in cached_path.name
+        assert "$" not in cached_path.name
 
-    def test_validate_safe_path_prevents_traversal(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = Path(tmpdir)
-            evil_path = base / ".." / ".." / "etc" / "passwd"
-            with pytest.raises(PathSecurityError, match="escape base directory"):
-                validate_safe_path(evil_path, base_dir=base)
+    def test_cache_verify_rejects_metadata_path_traversal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        outside_file = tmp_path / "outside.jpt"
+        payload = b"outside-secret"
+        outside_file.write_bytes(payload)
+        checksum = hashlib.sha256(payload).hexdigest()
 
-    def test_validate_safe_path_rejects_absolute_by_default(self):
-        with pytest.raises(PathSecurityError, match="Absolute paths not allowed"):
-            validate_safe_path("/etc/passwd")
+        cache_dir = tmp_path / "cache"
+        model_cache = ModelCache(str(cache_dir))
+        model_cache.metadata_file.write_text(
+            json.dumps(
+                {
+                    "evil_hash": {
+                        "model_name": "evil_model",
+                        "filename": "../outside.jpt",
+                        "checksum": checksum,
+                        "size": len(payload),
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        model_cache.metadata = model_cache._load_metadata()
+        monkeypatch.setattr("famex.cli.cache_commands.get_model_cache", lambda: model_cache)
 
-    def test_validate_safe_path_symlink_escape(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = Path(tmpdir)
-            safe_dir = base / "safe"
-            safe_dir.mkdir()
+        runner = CliRunner()
+        result = runner.invoke(cache, ["verify"])
 
-            # Create symlink pointing outside base
-            link = safe_dir / "evil_link"
-            link.symlink_to("/etc/passwd")
-
-            # Should detect symlink escapes base directory
-            with pytest.raises(PathSecurityError, match="escape base directory"):
-                validate_safe_path(link, base_dir=base, must_exist=False)
-
-    @pytest.mark.parametrize("safe_path", SAFE_PATHS)
-    def test_is_safe_relative_path_safe(self, safe_path):
-        assert is_safe_relative_path(safe_path) is True, f"{safe_path} should be safe"
-
-    @pytest.mark.parametrize("evil_path", EVIL_PATHS)
-    def test_is_safe_relative_path_evil(self, evil_path):
-        assert is_safe_relative_path(evil_path) is False, f"{evil_path} should be unsafe"
-
-
-class TestModelCachePathTraversal:
-    def test_cache_model_with_traversal_name(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
-
-            # Try to write outside cache dir
-            evil_name = "../../../etc/evil_model"
-            model_data = b"malicious data"
-
-            # Should sanitize and write safely
-            cached_path = cache.cache_model(evil_name, "http://evil.com/model", model_data)
-
-            # Verify file is within cache dir
-            assert str(cached_path).startswith(str(tmpdir))
-
-            # Verify parent directory is cache dir
-            assert cached_path.parent == Path(tmpdir)
-
-    def test_cache_model_null_byte_injection(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
-
-            evil_name = "model\x00../../etc/passwd"
-            model_data = b"test"
-
-            cached_path = cache.cache_model(evil_name, "http://test.com", model_data)
-            assert "\x00" not in str(cached_path)
-            assert cached_path.parent == Path(tmpdir)
-
-    def test_cache_model_windows_paths(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
-
-            # Windows path traversal attempts
-            for evil_name in WINDOWS_EVIL_PATHS:
-                model_data = b"test"
-                cached_path = cache.cache_model(evil_name, "http://test.com", model_data)
-                assert str(cached_path).startswith(str(tmpdir))
-
-    def test_cache_model_suspicious_patterns(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = ModelCache(cache_dir=tmpdir)
-
-            # Test various suspicious patterns
-            for evil_name in SUSPICIOUS_PATTERNS:
-                model_data = b"test"
-                # Should all be sanitized
-                cached_path = cache.cache_model(evil_name, "http://test.com", model_data)
-                # Verify sanitization worked
-                assert "~" not in str(cached_path)
-                assert "$" not in str(cached_path)
-                assert str(cached_path).startswith(str(tmpdir))
+        assert result.exit_code == 1
+        assert "evil_model" in result.output
+        assert "unsafe" in result.output.lower()
+        assert "Verified: 0, Corrupted: 1" in result.output

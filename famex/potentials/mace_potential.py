@@ -17,6 +17,7 @@ from ase.calculators.calculator import all_changes
 from famex.backends.constants import BACKEND_MACE, DEFAULT_MACE_MODEL
 from famex.backends.dependencies import deps
 from famex.backends.mace_compat import format_mace_e3nn_conflict_message, is_mace_e3nn_error
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.core.exceptions import FAMEXError
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
@@ -25,7 +26,7 @@ from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from ase import Atoms
 
@@ -119,8 +120,8 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         device: str | None = None,
         charge: int | None = None,
         mult: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         **kwargs: Any,
     ) -> None:
         if model_name is None:
@@ -138,10 +139,6 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             device=device,
             **kwargs,
         )
-
-    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
-        for atoms in atoms_list:
-            self._prepare_atoms_charge_spin(atoms)
 
     def _raise_e3nn_conflict(
         self, error: BaseException, *, hessian: bool = False, context: str
@@ -238,6 +235,21 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             init_kwargs["head"] = calc_head
         return model_cls(**init_kwargs)
 
+    def _invoke_backend_call(
+        self,
+        fn: Callable[[], Any],
+        *,
+        context: str = "calculation",
+        hessian: bool = False,
+    ) -> Any:
+        try:
+            return fn()
+        except (AttributeError, RuntimeError) as e:
+            if is_mace_e3nn_error(e):
+                self._raise_e3nn_conflict(e, hessian=hessian, context=context)
+            logger.debug("Unexpected error during MACE %s", context, exc_info=True)
+            raise
+
     def calculate(
         self,
         atoms: Atoms | None = None,
@@ -255,49 +267,13 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
 
         ef_props = [p for p in props if p != "hessian"]
         if ef_props:
-            try:
-                calc.calculate(target, ef_props, changes)
-            except (AttributeError, RuntimeError) as e:
-                if is_mace_e3nn_error(e):
-                    self._raise_e3nn_conflict(e, context="calculation")
-                logger.debug("Unexpected error during MACE calculation", exc_info=True)
-                raise
+            self._invoke_backend_call(
+                lambda: calc.calculate(target, ef_props, changes),
+                context="calculation",
+            )
             self._record_results(target, **calc.results)
         if "hessian" in props:
             self.get_hessian(target)
-
-    def get_potential_energy(
-        self, atoms: Atoms | None = None, force_consistent: bool = False
-    ) -> float:
-        """Get potential energy."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._prepare_atoms_charge_spin(target)
-        try:
-            return super().get_potential_energy(target, force_consistent)
-        except (AttributeError, RuntimeError) as e:
-            if is_mace_e3nn_error(e):
-                self._raise_e3nn_conflict(e, context="energy calculation")
-            logger.debug("Unexpected error during MACE energy calculation", exc_info=True)
-            raise
-
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces on atoms."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._prepare_atoms_charge_spin(target)
-        try:
-            forces = super().get_forces(target)
-        except (AttributeError, RuntimeError) as e:
-            if is_mace_e3nn_error(e):
-                self._raise_e3nn_conflict(e, context="force calculation")
-            logger.debug("Unexpected error during MACE force calculation", exc_info=True)
-            raise
-        if forces is None:
-            raise RuntimeError("MACE calculator did not return forces")
-        return np.asarray(forces, dtype=np.float64)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get analytical Hessian matrix (3N x 3N, eV/Å²)."""
@@ -317,19 +293,18 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             logger.warning("MACE calculator does not support analytical Hessians")
             raise NotImplementedError(msg)
 
-        try:
-            hessian = calc.get_hessian(atoms=target)
-            if isinstance(hessian, list):
-                hessian_arr = np.mean(
-                    [np.asarray(member, dtype=np.float64) for member in hessian],
-                    axis=0,
-                )
-            else:
-                if hasattr(hessian, "detach"):
-                    hessian = hessian.detach().cpu().numpy()
-                hessian_arr = np.asarray(hessian, dtype=np.float64)
-            return self._finalize_hessian(hessian_arr)
-        except (AttributeError, RuntimeError) as e:
-            if is_mace_e3nn_error(e):
-                self._raise_e3nn_conflict(e, hessian=True, context="Hessian calculation")
-            raise
+        hessian = self._invoke_backend_call(
+            lambda: calc.get_hessian(atoms=target),
+            context="Hessian calculation",
+            hessian=True,
+        )
+        if isinstance(hessian, list):
+            hessian_arr = np.mean(
+                [np.asarray(member, dtype=np.float64) for member in hessian],
+                axis=0,
+            )
+        else:
+            if hasattr(hessian, "detach"):
+                hessian = hessian.detach().cpu().numpy()
+            hessian_arr = np.asarray(hessian, dtype=np.float64)
+        return self._finalize_hessian(hessian_arr)

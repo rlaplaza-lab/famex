@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Centralized physical, finite-difference, noise-estimation, thermochemistry, solvation, and isotope constants (`famex/analysis/physics_constants.py`, aligning SI constants with `ase.units`), optimizer/path/mode defaults, aliases, and `max_atomic_force` (`famex/optimizers/constants.py`), FIRE band defaults (`famex/interpolation/band_fire.py`), backend and embedder defaults (`famex/backends/constants.py`), charge/spin defaults and resolution helpers (`famex/core/charge_spin.py`), managed-constraint marker attributes (`famex/constraints/constants.py`), byte-unit constants (`famex/utils/device.py`), numeric validators (`famex/utils/validation.py`), and narrowed `CALCULATION_ERRORS` (`famex/utils/calculation_errors.py`).
+- Unified `BasePotential` single-point energy/force evaluation, batch-aware `_hessian_via_finite_differences`, and `_compute_hessian_with_fd_fallback`, `TorchSimBatchMixin._prepare_batch_atoms`, `_get_calculator_generic` dispatch through `calculator_registry`, `MolecularSymmetry` calculator-unwrapping and point-group helpers, atomic temp-file writes (`famex/core/file_io.py`), SSRF-validated HTTPS redirects (`famex/io/http.py`), batched minima LBFGS helpers (`try_batched_minima_lbfgs`), and registry-derived CLI strategy and `--local-optimizer` choices.
+- Consolidated and reorganized the test suite: renamed non-test support modules (`tests/constants.py`, `tests/helpers.py`), merged overlapping unit and security test modules, dissolved grab-bag audit/fix test files into their owning domain suites, and hoisted all live-MLIP, PySCF DFT, and BH28 checkpoint tests out of `tests/unit/` into `tests/integration/` with `@pytest.mark.slow`.
+
+### Fixed
+
+- Fixed `UMAPotential` analytical Hessian asymmetry warning check using hardcoded `1e-3` instead of `HESSIAN_ASYMMETRY_WARN_THRESHOLD` (`1e-4`).
+- Fixed `HarmonicBondASEConstraint.copy()` and `HarmonicAngleASEConstraint.copy()` copying stale `_famex_manager_id` instead of `_famex_manager_token`.
+- Fixed double-counted ASE energy and force constraints on `calculate_batch` paths by returning raw potential energies/forces from batch calculators and applying ASE constraints once in `evaluate_atoms_batch_properties`.
+- Fixed `Geometry(..., charge=0, mult=1)` allowing `ase_atoms.info` metadata to override explicitly passed `charge=0` and `mult=1` arguments.
+- Aligned `PathManager.interpolate()` default arguments (`11`, `"geodesic"`) with `DEFAULT_PATH_NPOINTS` and `DEFAULT_PATH_INTERPOLATION`.
+
 ## [0.8.0] - 2026-12-11
 
 ### Security

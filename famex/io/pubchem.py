@@ -16,11 +16,13 @@ import numpy as np
 import requests
 from ase.io import read as ase_read
 
+from famex.analysis.physics_constants import DEUTERIUM_MASS_AMU, TRITIUM_MASS_AMU
 from famex.core.charge_spin import multiplicity_from_electron_count
 from famex.core.exceptions import DownloadError
-from famex.embed.api import smiles_to_atoms
+from famex.embed.api import DEFAULT_EMBEDDER, smiles_to_atoms
 from famex.io.geometry import Geometry
 from famex.io.http import TRANSIENT_STATUS_CODES, create_session, get_with_retries
+from famex.utils.device import BYTES_PER_MB
 from famex.utils.hessian_ops import bond_key
 from famex.utils.logging import get_famex_logger
 
@@ -29,7 +31,7 @@ logger = get_famex_logger(__name__)
 _BASE = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
 _MAX_NAME_LENGTH = 1024
 _MAX_CID_DIGITS = 12
-_MAX_PUBCHEM_BYTES = 16 * 1024 * 1024
+_MAX_PUBCHEM_BYTES = 16 * BYTES_PER_MB
 _PUBCHEM_RETRY_STATUSES = frozenset(TRANSIENT_STATUS_CODES | {202})
 _SDF_ISOTOPE_LINE_RE = re.compile(
     r"^(\s*[+-]?\d+\.\d+\s+[+-]?\d+\.\d+\s+[+-]?\d+\.\d+\s+)([DT])(\s+.*)$"
@@ -71,7 +73,7 @@ def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
     return "name", text
 
 
-def fetch_pubchem(query: str, *, embedder: str = "pysmiles") -> Geometry:
+def fetch_pubchem(query: str, *, embedder: str = DEFAULT_EMBEDDER) -> Geometry:
     """Download a PubChem compound by name or CID."""
     kind, value = parse_pubchem_query(query)
     session = create_session()
@@ -190,7 +192,7 @@ def _normalize_sdf_and_extract_bonds(sdf: str) -> tuple[str, list[list[int]] | N
         match = _SDF_ISOTOPE_LINE_RE.match(out_lines[line_idx])
         if match:
             sym = match.group(2)
-            isotope_masses[atom_idx] = 2.01410177811 if sym == "D" else 3.01604928199
+            isotope_masses[atom_idx] = DEUTERIUM_MASS_AMU if sym == "D" else TRITIUM_MASS_AMU
             out_lines[line_idx] = f"{match.group(1)}H{match.group(3)}"
 
     bonds: list[tuple[int, int]] = []

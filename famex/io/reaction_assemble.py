@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
-import math
 from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.data import atomic_numbers, covalent_radii, vdw_radii
+from ase.data import atomic_numbers, covalent_radii
 from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
+from famex.backends.constants import DEFAULT_EMBEDDER
 from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
     ensure_atoms_charge_spin,
     extract_charge_spin_from_atoms,
     multiplicity_from_electron_count,
 )
+from famex.embed.typing import fragment_vdw_gap
 from famex.io.geometry import Geometry
 from famex.io.reaction_smiles import split_reaction_smiles
 from famex.io.structure_load import load_structure_or_smiles
@@ -143,20 +146,9 @@ def get_atom_map(atoms: Atoms) -> list[int | None] | None:
 
 
 def _component_gap_radii(symbols_a: Sequence[str], symbols_b: Sequence[str]) -> float:
-    def max_vdw(symbols: Sequence[str]) -> float:
-        values: list[float] = []
-        for sym in symbols:
-            z = int(atomic_numbers.get(sym, 0))
-            r = float(vdw_radii[z]) if 0 < z < len(vdw_radii) else float("nan")
-            if not math.isfinite(r) or r <= 0.2:
-                r = 1.5
-            values.append(r)
-        return max(values, default=1.5)
-
-    r_a = max_vdw(symbols_a)
-    r_b = max_vdw(symbols_b)
-    raw = 1.6 * math.sqrt(max(r_a * r_b, 1e-8))
-    return float(min(4.5, max(2.0, raw)))
+    nums_a = [int(atomic_numbers.get(sym, 0)) for sym in symbols_a]
+    nums_b = [int(atomic_numbers.get(sym, 0)) for sym in symbols_b]
+    return fragment_vdw_gap(nums_a, nums_b)
 
 
 def _min_distance(pos_a: np.ndarray, pos_b: np.ndarray) -> float:
@@ -205,7 +197,10 @@ def _sum_fragment_charges_and_spins(
 
     for frag in fragments:
         c, s, c_present, s_present = extract_charge_spin_from_atoms(
-            frag, default_charge=0, default_spin=1, return_presence=True
+            frag,
+            default_charge=DEFAULT_CHARGE,
+            default_spin=DEFAULT_MULTIPLICITY,
+            return_presence=True,
         )
         info = getattr(frag, "info", None) or {}
         spin_inferred = isinstance(info, dict) and bool(info.get("spin_inferred"))
@@ -254,14 +249,18 @@ def concatenate_fragments(
         atoms = cast(Atoms, fragments[0].copy())
         frag_c, frag_s, c_present, s_present = extract_charge_spin_from_atoms(
             atoms,
-            default_charge=0 if charge is None else charge,
-            default_spin=1 if spin is None else spin,
+            default_charge=DEFAULT_CHARGE if charge is None else charge,
+            default_spin=DEFAULT_MULTIPLICITY if spin is None else spin,
             return_presence=True,
         )
         eff_charge = int(charge) if (overwrite_charge and charge is not None) else frag_c
         eff_spin = int(spin) if (overwrite_spin and spin is not None) else frag_s
-        should_set_c = overwrite_charge or c_present or (charge is not None and charge != 0)
-        should_set_s = overwrite_spin or s_present or (spin is not None and spin != 1)
+        should_set_c = (
+            overwrite_charge or c_present or (charge is not None and charge != DEFAULT_CHARGE)
+        )
+        should_set_s = (
+            overwrite_spin or s_present or (spin is not None and spin != DEFAULT_MULTIPLICITY)
+        )
         if should_set_c or should_set_s:
             ensure_atoms_charge_spin(
                 atoms,
@@ -343,7 +342,7 @@ def concatenate_fragments(
 def load_complex(
     fragments: Sequence[str],
     *,
-    embedder: str = "pysmiles",
+    embedder: str = DEFAULT_EMBEDDER,
     charge: int | None = None,
     spin: int | None = None,
     overwrite_charge: bool = False,

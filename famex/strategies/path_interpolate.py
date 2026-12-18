@@ -9,6 +9,7 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.constants import DEFAULT_PATH_INTERPOLATION, DEFAULT_PATH_NPOINTS
 from famex.strategies.kwargs_policy import reject_unknown_kwargs
 
 
@@ -27,8 +28,8 @@ class PathInterpolateStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: list[Atoms],
-        npoints: int = 11,
-        method: str = "geodesic",
+        npoints: int = DEFAULT_PATH_NPOINTS,
+        method: str = DEFAULT_PATH_INTERPOLATION,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Generate interpolated path using PathManager without optimization."""

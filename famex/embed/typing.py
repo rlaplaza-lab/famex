@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -275,3 +276,20 @@ def preferred_angle(theta: float, theta0: float, cn: int) -> float:
     else:
         return theta0
     return min(targets, key=lambda target: abs(theta - target))
+
+
+def fragment_vdw_gap(numbers_a: Sequence[int], numbers_b: Sequence[int]) -> float:
+    """Compute a clamped van der Waals inter-fragment separation gap (Å) from atomic numbers."""
+
+    def max_vdw(numbers: Sequence[int]) -> float:
+        radii: list[float] = []
+        for z_raw in numbers:
+            z = int(z_raw)
+            r = float(vdw_radii[z]) if 0 < z < len(vdw_radii) else float("nan")
+            if not math.isfinite(r) or r <= 0.2:
+                r = 1.5
+            radii.append(r)
+        return max(radii, default=1.5)
+
+    raw = 1.6 * math.sqrt(max(max_vdw(numbers_a) * max_vdw(numbers_b), 1e-8))
+    return float(min(4.5, max(2.0, raw)))

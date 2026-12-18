@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
-import numpy as np
-
+from famex.optimizers.constants import max_atomic_force
 from famex.utils.logging import get_famex_logger
+
+if TYPE_CHECKING:
+    import numpy as np
 
 logger = get_famex_logger(__name__)
 
@@ -41,18 +44,6 @@ def log_step_size_zero() -> None:
 
 def log_rejected_poor_ts_step(quality: float) -> None:
     logger.warning("Rejected poor TS step (Q=%.4f)", quality)
-
-
-def max_atomic_force(forces: np.ndarray) -> float:
-    """Return ASE-consistent max per-atom Euclidean force norm (eV/Å)."""
-    arr = np.asarray(forces, dtype=float)
-    if arr.size == 0:
-        return 0.0
-    if arr.ndim == 2:
-        return float(np.max(np.linalg.norm(arr, axis=1)))
-    if arr.ndim == 1 and arr.size % 3 == 0:
-        return float(np.max(np.linalg.norm(arr.reshape(-1, 3), axis=1)))
-    return float(np.max(np.abs(arr)))
 
 
 def log_final_max_force(fmax: float) -> None:

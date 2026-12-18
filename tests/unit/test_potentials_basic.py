@@ -110,12 +110,13 @@ class TestPotentialsInitBasic:
             _get_calculator_generic(backend)
 
     def test_get_calculator_generic_non_callable_keeps_diagnostic(self, monkeypatch):
+        import famex.backends.registry as registry_mod
         import famex.potentials as potentials_mod
         from famex.backends.constants import BACKEND_MOCK
         from famex.potentials import _get_calculator_generic
 
         monkeypatch.setitem(
-            potentials_mod._BACKEND_MODULES,
+            registry_mod.BACKEND_CLASSES,
             BACKEND_MOCK,
             ("famex.potentials.mock_potential", "NOT_A_REAL_EXPORT"),
         )
@@ -125,7 +126,7 @@ class TestPotentialsInitBasic:
             NOT_A_REAL_EXPORT = 123
 
         monkeypatch.setattr(
-            potentials_mod.importlib,
+            registry_mod.importlib,
             "import_module",
             lambda _name: _Module(),
         )
@@ -779,3 +780,32 @@ class TestOrbSO3LRTBLiteCoverage:
         np.testing.assert_allclose(pot.get_property("stress", atoms), np.zeros(6))
         assert pot.get_property("energy", atoms) == pytest.approx(-1.1)
         assert pot.get_property("forces", atoms).shape == (2, 3)
+
+    def test_mock_rejects_none_atoms_and_base_potential_state_guards(self):
+        from famex.core.charge_spin import (
+            ensure_atoms_charge_spin,
+            extract_charge_spin_from_atoms,
+        )
+        from famex.potentials.base_potential import BasePotential
+        from famex.potentials.mock_potential import MockCalculator
+
+        with pytest.raises(ValueError, match="atoms cannot be None"):
+            MockCalculator().calculate(atoms=None, properties=["energy"])
+
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        atoms.info = {"charge": 0, "spin": 0}
+        pot = BasePotential()
+        assert pot._resolve_charge_mult(atoms) == (0, 1)
+
+        atoms.info = {"charge": 0, "spin": 1}
+        pot._record_results(atoms, energy=-1.0)
+        assert pot.get_property("energy", atoms, allow_calculation=False) == pytest.approx(-1.0)
+        atoms.info["charge"] = 1
+        assert pot.get_property("energy", atoms, allow_calculation=False) is None
+
+        h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        h2.info = {"charge": None, "spin": None, "mult": 3}
+        charge, spin = extract_charge_spin_from_atoms(h2, default_charge=0, default_spin=1)
+        assert (charge, spin) == (0, 3)
+        ensure_atoms_charge_spin(h2, charge, spin, overwrite=False)
+        assert h2.info["charge"] == 0 and h2.info["spin"] == 3

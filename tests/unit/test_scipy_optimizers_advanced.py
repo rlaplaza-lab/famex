@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from famex.optimizers.scipy_optimizers import NewtonCG, TrustExact, TrustKrylov, TrustNCG
-from tests.test_constants import LOOSE_FMAX, QUICK_STEPS
+from tests.constants import DEFAULT_FMAX, LOOSE_FMAX, QUICK_STEPS
 
 
 class TestAdaptiveHessianUpdates:
@@ -31,8 +31,6 @@ class TestAdaptiveHessianUpdates:
         opt._last_full_hessian_step = 0
 
         # Mock current fmax to be high
-        from tests.test_constants import DEFAULT_FMAX
-
         with patch.object(opt, "_get_current_fmax", return_value=DEFAULT_FMAX):
             # Should trigger full update due to force increase
             _hessian1 = opt.hessian_func(x)

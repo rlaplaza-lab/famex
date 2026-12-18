@@ -22,8 +22,8 @@ from famex.optimizers.sella_utils import (
     validate_calculator_supports_hessian,
 )
 from famex.utils.path_security import PathSecurityError
-from tests.test_constants import LOOSE_FMAX, QUICK_STEPS
-from tests.test_utils import HarmonicCalculator
+from tests.constants import LOOSE_FMAX, QUICK_STEPS
+from tests.helpers import HarmonicCalculator
 
 
 class TestLoggingFile:

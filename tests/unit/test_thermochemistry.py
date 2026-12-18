@@ -353,14 +353,14 @@ class TestSymmetry:
         with pytest.raises(ValueError):
             get_point_group_symmetry_number("unknown")
 
-    def test_symmetry_handler_default(self, caplog):
+    def test_symmetry_handler_default(self, famex_caplog):
         import logging
 
         from famex.analysis.symmetry import logger as symmetry_logger
 
-        with caplog.at_level(logging.WARNING, logger=symmetry_logger.name):
+        with famex_caplog.at_level(logging.WARNING, logger=symmetry_logger.name):
             handler = SymmetryHandler()
-        assert "C1 symmetry" in caplog.text
+        assert "C1 symmetry" in famex_caplog.text
         assert handler.symmetry_number == 1
         assert handler.point_group == "C1"
 

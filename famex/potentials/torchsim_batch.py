@@ -16,9 +16,20 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
+from famex.analysis.symmetry import (
+    iter_unwrapped_calculators,
+    molecular_symmetry_from_calculator,
+)
+from famex.backends.constants import format_install_command
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
+)
 from famex.core.exceptions import DependencyError
 from famex.utils.calculation_errors import CALCULATION_ERRORS
+from famex.utils.device import BYTES_PER_GB
 from famex.utils.logging import get_famex_logger
 
 _TORCHSIM_PROBE_ERRORS = (ImportError, *CALCULATION_ERRORS)
@@ -146,7 +157,7 @@ def _estimate_single_forward_bytes(model: Any, atoms: Atoms) -> int | None:
             device=device,
             dtype=getattr(model, "dtype", None),
         )
-        peak_bytes = max(int(float(measure_model_memory_forward(state, model)) * (1024**3)), 1)
+        peak_bytes = max(int(float(measure_model_memory_forward(state, model)) * BYTES_PER_GB), 1)
     except _TORCHSIM_PROBE_ERRORS as exc:
         logger.debug("Could not measure TorchSim forward memory: %s", exc)
         return None
@@ -184,8 +195,8 @@ def packed_forward_fits(
             "Packed TorchSim forward of %d systems (~%.2f GiB) exceeds free GPU "
             "memory (%.2f GiB × %.0f%% safety); using serial evaluation.",
             len(atoms_list),
-            estimated / (1024**3),
-            free / (1024**3),
+            estimated / BYTES_PER_GB,
+            free / BYTES_PER_GB,
             100 * safety_factor,
         )
     return fits
@@ -205,9 +216,67 @@ def apply_ase_force_constraints(atoms: Atoms, forces: np.ndarray) -> np.ndarray:
     forces_out = np.asarray(forces, dtype=np.float64).copy()
     for constraint in getattr(atoms, "constraints", []) or []:
         adjust = getattr(constraint, "adjust_forces", None)
-        if adjust is not None:
+        if callable(adjust):
             adjust(atoms, forces_out)
     return forces_out
+
+
+def check_calculator_batch_support(calculator: Any) -> bool:
+    """Return True when ``calculator`` advertises and implements ``calculate_batch``."""
+    return (
+        calculator is not None
+        and callable(getattr(calculator, "calculate_batch", None))
+        and getattr(calculator, "supports_batch_evaluation", False) is True
+    )
+
+
+def evaluate_atoms_batch_properties(
+    atoms_seq: Sequence[Atoms],
+    calculator: Any,
+    *,
+    properties: Sequence[str] = ("energy", "forces"),
+    supports_batch: bool | None = None,
+) -> list[dict[str, Any]] | None:
+    """Evaluate ``properties`` via ``calculator.calculate_batch`` and apply ASE constraints once.
+
+    Returns ``None`` when batch evaluation is disabled or raises ``CALCULATION_ERRORS`` so
+    callers can fall back to serial ``Atoms`` evaluation cleanly.
+    """
+    atoms_list = list(atoms_seq)
+    props = list(properties)
+    batch_enabled = (
+        check_calculator_batch_support(calculator)
+        if supports_batch is None
+        else (bool(supports_batch) and calculator is not None)
+    )
+    if not batch_enabled:
+        return None
+
+    try:
+        raw_results = list(calculator.calculate_batch(atoms_list, properties=props))
+        if len(raw_results) != len(atoms_list):
+            raise ValueError(
+                f"Batch result length {len(raw_results)} != path length {len(atoms_list)}"
+            )
+        evaluated: list[dict[str, Any]] = []
+        for atoms, result in zip(atoms_list, raw_results, strict=True):
+            entry: dict[str, Any] = {}
+            if "energy" in props:
+                if "energy" not in result or result["energy"] is None:
+                    raise KeyError("Batch result missing energy")
+                entry["energy"] = apply_ase_energy_constraints(atoms, float(result["energy"]))
+            if "forces" in props:
+                if "forces" not in result or result["forces"] is None:
+                    raise KeyError("Batch result missing forces")
+                entry["forces"] = apply_ase_force_constraints(atoms, np.asarray(result["forces"]))
+            evaluated.append(entry)
+        return evaluated
+    except CALCULATION_ERRORS as exc:
+        logger.warning(
+            "Batch evaluation failed, falling back to individual calculations: %s",
+            exc,
+        )
+        return None
 
 
 def serial_calculate_batch(
@@ -222,11 +291,14 @@ def serial_calculate_batch(
     for atoms in atoms_list:
         potential.calculate(atoms, props)
         raw_payload = dict(getattr(potential, "results", {}) or {})
-        payload: dict[str, Any] = {k: v for k, v in raw_payload.items() if k in requested}
-        if "energy" in payload and payload["energy"] is not None:
-            payload["energy"] = apply_ase_energy_constraints(atoms, float(payload["energy"]))
-        if payload.get("forces") is not None:
-            payload["forces"] = apply_ase_force_constraints(atoms, np.asarray(payload["forces"]))
+        payload: dict[str, Any] = {}
+        if "energy" in requested and raw_payload.get("energy") is not None:
+            payload["energy"] = float(raw_payload["energy"])
+        if "forces" in requested and raw_payload.get("forces") is not None:
+            payload["forces"] = np.asarray(raw_payload["forces"], dtype=np.float64).copy()
+        for key in requested - {"energy", "forces"}:
+            if key in raw_payload:
+                payload[key] = raw_payload[key]
         results.append(payload)
     potential.atoms = None
     potential.results = {}
@@ -244,11 +316,15 @@ def atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
         raise DependencyError(
             "torch-sim",
             "packed batch evaluation",
-            "pip install torch-sim",
+            format_install_command("torch-sim"),
         ) from _TORCH_SIM_IMPORT_ERROR
 
     for atoms in atoms_list:
-        charge, spin = extract_charge_spin_from_atoms(atoms, default_charge=0, default_spin=1)
+        charge, spin = extract_charge_spin_from_atoms(
+            atoms,
+            default_charge=DEFAULT_CHARGE,
+            default_spin=DEFAULT_MULTIPLICITY,
+        )
         ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
 
     convert_kwargs: dict[str, Any] = {"device": device, "dtype": dtype}
@@ -324,12 +400,12 @@ def forward_energies_forces(
 
     forces_list = _split_forces_by_system(forces, state.system_idx, n_systems)
     entries: list[dict[str, Any]] = []
-    for atoms, energy_i, forces_i in zip(atoms_list, energy_np, forces_list, strict=True):
+    for _atoms, energy_i, forces_i in zip(atoms_list, energy_np, forces_list, strict=True):
         entry: dict[str, Any] = {}
         if "energy" in requested:
-            entry["energy"] = apply_ase_energy_constraints(atoms, float(energy_i))
+            entry["energy"] = float(energy_i)
         if "forces" in requested:
-            entry["forces"] = apply_ase_force_constraints(atoms, forces_i)
+            entry["forces"] = np.asarray(forces_i, dtype=np.float64).copy()
         entries.append(entry)
     return entries
 
@@ -360,7 +436,7 @@ def optimize_independent_lbfgs(
         raise DependencyError(
             "torch-sim",
             "batched LBFGS",
-            "pip install torch-sim",
+            format_install_command("torch-sim"),
         ) from _TORCH_SIM_IMPORT_ERROR
     if not atoms_list:
         return [], [], []
@@ -431,22 +507,29 @@ def optimize_independent_lbfgs(
     if step_attr is None:
         step_attr = getattr(final_state, "step", None)
     if step_attr is None:
-        step_attr = max_steps
-    if hasattr(step_attr, "detach"):
-        step_attr = step_attr.detach().cpu().numpy()
-    if getattr(step_attr, "ndim", None) == 0:
-        step_val = int(step_attr.item()) if hasattr(step_attr, "item") else int(step_attr)
-        steps_taken = [step_val] * len(atoms_list)
-    elif isinstance(step_attr, (list, tuple, np.ndarray)) or (
-        not isinstance(step_attr, (bool, int, float, str)) and hasattr(step_attr, "__iter__")
-    ):
-        steps_taken = [int(x) for x in step_attr]
+        logger.warning("TorchSim final_state missing 'n_iter' and 'step'; step counts unavailable")
+        steps_taken: list[int] = [0 if flag else max_steps for flag in converged_flags]
     else:
-        steps_taken = [int(step_attr)] * len(atoms_list)
+        if hasattr(step_attr, "detach"):
+            step_attr = step_attr.detach().cpu().numpy()
+        if getattr(step_attr, "ndim", None) == 0:
+            step_val = int(step_attr.item()) if hasattr(step_attr, "item") else int(step_attr)
+            steps_taken = [step_val] * len(atoms_list)
+        elif isinstance(step_attr, (list, tuple, np.ndarray)) or (
+            not isinstance(step_attr, (bool, int, float, str)) and hasattr(step_attr, "__iter__")
+        ):
+            steps_taken = [int(x) for x in step_attr]
+        else:
+            steps_taken = [int(step_attr)] * len(atoms_list)
     if len(converged_flags) != len(atoms_list):
         converged_flags = [False] * len(atoms_list)
     if len(steps_taken) != len(atoms_list):
-        steps_taken = [max_steps] * len(atoms_list)
+        logger.warning(
+            "TorchSim reported %d step counts for %d systems; normalizing step counts",
+            len(steps_taken),
+            len(atoms_list),
+        )
+        steps_taken = [0 if flag else max_steps for flag in converged_flags]
     return optimized, converged_flags, steps_taken
 
 
@@ -494,10 +577,7 @@ def calculate_batch_via_torchsim(
 
 def get_torchsim_model_from_calculator(calculator: Any) -> Any | None:
     """Return a TorchSim model attached to ``calculator`` or a nested wrapper."""
-    seen: set[int] = set()
-    current = calculator
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in iter_unwrapped_calculators(calculator):
         getter = getattr(current, "get_torchsim_model", None)
         if callable(getter):
             model = getter()
@@ -506,36 +586,22 @@ def get_torchsim_model_from_calculator(calculator: Any) -> Any | None:
         model = getattr(current, "_torchsim_model", None)
         if model is not None:
             return model
-        current = getattr(current, "calculator", None)
     return None
 
 
 def _prepare_calculator_batch_atoms(calculator: Any, atoms_list: Sequence[Atoms]) -> None:
     """Invoke ``_prepare_batch_atoms`` on ``calculator`` or a wrapped potential."""
-    seen: set[int] = set()
-    current = calculator
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in iter_unwrapped_calculators(calculator):
         prepare = getattr(current, "_prepare_batch_atoms", None)
         if callable(prepare):
             prepare(atoms_list)
             return
-        current = getattr(current, "calculator", None)
 
 
 def _has_active_symmetry_wrapper(calculator: Any) -> bool:
     """Return True if ``calculator`` or a nested wrapper projects forces by symmetry."""
-    seen: set[int] = set()
-    current = calculator
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        symmetry = vars(current).get("molecular_symmetry") if hasattr(current, "__dict__") else None
-        if symmetry is None and not hasattr(current, "calculator"):
-            symmetry = getattr(current, "molecular_symmetry", None)
-        if getattr(symmetry, "should_project", False):
-            return True
-        current = getattr(current, "calculator", None)
-    return False
+    sym = molecular_symmetry_from_calculator(calculator)
+    return sym is not None and bool(sym.should_project)
 
 
 def try_optimize_independent_lbfgs(
@@ -579,6 +645,10 @@ class TorchSimBatchMixin:
 
     def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
         """Prepare atoms before a packed forward (charge/spin, etc.)."""
+        prepare_one = getattr(self, "_prepare_atoms_charge_spin", None)
+        if callable(prepare_one):
+            for atoms in atoms_list:
+                prepare_one(atoms)
 
     def _build_torchsim_model(self) -> Any:
         raise NotImplementedError

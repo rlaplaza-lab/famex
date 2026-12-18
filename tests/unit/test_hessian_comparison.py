@@ -8,7 +8,7 @@ from famex.analysis.hessian_comparison import (
     _generate_recommendations,
     compare_hessian_methods,
 )
-from tests.test_constants import HESSIAN_SYMMETRY_TOL
+from tests.constants import HESSIAN_SYMMETRY_TOL
 
 
 class TestCompareHessianMethods:

@@ -16,6 +16,7 @@ from famex.analysis.symmetry import (
     expected_point_group_order,
     finalize_assembled_hessian,
     molecular_symmetry_from_calculator,
+    tighten_analysis_if_order_mismatch,
     unwrap_symmetry_calculator,
 )
 from famex.utils.calculation_errors import CALCULATION_ERRORS
@@ -97,24 +98,23 @@ def build_symmetry_displacement_set(
                 )
                 return None
 
+        analysis, valid = tighten_analysis_if_order_mismatch(
+            analysis,
+            numbers,
+            centered,
+            primary=primary,
+            target_subgroup=point_group,
+        )
         active_pg = str(analysis.point_group)
-        exp_order = expected_point_group_order(active_pg)
-        if exp_order is not None and int(analysis.order) != exp_order:
-            tighter = min(primary * 0.25, DEFAULT_SYMMETRY_TOLERANCE)
-            if tighter < primary:
-                analysis = molsymm.analyze(numbers, centered, primary=tighter)
-                if point_group and point_group != "C1" and str(analysis.point_group) != point_group:
-                    analysis.select_subgroup(point_group)
-                active_pg = str(analysis.point_group)
-                exp_order = expected_point_group_order(active_pg)
-            if exp_order is not None and int(analysis.order) != exp_order:
-                logger.debug(
-                    "Detected group %s has incomplete order %d (expected %d); skipping symmetry FD",
-                    active_pg,
-                    int(analysis.order),
-                    exp_order,
-                )
-                return None
+        if not valid:
+            exp_order = expected_point_group_order(active_pg)
+            logger.debug(
+                "Detected group %s has incomplete order %d (expected %s); skipping symmetry FD",
+                active_pg,
+                int(analysis.order),
+                exp_order,
+            )
+            return None
 
         if active_pg == "C1" or int(analysis.order) <= 1:
             return None

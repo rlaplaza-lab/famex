@@ -15,6 +15,7 @@ from ase.units import Bohr, Hartree
 
 from famex.backends.constants import BACKEND_PYSCF, DEFAULT_PYSCF_MODEL
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.hessian_ops import symmetrize_hessian
@@ -59,8 +60,8 @@ class PySCFPotential(BasePotential):
         density_fit: bool = True,
         charge: int | None = None,
         mult: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         verbose: int = 1,
         **kwargs: Any,
     ) -> None:

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ase import Atoms
 
-from famex.embed.api import smiles_to_atoms
+from famex.embed.api import DEFAULT_EMBEDDER, smiles_to_atoms
 from famex.io import pubchem
 from famex.io.geometry import read_geometry
 from famex.io.reaction_policy import forbid_reaction_smiles_single_loader
@@ -48,7 +48,7 @@ def load_atoms_from_path(path: str | Path) -> Atoms:
     return geom
 
 
-def load_structure_or_smiles(text: str, *, embedder: str = "pysmiles") -> Atoms:
+def load_structure_or_smiles(text: str, *, embedder: str = DEFAULT_EMBEDDER) -> Atoms:
     """Load a geometry file, PubChem compound, or SMILES string."""
     stripped = text.strip()
     if not stripped:

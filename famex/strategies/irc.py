@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -14,26 +13,30 @@ from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_IRC_STEP_SIZE,
+    DEFAULT_IRC_STEPS,
+)
 from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import (
     _get_local_optimizer_class,
     build_optimizer_kwargs,
-    can_use_batched_lbfgs,
     optimizer_context,
     profiler_section,
+    try_batched_minima_lbfgs,
     validate_ts_structure,
 )
 from famex.strategies.kwargs_policy import IRC_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.utils import StrategyUtils
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import (
+    require_non_negative_float,
+    require_positive_float,
+    require_positive_int,
+)
 
 logger = get_famex_logger(__name__)
-
-
-def _validate_positive_float(name: str, value: float) -> float:
-    if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"{name} must be positive and finite, got {value!r}")
-    return float(value)
 
 
 class LocalIRCStrategy(BaseStrategy):
@@ -51,9 +54,9 @@ class LocalIRCStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: Sequence[Atoms],
-        fmax: float = 0.05,
-        steps: int = 100,
-        step_size: float = 0.1,
+        fmax: float = DEFAULT_FMAX,
+        steps: int = DEFAULT_IRC_STEPS,
+        step_size: float = DEFAULT_IRC_STEP_SIZE,
         direction: str = "both",
         validate_ts: bool = True,
         **kwargs: Any,
@@ -61,11 +64,9 @@ class LocalIRCStrategy(BaseStrategy):
         atoms_list = list(atoms_list)
         self.validate_inputs(atoms_list)
 
-        fmax = _validate_positive_float("fmax", fmax)
-        step_size = _validate_positive_float("step_size", step_size)
-        if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or int(steps) < 1:
-            raise ValueError(f"steps must be a positive integer, got {steps!r}")
-        steps = int(steps)
+        fmax = require_positive_float("fmax", fmax)
+        step_size = require_positive_float("step_size", step_size)
+        steps = require_positive_int("steps", steps)
 
         direction_key = direction.lower()
         if direction_key not in ("forward", "backward", "both"):
@@ -76,13 +77,7 @@ class LocalIRCStrategy(BaseStrategy):
         local_optimizer_name = str(run_extra.get("local_optimizer_name", "lbfgs"))
         verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))
         raw_imag = run_extra.get("imag_threshold", IMAGINARY_MODE_THRESHOLD_CM)
-        if (
-            isinstance(raw_imag, bool)
-            or not math.isfinite(float(raw_imag))
-            or float(raw_imag) < 0.0
-        ):
-            raise ValueError(f"imag_threshold must be non-negative and finite, got {raw_imag!r}")
-        imag_threshold = float(raw_imag)
+        imag_threshold = require_non_negative_float("imag_threshold", raw_imag)
 
         if self.profiler is not None:
             self.profiler.snapshot_memory()
@@ -440,8 +435,6 @@ class LocalIRCStrategy(BaseStrategy):
         if not tips:
             return []
 
-        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
-
         prepared: list[Atoms] = []
         for tip in tips:
             opt_copy = tip.copy()
@@ -449,16 +442,15 @@ class LocalIRCStrategy(BaseStrategy):
             self.explorer._apply_constraints(opt_copy)
             prepared.append(opt_copy)
 
-        if can_use_batched_lbfgs(
+        batched = try_batched_minima_lbfgs(
             self.explorer,
             prepared,
+            fmax=fmax,
+            steps=DEFAULT_IRC_STEPS,
             local_optimizer_name=local_optimizer_name,
-        ):
-            batched = try_optimize_independent_lbfgs(
-                prepared[0].calc, prepared, fmax=fmax, max_steps=100
-            )
-            if batched is not None:
-                return batched[0]
+        )
+        if batched is not None:
+            return batched[0]
 
         opt_class = _get_local_optimizer_class(local_optimizer_name)
         opt_kwargs_base = build_optimizer_kwargs(
@@ -472,7 +464,7 @@ class LocalIRCStrategy(BaseStrategy):
         for atoms in prepared:
             opt = opt_class(atoms, **dict(opt_kwargs_base))
             with optimizer_context(opt):
-                opt.run(fmax=fmax, steps=100)
+                opt.run(fmax=fmax, steps=DEFAULT_IRC_STEPS)
             polished.append(atoms)
         return polished
 

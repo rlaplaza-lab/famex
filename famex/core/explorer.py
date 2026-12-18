@@ -13,21 +13,26 @@ from typing import TYPE_CHECKING, Any
 
 from ase import Atoms
 
-from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
-from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE, STANDARD_TEMPERATURE_K
+from famex.analysis.physics_constants import (
+    DEFAULT_FD_HESSIAN_DELTA,
+    DEFAULT_SYMMETRY_TOLERANCE,
+    STANDARD_TEMPERATURE_K,
+)
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
     is_path_workflow,
 )
-from famex.backends.constants import BACKEND_UMA
+from famex.backends.constants import BACKEND_UMA, DEFAULT_EMBEDDER
 from famex.core.calculator_manager import CalculatorManager
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.core.constraint_manager import ConstraintManager
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.core.registry import REGISTRY
 from famex.io.geometry import Geometry, read_geometry
 from famex.io.modes import write_vibrational_modes
 from famex.io.reaction import load_reaction_endpoints
+from famex.optimizers.constants import DEFAULT_MODE_AMPLITUDE, DEFAULT_MODE_FRAMES
 from famex.strategies.helpers import (
     SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES,
     SELLA_ANALYTICAL_ALIASES,
@@ -190,8 +195,8 @@ class Explorer:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         local_optimizer: str = "default",
         optimizer_kwargs: dict[str, Any] | None = None,
         strategy: str | None = "local",
@@ -565,8 +570,8 @@ class Explorer:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         verbose: int = 1,
         profile: bool = False,
         **kwargs: Any,
@@ -592,8 +597,8 @@ class Explorer:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         verbose: int = 1,
         profile: bool = False,
         **kwargs: Any,
@@ -687,14 +692,14 @@ class Explorer:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         verbose: int = 1,
         profile: bool = False,
         *,
         seed: int = 0,
         add_h: bool = True,
-        embedder: str = "pysmiles",
+        embedder: str = DEFAULT_EMBEDDER,
         **kwargs: Any,
     ) -> Explorer:
         """Create an Explorer from a SMILES string.
@@ -767,7 +772,7 @@ class Explorer:
         verbose: int = 1,
         profile: bool = False,
         *,
-        embedder: str = "pysmiles",
+        embedder: str = DEFAULT_EMBEDDER,
         **kwargs: Any,
     ) -> Explorer:
         """Create an Explorer from reactant/product fragments or reaction SMILES.
@@ -800,8 +805,8 @@ class Explorer:
             model_name=model_name,
             model_path=model_path,
             device=device,
-            default_charge=0 if default_charge is None else default_charge,
-            default_spin=1 if default_spin is None else default_spin,
+            default_charge=DEFAULT_CHARGE if default_charge is None else default_charge,
+            default_spin=DEFAULT_MULTIPLICITY if default_spin is None else default_spin,
             verbose=verbose,
             profile=profile,
             **kwargs,
@@ -815,12 +820,12 @@ class Explorer:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         verbose: int = 1,
         profile: bool = False,
         *,
-        embedder: str = "pysmiles",
+        embedder: str = DEFAULT_EMBEDDER,
         **kwargs: Any,
     ) -> Explorer:
         """Create an Explorer from a PubChem compound name or CID.
@@ -982,8 +987,8 @@ class Explorer:
         *,
         which: str = "all",
         mode_indices: list[int] | None = None,
-        amplitude: float = 0.3,
-        nframes: int = 20,
+        amplitude: float = DEFAULT_MODE_AMPLITUDE,
+        nframes: int = DEFAULT_MODE_FRAMES,
     ) -> list[str]:
         """Write one multi-frame XYZ animation per selected vibrational mode.
 

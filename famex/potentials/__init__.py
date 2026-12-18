@@ -21,7 +21,7 @@ from famex.backends.constants import (
     BACKEND_TBLITE,
     BACKEND_UMA,
 )
-from famex.backends.registry import BACKEND_CLASSES
+from famex.backends.registry import BACKEND_CLASSES, calculator_registry
 from famex.core.exceptions import BackendError
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
@@ -41,24 +41,17 @@ __all__ = [
 ]
 
 
-_BACKEND_MODULES = {name: spec for name, spec in BACKEND_CLASSES.items() if name != BACKEND_MOCK}
-
-
 def _get_calculator_generic(backend: str, **kwargs: Any) -> Any:
-    """Create a calculator instance for the given backend."""
+    """Create a calculator instance for the given backend via ``calculator_registry``."""
     backend_key = backend.lower()
-    if backend_key not in _BACKEND_MODULES:
-        raise BackendError(
-            backend,
-            sorted(_BACKEND_MODULES.keys()),
-            "calculator creation",
-        )
+    if backend_key not in BACKEND_CLASSES:
+        allowed = sorted(name for name in BACKEND_CLASSES if name != BACKEND_MOCK)
+        raise BackendError(backend, allowed, "calculator creation")
 
     if not is_backend_available(backend_key):
         raise BackendError(backend, get_available_backends(), "calculator creation")
 
-    module_name, class_or_func_name = _BACKEND_MODULES[backend_key]
-
+    module_name, class_or_func_name = BACKEND_CLASSES[backend_key]
     try:
         module = importlib.import_module(module_name)
         class_or_func = getattr(module, class_or_func_name)
@@ -69,7 +62,9 @@ def _get_calculator_generic(backend: str, **kwargs: Any) -> Any:
         raise TypeError(f"Expected callable, got {type(class_or_func)}")
 
     try:
-        return class_or_func(**kwargs)
+        return calculator_registry.create_calculator(backend_key, **kwargs)
+    except BackendError:
+        raise
     except BACKEND_LOAD_EXCEPTIONS as exc:
         raise_backend_load_error(backend, kwargs.get("model_name"), exc)
 

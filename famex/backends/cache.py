@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -26,79 +25,25 @@ import threading
 from collections.abc import Generator, Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse, urlunparse
 from weakref import WeakValueDictionary
 
 from famex.core.exceptions import DownloadError
+from famex.utils.device import BYTES_PER_GB, BYTES_PER_MB
 from famex.utils.hessian_ops import optional_int
 from famex.utils.logging import get_famex_logger
-from famex.utils.path_security import PathSecurityError, sanitize_filename, validate_safe_path
+from famex.utils.path_security import (
+    PathSecurityError,
+    atomic_write_bytes,
+    sanitize_filename,
+    validate_safe_path,
+)
 
 logger = get_famex_logger(__name__)
 
 _cache_init_lock = threading.RLock()
-BYTES_PER_MB = 1024 * 1024
-DEFAULT_MAX_MODEL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
-_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
-_MAX_HTTPS_REDIRECTS = 5
+DEFAULT_MAX_MODEL_BYTES = 2 * BYTES_PER_GB  # 2 GiB
 _MAX_SAFE_MODEL_NAME_LEN = 128
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
-
-
-def _redact_url_for_display(url: str) -> str:
-    """Strip credentials, query parameters, and fragments before logging/storing."""
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return "<invalid-url>"
-    host = parsed.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
-    return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
-
-
-def _validate_https_download_url(url: str, *, model_name: str, is_redirect: bool = False) -> None:
-    """Validate that ``url`` is an HTTPS URL without credentials or private/loopback IP literals."""
-    kind = "redirect" if is_redirect else "URL"
-    try:
-        parsed = urlparse(url)
-    except ValueError as exc:
-        raise DownloadError(f"Malformed {kind} while downloading model '{model_name}'") from exc
-
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        prefix = "Refusing non-HTTPS redirect" if is_redirect else "Refusing to download model"
-        if is_redirect:
-            raise DownloadError(
-                f"{prefix} while downloading model '{model_name}': {_redact_url_for_display(url)}"
-            )
-        raise DownloadError(
-            f"{prefix} '{model_name}' from non-HTTPS URL: {_redact_url_for_display(url)}"
-        )
-
-    if parsed.username is not None or parsed.password is not None:
-        raise DownloadError(f"Refusing {kind} with embedded credentials for model '{model_name}'")
-
-    hostname = parsed.hostname.lower().rstrip(".")
-    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".localhost"):
-        raise DownloadError(
-            f"Refusing {kind} to loopback host '{hostname}' while downloading model '{model_name}'"
-        )
-    try:
-        ip_obj = ipaddress.ip_address(hostname)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None and (
-        ip_obj.is_loopback
-        or ip_obj.is_private
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    ):
-        raise DownloadError(
-            f"Refusing {kind} to non-public IP '{hostname}' while downloading model '{model_name}'"
-        )
 
 
 def _open_readonly_nofollow(path: Path, *, binary: bool = True) -> Any:
@@ -252,28 +197,7 @@ class ModelCache:
 
     def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
         """Atomically write bytes to ``target`` via a sibling temp file."""
-        if target.is_symlink():
-            raise PathSecurityError(f"Refusing to write through symlink: {target}")
-
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=self.cache_dir,
-                prefix=f".{target.name[:160]}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = tmp_file.name
-                tmp_file.write(data)
-                tmp_file.flush()
-            if target.is_symlink():
-                raise PathSecurityError(f"Refusing to write through symlink: {target}")
-            os.replace(tmp_path, target)
-            tmp_path = None
-        finally:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
+        atomic_write_bytes(target, data)
 
     def _load_metadata(self) -> dict[str, Any]:
         """Load cache metadata from file safely without following symlinks."""
@@ -372,12 +296,14 @@ class ModelCache:
         checksum: str,
         size: int,
     ) -> None:
+        from famex.io.http import redact_url_for_display
+
         with self._metadata_lock():
             disk_meta = self._load_metadata()
             disk_meta.update(self.metadata)
             disk_meta[model_hash] = {
                 "model_name": model_name,
-                "model_url": _redact_url_for_display(model_url),
+                "model_url": redact_url_for_display(model_url),
                 "filename": filename,
                 "checksum": checksum,
                 "size": size,
@@ -823,7 +749,14 @@ def download_and_cache_model(
     max_bytes: int = DEFAULT_MAX_MODEL_BYTES,
 ) -> Path:
     """Download and cache a model, using cache if available."""
-    _validate_https_download_url(model_url, model_name=model_name, is_redirect=False)
+    from famex.io.http import (
+        get_https_with_redirects,
+        redact_url_for_display,
+        validate_https_public_url,
+    )
+
+    context_label = f"model '{model_name}'"
+    validate_https_public_url(model_url, context_label=context_label, is_redirect=False)
 
     if max_bytes <= 0:
         raise ValueError(f"max_bytes must be positive, got {max_bytes}")
@@ -856,38 +789,15 @@ def download_and_cache_model(
 
     import requests
 
-    from famex.io.http import get_with_retries  # deferred: avoid loading famex.io at import time
-
-    redacted_url = _redact_url_for_display(model_url)
+    redacted_url = redact_url_for_display(model_url)
     logger.info("Downloading model %s from %s", model_name, redacted_url)
     response: Any | None = None
-    current_url = model_url
     try:
-        for _hop in range(_MAX_HTTPS_REDIRECTS + 1):
-            response = get_with_retries(current_url, max_bytes=max_bytes)
-            status_code = getattr(response, "status_code", None)
-            if isinstance(status_code, int) and status_code in _REDIRECT_STATUS_CODES:
-                headers = getattr(response, "headers", None)
-                location = None
-                if headers is not None and hasattr(headers, "get"):
-                    location = headers.get("Location") or headers.get("location")
-                close = getattr(response, "close", None)
-                if callable(close):
-                    close()
-                response = None
-                if not isinstance(location, str) or not location:
-                    raise DownloadError(
-                        f"Redirect without Location header while downloading model {model_name}"
-                    )
-                next_url = urljoin(current_url, location)
-                _validate_https_download_url(next_url, model_name=model_name, is_redirect=True)
-                current_url = next_url
-                continue
-            break
-        else:
-            raise DownloadError(f"Too many redirects while downloading model {model_name}")
-
-        assert response is not None
+        response = get_https_with_redirects(
+            model_url,
+            max_bytes=max_bytes,
+            context_label=context_label,
+        )
         response.raise_for_status()
         status_code = getattr(response, "status_code", None)
         if isinstance(status_code, int) and not (200 <= status_code < 300):

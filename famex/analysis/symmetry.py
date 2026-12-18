@@ -8,7 +8,7 @@ detection drives optional force and Hessian symmetrization.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,8 +32,11 @@ __all__ = [
     "finalize_assembled_hessian",
     "get_point_group_symmetry_number",
     "is_path_workflow",
+    "iter_unwrapped_calculators",
     "molecular_symmetry_from_calculator",
     "project_assembled_hessian",
+    "resolve_point_group_and_symmetry_number",
+    "tighten_analysis_if_order_mismatch",
     "unwrap_symmetry_calculator",
 ]
 
@@ -204,6 +207,36 @@ def _centered_positions(atoms: Atoms) -> tuple[NDArray[np.float64], NDArray[np.f
     return np.asarray(pos - com, dtype=np.float64), np.asarray(com, dtype=np.float64)
 
 
+def tighten_analysis_if_order_mismatch(
+    analysis: Any,
+    numbers: list[int],
+    centered: NDArray[np.float64],
+    *,
+    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
+    target_subgroup: str | None = None,
+) -> tuple[Any, bool]:
+    """Retry ``molsymm.analyze`` with tighter primary tolerance when group order mismatches."""
+    pg = str(analysis.point_group)
+    exp_order = expected_point_group_order(pg)
+    if exp_order is None or int(analysis.order) == exp_order:
+        return analysis, True
+    tighter = min(primary * 0.25, DEFAULT_SYMMETRY_TOLERANCE)
+    if tighter < primary:
+        analysis_tight = molsymm.analyze(numbers, centered, primary=tighter)
+        if (
+            target_subgroup
+            and target_subgroup != "C1"
+            and str(analysis_tight.point_group) != target_subgroup
+        ):
+            analysis_tight.select_subgroup(target_subgroup)
+        pg_tight = str(analysis_tight.point_group)
+        exp_tight = expected_point_group_order(pg_tight)
+        if exp_tight is None or int(analysis_tight.order) == exp_tight:
+            return analysis_tight, True
+        return analysis_tight, False
+    return analysis, False
+
+
 def _analyze_validated(
     atoms: Atoms,
     *,
@@ -213,25 +246,21 @@ def _analyze_validated(
     numbers = _atomic_numbers(atoms)
     centered, _com = _centered_positions(atoms)
     analysis = molsymm.analyze(numbers, centered, primary=primary)
-    pg = str(analysis.point_group)
-    exp_order = expected_point_group_order(pg)
-    if exp_order is not None and int(analysis.order) != exp_order:
-        tighter = min(primary * 0.25, DEFAULT_SYMMETRY_TOLERANCE)
-        if tighter < primary:
-            analysis_tight = molsymm.analyze(numbers, centered, primary=tighter)
-            pg_tight = str(analysis_tight.point_group)
-            exp_tight = expected_point_group_order(pg_tight)
-            if exp_tight is None or int(analysis_tight.order) == exp_tight:
-                return analysis_tight
+    refined, valid = tighten_analysis_if_order_mismatch(
+        analysis, numbers, centered, primary=primary
+    )
+    if not valid:
+        pg = str(refined.point_group)
+        exp_order = expected_point_group_order(pg)
         logger.debug(
-            "molsymm reported point group %s with inconsistent order %d (expected %d); "
+            "molsymm reported point group %s with inconsistent order %d (expected %s); "
             "treating detection as invalid",
             pg,
-            int(analysis.order),
+            int(refined.order),
             exp_order,
         )
         return None
-    return analysis
+    return refined
 
 
 def detect_symmetry_from_atoms(
@@ -375,24 +404,14 @@ class MolecularSymmetry:
             candidate_first = structures[0].copy()
             candidate_first.set_constraint()
             candidate_first.positions = symmetrized_positions[0]
-            try:
-                self.symmetry_number = get_point_group_symmetry_number(user_pg)
-                self.resolved_point_group = user_pg
-            except ValueError as exc:
-                fallback_sigma = _symmetry_number_via_molsymm(
-                    candidate_first, user_pg, primary=self.policy.primary
+            self.symmetry_number, self.resolved_point_group = (
+                resolve_point_group_and_symmetry_number(
+                    user_pg,
+                    atoms=candidate_first,
+                    primary=self.policy.primary,
+                    warn_on_fallback=True,
                 )
-                if fallback_sigma is not None:
-                    self.symmetry_number = fallback_sigma
-                    self.resolved_point_group = user_pg
-                else:
-                    _warn_assumption(
-                        f"Could not determine symmetry number from point group "
-                        f"'{user_pg}'. Using C1 symmetry (symmetry_number=1).",
-                        exc,
-                    )
-                    self.resolved_point_group = "C1"
-                    self.symmetry_number = 1
+            )
         else:
             self.symmetry_number, self.resolved_point_group = detect_symmetry_from_atoms(
                 structures[0], primary=self.policy.primary
@@ -525,19 +544,53 @@ def is_path_workflow(*, target: str | None, strategy: str | None) -> bool:
     return (strategy or "").strip().lower() in _PATH_STRATEGIES
 
 
-def molecular_symmetry_from_calculator(calculator: Any | None) -> MolecularSymmetry | None:
-    """Return a ``MolecularSymmetry`` attached directly to ``calculator`` or nested wrappers."""
+def resolve_point_group_and_symmetry_number(
+    point_group: str,
+    *,
+    atoms: Atoms | None = None,
+    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
+    warn_on_fallback: bool = True,
+) -> tuple[int, str]:
+    """Resolve ``(symmetry_number, point_group)``, falling back to ``molsymm`` then ``C1``."""
+    try:
+        return get_point_group_symmetry_number(point_group), point_group
+    except ValueError as exc:
+        fallback_sigma = (
+            _symmetry_number_via_molsymm(atoms, point_group, primary=primary)
+            if atoms is not None
+            else None
+        )
+        if fallback_sigma is not None:
+            return fallback_sigma, point_group
+        if warn_on_fallback:
+            _warn_assumption(
+                f"Could not determine symmetry number from point group "
+                f"'{point_group}'. Using C1 symmetry (symmetry_number=1).",
+                exc,
+            )
+        return 1, "C1"
+
+
+def iter_unwrapped_calculators(calculator: Any | None) -> Iterator[Any]:
+    """Yield ``calculator`` and any nested ``.calculator`` targets without cycling."""
     seen: set[int] = set()
     current = calculator
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        yield current
+        own_dict = vars(current) if hasattr(current, "__dict__") else {}
+        current = own_dict.get("calculator", getattr(current, "calculator", None))
+
+
+def molecular_symmetry_from_calculator(calculator: Any | None) -> MolecularSymmetry | None:
+    """Return a ``MolecularSymmetry`` attached directly to ``calculator`` or nested wrappers."""
+    for current in iter_unwrapped_calculators(calculator):
         own_dict = vars(current) if hasattr(current, "__dict__") else {}
         symmetry = own_dict.get("molecular_symmetry")
         if symmetry is None and "calculator" not in own_dict:
             symmetry = getattr(current, "molecular_symmetry", None)
         if isinstance(symmetry, MolecularSymmetry):
             return symmetry
-        current = own_dict.get("calculator", getattr(current, "calculator", None))
     return None
 
 
@@ -658,22 +711,11 @@ class SymmetryHandler:
                 self._point_group = "C1" if self._symmetry_number == 1 else "custom"
         elif point_group is not None:
             cleaned_pg = point_group.strip()
-            try:
-                self._symmetry_number = get_point_group_symmetry_number(cleaned_pg)
-                self._point_group = cleaned_pg
-            except ValueError as exc:
-                fallback_sigma = (
-                    _symmetry_number_via_molsymm(atoms, cleaned_pg) if atoms is not None else None
-                )
-                if fallback_sigma is not None:
-                    self._symmetry_number = fallback_sigma
-                    self._point_group = cleaned_pg
-                elif warn_on_assumptions:
-                    _warn_assumption(
-                        f"Could not determine symmetry number from point group "
-                        f"'{cleaned_pg}'. Using C1 symmetry (symmetry_number=1).",
-                        exc,
-                    )
+            self._symmetry_number, self._point_group = resolve_point_group_and_symmetry_number(
+                cleaned_pg,
+                atoms=atoms,
+                warn_on_fallback=warn_on_assumptions,
+            )
         elif atoms is not None:
             self._symmetry_number, self._point_group = detect_symmetry_from_atoms(atoms)
         elif warn_on_assumptions:

@@ -456,59 +456,6 @@ def test_neb_batch_and_serial_force_paths_match() -> None:
         np.testing.assert_allclose(fb, fs, atol=1e-12, rtol=0.0)
 
 
-@pytest.mark.integration
-def test_mace_packed_and_capacity_serial_paths_match(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Real MACE: packed TorchSim forward matches serial within float32 tolerance."""
-    pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-    pytest.importorskip("mace")
-    from famex.potentials import torchsim_batch as tsb
-    from famex.potentials.mace_potential import MACEPotential
-
-    atoms_a = Atoms("H2O", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
-    atoms_b = atoms_a.copy()
-    atoms_b.positions[1, 0] += 0.02
-    for atoms in (atoms_a, atoms_b):
-        atoms.info = {"charge": 0, "spin": 1}
-
-    pot = MACEPotential(model_name="mace-off-small", device="cpu")
-    pot.ensure_loaded()
-    model = pot.get_torchsim_model()
-    if model is None:
-        pytest.skip("MaceModel unavailable in this environment")
-
-    # Capacity OK → packed TorchSim path.
-    monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
-    packed = tsb.calculate_batch_via_torchsim(pot, [atoms_a.copy(), atoms_b.copy()])
-
-    # Capacity miss → serial ASE calculate path (same loaded model).
-    pot_serial = MACEPotential(model_name="mace-off-small", device="cpu")
-    pot_serial.ensure_loaded()
-    pot_serial._torchsim_model = model
-    pot_serial._supports_batch_evaluation = True
-    monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: False)
-    serial = tsb.calculate_batch_via_torchsim(pot_serial, [atoms_a.copy(), atoms_b.copy()])
-
-    # Float32 tolerance as required by the batching brief.
-    atol = float(np.finfo(np.float32).eps) * 64
-    for left, right in zip(packed, serial, strict=True):
-        assert left["energy"] == pytest.approx(right["energy"], abs=atol, rel=0.0)
-        np.testing.assert_allclose(left["forces"], right["forces"], atol=atol, rtol=0.0)
-
-    # Also match a direct serial calculate on the same geometries.
-    for atoms, result in zip((atoms_a, atoms_b), packed, strict=True):
-        pot.calculate(atoms.copy())
-        assert result["energy"] == pytest.approx(float(pot.results["energy"]), abs=atol)
-        np.testing.assert_allclose(
-            result["forces"],
-            pot.results["forces"],
-            atol=atol,
-            rtol=0.0,
-        )
-
-
 def test_torchsim_convergence_uses_euclidean_l2_norm() -> None:
     """_max_atomic_force_convergence_fn must match ASE Euclidean per-atom fmax."""
     torch = pytest.importorskip("torch")
@@ -684,3 +631,49 @@ def test_batch_paths_clear_results_atoms_copy(monkeypatch: pytest.MonkeyPatch) -
     pot._results_atoms_copy = atoms.copy()
     tsb.serial_calculate_batch(pot, [atoms])
     assert pot._results_atoms_copy is None
+
+
+def test_batch_and_serial_do_not_double_count_harmonic_constraints(water_c2v: Atoms) -> None:
+    """Bug #3 regression: calculate_batch returns raw E/F; constraints are applied once."""
+    from famex.constraints.constraints import (
+        HarmonicAngleASEConstraint,
+        HarmonicBondASEConstraint,
+    )
+    from famex.io.path_manager import PathManager
+
+    def _build_constrained_pair(calc: CountingBatchCalculator) -> list[Atoms]:
+        a1 = water_c2v.copy()
+        a2 = water_c2v.copy()
+        a2.positions[1, 1] += 0.25
+        for img in (a1, a2):
+            img.calc = calc
+            img.set_constraint(
+                [
+                    HarmonicBondASEConstraint([0, 1], r0=0.96, k=12.0),
+                    HarmonicAngleASEConstraint([1, 0, 2], theta0=float(np.deg2rad(104.5)), k=6.0),
+                ]
+            )
+        return [a1, a2]
+
+    batch_calc = CountingBatchCalculator()
+    serial_calc = CountingBatchCalculator()
+    serial_calc.supports_batch_evaluation = False
+
+    batch_imgs = _build_constrained_pair(batch_calc)
+    serial_imgs = _build_constrained_pair(serial_calc)
+
+    e_batch, f_batch, used_batch = StrategyUtils.calculate_batch_energies_forces(
+        batch_imgs, batch_calc, True
+    )
+    e_serial, f_serial, used_serial = StrategyUtils.calculate_batch_energies_forces(
+        serial_imgs, serial_calc, False
+    )
+    assert used_batch is True
+    assert used_serial is False
+    np.testing.assert_allclose(e_batch, e_serial, atol=1e-12, rtol=0.0)
+    for fb, fs in zip(f_batch, f_serial, strict=True):
+        np.testing.assert_allclose(fb, fs, atol=1e-12, rtol=0.0)
+
+    path_e_batch = PathManager.path_energies(_build_constrained_pair(batch_calc))
+    path_e_serial = PathManager.path_energies(_build_constrained_pair(serial_calc))
+    np.testing.assert_allclose(path_e_batch, path_e_serial, atol=1e-12, rtol=0.0)

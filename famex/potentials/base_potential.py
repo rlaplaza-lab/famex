@@ -9,23 +9,32 @@ setup work.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from ase.calculators.calculator import all_changes, compare_atoms
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from ase import Atoms
 
     from famex.analysis.hessian import CalculatorProtocol
 
 
-from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, HessianCalculator
-from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
+from famex.analysis.hessian import HessianCalculator
+from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    ensure_atoms_charge_spin,
+    resolve_charge_and_spin,
+)
+from famex.optimizers.constants import STATE_CHANGE_TOL
+from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.device import resolve_backend_device
-from famex.utils.hessian_ops import coerce_square_hessian_shape, optional_int, symmetrize_hessian
+from famex.utils.hessian_ops import coerce_square_hessian_shape, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
@@ -47,9 +56,9 @@ class BasePotential:
         if not hasattr(self, "mult"):
             self.mult: int | None = kwargs.get("mult")
         if not hasattr(self, "default_charge"):
-            self.default_charge: int = int(kwargs.get("default_charge", 0))
+            self.default_charge: int = int(kwargs.get("default_charge", DEFAULT_CHARGE))
         if not hasattr(self, "default_spin"):
-            self.default_spin: int = int(kwargs.get("default_spin", 1))
+            self.default_spin: int = int(kwargs.get("default_spin", DEFAULT_MULTIPLICITY))
 
         # ASE-style state
         self.atoms: Atoms | None = None
@@ -153,27 +162,50 @@ class BasePotential:
         """Ensure ``atoms.info`` contains integer charge and spin values."""
         ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
 
+    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
+        """Prepare ``target`` for single-point evaluation and return the backend input ``Atoms``."""
+        self._prepare_atoms_charge_spin(target)
+        return target
+
+    def _backend_for_property(self, target: Atoms) -> Any | None:
+        """Return the underlying backend calculator for single-point energy/force evaluation."""
+        return self._prepare_calculation(target)
+
+    def _invoke_backend_call(
+        self,
+        fn: Callable[[], Any],
+        *,
+        context: str = "calculation",
+    ) -> Any:
+        """Execute a backend calculator call, allowing subclasses to wrap contexts/fallbacks."""
+        _ = context
+        return fn()
+
     def get_potential_energy(
         self,
         atoms: Atoms | None = None,
         force_consistent: bool = False,
     ) -> float:
         """Get potential energy by delegating to underlying backend or fresh cache."""
-        backend = self._prepare_calculation(atoms)
-        if backend is None:
-            if not self._results_are_stale(self.atoms) and "energy" in self.results:
-                return float(self.results["energy"])
-            self.calculate(self.atoms, properties=["energy"], system_changes=all_changes)
-            energy = float(self.results["energy"])
-            if self.atoms is not None:
-                self._record_results(self.atoms, energy=energy)
-            return energy
+        if atoms is not None:
+            self.atoms = atoms
+        if self.atoms is not None:
+            eval_atoms = self._prepare_evaluation_atoms(self.atoms)
+            backend = self._backend_for_property(self.atoms)
+        else:
+            eval_atoms = None
+            backend = self._prepare_calculation(None)
 
-        if hasattr(backend, "get_potential_energy"):
+        if backend is not None and hasattr(backend, "get_potential_energy"):
             if self.atoms is not None:
                 charge_mult = self._resolve_charge_mult(self.atoms)
                 self._reset_backend_if_electronic_state_changed(self.atoms, charge_mult)
-            energy = float(backend.get_potential_energy(self.atoms, force_consistent))
+            energy = float(
+                self._invoke_backend_call(
+                    lambda: backend.get_potential_energy(eval_atoms, force_consistent),
+                    context="energy calculation",
+                )
+            )
             if self.atoms is not None:
                 self._record_results(self.atoms, energy=energy)
             return energy
@@ -187,65 +219,51 @@ class BasePotential:
             self._record_results(self.atoms, energy=energy)
         return energy
 
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray | None:
+    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get forces by delegating to underlying backend or fresh cache."""
-        backend = self._prepare_calculation(atoms)
-        if backend is None:
-            if not self._results_are_stale(self.atoms) and "forces" in self.results:
-                cached = self.results.get("forces")
-                return np.asarray(cached) if cached is not None else None
-            self.calculate(self.atoms, properties=["forces"], system_changes=all_changes)
-            forces = self.results.get("forces")
-        elif hasattr(backend, "get_forces"):
+        if atoms is not None:
+            self.atoms = atoms
+        if self.atoms is not None:
+            eval_atoms = self._prepare_evaluation_atoms(self.atoms)
+            backend = self._backend_for_property(self.atoms)
+        else:
+            eval_atoms = None
+            backend = self._prepare_calculation(None)
+
+        if backend is not None and hasattr(backend, "get_forces"):
             if self.atoms is not None:
                 charge_mult = self._resolve_charge_mult(self.atoms)
                 self._reset_backend_if_electronic_state_changed(self.atoms, charge_mult)
-            forces = backend.get_forces(self.atoms)
+            forces = self._invoke_backend_call(
+                lambda: backend.get_forces(eval_atoms),
+                context="force calculation",
+            )
         else:
             if not self._results_are_stale(self.atoms) and "forces" in self.results:
                 cached = self.results.get("forces")
-                return np.asarray(cached) if cached is not None else None
+                if cached is not None:
+                    return np.asarray(cached, dtype=np.float64)
             self.calculate(self.atoms, properties=["forces"], system_changes=all_changes)
             forces = self.results.get("forces")
 
         if forces is None:
-            return None
-        forces_arr = np.asarray(forces)
+            label = getattr(self, "backend", None) or self.__class__.__name__
+            raise RuntimeError(f"{label} calculator did not return forces")
+        forces_arr = np.asarray(forces, dtype=np.float64)
         if self.atoms is not None:
             self._record_results(self.atoms, forces=forces_arr)
         return forces_arr
 
     def _resolve_charge_mult(self, atoms: Atoms | None = None) -> tuple[int, int]:
-        charge_attr = getattr(self, "charge", None)
-        mult_attr = getattr(self, "mult", None)
-        default_charge = int(getattr(self, "default_charge", 0))
-        default_spin = int(getattr(self, "default_spin", 1))
-
-        if atoms is not None:
-            atoms_charge, atoms_spin = extract_charge_spin_from_atoms(
-                atoms,
-                default_charge=default_charge,
-                default_spin=default_spin,
-            )
-        else:
-            atoms_charge, atoms_spin = default_charge, default_spin
-
-        explicit_charge = optional_int(charge_attr) if charge_attr is not None else None
-        if charge_attr is not None and explicit_charge is None:
-            raise ValueError(f"Invalid charge value: {charge_attr!r}")
-        explicit_mult = optional_int(mult_attr) if mult_attr is not None else None
-        if mult_attr is not None and explicit_mult is None:
-            raise ValueError(f"Invalid spin multiplicity value: {mult_attr!r}")
-
-        resolved_charge = explicit_charge if explicit_charge is not None else atoms_charge
-        resolved_mult = explicit_mult if explicit_mult is not None else atoms_spin
-
-        if resolved_mult == 0:
-            resolved_mult = 1
-        if resolved_mult < 1:
-            msg = f"Spin multiplicity must be >= 1, got {resolved_mult}"
-            raise ValueError(msg)
-        return resolved_charge, resolved_mult
+        return resolve_charge_and_spin(
+            atoms,
+            explicit_charge=getattr(self, "charge", None),
+            explicit_spin=getattr(self, "mult", None),
+            default_charge=int(getattr(self, "default_charge", DEFAULT_CHARGE)),
+            default_spin=int(getattr(self, "default_spin", DEFAULT_MULTIPLICITY)),
+            allow_zero_spin=False,
+            coerce_zero_spin_to_one=True,
+        )
 
     def _results_are_stale(self, atoms: Atoms | None = None) -> bool:
         """Return True if cached ``self.results`` do not match ``atoms`` or its charge/spin."""
@@ -264,7 +282,7 @@ class BasePotential:
                 return True
         return False
 
-    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+    def check_state(self, atoms: Atoms, tol: float = STATE_CHANGE_TOL) -> list[str]:
         """Return list of ASE system changes relative to cached results."""
         reference = getattr(self, "_results_atoms_copy", None)
         if reference is None:
@@ -388,16 +406,56 @@ class BasePotential:
         delta: float = DEFAULT_FD_HESSIAN_DELTA,
         verbose: int = 0,
     ) -> np.ndarray:
-        """Fallback Hessian from central finite differences of forces."""
+        """Fallback Hessian from central finite differences (batched when supported)."""
+        target = self._require_atoms()
+        if self.supports_batch_evaluation:
+            try:
+                from famex.analysis.frequency import FrequencyAnalysis
+
+                batch_hessian = FrequencyAnalysis(
+                    atoms=target,
+                    calculator=self,
+                    delta=delta,
+                    verbose=verbose,
+                ).calculate_hessian(method="batch")
+                if batch_hessian is not None:
+                    return np.asarray(batch_hessian, dtype=np.float64)
+            except CALCULATION_ERRORS as exc:
+                logger.debug("Batch FD Hessian fallback failed (%s); using serial FD.", exc)
         return np.asarray(
             HessianCalculator(
-                self._require_atoms(),
+                target,
                 cast("CalculatorProtocol", self),
                 delta=delta,
                 verbose=verbose,
             ).calculate_numerical_hessian(),
             dtype=np.float64,
         )
+
+    def _compute_hessian_with_fd_fallback(
+        self,
+        target: Atoms,
+        compute_fn: Callable[[], np.ndarray],
+        *,
+        backend_label: str,
+        extra_exceptions: tuple[type[BaseException], ...] = (),
+        finalize: bool = True,
+    ) -> np.ndarray:
+        """Run ``compute_fn()`` for an analytical Hessian, falling back to FD on calculation errors."""
+        caught_errors: tuple[type[BaseException], ...] = (*extra_exceptions, *CALCULATION_ERRORS)
+        try:
+            hessian = compute_fn()
+        except caught_errors as exc:
+            subclass_mod = sys.modules.get(type(self).__module__)
+            active_logger = getattr(subclass_mod, "logger", logger)
+            active_logger.warning(
+                "%s analytical Hessian failed (%s); falling back to finite differences.",
+                backend_label,
+                exc,
+            )
+            hessian = self._hessian_via_finite_differences()
+            self.atoms = target
+        return self._finalize_hessian(hessian) if finalize else hessian
 
 
 __all__ = ["BasePotential"]

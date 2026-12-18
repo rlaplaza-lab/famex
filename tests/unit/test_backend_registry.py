@@ -408,3 +408,35 @@ class TestCreateCalculatorFunction:
         assert c0 is not c3
         assert c0_again is c0
         assert len(created) == 2
+
+    def test_orb_default_model_and_case_insensitive_create_calculator(self, monkeypatch):
+        from famex.backends import registry as reg
+        from famex.backends.constants import DEFAULT_ORB_MODEL
+        from famex.core.calculator_manager import CalculatorManager
+        from famex.potentials.mock_potential import MockCalculator
+
+        assert CalculatorManager(backend="orb", model_name=None).get_effective_model_name() == (
+            DEFAULT_ORB_MODEL
+        )
+
+        calls: list[str] = []
+
+        class _FakeRegistry:
+            def create_calculator(self, backend: str, **kwargs):
+                calls.append(backend)
+                return MockCalculator()
+
+        monkeypatch.setattr(reg, "calculator_registry", _FakeRegistry())
+        monkeypatch.setattr(reg.cache, "get_cached_calculator", lambda **kwargs: None)
+        monkeypatch.setattr(reg.cache, "cache_calculator", lambda **kwargs: None)
+        calc = reg.create_calculator(
+            backend="UMA",
+            model_name=None,
+            model_path=None,
+            device="cpu",
+            default_charge=0,
+            default_spin=1,
+            use_cache=False,
+        )
+        assert isinstance(calc, MockCalculator)
+        assert calls == ["uma"]

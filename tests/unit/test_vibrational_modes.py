@@ -118,3 +118,24 @@ def test_imaginary_selection_index_override_and_comment(tmp_path: Path) -> None:
     metadata = parse_xyz_comment(path.read_text().splitlines()[1])
     assert metadata["mode"] == 0
     assert metadata["frequency"] == pytest.approx(-450.2)
+
+
+def test_fixed_and_mode_atom_indices() -> None:
+    from ase.constraints import FixAtoms
+
+    from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
+
+    atoms = Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+    assert len(fixed_atom_indices(atoms)) == 0
+    atoms.set_constraint([FixAtoms(indices=[2, 0]), FixAtoms(indices=[0])])
+    np.testing.assert_array_equal(fixed_atom_indices(atoms), [0, 2])
+
+    full_modes = np.zeros((9, 3))
+    assert mode_atom_indices(3, full_modes, {}) == [0, 1, 2]
+
+    sub_modes = np.zeros((6, 6))
+    assert mode_atom_indices(3, sub_modes, {"indices": [0, 2]}) == [0, 2]
+    assert mode_atom_indices(3, sub_modes, {"indices": [0, 0]}) is None
+    assert mode_atom_indices(3, sub_modes, {"indices": [0, 5]}) is None
+    assert mode_atom_indices(3, sub_modes, {"indices": [True, 2]}) is None
+    assert mode_atom_indices(3, full_modes, {"indices": [0, 2]}) is None

@@ -14,7 +14,10 @@ from famex.optimizers.constants import (
     DEFAULT_DHS_DIST_TOL,
     DEFAULT_DHS_LARGE_STEP,
     DEFAULT_DHS_SMALL_STEP,
+    DEFAULT_DHS_SWITCH_THRESH,
     DEFAULT_FMAX,
+    DEFAULT_STRATEGY_STEPS,
+    DEFAULT_TS_REFINEMENT_STEPS,
 )
 from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import (
@@ -149,14 +152,14 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         self,
         atoms_list: list[Atoms],
         fmax: float = DEFAULT_FMAX,
-        steps: int = 200,
+        steps: int = DEFAULT_STRATEGY_STEPS,
         validate_ts: bool = False,
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
         dist_tol: float = DEFAULT_DHS_DIST_TOL,
         large_step: float = DEFAULT_DHS_LARGE_STEP,
         small_step: float = DEFAULT_DHS_SMALL_STEP,
-        switch_thresh: float = 1.5,
+        switch_thresh: float = DEFAULT_DHS_SWITCH_THRESH,
         constrain_fmax: float = DEFAULT_FMAX,
         constrain_steps: int = 50,
         trust_radius: float = 0.1,
@@ -258,7 +261,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
 
         ts_guess = left if left_energy >= right_energy else right
         local_optimizer_name = str(run_extra.get("local_optimizer_name", "rfo"))
-        refinement_steps = int(run_extra.get("ts_refinement_steps", 500))
+        refinement_steps = int(run_extra.get("ts_refinement_steps", DEFAULT_TS_REFINEMENT_STEPS))
         ts_run_kwargs: dict[str, Any] = {
             k: v
             for k, v in run_extra.items()

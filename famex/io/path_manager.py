@@ -11,6 +11,11 @@ from ase import Atoms
 from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
 from famex.interpolation.strategies import get_interpolation_strategy
 from famex.io.geometry import Geometry
+from famex.optimizers.constants import DEFAULT_PATH_INTERPOLATION, DEFAULT_PATH_NPOINTS
+from famex.potentials.torchsim_batch import (
+    check_calculator_batch_support,
+    evaluate_atoms_batch_properties,
+)
 from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.kabsch import kabsch_rmsd
 from famex.utils.logging import get_famex_logger
@@ -21,15 +26,8 @@ if TYPE_CHECKING:
 
 logger = get_famex_logger(__name__)
 
-
-def _additive_constraint_energy(atoms: Atoms) -> float:
-    """Return total additive restraint energy from constraints on ``atoms``."""
-    total = 0.0
-    for constraint in getattr(atoms, "constraints", ()) or ():
-        adjust_fn = getattr(constraint, "adjust_potential_energy", None)
-        if callable(adjust_fn):
-            total += float(adjust_fn(atoms))
-    return total
+DEFAULT_DEDUP_RMSD_THRESHOLD: float = 0.1
+DEFAULT_DEDUP_ENERGY_THRESHOLD: float = 1e-3
 
 
 class PathManager:
@@ -88,8 +86,8 @@ class PathManager:
 
     def interpolate(
         self,
-        npoints: int = 10,
-        method: str = "linear",
+        npoints: int = DEFAULT_PATH_NPOINTS,
+        method: str = DEFAULT_PATH_INTERPOLATION,
     ) -> list[Geometry]:
         """Interpolate a path through all structures."""
         if npoints < 2:
@@ -196,26 +194,14 @@ class PathManager:
         same_calculator = calculator is not None and all(
             atoms.calc is calculator for atoms in path_list
         )
-        supports_batch = (
-            same_calculator
-            and hasattr(calculator, "calculate_batch")
-            and hasattr(calculator, "supports_batch_evaluation")
-            and calculator.supports_batch_evaluation
-        )
-        if supports_batch and calculator is not None:
-            try:
-                batch_results = calculator.calculate_batch(path_list, properties=["energy"])
-                batch_energies = [
-                    float(result["energy"]) + _additive_constraint_energy(atoms)
-                    for atoms, result in zip(path_list, batch_results, strict=False)
-                ]
-                if len(batch_energies) == len(path_list):
-                    return batch_energies
-            except CALCULATION_ERRORS as exc:
-                logger.warning(
-                    "Batch path energy evaluation failed; falling back to serial: %s",
-                    exc,
-                )
+        if same_calculator and check_calculator_batch_support(calculator):
+            batch_entries = evaluate_atoms_batch_properties(
+                path_list,
+                calculator,
+                properties=("energy",),
+            )
+            if batch_entries is not None:
+                return [float(item["energy"]) for item in batch_entries]
 
         energies: list[float] = []
         for index, atoms in enumerate(path_list):
@@ -277,8 +263,8 @@ class PathManager:
     def filter_redundant_structures(
         structures: list[Atoms],
         input_structures: list[Atoms] | None = None,
-        rmsd_threshold: float = 0.1,
-        energy_threshold: float = 0.001,
+        rmsd_threshold: float = DEFAULT_DEDUP_RMSD_THRESHOLD,
+        energy_threshold: float = DEFAULT_DEDUP_ENERGY_THRESHOLD,
         strategy_name: str = "strategy",
         preserve_path_continuity: bool = False,
         min_spacing: int = 1,

@@ -1,11 +1,13 @@
-"""Unit tests for AIMNet2 dual-path routing and package-model guardrails."""
+"""Unit tests for AIMNet2 routing, package-model guardrails, and autograd Hessian sign."""
 
 from __future__ import annotations
 
 import logging
 import warnings
+from typing import Any
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 from ase import Atoms
 
@@ -13,6 +15,8 @@ import famex.potentials.aimnet2_potential as aimnet2_mod
 from famex.backends.constants import format_install_command, install_package_spec
 from famex.potentials.aimnet2_potential import (
     AIMNet2Potential,
+    NativeAIMNet2Calculator,
+    generate_neighbor_list_numpy,
     get_model_path,
     is_aimnet2_rxn_model,
     is_aimnet_package_model,
@@ -21,6 +25,43 @@ from famex.potentials.aimnet2_potential import (
     validate_aimnet2_rxn_system,
     warn_closed_shell_mult,
 )
+from famex.utils.path_security import PathSecurityError
+
+
+class _SimpleHarmonicModel:
+    """Fake model: E = 0.5 * sum(coord^2); Hessian should be the identity."""
+
+    def __init__(self) -> None:
+        self.cutoff = 5.0
+        self.cutoff_lr = float("inf")
+
+    def eval(self) -> _SimpleHarmonicModel:
+        return self
+
+    def parameters(self) -> tuple[Any, ...]:
+        return ()
+
+    def __call__(self, data: dict[str, Any]) -> dict[str, Any]:
+        import torch
+
+        coord = data["coord"]
+        n = coord.shape[0] - 1 if "nbmat" in data and data["nbmat"].shape[0] > 1 else coord.shape[0]
+        data["energy"] = 0.5 * (coord[:n] ** 2).sum().unsqueeze(0)
+        data["charges"] = torch.zeros_like(coord[:, 0])
+        return data
+
+
+def test_hessian_sign_convention_on_harmonic_potential(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NativeAIMNet2Calculator Hessian should yield +I for E = 0.5 * sum(r^2)."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.jit, "load", lambda *_args, **_kwargs: _SimpleHarmonicModel())
+    calc = NativeAIMNet2Calculator("dummy.jpt", device="cpu")
+    pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    numbers = np.array([8, 1, 1], dtype=np.int64)
+
+    out = calc({"coord": pos, "numbers": numbers, "charge": 0.0, "mult": 1.0}, hessian=True)
+    hessian = out["hessian"].detach().cpu().numpy()
+    np.testing.assert_allclose(hessian, np.eye(3 * len(pos)), atol=1e-6)
 
 
 class TestAimnet2Routing:
@@ -92,14 +133,12 @@ class TestAimnet2Guardrails:
 
     def test_rxn_rejects_non_hcno(self) -> None:
         with pytest.raises(ValueError, match="H, C, N, O"):
-            validate_aimnet2_rxn_system(0, [1, 6, 9])  # F
+            validate_aimnet2_rxn_system(0, [1, 6, 9])
 
     def test_rxn_accepts_hcno_neutral(self) -> None:
         validate_aimnet2_rxn_system(0, [1, 6, 7, 8])
 
     def test_closed_shell_mult_warning_once(self, caplog) -> None:
-        import logging
-
         aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
         with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
             warn_closed_shell_mult("aimnet2", 2)
@@ -110,8 +149,6 @@ class TestAimnet2Guardrails:
         assert caplog.records == []
 
     def test_nse_does_not_warn_for_open_shell(self, caplog) -> None:
-        import logging
-
         aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
         with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
             warn_closed_shell_mult("aimnet2-nse", 2)
@@ -177,6 +214,8 @@ def _bare_potential(
     pot.device = "cpu"
     pot.atoms = None
     pot.results = {}
+    pot._results_atoms_copy = None
+    pot._results_charge_mult = None
     pot._uses_aimnet_package = uses_package
     pot._calc = MagicMock()
     pot._calc.results = {"energy": -76.4, "forces": [[0.0, 0.0, 0.0]]}
@@ -229,7 +268,7 @@ class TestAimnet2PackageEvaluation:
             caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name),
         ):
             warnings.simplefilter("always")
-            package_pot._prepare_evaluation(atoms)
+            package_pot._prepare_evaluation_atoms(atoms)
         user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
         assert user_warnings == []
         assert "aimnet2-nse" not in caplog.text
@@ -237,7 +276,7 @@ class TestAimnet2PackageEvaluation:
         aimnet2_mod._CLOSED_SHELL_MULT_WARNED = False
         torch_pot = _bare_potential(model_name="aimnet2", mult=2, uses_package=False)
         with caplog.at_level(logging.WARNING, logger=aimnet2_mod.logger.name):
-            torch_pot._prepare_evaluation(atoms)
+            torch_pot._prepare_evaluation_atoms(atoms)
         assert "aimnet2-nse" in caplog.text
 
 
@@ -245,11 +284,6 @@ class TestAimnet2SecurityAndBatchNeighborFixes:
     """Neighbor list mol_idx isolation, diagonal mask, and path hardening."""
 
     def test_generate_neighbor_list_isolates_molecules_without_spatial_offset(self) -> None:
-        import numpy as np
-
-        from famex.potentials.aimnet2_potential import generate_neighbor_list_numpy
-
-        # Two identical overlapping H2 molecules at exact same coordinates
         positions = np.array(
             [
                 [0.0, 0.0, 0.0],
@@ -262,20 +296,13 @@ class TestAimnet2SecurityAndBatchNeighborFixes:
         mol_idx = np.array([0, 0, 1, 1], dtype=np.int64)
         nbmat = generate_neighbor_list_numpy(positions, cutoff=float("inf"), mol_idx=mol_idx)
 
-        # Atom 0 only sees atom 1 (not self, not atoms 2 or 3)
         assert list(nbmat[0]) == [1]
         assert list(nbmat[1]) == [0]
         assert list(nbmat[2]) == [3]
         assert list(nbmat[3]) == [2]
-        # Padding row points to n_atoms (4)
         assert list(nbmat[4]) == [4]
 
     def test_generate_neighbor_list_diagonal_mask_allows_close_atoms(self) -> None:
-        import numpy as np
-
-        from famex.potentials.aimnet2_potential import generate_neighbor_list_numpy
-
-        # Two distinct atoms separated by 0.05 A (< old 0.1 A threshold)
         positions = np.array([[0.0, 0.0, 0.0], [0.05, 0.0, 0.0]], dtype=np.float64)
         nbmat = generate_neighbor_list_numpy(positions, cutoff=5.0)
         assert list(nbmat[0]) == [1]
@@ -284,8 +311,6 @@ class TestAimnet2SecurityAndBatchNeighborFixes:
     def test_get_model_path_rejects_unknown_remote_and_escaping_symlink(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from famex.utils.path_security import PathSecurityError
-
         with pytest.raises(ValueError, match="Unknown AIMNet2 model"):
             get_model_path("unknown_remote_model_xyz")
 
@@ -312,10 +337,6 @@ class TestAimnet2ChargeSpinModelPathAndScalarEnergy:
     """Consistency of default_charge/default_spin/model_path/batch & 0-d energy."""
 
     def test_default_charge_spin_and_atoms_info_resolution_across_paths(self) -> None:
-        import numpy as np
-
-        from famex.potentials.aimnet2_potential import NativeAIMNet2Calculator
-
         class _FakeTensor:
             def __init__(self, arr: np.ndarray) -> None:
                 self._arr = arr
@@ -345,7 +366,7 @@ class TestAimnet2ChargeSpinModelPathAndScalarEnergy:
                         "forces": _FakeTensor(np.zeros((n, 3), dtype=np.float64)),
                     }
                 out = {
-                    "energy": _FakeTensor(np.array(-1.5, dtype=np.float64)),  # 0-d ndarray
+                    "energy": _FakeTensor(np.array(-1.5, dtype=np.float64)),
                     "forces": _FakeTensor(np.zeros((n, 3), dtype=np.float64)),
                 }
                 if hessian:
@@ -363,6 +384,7 @@ class TestAimnet2ChargeSpinModelPathAndScalarEnergy:
         pot.atoms = None
         pot.results = {}
         pot._results_atoms_copy = None
+        pot._results_charge_mult = None
         pot._uses_aimnet_package = False
         pot._batch_probe_failed = False
         pot._calc = _FakeNative()
@@ -391,7 +413,6 @@ class TestAimnet2ChargeSpinModelPathAndScalarEnergy:
         np.testing.assert_allclose(seen[-1]["charge"], [1.0, -1.0])
         np.testing.assert_allclose(seen[-1]["mult"], [2.0, 3.0])
 
-        # Explicit charge/mult must override atoms.info in batch too.
         pot.charge = 2
         pot.mult = 4
         pot.calculate_batch([a_info], properties=["energy"])
@@ -401,8 +422,6 @@ class TestAimnet2ChargeSpinModelPathAndScalarEnergy:
     def test_model_path_honored_and_validated(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from famex.utils.path_security import PathSecurityError
-
         monkeypatch.setattr(aimnet2_mod.deps, "require", lambda *_a, **_k: MagicMock())
 
         with pytest.raises(PathSecurityError):

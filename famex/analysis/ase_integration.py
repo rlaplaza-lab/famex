@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from ase import Atoms
@@ -90,7 +90,7 @@ def hessian_via_ase(
         if hessian_raw is None:
             msg = "ASE Vibrations failed to compute Hessian"
             raise RuntimeError(msg)
-        hessian = cast(NDArray[np.float64], np.asarray(hessian_raw, dtype=np.float64).copy())
+        hessian = np.asarray(hessian_raw, dtype=np.float64).copy()
 
     if inv_order is not None:
         inv_coord_order = [3 * idx + axis for idx in inv_order for axis in range(3)]

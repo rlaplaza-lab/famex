@@ -17,11 +17,11 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_install_command
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.core.exceptions import DependencyError
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
-from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
 from famex.utils.logging import get_famex_logger
 
@@ -98,8 +98,8 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         charge: int | None = None,
         spin: int | None = None,
         mult: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         needs_hessian: bool = False,
         compile_model: bool = False,
         **kwargs: Any,
@@ -164,10 +164,6 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             return
         self._prepare_atoms_charge_spin(target)
 
-    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
-        for atoms in atoms_list:
-            self._apply_charge_spin(atoms)
-
     def _build_torchsim_model(self) -> Any:
         import torch
         from torch_sim.models.orb import OrbModel
@@ -214,29 +210,6 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         if "hessian" in props:
             self.get_hessian(target)
 
-    def get_potential_energy(
-        self,
-        atoms: Atoms | None = None,
-        force_consistent: bool = False,
-    ) -> float:
-        """Get potential energy."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._apply_charge_spin(target)
-        return super().get_potential_energy(target, force_consistent)
-
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._apply_charge_spin(target)
-        forces = super().get_forces(target)
-        if forces is None:
-            raise RuntimeError("Orb calculator did not return forces")
-        return np.asarray(forces, dtype=np.float64)
-
     def _requires_fd_hessian(self, calc: Any, target: Atoms) -> bool:
         if not getattr(calc, "conservative", False):
             return True
@@ -264,7 +237,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             self.atoms = target
             return self._finalize_hessian(hessian_fd)
 
-        try:
+        def _compute_autograd_hessian() -> np.ndarray:
             import orb_models.forcefield.models.conservative_regressor as orb_regressor
             import torch
 
@@ -296,13 +269,10 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                     orb_regressor.compute_gradient_forces_and_stress = original
                     calc.model.train(was_training)
 
-            hessian_np = np.asarray(hessian.detach().cpu().numpy(), dtype=np.float64)
-            return self._finalize_hessian(hessian_np)
-        except CALCULATION_ERRORS as exc:
-            logger.warning(
-                "Orb analytical Hessian failed (%s); falling back to finite differences.",
-                exc,
-            )
-            hessian_fd = self._hessian_via_finite_differences()
-            self.atoms = target
-            return self._finalize_hessian(hessian_fd)
+            return np.asarray(hessian.detach().cpu().numpy(), dtype=np.float64)
+
+        return self._compute_hessian_with_fd_fallback(
+            target,
+            _compute_autograd_hessian,
+            backend_label="Orb",
+        )

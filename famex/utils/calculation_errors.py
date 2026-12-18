@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
-CALCULATION_ERRORS = (RuntimeError, AttributeError, TypeError, KeyError, ValueError, OSError)
+import numpy as np
+
+CALCULATION_ERRORS = (RuntimeError, ValueError, OSError, np.linalg.LinAlgError)
 
 __all__ = ["CALCULATION_ERRORS"]

@@ -7,6 +7,11 @@ across the codebase and avoid magic strings.
 from __future__ import annotations
 
 import sys
+from typing import Literal
+
+EmbedderName = Literal["pysmiles", "rdkit"]
+EMBEDDERS: tuple[EmbedderName, ...] = ("pysmiles", "rdkit")
+DEFAULT_EMBEDDER: EmbedderName = "pysmiles"
 
 # Backend name constants
 BACKEND_MOCK = "mock"
@@ -19,6 +24,7 @@ BACKEND_TBLITE = "tblite"
 BACKEND_PET = "pet"
 BACKEND_PYSCF = "pyscf"
 
+DEFAULT_AIMNET2_MODEL = "aimnet2"
 DEFAULT_UMA_MODEL = "uma-s-1p2"
 DEFAULT_UMA_TASK = "omol"
 # oc22/oc25 need UMA-1.2+ checkpoints; fine-tunes use model_name (not allowlisted).
@@ -82,6 +88,7 @@ BACKEND_PACKAGE_NAMES: dict[str, tuple[str, ...]] = {
 # Pip install argument after ``pip install `` (package fragment).
 INSTALL_COMMANDS: dict[str, str] = {
     "torch": "torch",
+    "torch-sim": "torch-sim",
     "sella": "sella",
     "pysmiles": "famex[smiles]",
     "smiles": "famex[smiles]",

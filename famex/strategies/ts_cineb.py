@@ -9,7 +9,13 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
-from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_NEB_SPRING_CONSTANT,
+    DEFAULT_OPT_STEPS,
+    DEFAULT_PATH_NPOINTS,
+    DEFAULT_TS_INTERPOLATION,
+)
 from famex.strategies.helpers import (
     interpolate_and_preflight,
     neb_method_name,
@@ -42,11 +48,11 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: list[Atoms],
-        npoints: int = 11,
-        method: str = "idpp",
+        npoints: int = DEFAULT_PATH_NPOINTS,
+        method: str = DEFAULT_TS_INTERPOLATION,
         fmax: float = DEFAULT_FMAX,
         steps: int = DEFAULT_OPT_STEPS,
-        spring_constant: float = 5.0,
+        spring_constant: float = DEFAULT_NEB_SPRING_CONSTANT,
         validate_ts: bool = False,
         calculate_frequencies: bool = False,
         path_fmax: float | None = None,

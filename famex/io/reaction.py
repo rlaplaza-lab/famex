@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from ase import Atoms
 
+from famex.backends.constants import DEFAULT_EMBEDDER
 from famex.io.reaction_align import align_endpoints
 from famex.io.reaction_assemble import (
     concatenate_fragments,
@@ -33,7 +34,7 @@ def load_reaction_endpoints(
     reactants: Sequence[str],
     products: Sequence[str] | None = None,
     *,
-    embedder: str = "pysmiles",
+    embedder: str = DEFAULT_EMBEDDER,
     charge: int | None = None,
     spin: int | None = None,
     overwrite_charge: bool = False,

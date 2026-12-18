@@ -6,15 +6,15 @@ RDKit is an optional extra. This module imports it only when
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-from ase.data import vdw_radii
 
+from famex.backends.constants import format_install_command
 from famex.core.exceptions import DependencyError
 from famex.embed.parse import MAX_SMILES_ATOMS, _guess_multiplicity
+from famex.embed.typing import fragment_vdw_gap
 from famex.io.geometry import Geometry
 from famex.utils.hessian_ops import bond_key
 
@@ -35,7 +35,7 @@ def _import_rdkit() -> tuple[Any, Any, Any]:
         raise DependencyError(
             "rdkit",
             "embedder='rdkit'",
-            "pip install 'famex[rdkit]'",
+            format_install_command("rdkit"),
         ) from exc
     return Chem, AllChem, RDLogger
 
@@ -59,18 +59,9 @@ def _conformer_coordinates(mol: Any, conf_id: int) -> np.ndarray:
 
 
 def _fragment_vdw_gap(mol: Any, frag_a: tuple[int, ...], frag_b: tuple[int, ...]) -> float:
-    def max_vdw(indices: tuple[int, ...]) -> float:
-        radii: list[float] = []
-        for idx in indices:
-            z = int(mol.GetAtomWithIdx(int(idx)).GetAtomicNum())
-            r = float(vdw_radii[z]) if 0 < z < len(vdw_radii) else float("nan")
-            if not math.isfinite(r) or r <= 0.2:
-                r = 1.5
-            radii.append(r)
-        return max(radii, default=1.5)
-
-    raw = 1.6 * math.sqrt(max(max_vdw(frag_a) * max_vdw(frag_b), 1e-8))
-    return float(min(4.5, max(2.0, raw)))
+    nums_a = [int(mol.GetAtomWithIdx(int(idx)).GetAtomicNum()) for idx in frag_a]
+    nums_b = [int(mol.GetAtomWithIdx(int(idx)).GetAtomicNum()) for idx in frag_b]
+    return fragment_vdw_gap(nums_a, nums_b)
 
 
 def _pack_rdkit_fragments(coords: np.ndarray, mol: Any, chem: Any) -> np.ndarray:

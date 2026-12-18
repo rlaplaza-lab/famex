@@ -8,14 +8,20 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
-from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, HessianCalculator
+from famex.analysis.hessian import HessianCalculator
 from famex.analysis.molecular_properties import determine_degrees_of_freedom
 from famex.analysis.normal_modes import convert_frequency_unit
 from famex.analysis.physics_constants import (
+    DEFAULT_FD_HESSIAN_DELTA,
     DEFAULT_FREQ_CUTOFF,
+    DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
+    DEFAULT_NOISE_SAMPLES,
+    DEFAULT_TARGET_FORCE_NOISE,
+    ENERGY_FD_MAX_ATOMS,
     FORCE_NOISE_ENERGY_FD_THRESHOLD,
     HESSIAN_ASYMMETRY_WARN_THRESHOLD,
     IMAGINARY_MODE_THRESHOLD_CM,
+    SMALL_NEGATIVE_FREQ_CUTOFF_CM,
     STANDARD_TEMPERATURE_K,
     filter_positive_frequencies,
     normalize_frequencies_cm1,
@@ -336,7 +342,9 @@ class FrequencyAnalysis:
             )
 
         batch_results: list[dict[str, Any]] = []
-        for chunk in self._iter_displaced_structure_chunks(chunk_size=64):
+        for chunk in self._iter_displaced_structure_chunks(
+            chunk_size=DEFAULT_HESSIAN_BATCH_CHUNK_SIZE
+        ):
             batch_results.extend(
                 raw_calculator.calculate_batch(
                     chunk,
@@ -346,7 +354,9 @@ class FrequencyAnalysis:
 
         return self._construct_hessian_from_batch(batch_results)
 
-    def _iter_displaced_structure_chunks(self, chunk_size: int = 64) -> list[list[Atoms]]:
+    def _iter_displaced_structure_chunks(
+        self, chunk_size: int = DEFAULT_HESSIAN_BATCH_CHUNK_SIZE
+    ) -> list[list[Atoms]]:
         chunks: list[list[Atoms]] = []
         current: list[Atoms] = []
         for i in self.indices:
@@ -481,14 +491,20 @@ class FrequencyAnalysis:
             from famex.analysis.noise_estimation import estimate_force_noise
 
             force_noise = estimate_force_noise(
-                self.atoms, self.calculator, n_samples=5, indices=self.indices
+                self.atoms,
+                self.calculator,
+                n_samples=DEFAULT_NOISE_SAMPLES,
+                indices=self.indices,
             )
             logger.debug("Force noise: %.2e eV/Å", force_noise)
         except CALCULATION_ERRORS as e:
             logger.warning("Force noise estimation failed: %s, assuming moderate noise", e)
-            force_noise = 1e-5
+            force_noise = DEFAULT_TARGET_FORCE_NOISE
 
-        if force_noise > FORCE_NOISE_ENERGY_FD_THRESHOLD and len(self.indices) <= 20:
+        if (
+            force_noise > FORCE_NOISE_ENERGY_FD_THRESHOLD
+            and len(self.indices) <= ENERGY_FD_MAX_ATOMS
+        ):
             try:
                 from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
 
@@ -509,10 +525,11 @@ class FrequencyAnalysis:
                 logger.warning("Energy-based FD failed: %s, falling back to force-based FD", e)
         elif force_noise > FORCE_NOISE_ENERGY_FD_THRESHOLD:
             logger.warning(
-                "High force noise (%.2e eV/Å) detected, but system has %d selected atoms (> 20); "
+                "High force noise (%.2e eV/Å) detected, but system has %d selected atoms (> %d); "
                 "skipping O(N²) energy-based FD and using force-based FD.",
                 force_noise,
                 len(self.indices),
+                ENERGY_FD_MAX_ATOMS,
             )
 
         hessian_calc = HessianCalculator(
@@ -729,7 +746,7 @@ class FrequencyAnalysis:
     def is_minima(
         self,
         threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
-        small_negative_cutoff: float = -10.0,
+        small_negative_cutoff: float = SMALL_NEGATIVE_FREQ_CUTOFF_CM,
     ) -> dict[str, bool | int | list[float] | str]:
         """Check if structure is a minimum (no significant imaginary frequencies).
 

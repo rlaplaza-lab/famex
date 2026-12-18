@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
-import os
 import re
-import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +18,7 @@ from scipy.spatial import cKDTree
 from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import optional_int
 from famex.utils.logging import get_famex_logger
-from famex.utils.path_security import PathSecurityError, validate_output_path
+from famex.utils.path_security import PathSecurityError, atomic_temp_path, validate_output_path
 
 if TYPE_CHECKING:
     from famex.io.geometry import Geometry
@@ -77,29 +74,16 @@ def _resolve_comment_charge_spin_energy(
     atoms: Atoms, explicit_energy: float | None = None
 ) -> tuple[int | None, int | None, float | None]:
     """Resolve ``(charge, spin, energy)`` prioritizing live calculators over stale info."""
+    from famex.core.charge_spin import extract_charge_spin_from_atoms
+
     info = atoms.info if hasattr(atoms, "info") and isinstance(atoms.info, dict) else {}
-
-    charge: int | None = None
-    spin: int | None = None
-
-    if hasattr(atoms, "charge") and getattr(atoms, "_charge_explicit", True):
-        charge = optional_int(atoms.charge)
-    if hasattr(atoms, "mult") and getattr(atoms, "_mult_explicit", True):
-        spin = optional_int(atoms.mult)
-
-    if charge is None and "charge" in info:
-        charge = optional_int(info["charge"])
-    if spin is None:
-        for spin_key in ("spin", "mult", "multiplicity"):
-            if spin_key in info:
-                spin = optional_int(info[spin_key])
-                if spin is not None:
-                    break
-
-    if charge is None and hasattr(atoms, "charge"):
-        charge = optional_int(atoms.charge)
-    if spin is None and hasattr(atoms, "mult"):
-        spin = optional_int(atoms.mult)
+    raw_c, raw_s, c_pres, s_pres = extract_charge_spin_from_atoms(
+        atoms,
+        include_comment=False,
+        return_presence=True,
+    )
+    charge = raw_c if c_pres else (optional_int(atoms.charge) if hasattr(atoms, "charge") else None)
+    spin = raw_s if s_pres else (optional_int(atoms.mult) if hasattr(atoms, "mult") else None)
 
     resolved_energy: float | None = None
     if explicit_energy is not None and not isinstance(explicit_energy, bool):
@@ -208,7 +192,7 @@ def validate_xyz_structure(atoms: Atoms, strict: bool = False) -> list[str]:
         if len(atoms) > 1:
             tree = cKDTree(positions)
             dists, _ = tree.query(positions, k=2)
-            min_distance = float(np.min(dists[:, 1]))
+            min_distance = float(np.min(np.asarray(dists, dtype=float)[:, 1]))
             if min_distance < 0.1:
                 issues.append(f"Atoms very close together (min distance: {min_distance:.3f} Å)")
 
@@ -504,34 +488,21 @@ def write_xyz_with_metadata(
     if "format" not in write_kwargs:
         write_kwargs["format"] = "extxyz"
 
-    tmp_path: str | None = None
+    payload_to_write: Atoms | list[Atoms] = (
+        prepared_atoms[0] if len(prepared_atoms) == 1 else prepared_atoms
+    )
     try:
-        with tempfile.NamedTemporaryFile(
-            dir=target_path.parent,
-            prefix=f".{target_path.name[:160]}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-
-        payload_to_write: Atoms | list[Atoms] = (
-            prepared_atoms[0] if len(prepared_atoms) == 1 else prepared_atoms
-        )
-        ase_write(tmp_path, payload_to_write, **write_kwargs)
-        if target_path.is_symlink():
-            raise PathSecurityError(f"Refusing to write XYZ file through symlink: {target_path}")
-        os.replace(tmp_path, target_path)
-        tmp_path = None
+        with atomic_temp_path(
+            target_path,
+            symlink_error_msg=f"Refusing to write XYZ file through symlink: {target_path}",
+        ) as tmp_path:
+            ase_write(str(tmp_path), payload_to_write, **write_kwargs)
     except PathSecurityError:
         raise
     except OSError as e:
         _raise_xyz_write_error(target_path, e, data_error=False)
     except (ValueError, TypeError, KeyError) as e:
         _raise_xyz_write_error(target_path, e, data_error=True)
-    finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
 
 
 __all__ = [

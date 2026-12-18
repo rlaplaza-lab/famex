@@ -6,13 +6,15 @@ import numpy as np
 from ase import units
 from numpy.typing import NDArray
 
+from famex.utils.validation import require_positive_float
+
 GAS_CONSTANT = units.kB * units._Nav / units.J  # J/(mol·K)
-PLANCK_CONSTANT = 6.62606957e-34  # J·s
+PLANCK_CONSTANT = units._hplanck  # J·s
 HBAR = PLANCK_CONSTANT / (2 * np.pi)
 BOLTZMANN_CONSTANT = units.kB / units.J  # J/K
 AVOGADRO_CONSTANT = units._Nav
-AMU_TO_KG = 1.66053886e-27  # kg/amu
-SPEED_OF_LIGHT = 2.99792458e10  # cm/s
+AMU_TO_KG = units._amu  # kg/amu
+SPEED_OF_LIGHT = units._c * 100.0  # cm/s
 HC_OVER_KB = PLANCK_CONSTANT * SPEED_OF_LIGHT / BOLTZMANN_CONSTANT  # cm⁻¹ → K
 # amu·Å² → kg·m² (moments of inertia)
 AMU_ANGSTROM2_TO_KG_M2 = AMU_TO_KG * 1e-20
@@ -21,13 +23,33 @@ MOMENT_OF_INERTIA_FLOOR_KG_M2 = LINEARITY_MOMENT_THRESHOLD_AMU_ANG2 * AMU_ANGSTR
 ROTATIONAL_TEMPERATURE_FLOOR = 1e-8  # K; floor for positive rotational temperatures
 # Rotational constants: 1 GHz → cm⁻¹
 GHZ_TO_CM1 = 1e9 / SPEED_OF_LIGHT
+# Hydrogen isotope atomic masses (amu, NIST/IUPAC; avoids network calls from ase.data.isotopes)
+DEUTERIUM_MASS_AMU = 2.01410177811
+TRITIUM_MASS_AMU = 3.01604928199
 # Imaginary-mode cutoff shared by frequency analysis, cleanup, and mode I/O
 IMAGINARY_MODE_THRESHOLD_CM = 50.0
+# Cutoff below which small negative frequencies are treated as numerical noise vs true imaginary
+SMALL_NEGATIVE_FREQ_CUTOFF_CM = -10.0
 STANDARD_TEMPERATURE_K = 298.15
-# Quasi-harmonic / Truhlar–Grimme low-frequency cutoff (cm⁻¹)
+# Quasi-harmonic / Truhlar–Grimme low-frequency cutoff and damping parameters
 DEFAULT_FREQ_CUTOFF = 100.0
+QUASIHARMONIC_EXP_CUTOFF = 40.0
+GRIMME_DAMPING_ALPHA = 4.0
+GRIMME_AVERAGE_MOMENT_OF_INERTIA = 1.0e-44  # kg·m²
+# Solvation & standard-state reference parameters
+STANDARD_MOLAR_VOLUME_ML_PER_L = 1000.0
+STANDARD_SOLUTION_CONCENTRATION_M = 1.0
 # molsymm / MolecularSymmetryPolicy primary distance tolerance (Å)
 DEFAULT_SYMMETRY_TOLERANCE = 1e-3
+# Finite-difference Hessian, adaptive delta, and force-noise defaults
+DEFAULT_FD_HESSIAN_DELTA = 0.01
+ADAPTIVE_FD_DELTA_RANGE: tuple[float, float] = (0.001, 0.05)
+DEFAULT_TARGET_FORCE_NOISE = 1e-5
+DEFAULT_NOISE_PERTURBATION = 1e-5
+DEFAULT_NOISE_SAMPLES = 5
+DEFAULT_ADAPTIVE_FD_MAX_ITER = 5
+DEFAULT_HESSIAN_BATCH_CHUNK_SIZE = 64
+ENERGY_FD_MAX_ATOMS = 20
 # Analytical Hessian asymmetry above this → prefer FD in autoselect (eV/Å²)
 HESSIAN_ASYMMETRY_WARN_THRESHOLD = 1e-4
 # Force noise above this → prefer energy-based FD in autoselect (eV/Å)
@@ -43,11 +65,9 @@ def ideal_gas_concentration(temperature: float, pressure: float = ATMOS_PA) -> f
     ``pressure`` is in pascal. Dividing by 1000 converts it to kPa so that
     ``P / (R T)`` has units of mol/L when ``R`` is in J/(mol·K).
     """
-    if isinstance(temperature, bool) or not np.isfinite(temperature) or temperature <= 0:
-        raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
-    if isinstance(pressure, bool) or not np.isfinite(pressure) or pressure <= 0:
-        raise ValueError(f"pressure must be positive and finite, got {pressure!r}")
-    return (float(pressure) / 1000.0) / (GAS_CONSTANT * float(temperature))
+    temp = require_positive_float("temperature", temperature)
+    press = require_positive_float("pressure", pressure)
+    return (press / 1000.0) / (GAS_CONSTANT * temp)
 
 
 def gas_phase_concentration_1atm(temperature: float) -> float:
@@ -94,28 +114,44 @@ def normalize_frequencies_cm1(
 
 
 __all__ = [
+    "ADAPTIVE_FD_DELTA_RANGE",
     "AMU_ANGSTROM2_TO_KG_M2",
     "AMU_TO_KG",
     "ATMOS",
     "ATMOS_PA",
     "AVOGADRO_CONSTANT",
     "BOLTZMANN_CONSTANT",
+    "DEFAULT_ADAPTIVE_FD_MAX_ITER",
+    "DEFAULT_FD_HESSIAN_DELTA",
+    "DEFAULT_FREQ_CUTOFF",
+    "DEFAULT_HESSIAN_BATCH_CHUNK_SIZE",
+    "DEFAULT_NOISE_PERTURBATION",
+    "DEFAULT_NOISE_SAMPLES",
+    "DEFAULT_SYMMETRY_TOLERANCE",
+    "DEFAULT_TARGET_FORCE_NOISE",
+    "DEUTERIUM_MASS_AMU",
+    "ENERGY_FD_MAX_ATOMS",
+    "FORCE_NOISE_ENERGY_FD_THRESHOLD",
     "GAS_CONSTANT",
     "GHZ_TO_CM1",
-    "HC_OVER_KB",
+    "GRIMME_AVERAGE_MOMENT_OF_INERTIA",
+    "GRIMME_DAMPING_ALPHA",
     "HBAR",
-    "DEFAULT_FREQ_CUTOFF",
-    "DEFAULT_SYMMETRY_TOLERANCE",
-    "FORCE_NOISE_ENERGY_FD_THRESHOLD",
+    "HC_OVER_KB",
     "HESSIAN_ASYMMETRY_WARN_THRESHOLD",
     "IMAGINARY_MODE_THRESHOLD_CM",
-    "LINEARITY_MOMENT_THRESHOLD_AMU_ANG2",
-    "STANDARD_TEMPERATURE_K",
     "J_PER_MOL_TO_EV",
+    "LINEARITY_MOMENT_THRESHOLD_AMU_ANG2",
     "MOMENT_OF_INERTIA_FLOOR_KG_M2",
     "PLANCK_CONSTANT",
+    "QUASIHARMONIC_EXP_CUTOFF",
     "ROTATIONAL_TEMPERATURE_FLOOR",
+    "SMALL_NEGATIVE_FREQ_CUTOFF_CM",
     "SPEED_OF_LIGHT",
+    "STANDARD_MOLAR_VOLUME_ML_PER_L",
+    "STANDARD_SOLUTION_CONCENTRATION_M",
+    "STANDARD_TEMPERATURE_K",
+    "TRITIUM_MASS_AMU",
     "filter_positive_frequencies",
     "gas_phase_concentration_1atm",
     "ideal_gas_concentration",

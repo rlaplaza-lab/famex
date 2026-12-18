@@ -12,16 +12,18 @@ from typing import cast
 
 import numpy as np
 
+from famex.optimizers.constants import NEB_LOWER_SPRING_RATIO, max_atomic_force
 
-def _max_row_force(forces: np.ndarray) -> float:
-    arr = np.asarray(forces, dtype=float)
-    if arr.size == 0:
-        return 0.0
-    if arr.ndim == 2:
-        return float(np.max(np.linalg.norm(arr, axis=1)))
-    if arr.ndim == 1 and arr.size % 3 == 0:
-        return float(np.max(np.linalg.norm(arr.reshape(-1, 3), axis=1)))
-    return float(np.max(np.abs(arr)))
+FIRE_BAND_DEFAULTS: dict[str, float | int] = {
+    "dt": 0.1,
+    "maxstep": 0.2,
+    "dtmax": 1.0,
+    "nmin": 5,
+    "finc": 1.1,
+    "fdec": 0.5,
+    "astart": 0.1,
+    "fa": 0.99,
+}
 
 
 def normalize_flat_tangent(tangent: np.ndarray, *, eps: float = 1e-10) -> np.ndarray:
@@ -45,7 +47,7 @@ def energy_weighted_spring_constants(
         return np.array([], dtype=float)
 
     if k_l is None:
-        k_l = 0.1 * k_u
+        k_l = NEB_LOWER_SPRING_RATIO * k_u
 
     e_max = float(np.max(energies_arr))
     e_ref = float(max(energies_arr[0], energies_arr[-1]))
@@ -157,14 +159,14 @@ class _FIREBandStepper:
         self,
         *,
         ndim: int = 3,
-        dt: float = 0.1,
-        maxstep: float = 0.2,
-        dtmax: float = 1.0,
-        nmin: int = 5,
-        finc: float = 1.1,
-        fdec: float = 0.5,
-        astart: float = 0.1,
-        fa: float = 0.99,
+        dt: float = float(FIRE_BAND_DEFAULTS["dt"]),
+        maxstep: float = float(FIRE_BAND_DEFAULTS["maxstep"]),
+        dtmax: float = float(FIRE_BAND_DEFAULTS["dtmax"]),
+        nmin: int = int(FIRE_BAND_DEFAULTS["nmin"]),
+        finc: float = float(FIRE_BAND_DEFAULTS["finc"]),
+        fdec: float = float(FIRE_BAND_DEFAULTS["fdec"]),
+        astart: float = float(FIRE_BAND_DEFAULTS["astart"]),
+        fa: float = float(FIRE_BAND_DEFAULTS["fa"]),
     ) -> None:
         if ndim < 1:
             raise ValueError(f"ndim must be >= 1, got {ndim}")
@@ -236,7 +238,7 @@ def run_interior_fire_relaxation(
         if not np.all(np.isfinite(flat_forces)):
             raise RuntimeError("Non-finite forces encountered during band FIRE relaxation")
 
-        max_force = max(_max_row_force(force) for force in forces)
+        max_force = max(max_atomic_force(force) for force in forces)
         if max_force < fmax:
             if on_converged is not None:
                 on_converged(step, max_force)
@@ -256,7 +258,7 @@ def run_interior_fire_relaxation(
             )
             if not np.all(np.isfinite(flat_forces)):
                 raise RuntimeError("Non-finite forces encountered during band FIRE relaxation")
-            max_force = max(_max_row_force(force) for force in forces)
+            max_force = max(max_atomic_force(force) for force in forces)
             if max_force < fmax:
                 if on_converged is not None:
                     on_converged(max_steps, max_force)

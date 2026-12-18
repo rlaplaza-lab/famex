@@ -11,7 +11,7 @@ from famex.utils.validation import (
     require_compatible_structures,
     validate_atoms_compatibility,
 )
-from tests.test_utils import assert_error_contains
+from tests.helpers import assert_error_contains
 
 
 class TestFAMEXError:

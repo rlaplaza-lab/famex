@@ -8,8 +8,18 @@ from ase import Atoms
 
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
-from famex.io.path_manager import PathManager
-from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
+from famex.io.path_manager import (
+    DEFAULT_DEDUP_ENERGY_THRESHOLD,
+    DEFAULT_DEDUP_RMSD_THRESHOLD,
+    PathManager,
+)
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_NEB_SPRING_CONSTANT,
+    DEFAULT_OPT_STEPS,
+    DEFAULT_PATH_INTERPOLATION,
+    DEFAULT_PATH_NPOINTS,
+)
 from famex.strategies.helpers import neb_method_name, preflight_band_path, profiler_section
 from famex.strategies.kwargs_policy import (
     NEB_FILTER_KEYS,
@@ -41,11 +51,11 @@ class MultiStructureNEBStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: list[Atoms],
-        npoints: int = 11,
-        method: str = "geodesic",
+        npoints: int = DEFAULT_PATH_NPOINTS,
+        method: str = DEFAULT_PATH_INTERPOLATION,
         fmax: float = DEFAULT_FMAX,
         steps: int = DEFAULT_OPT_STEPS,
-        spring_constant: float = 5.0,
+        spring_constant: float = DEFAULT_NEB_SPRING_CONSTANT,
         climb: bool | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -105,8 +115,8 @@ class MultiStructureNEBStrategy(BaseStrategy):
             or "rmsd_threshold" in neb_extra
             or "energy_threshold" in neb_extra
         )
-        rmsd_threshold = float(neb_extra.pop("rmsd_threshold", 0.1))
-        energy_threshold = float(neb_extra.pop("energy_threshold", 0.001))
+        rmsd_threshold = float(neb_extra.pop("rmsd_threshold", DEFAULT_DEDUP_RMSD_THRESHOLD))
+        energy_threshold = float(neb_extra.pop("energy_threshold", DEFAULT_DEDUP_ENERGY_THRESHOLD))
         if self.profiler is not None:
             self.profiler.snapshot_memory()
 

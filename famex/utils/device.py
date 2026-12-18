@@ -11,6 +11,8 @@ from famex.utils.logging import get_famex_logger
 logger = get_famex_logger(__name__)
 
 CPU_ONLY_BACKENDS: frozenset[str] = frozenset({BACKEND_TBLITE, BACKEND_PYSCF})
+BYTES_PER_MB: int = 1024 * 1024
+BYTES_PER_GB: int = 1024**3
 _CUDA_INDEX_PATTERN = re.compile(r"^cuda:\d+$")
 
 

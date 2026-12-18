@@ -10,8 +10,10 @@ from ase import Atoms
 
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
 from famex.io.xyz_io import write_xyz_with_metadata
+from famex.optimizers.constants import DEFAULT_MODE_AMPLITUDE, DEFAULT_MODE_FRAMES
 from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
 from famex.utils.path_security import PathSecurityError, validate_output_path
+from famex.utils.validation import require_positive_float
 
 __all__ = [
     "modes_output_dir",
@@ -49,14 +51,12 @@ def write_vibrational_modes(
     *,
     which: str = "all",
     mode_indices: list[int] | None = None,
-    amplitude: float = 0.3,
-    nframes: int = 20,
+    amplitude: float = DEFAULT_MODE_AMPLITUDE,
+    nframes: int = DEFAULT_MODE_FRAMES,
     filename_prefix: str = "",
 ) -> list[str]:
     """Write one multi-frame XYZ animation per selected vibrational mode."""
-    if isinstance(amplitude, bool) or not np.isfinite(amplitude) or amplitude <= 0:
-        msg = "amplitude must be a positive finite number"
-        raise ValueError(msg)
+    amplitude = require_positive_float("amplitude", amplitude)
     if isinstance(nframes, bool) or nframes < 3:
         msg = "nframes must be at least 3"
         raise ValueError(msg)

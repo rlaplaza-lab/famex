@@ -14,8 +14,14 @@ from ase.constraints import FixAtoms, FixInternals
 from ase.data import chemical_symbols
 from ase.io import read
 
+from famex.backends.constants import DEFAULT_EMBEDDER
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    extract_charge_spin_from_atoms,
+)
 from famex.core.file_io import write_atoms_safely
-from famex.io.xyz_io import parse_xyz_comment, read_xyz_with_metadata, write_xyz_with_metadata
+from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
 from famex.utils.hessian_ops import optional_int
 
 
@@ -69,8 +75,8 @@ class Geometry(Atoms):
     ) -> None:
         charge_explicit = charge is not None
         mult_explicit = mult is not None
-        resolved_charge = 0 if charge is None else int(charge)
-        resolved_mult = 1 if mult is None else int(mult)
+        resolved_charge = DEFAULT_CHARGE if charge is None else int(charge)
+        resolved_mult = DEFAULT_MULTIPLICITY if mult is None else int(mult)
 
         if ase_atoms is not None:
             super().__init__(
@@ -87,42 +93,21 @@ class Geometry(Atoms):
                 self.calc = ase_atoms.calc
             if ase_atoms.constraints:
                 self.set_constraint([copy.deepcopy(c) for c in ase_atoms.constraints])
-
-            if isinstance(ase_atoms, Geometry):
-                src_charge_explicit = bool(getattr(ase_atoms, "_charge_explicit", False))
-                src_mult_explicit = bool(getattr(ase_atoms, "_mult_explicit", False))
-                if (not charge_explicit or resolved_charge == 0) and src_charge_explicit:
-                    resolved_charge = ase_atoms.charge
-                    charge_explicit = True
-                if (not mult_explicit or resolved_mult == 1) and src_mult_explicit:
-                    resolved_mult = ase_atoms.mult
-                    mult_explicit = True
-
             if hasattr(ase_atoms, "info") and isinstance(ase_atoms.info, dict) and ase_atoms.info:
                 self.info = copy.deepcopy(ase_atoms.info)
-                comment = ase_atoms.info.get("comment")
-                comment_meta = parse_xyz_comment(comment) if isinstance(comment, str) else {}
 
-                if not charge_explicit or resolved_charge == 0:
-                    info_charge = optional_int(ase_atoms.info.get("charge"))
-                    if info_charge is None and "charge" in comment_meta:
-                        info_charge = optional_int(comment_meta["charge"])
-                    if info_charge is not None:
-                        resolved_charge = info_charge
-                        charge_explicit = True
-
-                if not mult_explicit or resolved_mult == 1:
-                    info_spin: int | None = None
-                    for key in ("spin", "mult", "multiplicity"):
-                        if key in ase_atoms.info:
-                            info_spin = optional_int(ase_atoms.info.get(key))
-                            if info_spin is not None:
-                                break
-                    if info_spin is None and "spin" in comment_meta:
-                        info_spin = optional_int(comment_meta["spin"])
-                    if info_spin is not None:
-                        resolved_mult = info_spin
-                        mult_explicit = True
+            src_charge, src_mult, src_c_present, src_s_present = extract_charge_spin_from_atoms(
+                ase_atoms,
+                default_charge=DEFAULT_CHARGE,
+                default_spin=DEFAULT_MULTIPLICITY,
+                return_presence=True,
+            )
+            if not charge_explicit and src_c_present:
+                resolved_charge = src_charge
+                charge_explicit = True
+            if not mult_explicit and src_s_present:
+                resolved_mult = src_mult
+                mult_explicit = True
         elif atoms is not None:
             if coords is not None:
                 coords_arr = np.array(coords)
@@ -293,7 +278,7 @@ class Geometry(Atoms):
         *,
         seed: int = 0,
         add_h: bool = True,
-        embedder: str = "pysmiles",
+        embedder: str = DEFAULT_EMBEDDER,
     ) -> Geometry:
         """Build one 3D geometry from a SMILES string."""
         from famex.embed.api import smiles_to_atoms
@@ -305,7 +290,7 @@ class Geometry(Atoms):
         cls,
         query: str,
         *,
-        embedder: str = "pysmiles",
+        embedder: str = DEFAULT_EMBEDDER,
     ) -> Geometry:
         """Download one geometry from PubChem."""
         from famex.io.pubchem import fetch_pubchem

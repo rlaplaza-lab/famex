@@ -16,6 +16,14 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TextIO, cast
 
+from famex.backends.constants import (
+    BACKEND_AIMNET2,
+    BACKEND_MACE,
+    BACKEND_ORB,
+    BACKEND_PET,
+    BACKEND_UMA,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
@@ -53,7 +61,9 @@ _NOISE_SUBSTRINGS: tuple[str, ...] = (
 )
 
 _SUPPRESSED_LOGGER_NAMES = ("fairchem", "torch", "triton", "transformers", "e3nn")
-_PYTORCH_CHECKPOINT_BACKENDS = frozenset({"uma", "mace", "orb", "pet", "aimnet2"})
+_PYTORCH_CHECKPOINT_BACKENDS = frozenset(
+    {BACKEND_UMA, BACKEND_MACE, BACKEND_ORB, BACKEND_PET, BACKEND_AIMNET2}
+)
 
 
 @dataclass
@@ -82,7 +92,7 @@ def _allow_torch_legacy_checkpoint_globals() -> None:
         import torch
 
         torch.serialization.add_safe_globals([slice])
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError, TypeError):
         return
     _torch_safe_globals_ready = True
 

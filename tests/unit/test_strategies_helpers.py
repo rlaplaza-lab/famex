@@ -469,3 +469,61 @@ class TestOptimizerKwargsAndFinalization:
         )
         assert result["is_ts"] is True
         assert result["free_energy_correction"] == pytest.approx(0.42)
+
+    def test_refine_ts_guess_reuses_frequencies_without_extra_validation(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from ase import Atoms
+
+        from famex.strategies import helpers as helpers_mod
+        from famex.strategies import ts as ts_mod
+        from famex.strategies.helpers import refine_ts_guess_workflow
+
+        ts_guess = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]])
+        strategy = MagicMock()
+        strategy.explorer = MagicMock()
+        strategy.profiler = None
+        strategy.prepare_result.side_effect = lambda atoms, **kw: {
+            "optimized_atoms": atoms,
+            **kw,
+        }
+        strategy._merge_profiler_results.side_effect = lambda res: res
+        fake_ts = {
+            "optimized_atoms": ts_guess,
+            "steps_taken": 1,
+            "converged": True,
+            "frequency_analysis": {
+                "is_ts": True,
+                "n_imaginary_frequencies": 1,
+                "ts_analysis": {"is_transition_state": True, "n_imaginary_frequencies": 1},
+            },
+        }
+
+        class _FakeLocalTS:
+            def __init__(self, explorer, profiler=None):
+                self.explorer = explorer
+                self.profiler = profiler
+
+            def run(self, *_args, **_kwargs):
+                return fake_ts
+
+        monkeypatch.setattr(ts_mod, "LocalTSStrategy", _FakeLocalTS)
+        monkeypatch.setattr(
+            helpers_mod,
+            "validate_ts_structure",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                AssertionError("validate_ts_structure should not run")
+            ),
+        )
+
+        result = refine_ts_guess_workflow(
+            strategy,
+            ts_guess,
+            fmax=0.05,
+            steps=10,
+            local_optimizer_name="rfo",
+            calculate_frequencies=True,
+            validate_ts=True,
+            ts_run_kwargs={},
+        )
+        assert result["ts_validation"]["is_transition_state"] is True

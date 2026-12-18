@@ -12,7 +12,7 @@ from ase.constraints import FixAtoms, FixCartesian, Hookean
 from ase.optimize.optimize import Optimizer
 
 from famex.analysis.frequency import FrequencyAnalysis
-from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
+from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA
 from famex.constraints.constraints import (
     HarmonicAngleASEConstraint,
     HarmonicBondASEConstraint,
@@ -21,6 +21,7 @@ from famex.optimizers._exceptions import ConvergedError
 from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
+    DEFAULT_MIN_TRUST_RADIUS,
     resolve_trust_radii,
     validate_optimizer_path,
 )
@@ -418,7 +419,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         ts_search: bool = False,
         trust_radius: float | None = None,
         max_trust_radius: float | None = None,
-        min_trust_radius: float = 0.001,
+        min_trust_radius: float = DEFAULT_MIN_TRUST_RADIUS,
         **kwargs: Any,
     ) -> None:
         """Initialize SciPy Hessian-based optimizer."""

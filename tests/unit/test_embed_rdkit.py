@@ -9,7 +9,7 @@ from click.testing import CliRunner
 import famex
 from famex.cli import main
 from famex.io.geometry import Geometry
-from tests.test_utils import min_geometry_distance
+from tests.helpers import min_geometry_distance
 
 pytest.importorskip("rdkit")
 

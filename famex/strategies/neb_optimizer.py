@@ -15,12 +15,19 @@ from ase.constraints import Hookean
 
 from famex.constraints.constraints import HarmonicAngleASEConstraint, HarmonicBondASEConstraint
 from famex.interpolation.band_fire import (
+    FIRE_BAND_DEFAULTS,
     _FIREBandStepper,
     compute_neb_forces,
     energy_weighted_spring_constants,
     improved_tangent,
     normalize_flat_tangent,
     run_interior_fire_relaxation,
+)
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_NEB_SPRING_CONSTANT,
+    DEFAULT_OPT_STEPS,
+    NEB_LOWER_SPRING_RATIO,
 )
 from famex.strategies.helpers import copy_labeled_frame, neb_method_name
 from famex.strategies.utils import StrategyUtils
@@ -68,10 +75,10 @@ class NEBOptimizer:
     def __init__(
         self,
         images: Sequence[Atoms],
-        spring_constant: float = 5.0,
+        spring_constant: float = DEFAULT_NEB_SPRING_CONSTANT,
         climb: bool = False,
-        fmax: float = 0.05,
-        steps: int = 1000,
+        fmax: float = DEFAULT_FMAX,
+        steps: int = DEFAULT_OPT_STEPS,
         spring_constant_lower: float | None = None,
         **kwargs: Any,
     ) -> None:
@@ -90,7 +97,7 @@ class NEBOptimizer:
         self.spring_constant_lower = (
             float(spring_constant_lower)
             if spring_constant_lower is not None
-            else 0.1 * self.spring_constant
+            else NEB_LOWER_SPRING_RATIO * self.spring_constant
         )
         self.climb = climb
         self.fmax = fmax
@@ -107,14 +114,14 @@ class NEBOptimizer:
         self.supports_batch = StrategyUtils.check_batch_support(self.calculator)
 
         self._fire = _FIREBandStepper(
-            dt=float(kwargs.pop("dt", 0.1)),
-            maxstep=float(kwargs.pop("maxstep", 0.2)),
-            dtmax=float(kwargs.pop("dtmax", 1.0)),
-            nmin=int(kwargs.pop("Nmin", 5)),
-            finc=float(kwargs.pop("finc", 1.1)),
-            fdec=float(kwargs.pop("fdec", 0.5)),
-            astart=float(kwargs.pop("astart", 0.1)),
-            fa=float(kwargs.pop("fa", 0.99)),
+            dt=float(kwargs.pop("dt", FIRE_BAND_DEFAULTS["dt"])),
+            maxstep=float(kwargs.pop("maxstep", FIRE_BAND_DEFAULTS["maxstep"])),
+            dtmax=float(kwargs.pop("dtmax", FIRE_BAND_DEFAULTS["dtmax"])),
+            nmin=int(kwargs.pop("Nmin", FIRE_BAND_DEFAULTS["nmin"])),
+            finc=float(kwargs.pop("finc", FIRE_BAND_DEFAULTS["finc"])),
+            fdec=float(kwargs.pop("fdec", FIRE_BAND_DEFAULTS["fdec"])),
+            astart=float(kwargs.pop("astart", FIRE_BAND_DEFAULTS["astart"])),
+            fa=float(kwargs.pop("fa", FIRE_BAND_DEFAULTS["fa"])),
         )
         if kwargs:
             raise TypeError(f"Unknown keyword arguments for NEBOptimizer: {sorted(kwargs)}")

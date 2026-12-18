@@ -14,14 +14,14 @@ from famex.strategies.neb import MultiStructureCINEBStrategy, MultiStructureNEBS
 from famex.strategies.path_interpolate import PathInterpolateStrategy
 from famex.strategies.ts import LocalTSStrategy
 from famex.strategies.ts_interpolate import MultiStructureTSGuessStrategy
-from tests.test_constants import (
+from tests.constants import (
     LOOSE_FMAX,
     QUICK_STEPS,
     QUICK_STEPS_EXTENDED,
     TIGHT_FMAX,
     VERY_LOOSE_FMAX,
 )
-from tests.test_utils import StandardTestAssertions
+from tests.helpers import StandardTestAssertions
 
 
 def _stub_irc_transition_mode(monkeypatch, strategy: LocalIRCStrategy, n_atoms: int) -> None:
@@ -848,3 +848,22 @@ class TestPathInterpolateStrategy:
 
         with pytest.raises(ValueError, match="at least 2"):
             strategy.run([atoms], npoints=5)
+
+    def test_cleanup_frequencies_false_is_honored_over_explorer_default(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from ase import Atoms
+
+        from famex.strategies import minima as minima_mod
+
+        captured: dict[str, object] = {}
+
+        def _fake_common(**kwargs: object) -> dict[str, object]:
+            captured.update(kwargs)
+            return {"optimized_atoms": Atoms("H")}
+
+        monkeypatch.setattr(minima_mod, "_run_local_optimization_common", _fake_common)
+        explorer = MagicMock()
+        explorer.cleanup_frequencies = True
+        LocalMinimaStrategy(explorer).run([Atoms("H")], cleanup_frequencies=False)
+        assert captured.get("cleanup_frequencies") is False

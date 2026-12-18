@@ -811,3 +811,58 @@ class TestCLIRegressions:
         )
         assert result.exit_code == 0, result.output
         assert seen_quiet_during_init == [True]
+
+    @pytest.mark.parametrize(
+        ("subcmd", "opt_alias"),
+        [
+            ("minima", "l-bfgs"),
+            ("minima", "trustkrylov"),
+            ("minima", "newtoncg"),
+            ("ts", "rfo-ts"),
+            ("ts", "sellaanalytical"),
+        ],
+    )
+    def test_cli_accepts_all_python_api_local_optimizer_aliases(
+        self, tmp_path, subcmd: str, opt_alias: str
+    ) -> None:
+        """Bug #5 CLI regression: --local-optimizer accepts Python API aliases and rejects TS-forbidden ones."""
+        xyz_path = tmp_path / "mol.xyz"
+        Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]).write(str(xyz_path))
+        runner = CliRunner()
+        ok = runner.invoke(
+            main,
+            [
+                subcmd,
+                str(xyz_path),
+                "--backend",
+                "mock",
+                "--local-optimizer",
+                opt_alias,
+                "--dry-run",
+            ],
+        )
+        assert ok.exit_code == 0, ok.output
+
+    @pytest.mark.parametrize(
+        "forbidden_opt", ["lbfgs", "l-bfgs", "bfgs", "fire", "newton-cg", "newtoncg"]
+    )
+    def test_cli_ts_dry_run_rejects_all_forbidden_ts_optimizers(
+        self, tmp_path, forbidden_opt: str
+    ) -> None:
+        xyz_path = tmp_path / "ts.xyz"
+        Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]).write(str(xyz_path))
+        runner = CliRunner()
+        bad = runner.invoke(
+            main,
+            [
+                "ts",
+                str(xyz_path),
+                "--backend",
+                "mock",
+                "--local-optimizer",
+                forbidden_opt,
+                "--dry-run",
+            ],
+        )
+        assert bad.exit_code != 0
+        assert "not supported for target='ts'" in bad.output

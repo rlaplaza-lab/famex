@@ -24,7 +24,7 @@ def pytest_configure(config):
 
 
 # Import test utilities after path setup
-from tests.test_utils import TestMoleculeFactory  # noqa: E402
+from tests.helpers import MoleculeFactory  # noqa: E402
 
 # ============================================================================
 # Common Test Fixtures
@@ -34,31 +34,37 @@ from tests.test_utils import TestMoleculeFactory  # noqa: E402
 @pytest.fixture
 def water_molecule():
     """Water molecule with distorted geometry."""
-    return TestMoleculeFactory.get_water_distorted()
+    return MoleculeFactory.get_water_distorted()
+
+
+@pytest.fixture
+def water_c2v():
+    """C2v water geometry centered on the z principal axis."""
+    return MoleculeFactory.get_water_c2v()
 
 
 @pytest.fixture
 def h2_molecule():
     """H2 molecule with stretched bond."""
-    return TestMoleculeFactory.get_h2_stretched()
+    return MoleculeFactory.get_h2_stretched()
 
 
 @pytest.fixture
 def methane_molecule():
     """Methane molecule with realistic equilibrium tetrahedral geometry (C-H ~1.087 Å)."""
-    return TestMoleculeFactory.get_methane_distorted()
+    return MoleculeFactory.get_methane_equilibrium()
 
 
 @pytest.fixture
 def h2_equilibrium_molecule():
     """H2 molecule at equilibrium geometry (bond length ~0.74 Å)."""
-    return TestMoleculeFactory.get_h2_equilibrium()
+    return MoleculeFactory.get_h2_equilibrium()
 
 
 @pytest.fixture
 def h2o_molecule():
     """Water molecule at equilibrium geometry."""
-    return TestMoleculeFactory.get_h2o_equilibrium()
+    return MoleculeFactory.get_h2o_equilibrium()
 
 
 @pytest.fixture
@@ -72,8 +78,8 @@ def harmonic_atoms():
 @pytest.fixture
 def reactant_product_pair():
     """Pair of reactant and product structures for path testing."""
-    reactant = TestMoleculeFactory.get_water_distorted()
-    product = TestMoleculeFactory.get_water_distorted()
+    reactant = MoleculeFactory.get_water_distorted()
+    product = MoleculeFactory.get_water_distorted()
     pos = product.get_positions()
     pos[1, 0] += 0.2
     product.set_positions(pos)
@@ -83,7 +89,7 @@ def reactant_product_pair():
 @pytest.fixture
 def water_dissociation_ts_guess():
     """Water dissociation TS guess (H2O -> H + OH)."""
-    return TestMoleculeFactory.get_water_dissociation_ts_guess()
+    return MoleculeFactory.get_water_dissociation_ts_guess()
 
 
 @pytest.fixture
@@ -123,7 +129,7 @@ def h2o_molecule_with_mock(h2o_molecule, mock_backend):
 @pytest.fixture
 def h2o_molecule_perturbed_with_mock(h2o_molecule, mock_backend):
     """Perturbed H2O molecule with mock calculator (standard test setup)."""
-    atoms = TestMoleculeFactory.get_perturbed_molecule(h2o_molecule, seed=42, magnitude=0.05)
+    atoms = MoleculeFactory.get_perturbed_molecule(h2o_molecule, seed=42, magnitude=0.05)
     atoms.calc = mock_backend
     return atoms
 

@@ -12,7 +12,7 @@ import io
 import os
 import sys
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -21,6 +21,7 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_TBLITE, DEFAULT_TBLITE_MODEL
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.logging import get_famex_logger
@@ -80,8 +81,8 @@ class TBLitePotential(BasePotential):
         charge: int | None = None,
         mult: int | None = None,
         multiplicity: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         accuracy: float = 1.0,
         electronic_temperature: float = 300.0,
         max_iterations: int = 250,
@@ -139,7 +140,9 @@ class TBLitePotential(BasePotential):
         if self._calc is not None:
             return
 
-        with load_backend_calculator("tblite", self.method, None, None, show_model_info=False):
+        with load_backend_calculator(
+            BACKEND_TBLITE, self.method, None, None, show_model_info=False
+        ):
             deps.require(BACKEND_TBLITE, purpose="TBLite backend")
 
             from tblite.ase import TBLite
@@ -210,47 +213,21 @@ class TBLitePotential(BasePotential):
                 recorded[prop] = calc.results[prop]
         self._record_results(target, **recorded)
 
-    def get_potential_energy(
-        self,
-        atoms: Atoms | None = None,
-        force_consistent: bool = False,
-    ) -> float:
-        """Get potential energy on atoms."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
+    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
         calc = self._require_calc()
         charge, mult = self._resolve_charge_mult(target)
         calc.set(charge=charge, multiplicity=mult)
-        if hasattr(calc, "get_potential_energy"):
-            with self._output_context():
-                energy = float(calc.get_potential_energy(target, force_consistent))
-            self._record_results(target, energy=energy)
-            return energy
-        self.calculate(target, properties=["energy"], system_changes=all_changes)
-        return float(self.results["energy"])
+        return target
 
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces on atoms."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        calc = self._require_calc()
-        charge, mult = self._resolve_charge_mult(target)
-        calc.set(charge=charge, multiplicity=mult)
-        forces: Any = None
-        if hasattr(calc, "get_forces"):
-            with self._output_context():
-                forces = calc.get_forces(target)
-        if forces is None:
-            self.calculate(target, properties=["forces"], system_changes=all_changes)
-            forces = self.results.get("forces")
-            if forces is None:
-                msg = "Failed to calculate forces"
-                raise RuntimeError(msg)
-        forces_arr = np.asarray(forces, dtype=np.float64)
-        self._record_results(target, forces=forces_arr)
-        return forces_arr
+    def _invoke_backend_call(
+        self,
+        fn: Callable[[], Any],
+        *,
+        context: str = "calculation",
+    ) -> Any:
+        _ = context
+        with self._output_context():
+            return fn()
 
     def _get_backend_property(self, name: str, atoms: Atoms | None = None) -> np.ndarray:
         if atoms is not None:

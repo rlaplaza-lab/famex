@@ -24,7 +24,10 @@ from famex.analysis.physics_constants import (
     HC_OVER_KB,
     PLANCK_CONSTANT,
     ROTATIONAL_TEMPERATURE_FLOOR,
+    STANDARD_MOLAR_VOLUME_ML_PER_L,
+    STANDARD_SOLUTION_CONCENTRATION_M,
 )
+from famex.utils.validation import require_positive_float, require_positive_int
 
 __all__ = [
     "StatisticalThermodynamics",
@@ -34,21 +37,6 @@ __all__ = [
     "calculate_rotational_entropy",
     "calculate_electronic_entropy",
 ]
-
-
-def _require_positive_float(name: str, value: float) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float, np.number))
-        or not math.isfinite(float(value))
-        or float(value) <= 0.0
-    ):
-        raise ValueError(f"{name} must be positive and finite, got {value!r}")
-
-
-def _require_positive_int(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
 def calculate_translational_energy(temperature: float) -> float:
@@ -64,15 +52,15 @@ def calculate_translational_energy(temperature: float) -> float:
     float
         Translational energy in J/mol
     """
-    _require_positive_float("temperature", temperature)
+    require_positive_float("temperature", temperature)
     return 1.5 * GAS_CONSTANT * temperature
 
 
 def calculate_translational_entropy(
     molecular_mass: float,
     temperature: float,
-    concentration: float = 1.0,
-    free_space_ml_per_l: float = 1000.0,
+    concentration: float = STANDARD_SOLUTION_CONCENTRATION_M,
+    free_space_ml_per_l: float = STANDARD_MOLAR_VOLUME_ML_PER_L,
 ) -> float:
     """Calculate translational entropy contribution.
 
@@ -94,10 +82,10 @@ def calculate_translational_entropy(
     float
         Translational entropy in J/(mol·K)
     """
-    _require_positive_float("molecular_mass", molecular_mass)
-    _require_positive_float("temperature", temperature)
-    _require_positive_float("concentration", concentration)
-    _require_positive_float("free_space_ml_per_l", free_space_ml_per_l)
+    require_positive_float("molecular_mass", molecular_mass)
+    require_positive_float("temperature", temperature)
+    require_positive_float("concentration", concentration)
+    require_positive_float("free_space_ml_per_l", free_space_ml_per_l)
     inverse_thermal_wavelength = (
         math.sqrt(2.0 * math.pi * molecular_mass * AMU_TO_KG * BOLTZMANN_CONSTANT * temperature)
         / PLANCK_CONSTANT
@@ -129,7 +117,7 @@ def calculate_rotational_energy(
     float
         Rotational energy in J/mol
     """
-    _require_positive_float("temperature", temperature)
+    require_positive_float("temperature", temperature)
     if is_atom:
         return 0.0
     if linear:
@@ -175,8 +163,8 @@ def calculate_rotational_entropy(
     near-zero or outlying axis temperature is dropped. A non-linear molecule
     requires three positive rotational temperatures.
     """
-    _require_positive_float("temperature", temperature)
-    _require_positive_int("symmetry_number", symmetry_number)
+    require_positive_float("temperature", temperature)
+    require_positive_int("symmetry_number", symmetry_number)
     rotational_temps = np.asarray(rotational_temperatures, dtype=np.float64).reshape(-1)
     if np.any(~np.isfinite(rotational_temps)) or np.any(rotational_temps < 0.0):
         raise ValueError(
@@ -243,7 +231,7 @@ def calculate_electronic_entropy(multiplicity: int) -> float:
     float
         Electronic entropy in J/(mol·K)
     """
-    _require_positive_int("multiplicity", multiplicity)
+    require_positive_int("multiplicity", multiplicity)
     if multiplicity == 1:
         # For singlet, entropy is 0
         return 0.0
@@ -281,8 +269,8 @@ class StatisticalThermodynamics:
         """
         if len(atoms) == 0:
             raise ValueError("Atoms object must contain at least one atom")
-        _require_positive_int("symmetry_number", symmetry_number)
-        _require_positive_int("multiplicity", multiplicity)
+        require_positive_int("symmetry_number", symmetry_number)
+        require_positive_int("multiplicity", multiplicity)
         self.atoms = atoms
         self.multiplicity = int(multiplicity)
         self.symmetry_number = int(symmetry_number)
@@ -362,8 +350,8 @@ class StatisticalThermodynamics:
     def translational_entropy(
         self,
         temperature: float,
-        concentration: float = 1.0,
-        free_space_ml_per_l: float = 1000.0,
+        concentration: float = STANDARD_SOLUTION_CONCENTRATION_M,
+        free_space_ml_per_l: float = STANDARD_MOLAR_VOLUME_ML_PER_L,
     ) -> float:
         """Calculate translational entropy.
 

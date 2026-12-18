@@ -9,7 +9,7 @@ import numpy as np
 from ase import Atoms
 
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
-from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
+from famex.optimizers.constants import DEFAULT_STRATEGY_STEPS, TRUST_RADIUS_BY_MODE
 from famex.optimizers.sella_utils import is_sella_optimizer
 from famex.strategies.helpers import (
     INITIAL_HESSIAN_OPTIMIZER_ALIASES,
@@ -113,7 +113,7 @@ def _resolve_cleanup_settings(
         cleanup_optimizer = default_cleanup_optimizer_name(target)
 
     max_attempts = int(_cleanup_value("cleanup_frequency_max_attempts", 3))
-    cleanup_steps = int(_cleanup_value("cleanup_frequency_steps", 200))
+    cleanup_steps = int(_cleanup_value("cleanup_frequency_steps", DEFAULT_STRATEGY_STEPS))
     return str(cleanup_optimizer), max(1, max_attempts), max(1, cleanup_steps)
 
 

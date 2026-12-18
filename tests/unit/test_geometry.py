@@ -76,16 +76,20 @@ class TestGeometryInitialization:
         assert geom.mult == 3
 
     def test_geometry_from_ase_atoms_with_constructor_override(self):
+        """Bug #4 regression: explicit charge=0 / mult=1 overrides atoms.info; None inherits info."""
         atoms = Atoms("H2")
         atoms.info["charge"] = 1
         atoms.info["spin"] = 3
 
-        # Info values override constructor defaults
-        geom = Geometry(ase_atoms=atoms, charge=0, mult=1)
+        inherited = Geometry(ase_atoms=atoms)
+        assert inherited.charge == 1
+        assert inherited.mult == 3
 
-        # Info values should be used
-        assert geom.charge == 1
-        assert geom.mult == 3
+        overridden = Geometry(ase_atoms=atoms, charge=0, mult=1)
+        assert overridden.charge == 0
+        assert overridden.mult == 1
+        assert overridden._charge_explicit is True
+        assert overridden._mult_explicit is True
 
     def test_geometry_raises_error_without_coords_or_positions(self):
         with pytest.raises(ValueError, match="Must provide either"):

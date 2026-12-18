@@ -59,6 +59,8 @@ class CalculatorRegistry:
             logger.debug("Loading backend '%s' from %s.%s", backend_key, module_name, class_name)
             module = importlib.import_module(module_name)
             calculator_cls = getattr(module, class_name)
+            if not callable(calculator_cls):
+                raise TypeError(f"Expected callable, got {type(calculator_cls)}")
             self._registry[backend_key] = calculator_cls
             logger.debug("Successfully loaded backend '%s'", backend_key)
         except ImportError as exc:

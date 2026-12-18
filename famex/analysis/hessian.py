@@ -28,6 +28,12 @@ from famex.analysis.finite_differences import (
     ForwardDifferenceScheme,
     SevenPointCentralDifferenceScheme,
 )
+from famex.analysis.physics_constants import (
+    ADAPTIVE_FD_DELTA_RANGE,
+    DEFAULT_ADAPTIVE_FD_MAX_ITER,
+    DEFAULT_FD_HESSIAN_DELTA,
+    DEFAULT_TARGET_FORCE_NOISE,
+)
 from famex.analysis.symmetry import finalize_assembled_hessian, unwrap_symmetry_calculator
 from famex.analysis.utils import (
     COORD_NAMES,
@@ -37,8 +43,7 @@ from famex.analysis.utils import (
     validate_indices,
 )
 from famex.utils.logging import get_famex_logger
-
-DEFAULT_FD_HESSIAN_DELTA = 0.01
+from famex.utils.validation import require_positive_float
 
 # Optional progress bar support
 HAS_TQDM: bool
@@ -231,9 +236,9 @@ class HessianCalculator:
         indices: list[int] | None = None,
         verbose: int = 1,
         adaptive_delta: bool = False,
-        delta_range: tuple[float, float] = (0.001, 0.05),
-        target_noise: float = 1e-5,
-        max_iterations: int = 5,
+        delta_range: tuple[float, float] = ADAPTIVE_FD_DELTA_RANGE,
+        target_noise: float = DEFAULT_TARGET_FORCE_NOISE,
+        max_iterations: int = DEFAULT_ADAPTIVE_FD_MAX_ITER,
         n_workers: int | None = None,
     ) -> None:
         # Validate atoms
@@ -242,9 +247,7 @@ class HessianCalculator:
             raise ValueError(msg)
 
         # Validate delta
-        if isinstance(delta, bool) or not np.isfinite(delta) or delta <= 0:
-            msg = f"delta must be positive, got {delta!r}"
-            raise ValueError(msg)
+        delta = require_positive_float("delta", delta)
 
         if adaptive_delta:
             validate_adaptive_delta_params(delta_range, target_noise, max_iterations)
@@ -288,7 +291,7 @@ class HessianCalculator:
 
                 tree = cKDTree(positions)
                 dists, _ = tree.query(positions, k=2)
-                min_distance = float(np.min(dists[:, 1]))
+                min_distance = float(np.min(np.asarray(dists, dtype=float)[:, 1]))
             else:
                 pair_distances = pdist(positions)
                 min_distance = (

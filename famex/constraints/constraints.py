@@ -21,10 +21,13 @@ from ase.constraints import FixAtoms, FixConstraint, FixInternals, Hookean
 from famex.constraints.constants import (
     DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT,
     DEFAULT_HARMONIC_FORCE_CONSTANT,
+    MANAGED_CONSTRAINT_ATTR,
+    MANAGED_CONSTRAINT_TOKEN_ATTR,
     SUPPORTED_CLI_CONSTRAINT_TYPES,
     SUPPORTED_CLI_CONSTRAINT_TYPES_MSG,
 )
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import require_positive_float
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -33,11 +36,7 @@ logger = get_famex_logger(__name__)
 
 
 def _validate_force_constant(force_constant: float) -> float:
-    val = float(force_constant)
-    if isinstance(force_constant, bool) or not np.isfinite(val) or val <= 0.0:
-        msg = f"Force constant must be finite and positive, got {force_constant!r}"
-        raise ValueError(msg)
-    return val
+    return require_positive_float("Force constant", force_constant)
 
 
 def _normalize_indices(atom_indices: Sequence[int], *, distinct: bool = True) -> list[int]:
@@ -130,7 +129,7 @@ class HarmonicBondASEConstraint(FixConstraint):
 
     def copy(self) -> HarmonicBondASEConstraint:
         cloned = HarmonicBondASEConstraint(list(self.indices), self.r0, self.k)
-        for attr in ("_famex_managed", "_famex_manager_id"):
+        for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
             if hasattr(self, attr):
                 setattr(cloned, attr, getattr(self, attr))
         return cloned
@@ -193,7 +192,7 @@ class HarmonicAngleASEConstraint(FixConstraint):
 
     def copy(self) -> HarmonicAngleASEConstraint:
         cloned = HarmonicAngleASEConstraint(list(self.indices), self.theta0, self.k)
-        for attr in ("_famex_managed", "_famex_manager_id"):
+        for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
             if hasattr(self, attr):
                 setattr(cloned, attr, getattr(self, attr))
         return cloned

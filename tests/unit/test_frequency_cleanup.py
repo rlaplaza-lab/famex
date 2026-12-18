@@ -21,7 +21,7 @@ from famex.strategies.frequency_cleanup import (
     stationary_point_is_clean,
     target_imaginary_count,
 )
-from tests.test_utils import HarmonicCalculator
+from tests.helpers import HarmonicCalculator
 
 
 class TestFrequencyCleanupHelpers:

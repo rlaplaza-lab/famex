@@ -300,3 +300,12 @@ class TestNEBConvergenceFlag:
         assert converged is True
         assert evals["n"] == 2
         assert reported == [(1, pytest.approx(0.01))]
+
+    def test_unknown_kwargs_raise_on_neb(self):
+        from famex.potentials.mock_potential import MockCalculator
+
+        images = [Atoms("H", positions=[[0.0, 0.0, 0.0]]) for _ in range(3)]
+        for atoms in images:
+            atoms.calc = MockCalculator()
+        with pytest.raises(TypeError, match="Unknown keyword"):
+            NEBOptimizer(images=images, not_a_real_kwarg=1)

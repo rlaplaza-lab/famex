@@ -129,7 +129,7 @@ def print_model_info(
                 device_info = get_device_info(device)
                 if device_info["gpu_name"]:
                     logger.info("GPU: %s", device_info["gpu_name"])
-            except Exception as exc:
+            except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
                 # Don't let GPU info fail the whole process
                 logger.debug("Failed to get GPU info: %s", exc, exc_info=True)
 

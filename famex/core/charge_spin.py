@@ -9,6 +9,19 @@ from ase import Atoms
 from famex.io.xyz_io import parse_xyz_comment
 from famex.utils.hessian_ops import optional_int
 
+DEFAULT_CHARGE: int = 0
+DEFAULT_MULTIPLICITY: int = 1
+
+
+def effective_uma_default_spin(task_name: str | None, default_spin: int) -> int:
+    """Return effective default spin for UMA tasks (non-``omol`` heads default ``1 -> 0``)."""
+    from famex.backends.constants import DEFAULT_UMA_TASK
+
+    normalized_task = (task_name or DEFAULT_UMA_TASK).strip().lower()
+    if normalized_task == DEFAULT_UMA_TASK or default_spin != DEFAULT_MULTIPLICITY:
+        return default_spin
+    return 0
+
 
 def multiplicity_from_electron_count(n_electrons: int) -> int:
     """Odd electron count → 2, else 1."""
@@ -61,15 +74,17 @@ def _apply_source(
 
 def _read_charge_spin_sources(
     atoms: Atoms,
+    *,
+    include_comment: bool = True,
 ) -> tuple[int | None, int | None, bool, bool]:
-    """Values and presence flags from XYZ comment, explicit attrs, then info."""
+    """Values and presence flags from XYZ comment (optional), explicit attrs, then info."""
     charge: int | None = None
     spin: int | None = None
     charge_present = False
     spin_present = False
 
     info = getattr(atoms, "info", None)
-    if isinstance(info, dict):
+    if include_comment and isinstance(info, dict):
         comment = info.get("comment", "")
         if isinstance(comment, str) and comment:
             metadata = parse_xyz_comment(comment)
@@ -110,32 +125,38 @@ def _read_charge_spin_sources(
 @overload
 def extract_charge_spin_from_atoms(
     atoms: Atoms,
-    default_charge: int = 0,
-    default_spin: int = 1,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
     *,
     return_presence: Literal[False] = False,
+    include_comment: bool = True,
 ) -> tuple[int, int]: ...
 
 
 @overload
 def extract_charge_spin_from_atoms(
     atoms: Atoms,
-    default_charge: int = 0,
-    default_spin: int = 1,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
     *,
     return_presence: Literal[True],
+    include_comment: bool = True,
 ) -> tuple[int, int, bool, bool]: ...
 
 
 def extract_charge_spin_from_atoms(
     atoms: Atoms,
-    default_charge: int = 0,
-    default_spin: int = 1,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
     *,
     return_presence: bool = False,
+    include_comment: bool = True,
 ) -> tuple[int, int] | tuple[int, int, bool, bool]:
     """Extract charge/spin. Precedence: XYZ comment → explicit attrs → info."""
-    charge, spin, charge_present, spin_present = _read_charge_spin_sources(atoms)
+    charge, spin, charge_present, spin_present = _read_charge_spin_sources(
+        atoms,
+        include_comment=include_comment,
+    )
     if charge is None:
         charge = default_charge
     if spin is None:
@@ -145,10 +166,54 @@ def extract_charge_spin_from_atoms(
     return charge, spin
 
 
+def resolve_charge_and_spin(
+    atoms: Atoms | None = None,
+    *,
+    explicit_charge: Any = None,
+    explicit_spin: Any = None,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
+    allow_zero_spin: bool = False,
+    coerce_zero_spin_to_one: bool = True,
+    task_label: str | None = None,
+) -> tuple[int, int]:
+    """Resolve ``(charge, spin)`` from explicit calculator settings, ``atoms``, and defaults."""
+    if atoms is not None:
+        atoms_charge, atoms_spin, _c_pres, s_pres = extract_charge_spin_from_atoms(
+            atoms,
+            default_charge=default_charge,
+            default_spin=default_spin,
+            return_presence=True,
+        )
+        if not s_pres:
+            atoms_spin = default_spin
+    else:
+        atoms_charge, atoms_spin = default_charge, default_spin
+
+    parsed_charge = optional_int(explicit_charge) if explicit_charge is not None else None
+    if explicit_charge is not None and parsed_charge is None:
+        raise ValueError(f"Invalid charge value: {explicit_charge!r}")
+    parsed_spin = optional_int(explicit_spin) if explicit_spin is not None else None
+    if explicit_spin is not None and parsed_spin is None:
+        raise ValueError(f"Invalid spin multiplicity value: {explicit_spin!r}")
+
+    resolved_charge = parsed_charge if parsed_charge is not None else atoms_charge
+    resolved_spin = parsed_spin if parsed_spin is not None else atoms_spin
+
+    if coerce_zero_spin_to_one and resolved_spin == 0:
+        resolved_spin = DEFAULT_MULTIPLICITY
+    min_spin = 0 if allow_zero_spin else 1
+    if resolved_spin < min_spin:
+        if task_label is not None:
+            raise ValueError(f"Invalid spin multiplicity {resolved_spin} for task {task_label!r}")
+        raise ValueError(f"Spin multiplicity must be >= 1, got {resolved_spin}")
+    return resolved_charge, resolved_spin
+
+
 def ensure_atoms_charge_spin(
     atoms: Atoms,
-    charge: int = 0,
-    spin: int = 1,
+    charge: int = DEFAULT_CHARGE,
+    spin: int = DEFAULT_MULTIPLICITY,
     *,
     overwrite: bool = False,
     overwrite_charge: bool | None = None,

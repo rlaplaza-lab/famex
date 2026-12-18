@@ -34,13 +34,13 @@ def mace_accepts_installed_e3nn(e3nn_version: str | None = None) -> bool | None:
         from packaging.version import Version
 
         ver = Version(resolved_e3nn)
-    except Exception:
+    except (ImportError, ValueError):
         return None
 
     for raw in reqs:
         try:
             req = Requirement(raw)
-        except Exception:
+        except ValueError:
             continue
         if req.name.lower() != "e3nn":
             continue

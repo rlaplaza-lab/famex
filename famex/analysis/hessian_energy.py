@@ -13,7 +13,8 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
-from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, CalculatorProtocol
+from famex.analysis.hessian import CalculatorProtocol
+from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA, ENERGY_FD_MAX_ATOMS
 from famex.analysis.symmetry import finalize_assembled_hessian, unwrap_symmetry_calculator
 from famex.analysis.utils import validate_indices
 from famex.utils.logging import get_famex_logger
@@ -162,7 +163,7 @@ class EnergyBasedHessianCalculator:
         try:
             self._reference_energy = self._get_reference_energy()
 
-            if n_atoms > 20:
+            if n_atoms > ENERGY_FD_MAX_ATOMS:
                 logger.warning(
                     "Energy-based Hessian for %s atoms will require ~%.0f energy evaluations. This may be slow.",
                     n_atoms,

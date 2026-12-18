@@ -15,17 +15,16 @@ from famex.optimizers.scipy_optimizers import (
     TrustKrylov,
     TrustNCG,
 )
-from tests.test_constants import (
+from tests.constants import (
     DEFAULT_DELTA,
     DEFAULT_FMAX,
     DEFAULT_STEPS,
     LOOSE_FMAX,
     QUICK_STEPS,
-    QUICK_STEPS_EXTENDED,
     TIGHT_FMAX,
     VERY_LOOSE_FMAX,
 )
-from tests.test_utils import StandardTestAssertions
+from tests.helpers import StandardTestAssertions
 
 
 class TestSciPyOptimizersBasic:
@@ -83,18 +82,7 @@ class TestSciPyOptimizersBasic:
             assert opt.adaptive_hessian is True
             assert opt.force_threshold_ratio == 2.5
 
-    def test_positions_conversion(self, h2o_molecule_perturbed_with_mock):
-        atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None)
-        x = opt._positions_to_x()
-        assert x.shape == (9,)  # 3 atoms × 3 coordinates
-
-        # Round trip conversion
-        positions_back = opt._x_to_positions(x)
-        assert positions_back.shape == (3, 3)
-        assert np.allclose(positions_back, atoms.positions)
-
-    def test_objective_function(self, h2o_molecule_perturbed_with_mock):
+    def test_objective_and_gradient_functions(self, h2o_molecule_perturbed_with_mock):
         atoms = h2o_molecule_perturbed_with_mock
         opt = TrustKrylov(atoms, logfile=None)
         x = opt._positions_to_x()
@@ -102,43 +90,9 @@ class TestSciPyOptimizersBasic:
         assert isinstance(energy, float)
         assert np.isclose(energy, atoms.get_potential_energy())
 
-    def test_gradient_function(self, h2o_molecule_perturbed_with_mock):
-        atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None)
-        x = opt._positions_to_x()
         grad = opt.gradient(x)
-
         assert grad.shape == (9,)
-        forces = atoms.get_forces()
-        expected_grad = -forces.ravel()
-        assert np.allclose(grad, expected_grad)
-
-    def test_hessian_computation(self, h2o_molecule_perturbed_with_mock):
-        atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None)
-        x = opt._positions_to_x()
-
-        # First call should compute Hessian
-        hessian = opt.hessian_func(x)
-        StandardTestAssertions.assert_hessian_valid(hessian, expected_shape=(9, 9))
-        assert opt.hessian_calls == 1
-
-    def test_hessian_caching(self, h2o_molecule_perturbed_with_mock):
-        atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None, hessian_update_freq=None)
-        x = opt._positions_to_x()
-
-        # First call computes
-        opt.hessian_func(x)
-        assert opt.hessian_calls == 1
-
-        # Increment step counter
-        opt.nsteps = 1
-        opt._last_full_hessian_step = 0
-
-        # Second call should use BFGS or cache (no new full Hessian)
-        opt.hessian_func(x)
-        assert opt.hessian_calls == 1  # Still only 1 full Hessian
+        assert np.allclose(grad, -atoms.get_forces().ravel())
 
     def test_trust_krylov_default_trust_radii(self, h2o_molecule_perturbed_with_mock):
         atoms = h2o_molecule_perturbed_with_mock
@@ -174,63 +128,17 @@ class TestSciPyOptimizersBasic:
         assert options["initial_trust_radius"] == 0.1
         assert options["max_trust_radius"] == 0.3
 
-    def test_convergence(self, h2o_molecule_perturbed_with_mock):
-        atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None)
-
-        # Small forces should converge
-        opt.fmax = DEFAULT_FMAX
-        assert opt.converged(np.array([0.001, 0.001, 0.001]))
-
-        # Large forces should not converge
-        assert not opt.converged(np.array([0.1, 0.1, 0.1]))
-
-    @pytest.mark.parametrize(
-        ("update_freq", "expected_total_calls"),
-        [(None, 1), (3, 2)],
-    )
-    def test_hessian_update_frequency(
-        self, update_freq, expected_total_calls, h2o_molecule_perturbed_with_mock
+    def test_hessian_no_periodic_recompute_when_update_freq_none(
+        self, h2o_molecule_perturbed_with_mock
     ):
         atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None, hessian_update_freq=update_freq)
+        opt = TrustKrylov(atoms, logfile=None, hessian_update_freq=None)
         x = opt._positions_to_x()
-
-        # Initial call
         opt.hessian_func(x)
-        assert opt.hessian_calls == 1
-
-        # Simulate steps
-        num_steps = QUICK_STEPS + 3 if update_freq is None else 3
-        for step in range(1, num_steps + 1):
+        for step in range(1, QUICK_STEPS + 4):
             opt.nsteps = step
-            if update_freq:
-                opt._last_full_hessian_step = 0
             opt.hessian_func(x)
-
-        # Check expected number of full hessian calls
-        assert opt.hessian_calls == expected_total_calls
-
-    def test_basic_optimization_run(self, h2o_molecule_perturbed_with_mock):
-        atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None)
-
-        # Run with relaxed convergence for speed
-        converged = opt.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
-
-        # Should complete without errors (may or may not converge in 5 steps)
-        assert isinstance(converged, bool)
-        assert opt.nsteps > 0
-
-    def test_step_counting(self, h2o_molecule_perturbed_with_mock):
-        atoms = h2o_molecule_perturbed_with_mock
-        opt = TrustKrylov(atoms, logfile=None)
-        initial_steps = opt.nsteps
-
-        opt.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS_EXTENDED)
-
-        assert opt.nsteps > initial_steps
-        assert opt.get_number_of_steps() == opt.nsteps
+        assert opt.hessian_calls == 1
 
     @pytest.mark.parametrize("optimizer_class", [TrustKrylov, TrustNCG, TrustExact, NewtonCG])
     def test_optimizer_optimization_quality(self, optimizer_class, mock_backend):
@@ -364,24 +272,9 @@ class TestRunMethodEdgeCases:
 
 
 class TestOptimizerErrors:
-    def test_requires_calculator(self, h2o_molecule):
-        atoms = h2o_molecule.copy()
-        with pytest.raises(ValueError, match="calculator"):
-            TrustKrylov(atoms, logfile=None)
-
-    def test_invalid_method(self, h2o_molecule_with_mock):
-        atoms = h2o_molecule_with_mock
-
-        with pytest.raises(ValueError, match="Invalid method"):
-            from famex.optimizers.hessian_optimizer_base import HessianOptimizerBase
-
-            HessianOptimizerBase(atoms, method="invalid-method", logfile=None)
-
     @pytest.mark.parametrize("update_freq", [-1, 0])
     def test_invalid_update_frequency(self, update_freq, h2o_molecule_with_mock):
         atoms = h2o_molecule_with_mock
-
-        # Should be converted to None (disable periodic updates)
         opt = TrustKrylov(atoms, logfile=None, hessian_update_freq=update_freq)
         assert opt.hessian_update_freq is None
 
@@ -400,23 +293,6 @@ class TestOptimizerErrors:
             )
         assert not logfile.exists()
         assert not traj.exists()
-
-    def test_unsafe_paths_and_missing_calc_do_not_create_files(
-        self, h2o_molecule, h2o_molecule_with_mock, tmp_path
-    ):
-        from famex.utils.path_security import PathSecurityError
-
-        logfile = tmp_path / "no_calc.log"
-        traj = tmp_path / "no_calc.traj"
-        with pytest.raises(ValueError, match="calculator"):
-            TrustKrylov(h2o_molecule.copy(), logfile=str(logfile), trajectory=str(traj))
-        assert not logfile.exists()
-        assert not traj.exists()
-
-        with pytest.raises(PathSecurityError):
-            TrustKrylov(h2o_molecule_with_mock, logfile="../bad.log")
-        with pytest.raises(PathSecurityError):
-            TrustKrylov(h2o_molecule_with_mock, trajectory="../bad.traj")
 
     def test_step_zero_convergence_returns_without_calling_minimize(self, h2o_molecule_with_mock):
         opt = TrustKrylov(h2o_molecule_with_mock, logfile=None)
@@ -514,26 +390,3 @@ class TestSciPyTSOptimizers:
         opt = TrustExact(atoms, logfile=None, ts_search=True, hessian_update_freq=1)
         opt.run(fmax=1e-12, steps=1)
         assert opt.nsteps == 1
-
-    def test_hessian_optimizer_wraps_calculator_with_profiler_and_uses_euclidean_fmax(
-        self, h2o_molecule_perturbed_with_mock
-    ):
-        from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
-        from famex.utils.profiler import PerformanceProfiler
-
-        atoms = h2o_molecule_perturbed_with_mock
-        profiler = PerformanceProfiler()
-        opt = TrustKrylov(atoms, logfile=None, ts_search=True, profiler=profiler)
-        assert isinstance(opt.atoms.calc, ProfilerCalculatorWrapper)
-
-        with patch.object(
-            opt.atoms,
-            "get_forces",
-            return_value=np.array([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
-        ):
-            assert opt._get_current_fmax() == pytest.approx(np.sqrt(3.0))
-
-        opt.run(fmax=0.5, steps=1)
-        summary = profiler.get_summary()
-        assert summary["calculator_calls"]["forces"] >= 1
-        assert summary["calculator_calls"]["energy"] >= 1

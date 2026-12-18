@@ -9,7 +9,12 @@ import numpy as np
 from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
 
-from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
+)
 from famex.io.reaction_assemble import get_bonds
 from famex.io.reaction_mapping import (
     bond_changes,
@@ -322,8 +327,8 @@ def _reconcile_charge_spin(structures: Sequence[Atoms]) -> tuple[int, int, bool,
     resolved_spin: int | None = None
     resolved_spin_idx = 0
     inferred_spins: list[int] = []
-    default_charge = 0
-    default_spin = 1
+    default_charge = DEFAULT_CHARGE
+    default_spin = DEFAULT_MULTIPLICITY
 
     for idx, atoms in enumerate(structures):
         c, s, c_present, s_present = extract_charge_spin_from_atoms(atoms, return_presence=True)

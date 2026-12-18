@@ -14,7 +14,7 @@ from famex.utils.profiler import (
 
 
 @pytest.fixture(autouse=True)
-def _synthetic_clock(monkeypatch):
+def synthetic_clock(monkeypatch):
     """Advance a synthetic clock on sleep; avoid real wall-clock waits."""
     state = {"t": 1000.0}
 
@@ -37,7 +37,8 @@ class TestTimingEntry:
         assert entry.end_time is None
         assert entry.duration is None
 
-    def test_timing_entry_finish(self):
+    def test_timing_entry_finish(self, synthetic_clock):
+        _ = synthetic_clock
         entry = TimingEntry(name="test", start_time=time.perf_counter())
         time.sleep(0.01)
         duration = entry.finish()

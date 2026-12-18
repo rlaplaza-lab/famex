@@ -6,15 +6,16 @@ import ipaddress
 import time
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
 
 from famex.core.exceptions import DownloadError
+from famex.utils.device import BYTES_PER_MB
 
 USER_AGENT = "famex (https://github.com/rlaplaza-lab/famex)"
 DEFAULT_TIMEOUT_S = 60.0
-DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_BYTES = 512 * BYTES_PER_MB
 DEFAULT_MAX_TOTAL_SECONDS = 1800.0
 _STREAM_CHUNK_SIZE = 65536
 _MAX_REDIRECTS = 5
@@ -22,6 +23,40 @@ _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 4.0)
 TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
+
+
+def redact_url_for_display(url: str) -> str:
+    """Strip credentials, query parameters, and fragments before logging/storing."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "<invalid-url>"
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+
+
+def _classify_non_public_host(raw_hostname: str) -> tuple[str, str | None]:
+    """Return ``(normalized_host, issue_label)`` where ``issue_label`` is ``None`` if public."""
+    hostname = raw_hostname.lower().rstrip(".")
+    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".localhost"):
+        return hostname, "loopback host"
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return hostname, "non-public IP"
+    return hostname, None
 
 
 def _validate_http_url(url: str, *, forbid_private_redirect: bool = False) -> None:
@@ -35,22 +70,43 @@ def _validate_http_url(url: str, *, forbid_private_redirect: bool = False) -> No
             f"Unsupported URL {url!r}; only http and https URLs with a host are allowed"
         )
     if forbid_private_redirect:
-        hostname = parsed.hostname.lower().rstrip(".")
-        if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".localhost"):
-            raise DownloadError(f"Refusing redirect to loopback host {hostname!r}")
-        try:
-            ip_obj = ipaddress.ip_address(hostname)
-        except ValueError:
-            ip_obj = None
-        if ip_obj is not None and (
-            ip_obj.is_loopback
-            or ip_obj.is_private
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        ):
-            raise DownloadError(f"Refusing redirect to non-public IP {hostname!r}")
+        hostname, issue = _classify_non_public_host(parsed.hostname)
+        if issue is not None:
+            raise DownloadError(f"Refusing redirect to {issue} {hostname!r}")
+
+
+def validate_https_public_url(
+    url: str,
+    *,
+    context_label: str,
+    is_redirect: bool = False,
+) -> None:
+    """Validate that ``url`` is an HTTPS URL without credentials or private/loopback hosts."""
+    kind = "redirect" if is_redirect else "URL"
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        raise DownloadError(f"Malformed {kind} while downloading {context_label}") from exc
+
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        if is_redirect:
+            raise DownloadError(
+                f"Refusing non-HTTPS redirect while downloading {context_label}: "
+                f"{redact_url_for_display(url)}"
+            )
+        raise DownloadError(
+            f"Refusing to download {context_label} from non-HTTPS URL: "
+            f"{redact_url_for_display(url)}"
+        )
+
+    if parsed.username is not None or parsed.password is not None:
+        raise DownloadError(f"Refusing {kind} with embedded credentials for {context_label}")
+
+    hostname, issue = _classify_non_public_host(parsed.hostname)
+    if issue is not None:
+        raise DownloadError(
+            f"Refusing {kind} to {issue} '{hostname}' while downloading {context_label}"
+        )
 
 
 def _close_response(response: Any) -> None:
@@ -219,3 +275,33 @@ def get_with_retries(
 
     detail = f": {last_error}" if last_error is not None else ""
     raise DownloadError(f"Failed to GET {url}{detail}") from last_error
+
+
+def get_https_with_redirects(
+    url: str,
+    *,
+    max_bytes: int,
+    context_label: str,
+) -> requests.Response:
+    """GET an HTTPS URL following up to ``_MAX_REDIRECTS`` validated HTTPS-only hops."""
+    validate_https_public_url(url, context_label=context_label, is_redirect=False)
+    current_url = url
+    for _hop in range(_MAX_REDIRECTS + 1):
+        response = get_with_retries(current_url, max_bytes=max_bytes)
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and status_code in _REDIRECT_STATUS_CODES:
+            headers = getattr(response, "headers", None)
+            location = None
+            if headers is not None and hasattr(headers, "get"):
+                location = headers.get("Location") or headers.get("location")
+            _close_response(response)
+            if not isinstance(location, str) or not location:
+                raise DownloadError(
+                    f"Redirect without Location header while downloading {context_label}"
+                )
+            next_url = urljoin(current_url, location)
+            validate_https_public_url(next_url, context_label=context_label, is_redirect=True)
+            current_url = next_url
+            continue
+        return response
+    raise DownloadError(f"Too many redirects while downloading {context_label}")

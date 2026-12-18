@@ -14,9 +14,18 @@ from ase import Atoms
 from numpy.typing import NDArray
 
 from famex.analysis.hessian import CalculatorProtocol
+from famex.analysis.physics_constants import (
+    ADAPTIVE_FD_DELTA_RANGE,
+    DEFAULT_ADAPTIVE_FD_MAX_ITER,
+    DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
+    DEFAULT_NOISE_PERTURBATION,
+    DEFAULT_NOISE_SAMPLES,
+    DEFAULT_TARGET_FORCE_NOISE,
+)
 from famex.analysis.symmetry import unwrap_symmetry_calculator
 from famex.analysis.utils import validate_adaptive_delta_params, validate_indices
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import require_positive_int
 
 logger = get_famex_logger(__name__)
 
@@ -62,8 +71,7 @@ def estimate_richardson_noise(
     >>> noise = estimate_richardson_noise(H_01, H_005)
     >>> print(f"Estimated noise: {noise:.2e} eV/Å²")
     """
-    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or int(order) < 1:
-        raise ValueError(f"order must be a positive integer, got {order!r}")
+    order = require_positive_int("order", order)
 
     h1 = np.asarray(hessian1, dtype=np.float64)
     h2 = np.asarray(hessian2, dtype=np.float64)
@@ -82,8 +90,8 @@ def estimate_richardson_noise(
 def estimate_force_noise(
     atoms: Atoms,
     calculator: CalculatorProtocol,
-    n_samples: int = 5,
-    perturbation_size: float = 1e-5,
+    n_samples: int = DEFAULT_NOISE_SAMPLES,
+    perturbation_size: float = DEFAULT_NOISE_PERTURBATION,
     indices: list[int] | None = None,
     rng: np.random.Generator | None = None,
 ) -> float:
@@ -182,8 +190,13 @@ def estimate_force_noise(
         try:
             batch_fn = raw_calculator.calculate_batch
             batch_results: list[dict[str, object]] = []
-            for start in range(0, len(displaced), 64):
-                batch_results.extend(batch_fn(displaced[start : start + 64], properties=["forces"]))
+            for start in range(0, len(displaced), DEFAULT_HESSIAN_BATCH_CHUNK_SIZE):
+                batch_results.extend(
+                    batch_fn(
+                        displaced[start : start + DEFAULT_HESSIAN_BATCH_CHUNK_SIZE],
+                        properties=["forces"],
+                    )
+                )
             if len(batch_results) == 2 * n_samp:
                 batch_succeeded = True
                 for i in range(n_samp):
@@ -247,10 +260,10 @@ def estimate_force_noise(
 def _search_optimal_delta(
     atoms: Atoms,
     calculator: CalculatorProtocol,
-    delta_range: tuple[float, float] = (0.001, 0.05),
+    delta_range: tuple[float, float] = ADAPTIVE_FD_DELTA_RANGE,
     method: str = "central",
-    target_noise: float = 1e-5,
-    max_iterations: int = 5,
+    target_noise: float = DEFAULT_TARGET_FORCE_NOISE,
+    max_iterations: int = DEFAULT_ADAPTIVE_FD_MAX_ITER,
     indices: list[int] | None = None,
     n_workers: int | None = None,
 ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64]]:
@@ -395,10 +408,10 @@ def _search_optimal_delta(
 def estimate_optimal_delta(
     atoms: Atoms,
     calculator: CalculatorProtocol,
-    delta_range: tuple[float, float] = (0.001, 0.05),
+    delta_range: tuple[float, float] = ADAPTIVE_FD_DELTA_RANGE,
     method: str = "central",
-    target_noise: float = 1e-5,
-    max_iterations: int = 5,
+    target_noise: float = DEFAULT_TARGET_FORCE_NOISE,
+    max_iterations: int = DEFAULT_ADAPTIVE_FD_MAX_ITER,
     indices: list[int] | None = None,
     verbose: int = 0,
     n_workers: int | None = None,

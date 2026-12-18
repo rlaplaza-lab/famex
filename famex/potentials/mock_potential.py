@@ -17,6 +17,8 @@ from ase.data import covalent_radii
 # Constants for mock potential calculations
 from ase.units import Ang, eV
 
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
+
 BOND_TOLERANCE_FACTOR = 1.25  # Multiplier for covalent radius cutoff
 MIN_BOND_CUTOFF = 2.0 * Ang  # Minimum bond cutoff distance
 DEFAULT_FORCE_CONSTANT = 1.0 * eV / Ang**2  # Default harmonic force constant
@@ -73,8 +75,8 @@ class MockCalculator(Calculator):
         self.backend = backend
         self.force_constant = float(force_constant)
         # simple parameters
-        self.charge = kwargs.get("charge", 0)
-        self.mult = kwargs.get("mult", 1)
+        self.charge = kwargs.get("charge", DEFAULT_CHARGE)
+        self.mult = kwargs.get("mult", DEFAULT_MULTIPLICITY)
         # angle force constant (harmonic in angle space). Default is
         # moderately weaker than bond force to avoid over-constraining
         # small test systems.

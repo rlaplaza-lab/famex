@@ -7,6 +7,7 @@ import pytest
 
 from famex.optimizers.ts_step import (
     NULL_MODE_THRESHOLD,
+    TSStepResult,
     _restricted_prfo_step_from_eigen,
     adjust_trust_radius,
     build_translation_rotation_basis,
@@ -16,29 +17,11 @@ from famex.optimizers.ts_step import (
     lowest_eigenpair,
     make_atoms_hessp,
     project_gradient,
-    project_hessian,
     select_transition_mode,
 )
 
 
 class TestTSStep:
-    def test_translation_rotation_basis_shape(self):
-        positions = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
-        masses = np.array([16.0, 1.0])
-        basis = build_translation_rotation_basis(positions, masses)
-        assert basis.shape == (6, 5)
-
-    def test_project_gradient_removes_translation(self):
-        n = 9
-        basis = np.zeros((n, 3))
-        basis[0::3, 0] = 1.0 / np.sqrt(3)
-        basis[1::3, 1] = 1.0 / np.sqrt(3)
-        basis[2::3, 2] = 1.0 / np.sqrt(3)
-        q, _ = np.linalg.qr(basis)
-        gradient = np.ones(n)
-        projected = project_gradient(gradient, q)
-        assert np.allclose(q.T @ projected, 0.0, atol=1e-10)
-
     def test_cartesian_basis_projects_heteroatomic_translation(self):
         positions = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.96], [0.0, 0.0, 1.92]])
         masses = np.array([16.0, 1.0, 1.0])
@@ -224,23 +207,13 @@ class TestTSStep:
         assert result.step.shape == (n,)
         assert np.linalg.norm(result.step) <= trust_radius * 1.01
 
-    def test_step_quality_perfect_match(self):
+    def test_step_quality_and_adjust_trust_radius_bounds(self):
         assert compute_step_quality(1.0, 1.0) == 1.0
-
-    def test_adjust_trust_radius_increases_on_good_step(self):
-        new = adjust_trust_radius(0.1, 0.8, 0.05, 0.001, 0.3)
-        assert new > 0.1
-
-    def test_project_hessian_symmetry(self):
-        positions = np.array([[0, 0, 0], [0, 0, 1.0], [1.0, 0, 0.0]])
-        masses = np.array([12.0, 1.0, 1.0])
-        n = len(positions) * 3
-        hessian = np.random.default_rng(1).standard_normal((n, n))
-        hessian = hessian + hessian.T
-        basis = build_translation_rotation_basis(positions, masses)
-        projected = project_hessian(hessian, basis)
-        assert projected.shape == (n, n)
-        assert np.allclose(projected, projected.T, atol=1e-10)
+        assert compute_step_quality(2.5, 1.0) < 0.5
+        assert adjust_trust_radius(0.1, 0.8, 0.05, 0.001, 0.3) > 0.1
+        assert adjust_trust_radius(0.01, 0.1, 0.005, 0.001, 0.05) <= 0.01
+        assert adjust_trust_radius(0.001, 1.0, 0.0001, 0.001, 0.01) <= 0.01
+        assert adjust_trust_radius(0.001, 0.0, 0.0001, 0.001, 0.01) >= 0.001
 
     def test_select_transition_mode_filters_null_modes_when_following_previous(self):
         eigenvalues = np.array([0.0, 0.0, -0.4, 1.2])
@@ -327,17 +300,13 @@ class TestTSStep:
         assert result.step[0] == pytest.approx(0.0)
         assert result.step[1] == pytest.approx(0.0)
 
-    def test_make_atoms_hessp_unwraps_symmetry_calculator_for_both_evaluations(self):
-        from ase import Atoms
+    def test_make_atoms_hessp_unwraps_symmetry_calculator_for_both_evaluations(self, water_c2v):
         from ase.calculators.calculator import Calculator, all_changes
 
         from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
         from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 
-        water = Atoms(
-            "OHH",
-            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
-        )
+        water = water_c2v.copy()
         eq_pos = water.get_positions().copy()
         k_diag = np.arange(1.0, 10.0)
 
@@ -376,3 +345,44 @@ class TestTSStep:
         assert water.calc is sym_calc
         assert raw_calc.force_calls == 2
         np.testing.assert_allclose(hv, k_diag * vec, atol=1e-6)
+
+    def test_ts_driver_rejects_poor_quality_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from unittest.mock import MagicMock
+
+        from ase import Atoms
+
+        from famex.optimizers.ts_driver import TSDriverOptions, run_ts_optimization_loop
+        from famex.potentials.mock_potential import MockCalculator
+
+        atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        atoms.calc = MockCalculator()
+        x0 = atoms.get_positions().ravel().copy()
+        rejected: list[float] = []
+        opt = MagicMock()
+        opt.nsteps = 0
+        opt.converged.return_value = False
+
+        monkeypatch.setattr("famex.optimizers.ts_driver.log_rejected_poor_ts_step", rejected.append)
+        monkeypatch.setattr(atoms, "get_potential_energy", lambda: 1.0)
+        monkeypatch.setattr(atoms, "get_forces", lambda: np.zeros((1, 3)))
+
+        converged, x_final, _trust, _energy = run_ts_optimization_loop(
+            opt,
+            x0,
+            compute_step=lambda _x: TSStepResult(
+                step=np.array([0.2, 0.0, 0.0]),
+                predicted_energy_change=-0.01,
+                transition_mode=np.array([1.0, 0.0, 0.0]),
+            ),
+            x_to_positions=lambda x: x.reshape(-1, 3),
+            atoms=atoms,
+            options=TSDriverOptions(),
+            max_steps=1,
+            trust_radius=0.1,
+            min_trust_radius=0.01,
+            max_trust_radius=1.0,
+            previous_energy=0.0,
+        )
+        assert not converged
+        assert rejected and rejected[0] < -1.0
+        np.testing.assert_allclose(x_final, x0)

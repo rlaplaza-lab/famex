@@ -149,7 +149,7 @@ class TestConstraintParsing:
     def test_parse_constraint_string_rejects_bad_tokens_k_and_indices(self, h2o_molecule):
         with pytest.raises(ValueError, match="Unknown option"):
             parse_constraint_string("fixinternals_bond 0,1 val=1.5", h2o_molecule)
-        with pytest.raises(ValueError, match="Force constant must be finite and positive"):
+        with pytest.raises(ValueError, match="Force constant must be positive"):
             parse_constraint_string("harmonic_bond 0,1 k=-5.0", h2o_molecule)
         with pytest.raises(ValueError, match="out of range"):
             parse_constraint_string("fix 0,5", h2o_molecule)
@@ -361,3 +361,59 @@ class TestParseConstraintsFunction:
         for img in gsm_res["trajectory"]:
             assert len(img.constraints) == 1
         assert len(gsm_res["optimized_atoms"].constraints) == 1
+
+    def test_harmonic_constraint_copy_preserves_manager_token_idempotency(self, water_c2v):
+        """Bug #2 regression: HarmonicBondASEConstraint/HarmonicAngleASEConstraint copy manager token."""
+        from unittest.mock import MagicMock
+
+        from ase.constraints import FixAtoms
+
+        from famex.constraints.constraints import HarmonicBondConstraint
+        from famex.constraints.parser import parse_constraints
+        from famex.core.constraint_manager import ConstraintManager
+
+        # Two-sided harmonic bond force/energy check
+        h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        bond_c = HarmonicBondConstraint([0, 1], h2, force_constant=10.0).to_ase_constraints()[0]
+        for disp, expected_fx in ((0.2, -2.0), (-0.2, 2.0)):
+            trial = h2.copy()
+            trial.positions[1, 0] = 1.0 + disp
+            forces = np.zeros((2, 3))
+            bond_c.adjust_forces(trial, forces)
+            assert bond_c.adjust_potential_energy(trial) == pytest.approx(0.2)
+            assert forces[1, 0] == pytest.approx(expected_fx)
+
+        # parse_constraints deduplication and TypeError
+        c0 = FixAtoms(indices=[0])
+        c1 = FixAtoms(indices=[1])
+        h2.set_constraint([c0])
+        assert parse_constraints([c1], h2) == [c0, c1]
+        assert parse_constraints([c1], h2) == [c0, c1]
+        with pytest.raises(TypeError, match="Unsupported constraint specification type"):
+            parse_constraints(c0, h2)  # type: ignore[arg-type]
+
+        # ConstraintManager idempotency across atoms.copy() for harmonic bond & angle constraints
+        manager = ConstraintManager(
+            constraints_spec="harmonic_bond 0,1 k=5.0; harmonic_angle 1,0,2 k=3.0"
+        )
+        atoms = water_c2v.copy()
+        first = manager.apply_constraints(atoms)
+        assert len(first) == 2
+
+        copied = atoms.copy()
+        reapplied = manager.apply_constraints(copied)
+        assert len(reapplied) == 2
+        assert len(copied.constraints) == 2
+
+        # User constraint preservation across spec updates
+        atoms_u = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        user_c = MagicMock(name="user_c")
+        user_c.adjust_positions = MagicMock()
+        atoms_u.set_constraint([user_c])
+        mc1 = MagicMock(name="mc1", adjust_positions=MagicMock())
+        mc2 = MagicMock(name="mc2", adjust_positions=MagicMock())
+        mgr_u = ConstraintManager(constraints_spec=[mc1])
+        assert mgr_u.apply_constraints(atoms_u) == [user_c, mc1]
+        assert mgr_u.apply_constraints(atoms_u) == [user_c, mc1]
+        mgr_u.constraints_spec = [mc2]
+        assert mgr_u.apply_constraints(atoms_u) == [user_c, mc2]

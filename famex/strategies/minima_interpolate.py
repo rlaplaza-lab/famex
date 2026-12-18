@@ -12,8 +12,17 @@ from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
-from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
-from famex.strategies.helpers import can_use_batched_lbfgs, force_fd_frequency_kwargs
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_OPT_STEPS,
+    DEFAULT_PATH_INTERPOLATION,
+    DEFAULT_PATH_NPOINTS,
+)
+from famex.strategies.helpers import (
+    can_use_batched_lbfgs,
+    force_fd_frequency_kwargs,
+    try_batched_minima_lbfgs,
+)
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.minima import LocalMinimaStrategy
 
@@ -33,8 +42,8 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: list[Atoms],
-        npoints: int = 11,
-        method: str = "geodesic",
+        npoints: int = DEFAULT_PATH_NPOINTS,
+        method: str = DEFAULT_PATH_INTERPOLATION,
         fmax: float = DEFAULT_FMAX,
         steps: int = DEFAULT_OPT_STEPS,
         calculate_frequencies: bool = False,
@@ -92,20 +101,19 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         if self.explorer is not None:
             PathManager.attach_calculators(self.explorer, working_path)
 
-        can_batch_lbfgs = self._can_use_batched_lbfgs(
+        batched = try_batched_minima_lbfgs(
+            self.explorer,
             working_path,
+            fmax=fmax,
+            steps=steps,
             local_optimizer_name=local_optimizer_name,
             record_history=record_history,
             cleanup_frequencies=cleanup_frequencies,
-            run_extra=run_extra,
-        )
-        batched = (
-            self._try_batched_lbfgs(working_path, fmax=fmax, steps=steps)
-            if can_batch_lbfgs
-            else None
+            initial_hessian=run_extra.get("initial_hessian"),
         )
         if batched is not None:
-            optimized_structures, converged_flags, steps_taken = batched
+            batched_atoms, converged_flags, steps_taken = batched
+            optimized_structures = list(batched_atoms)
             if calculate_frequencies and self.explorer is not None:
                 temperature = float(run_extra.get("temperature", STANDARD_TEMPERATURE_K))
                 prepare_freq = force_fd_frequency_kwargs(self.explorer)
@@ -226,23 +234,6 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
             cleanup_frequencies=cleanup_frequencies,
             initial_hessian=run_extra.get("initial_hessian"),
         )
-
-    def _try_batched_lbfgs(
-        self,
-        path: Sequence[Atoms],
-        *,
-        fmax: float,
-        steps: int,
-    ) -> tuple[list[Atoms | list[Atoms]], list[bool], list[int]] | None:
-        """Optimize all path images with one TorchSim LBFGS when available."""
-        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
-
-        calc = next((atoms.calc for atoms in path if atoms.calc is not None), None)
-        batched = try_optimize_independent_lbfgs(calc, list(path), fmax=fmax, max_steps=steps)
-        if batched is None:
-            return None
-        optimized, converged_flags, steps_taken = batched
-        return list(optimized), converged_flags, steps_taken
 
 
 # Register the strategy

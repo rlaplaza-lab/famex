@@ -6,7 +6,10 @@ for backward compatibility.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import math
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from famex.core.exceptions import BackendError, DependencyError, DownloadError, FAMEXError
 
@@ -20,8 +23,42 @@ __all__ = [
     "FAMEXError",
     "format_atom_count_mismatch",
     "require_compatible_structures",
+    "require_non_negative_float",
+    "require_positive_float",
+    "require_positive_int",
     "validate_atoms_compatibility",
 ]
+
+
+def require_positive_float(name: str, value: Any) -> float:
+    """Validate that ``value`` is a positive finite real number (rejecting ``bool``)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float, np.number))
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
+        raise ValueError(f"{name} must be positive and finite, got {value!r}")
+    return float(value)
+
+
+def require_non_negative_float(name: str, value: Any) -> float:
+    """Validate that ``value`` is a non-negative finite real number (rejecting ``bool``)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float, np.number))
+        or not math.isfinite(float(value))
+        or float(value) < 0.0
+    ):
+        raise ValueError(f"{name} must be non-negative and finite, got {value!r}")
+    return float(value)
+
+
+def require_positive_int(name: str, value: Any) -> int:
+    """Validate that ``value`` is a strictly positive integer (rejecting ``bool``)."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
 
 
 def format_atom_count_mismatch(labels_and_counts: list[tuple[str, int]]) -> str:

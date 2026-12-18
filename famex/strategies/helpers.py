@@ -11,8 +11,13 @@ from ase import Atoms
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM, STANDARD_TEMPERATURE_K
 from famex.analysis.symmetry import molecular_symmetry_from_calculator
 from famex.analysis.thermodynamics import read_free_energy_correction
+from famex.backends.constants import BACKEND_MOCK
 from famex.io.path_manager import PathManager
-from famex.optimizers.constants import TRUST_RADIUS_BY_MODE
+from famex.optimizers.constants import (
+    ASE_MINIMA_OPTIMIZER_ALIASES,
+    LBFGS_OPTIMIZER_ALIASES,
+    TRUST_RADIUS_BY_MODE,
+)
 from famex.optimizers.sella_utils import SELLA_ANALYTICAL_ALIASES, is_sella_optimizer
 from famex.strategies.kwargs_policy import inject_initial_hessian
 from famex.strategies.utils import StrategyUtils
@@ -85,6 +90,33 @@ INITIAL_HESSIAN_OPTIMIZER_ALIASES: frozenset[str] = (
     TRUST_REGION_TS_OPTIMIZER_ALIASES | TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
 )
 
+CANONICAL_LOCAL_OPTIMIZERS: tuple[str, ...] = (
+    "default",
+    "lbfgs",
+    "bfgs",
+    "fire",
+    "sella",
+    "sella-analytical",
+    "trust-krylov",
+    "trust-ncg",
+    "trust-exact",
+    "rfo",
+    "newton-cg",
+)
+
+ALL_LOCAL_OPTIMIZER_CHOICES: tuple[str, ...] = (
+    *CANONICAL_LOCAL_OPTIMIZERS,
+    *sorted(
+        (
+            ASE_MINIMA_OPTIMIZER_ALIASES
+            | frozenset({"sella"})
+            | SELLA_ANALYTICAL_ALIASES
+            | INITIAL_HESSIAN_OPTIMIZER_ALIASES
+        )
+        - set(CANONICAL_LOCAL_OPTIMIZERS)
+    ),
+)
+
 CLEANUP_FREQUENCY_CONFIG_KEYS: tuple[str, ...] = (
     "cleanup_frequency_optimizer",
     "cleanup_frequency_max_attempts",
@@ -109,18 +141,9 @@ def neb_method_name(*, climb: bool) -> str:
     return "CI-NEB" if climb else "NEB"
 
 
-FORBIDDEN_BACKENDS_FOR_TS: frozenset[str] = frozenset({"mock"})
-FORBIDDEN_OPTIMIZERS_FOR_TS: frozenset[str] = frozenset(
-    {
-        "lbfgs",
-        "l-bfgs",
-        "l_bfgs",
-        "bfgs",
-        "fire",
-        "newton-cg",
-        "newtoncg",
-        "newton_cg",
-    }
+FORBIDDEN_BACKENDS_FOR_TS: frozenset[str] = frozenset({BACKEND_MOCK})
+FORBIDDEN_OPTIMIZERS_FOR_TS: frozenset[str] = (
+    ASE_MINIMA_OPTIMIZER_ALIASES | NEWTON_CG_OPTIMIZER_ALIASES
 )
 
 _REQUIRE_TS_KWARG = "require_ts"
@@ -227,8 +250,11 @@ def can_use_batched_lbfgs(
     initial_hessian: Any = None,
 ) -> bool:
     """Return True only when TorchSim batched LBFGS matches serial semantics."""
-    optimizer_key = str(local_optimizer_name).lower().replace("-", "").replace("_", "")
-    if optimizer_key != "lbfgs" or record_history or cleanup_frequencies:
+    if (
+        str(local_optimizer_name).strip().lower() not in LBFGS_OPTIMIZER_ALIASES
+        or record_history
+        or cleanup_frequencies
+    ):
         return False
     calc = next((atoms.calc for atoms in atoms_seq if atoms.calc is not None), None)
     sym = molecular_symmetry_from_calculator(calc)
@@ -241,6 +267,41 @@ def can_use_batched_lbfgs(
     if getattr(explorer, "optimizer_kwargs", None):
         return False
     return initial_hessian is None and getattr(explorer, "initial_hessian", None) is None
+
+
+def try_batched_minima_lbfgs(
+    explorer: Any,
+    atoms_seq: Sequence[Atoms],
+    *,
+    fmax: float,
+    steps: int,
+    local_optimizer_name: str = "lbfgs",
+    record_history: bool = False,
+    cleanup_frequencies: bool = False,
+    initial_hessian: Any = None,
+) -> tuple[list[Atoms], list[bool], list[int]] | None:
+    """Run TorchSim batched LBFGS when eligible, preserving calculator attachments."""
+    atoms_list = list(atoms_seq)
+    if not can_use_batched_lbfgs(
+        explorer,
+        atoms_list,
+        local_optimizer_name=local_optimizer_name,
+        record_history=record_history,
+        cleanup_frequencies=cleanup_frequencies,
+        initial_hessian=initial_hessian,
+    ):
+        return None
+    from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
+
+    calc = next((atoms.calc for atoms in atoms_list if atoms.calc is not None), None)
+    batched = try_optimize_independent_lbfgs(calc, atoms_list, fmax=fmax, max_steps=steps)
+    if batched is None:
+        return None
+    optimized, converged_flags, steps_taken = batched
+    for src, dst in zip(atoms_list, optimized, strict=True):
+        if dst.calc is None and src.calc is not None:
+            dst.calc = src.calc
+    return list(optimized), converged_flags, steps_taken
 
 
 def preflight_band_path(

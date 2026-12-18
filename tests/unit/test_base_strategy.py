@@ -4,7 +4,7 @@ import pytest
 from ase import Atoms
 
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
-from tests.test_utils import StandardTestAssertions
+from tests.helpers import StandardTestAssertions
 
 
 class TestStrategyMetadata:

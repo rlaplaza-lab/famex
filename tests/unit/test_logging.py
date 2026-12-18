@@ -226,6 +226,54 @@ class TestPrintModelInfo:
         print_model_info("aimnet2", model_path="local_model.jpt", device="cpu")
         assert "local_model.jpt" in capsys.readouterr().out
 
+    def test_print_model_info_minimal_and_full(self):
+        from unittest.mock import patch
+
+        with (
+            patch("famex.utils.logging.logger") as mock_logger,
+            patch("famex.utils.device.get_device_info") as mock_device_info,
+        ):
+            print_model_info("test_backend")
+            assert mock_logger.info.call_count >= 2
+            assert any("TEST_BACKEND" in str(c) for c in mock_logger.info.call_args_list)
+
+            mock_logger.reset_mock()
+            mock_device_info.return_value = {"gpu_name": "Test GPU", "cuda_available": True}
+            print_model_info(
+                backend="test_backend",
+                model_name="test_model",
+                model_path="/path/to/model",
+                device="cuda",
+            )
+            call_args = [str(c) for c in mock_logger.info.call_args_list]
+            assert any("TEST_BACKEND" in arg for arg in call_args)
+            assert any("test_model" in arg for arg in call_args)
+            assert any("/path/to/model" in arg for arg in call_args)
+
+    def test_print_model_info_device_error_and_quiet_modes(self, clear_famex_logger, famex_caplog):
+        import logging
+        from unittest.mock import patch
+
+        with (
+            patch("famex.utils.logging.logger") as mock_logger,
+            patch(
+                "famex.utils.device.get_device_info",
+                side_effect=RuntimeError("GPU info error"),
+            ),
+        ):
+            print_model_info(backend="test", device="cuda")
+            assert mock_logger.info.called
+
+        with patch("famex.utils.logging.logger") as mock_logger:
+            print_model_info("test_backend", verbose=0)
+            print_model_info("test_backend", verbose=-1)
+            mock_logger.info.assert_not_called()
+
+        setup_famex_logging(verbosity=0, force=True)
+        with famex_caplog.at_level(logging.WARNING):
+            print_model_info("test_backend")
+        assert "Initializing" not in famex_caplog.text
+
 
 class TestLoggingConventions:
     def test_library_modules_use_get_famex_logger(self):

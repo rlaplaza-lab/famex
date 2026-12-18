@@ -6,7 +6,6 @@ allowing users to perform molecular optimization tasks from the command line.
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -17,9 +16,10 @@ import click
 from ase import Atoms
 from click.core import ParameterSource
 
+import famex.strategies  # noqa: F401
 from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE, STANDARD_TEMPERATURE_K
 from famex.backends.constants import ALL_BACKENDS as KNOWN_BACKENDS
-from famex.backends.constants import UMA_TASKS
+from famex.backends.constants import BACKEND_UMA, DEFAULT_EMBEDDER, EMBEDDERS, UMA_TASKS
 from famex.cli.cache_commands import cache
 from famex.cli.cli_helpers import (
     _echo_frequency_warnings,
@@ -31,8 +31,9 @@ from famex.cli.cli_helpers import (
     save_results_json,
     validate_frequency_analysis,
 )
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.core.exceptions import FAMEXError, StrategyNotFoundError
-from famex.embed.api import EMBEDDERS
+from famex.core.registry import REGISTRY
 from famex.interpolation.strategies import INTERPOLATION_REGISTRY
 from famex.io.modes import modes_output_dir, write_vibrational_modes
 from famex.io.reaction_assemble import split_reaction_smiles
@@ -42,48 +43,62 @@ from famex.optimizers.constants import (
     DEFAULT_DHS_DIST_TOL,
     DEFAULT_DHS_LARGE_STEP,
     DEFAULT_DHS_SMALL_STEP,
+    DEFAULT_DHS_SWITCH_THRESH,
     DEFAULT_FMAX,
+    DEFAULT_GSM_MAX_NODES,
+    DEFAULT_IRC_STEP_SIZE,
+    DEFAULT_IRC_STEPS,
     DEFAULT_MODE_AMPLITUDE,
     DEFAULT_MODE_FRAMES,
+    DEFAULT_NEB_SPRING_CONSTANT,
     DEFAULT_OPT_STEPS,
+    DEFAULT_PATH_INTERPOLATION,
+    DEFAULT_PATH_NPOINTS,
+    DEFAULT_STRATEGY_STEPS,
+    DEFAULT_TS_INTERPOLATION,
 )
+from famex.strategies.helpers import ALL_LOCAL_OPTIMIZER_CHOICES, FORBIDDEN_OPTIMIZERS_FOR_TS
 from famex.utils.device import normalize_device
 from famex.utils.ml_warnings import quiet_backend_loading
 from famex.utils.path_security import PathSecurityError, has_unsafe_components, validate_output_path
+from famex.utils.validation import require_positive_float
 
 if TYPE_CHECKING:
     from famex.core.explorer import Explorer
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
-CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = {
+_PREFERRED_STRATEGY_ORDER: dict[str, tuple[str, ...]] = {
     "minima": ("local", "interpolate"),
     "ts": ("local", "interpolate", "cineb", "growing_string", "dhs"),
     "path": ("interpolate", "neb", "cineb", "irc"),
 }
+
+
+def _build_cli_target_strategies() -> dict[str, tuple[str, ...]]:
+    out: dict[str, tuple[str, ...]] = {}
+    for target, preferred in _PREFERRED_STRATEGY_ORDER.items():
+        registered = [meta.strategy for meta in REGISTRY.list_strategies(target=target).values()]
+        order_index = {name: idx for idx, name in enumerate(preferred)}
+        ordered = sorted(registered, key=lambda name: (order_index.get(name, len(preferred)), name))
+        out[target] = tuple(ordered)
+    return out
+
+
+CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = _build_cli_target_strategies()
 CLI_INTERP_METHODS: tuple[str, ...] = tuple(INTERPOLATION_REGISTRY.keys())
 
-_PRODUCT_REQUIRED_STRATEGIES = frozenset({"interpolate", "growing_string", "cineb", "dhs"})
-_PATH_MULTI_STRUCTURE_STRATEGIES = frozenset({"interpolate", "neb", "cineb"})
-_CLI_LOCAL_OPTIMIZERS: tuple[str, ...] = (
-    "default",
-    "lbfgs",
-    "bfgs",
-    "fire",
-    "sella",
-    "sella-analytical",
-    "sella_analytical",
-    "trust-krylov",
-    "trust_krylov",
-    "trust-ncg",
-    "trust_ncg",
-    "trust-exact",
-    "trust_exact",
-    "rfo",
-    "rational-function",
-    "newton-cg",
-    "newton_cg",
+_PRODUCT_REQUIRED_STRATEGIES: frozenset[str] = frozenset(
+    meta.strategy
+    for meta in REGISTRY.list_strategies().values()
+    if meta.target != "path" and meta.requires_multiple_structures
 )
+_PATH_MULTI_STRUCTURE_STRATEGIES: frozenset[str] = frozenset(
+    meta.strategy
+    for meta in REGISTRY.list_strategies(target="path").values()
+    if meta.requires_multiple_structures
+)
+_CLI_LOCAL_OPTIMIZERS: tuple[str, ...] = ALL_LOCAL_OPTIMIZER_CHOICES
 
 
 def __getattr__(name: str) -> Any:
@@ -116,10 +131,13 @@ def _strategy_choices(target: str) -> list[str]:
 def _validate_positive_float(
     _ctx: Any, param: click.Parameter, value: float | None
 ) -> float | None:
-    if value is not None and (not math.isfinite(value) or value <= 0):
-        name = param.human_readable_name or param.name or "value"
-        raise click.BadParameter(f"{name} must be a positive finite number, got {value}")
-    return value
+    if value is None:
+        return None
+    name = param.human_readable_name or param.name or "value"
+    try:
+        return require_positive_float(name, value)
+    except ValueError as exc:
+        raise click.BadParameter(f"{name} must be a positive finite number, got {value}") from exc
 
 
 def _validate_output_option(_ctx: Any, _param: Any, value: str | None) -> str | None:
@@ -252,8 +270,10 @@ def _prepare_mode_output(
         return calculate_frequencies, None
     if mode_frames < 3:
         raise click.BadParameter("--mode-frames must be at least 3")
-    if not math.isfinite(mode_amplitude) or mode_amplitude <= 0:
-        raise click.BadParameter("--mode-amplitude must be a positive finite number")
+    try:
+        require_positive_float("--mode-amplitude", mode_amplitude)
+    except ValueError as exc:
+        raise click.BadParameter("--mode-amplitude must be a positive finite number") from exc
     return True, list(mode_indices) or None
 
 
@@ -612,9 +632,10 @@ def _handle_dry_run(exp: Explorer) -> None:
             f"Dry-run failed: strategy '{explanation['strategy_key']}' requires at least 2 structures, "
             f"got {len(exp.atoms_list)}"
         )
-    if exp.target == "ts" and exp._get_effective_optimizer() in {"newton-cg", "newton_cg"}:
+    effective_opt = exp._get_effective_optimizer()
+    if exp.target == "ts" and effective_opt in FORBIDDEN_OPTIMIZERS_FOR_TS:
         raise click.ClickException(
-            "Dry-run failed: optimizer 'newton-cg' is not supported for target='ts'"
+            f"Dry-run failed: optimizer '{effective_opt}' is not supported for target='ts'"
         )
 
     click.echo("Dry-run analysis:")
@@ -758,13 +779,16 @@ def _run_optimization(
     if target == "path":
         if strategy == "interpolate":
             run_kwargs.update(
-                {"npoints": npoints, "method": interp.lower() if interp else "geodesic"}
+                {
+                    "npoints": npoints,
+                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
+                }
             )
         elif strategy == "neb":
             run_kwargs.update(
                 {
                     "npoints": npoints,
-                    "method": interp.lower() if interp else "geodesic",
+                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
                     "fmax": fmax,
                     "steps": steps,
                     "spring_constant": spring_constant,
@@ -774,7 +798,7 @@ def _run_optimization(
             run_kwargs.update(
                 {
                     "npoints": npoints,
-                    "method": interp.lower() if interp else "geodesic",
+                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
                     "fmax": fmax,
                     "steps": steps,
                     "spring_constant": spring_constant,
@@ -797,7 +821,7 @@ def _run_optimization(
             run_kwargs.update(
                 {
                     "npoints": npoints,
-                    "method": interp.lower() if interp else "idpp",
+                    "method": interp.lower() if interp else DEFAULT_TS_INTERPOLATION,
                     "fmax": fmax,
                     "steps": steps,
                 }
@@ -817,7 +841,7 @@ def _run_optimization(
             run_kwargs.update(
                 {
                     "npoints": npoints,
-                    "method": interp.lower() if interp else "idpp",
+                    "method": interp.lower() if interp else DEFAULT_TS_INTERPOLATION,
                     "fmax": fmax,
                     "steps": steps,
                     "spring_constant": spring_constant,
@@ -845,7 +869,7 @@ def _run_optimization(
             run_kwargs.update(
                 {
                     "npoints": npoints,
-                    "method": interp.lower() if interp else "geodesic",
+                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
                     "fmax": fmax,
                     "steps": steps,
                 }
@@ -860,10 +884,10 @@ def _common_explorer_options(*, include_freq: bool = True) -> Callable[[Any], An
         opts: list[Any] = [
             click.option(
                 "--backend",
-                default="uma",
+                default=BACKEND_UMA,
                 show_default=True,
                 callback=_validate_backend_option,
-                help="Backend: uma|aimnet2|mace|orb|so3lr|tblite|pet|pyscf|mock",
+                help=f"Backend: {'|'.join(KNOWN_BACKENDS)}",
             ),
             click.option("--model-name", default=None, help="Model name for backend"),
             click.option(
@@ -898,14 +922,14 @@ def _common_explorer_options(*, include_freq: bool = True) -> Callable[[Any], An
             click.option(
                 "--default-charge",
                 type=int,
-                default=0,
+                default=DEFAULT_CHARGE,
                 show_default=True,
                 help="Default molecular charge",
             ),
             click.option(
                 "--default-spin",
                 type=int,
-                default=1,
+                default=DEFAULT_MULTIPLICITY,
                 show_default=True,
                 help="Default spin multiplicity (use 0 for non-omol UMA tasks)",
             ),
@@ -1082,7 +1106,7 @@ def _embedder_option(func: Any) -> Any:
     return click.option(
         "--embedder",
         type=click.Choice(list(EMBEDDERS)),
-        default=EMBEDDERS[0],
+        default=DEFAULT_EMBEDDER,
         show_default=True,
         help="SMILES 3D method: pysmiles (UFF distance geometry) or rdkit (ETKDGv3)",
     )(func)
@@ -1189,14 +1213,14 @@ def main() -> None:
 @click.option(
     "--npoints",
     type=click.IntRange(min=1),
-    default=11,
+    default=DEFAULT_PATH_NPOINTS,
     show_default=True,
     help="Number of interpolation points (interpolate strategy only)",
 )
 @click.option(
     "--interp",
     type=click.Choice(CLI_INTERP_METHODS, case_sensitive=False),
-    default="geodesic",
+    default=DEFAULT_PATH_INTERPOLATION,
     show_default=True,
     help="Interpolation method (interpolate strategy only)",
 )
@@ -1339,27 +1363,30 @@ def minima(
     "--steps",
     type=click.IntRange(min=1),
     default=None,
-    show_default=f"{DEFAULT_OPT_STEPS} (local, interpolate, cineb); 200 (growing_string, dhs)",
+    show_default=(
+        f"{DEFAULT_OPT_STEPS} (local, interpolate, cineb); "
+        f"{DEFAULT_STRATEGY_STEPS} (growing_string, dhs)"
+    ),
     help="Max optimization steps. Omit to use the strategy default.",
 )
 @click.option(
     "--npoints",
     type=click.IntRange(min=1),
     default=None,
-    show_default="11 (interpolate, cineb); 15 (growing_string)",
+    show_default=f"{DEFAULT_PATH_NPOINTS} (interpolate, cineb); {DEFAULT_GSM_MAX_NODES} (growing_string)",
     help="Interpolation images, or growing-string image count when --max-images is omitted.",
 )
 @click.option(
     "--interp",
     type=click.Choice(CLI_INTERP_METHODS, case_sensitive=False),
-    default="idpp",
+    default=DEFAULT_TS_INTERPOLATION,
     show_default=True,
     help="Interpolation method (interpolate/cineb strategies only)",
 )
 @click.option(
     "--spring-constant",
     type=float,
-    default=5.0,
+    default=DEFAULT_NEB_SPRING_CONSTANT,
     show_default=True,
     callback=_validate_positive_float,
     help="Spring constant for CI-NEB (cineb strategy only)",
@@ -1368,7 +1395,7 @@ def minima(
     "--max-images",
     type=click.IntRange(min=1),
     default=None,
-    show_default="npoints, or 15 when both are omitted",
+    show_default=f"npoints, or {DEFAULT_GSM_MAX_NODES} when both are omitted",
     help="Growing-string image count. Overrides --npoints when set.",
 )
 @click.option(
@@ -1398,7 +1425,7 @@ def minima(
 @click.option(
     "--dhs-switch-thresh",
     type=float,
-    default=1.5,
+    default=DEFAULT_DHS_SWITCH_THRESH,
     show_default=True,
     callback=_validate_positive_float,
     help="DHS distance below which small_step is used (dhs strategy only)",
@@ -1580,27 +1607,27 @@ main.add_command(cache)
     "--steps",
     type=click.IntRange(min=1),
     default=None,
-    show_default=f"{DEFAULT_OPT_STEPS} (neb, cineb); 100 (irc)",
+    show_default=f"{DEFAULT_OPT_STEPS} (neb, cineb); {DEFAULT_IRC_STEPS} (irc)",
     help="Max optimization steps. Omit to use the strategy default.",
 )
 @click.option(
     "--npoints",
     type=click.IntRange(min=1),
-    default=11,
+    default=DEFAULT_PATH_NPOINTS,
     show_default=True,
     help="Number of images in path",
 )
 @click.option(
     "--interp",
     type=click.Choice(CLI_INTERP_METHODS, case_sensitive=False),
-    default="geodesic",
+    default=DEFAULT_PATH_INTERPOLATION,
     show_default=True,
     help="Initial interpolation method",
 )
 @click.option(
     "--spring-constant",
     type=float,
-    default=5.0,
+    default=DEFAULT_NEB_SPRING_CONSTANT,
     show_default=True,
     callback=_validate_positive_float,
     help="Spring constant for NEB/CI-NEB",
@@ -1608,7 +1635,7 @@ main.add_command(cache)
 @click.option(
     "--step-size",
     type=float,
-    default=0.1,
+    default=DEFAULT_IRC_STEP_SIZE,
     show_default=True,
     callback=_validate_positive_float,
     help="IRC step size (amu^1/2 * Angstrom) (IRC strategy only)",

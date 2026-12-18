@@ -11,11 +11,18 @@ from ase.io import write
 from famex.io.xyz_io import write_xyz_with_metadata
 from famex.utils.hessian_ops import optional_int
 from famex.utils.logging import get_famex_logger
-from famex.utils.path_security import PathSecurityError, validate_output_path
+from famex.utils.path_security import (
+    PathSecurityError,
+    atomic_write_bytes,
+    atomic_write_text,
+    validate_output_path,
+)
 
 logger = get_famex_logger(__name__)
 
 __all__ = [
+    "atomic_write_bytes",
+    "atomic_write_text",
     "validate_output_path",
     "write_atoms_safely",
     "write_trajectory_safely",

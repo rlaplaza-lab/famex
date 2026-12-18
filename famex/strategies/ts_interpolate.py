@@ -9,7 +9,12 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
-from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_OPT_STEPS,
+    DEFAULT_PATH_NPOINTS,
+    DEFAULT_TS_INTERPOLATION,
+)
 from famex.strategies.helpers import interpolate_and_preflight, refine_ts_guess_workflow
 from famex.strategies.kwargs_policy import TS_GUESS_RUN_KEYS, take_allowed_kwargs
 
@@ -29,8 +34,8 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
     def run(
         self,
         atoms_list: list[Atoms],
-        npoints: int = 11,
-        method: str = "idpp",
+        npoints: int = DEFAULT_PATH_NPOINTS,
+        method: str = DEFAULT_TS_INTERPOLATION,
         fmax: float = DEFAULT_FMAX,
         steps: int = DEFAULT_OPT_STEPS,
         validate_ts: bool = False,

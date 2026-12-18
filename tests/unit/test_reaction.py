@@ -580,3 +580,83 @@ def test_align_endpoints_three_structures_reconciles_charge_spin_in_one_pass() -
     p_conflict.info["charge"] = -1
     with pytest.raises(ValueError, match="Charge mismatch"):
         align_endpoints([r, p, p_conflict])
+
+
+def test_permute_atoms_reorders_atom_maps_and_fragment_charge_spin_summation(tmp_path) -> None:
+    from famex.core.explorer import Explorer
+    from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
+
+    atoms = Atoms("OH", positions=[[0, 0, 0], [1.0, 0, 0]])
+    atoms.info["atom_map"] = [10, 20]
+    atoms.info["atom_maps"] = [10, 20]
+    permuted = permute_atoms(atoms, [1, 0])
+    assert permuted.info["atom_map"] == [20, 10]
+    assert permuted.info["atom_maps"] == [20, 10]
+
+    f1 = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    f1.info = {"charge": 1, "spin": 1}
+    f2 = Atoms("H", positions=[[2.0, 0.0, 0.0]])
+    f2.info = {"charge": -2, "spin": 2}
+    f3 = Atoms("H", positions=[[4.0, 0.0, 0.0]])
+    f3.info = {"charge": 0, "spin": 2}
+    combined = concatenate_fragments([f1, f2, f3])
+    assert combined.info["charge"] == -1 and combined.info["spin"] == 3
+    overridden = concatenate_fragments([f1, f2, f3], charge=0, spin=1)
+    assert overridden.info["charge"] == 0 and overridden.info["spin"] == 1
+
+    r_xyz = tmp_path / "r.xyz"
+    a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    a.info = {"charge": 1, "spin": 2}
+    write_xyz_with_metadata(a, str(r_xyz))
+    runner = CliRunner()
+    res_implicit = runner.invoke(
+        main, ["minima", str(r_xyz), "--backend", "mock", "--no-symmetry", "--steps", "1"]
+    )
+    assert res_implicit.exit_code == 0, res_implicit.output
+    out_implicit = read_xyz_with_metadata(str(r_xyz.with_suffix(".minima.xyz")))
+    assert not isinstance(out_implicit, list) and out_implicit.info["charge"] == 1
+
+    res_explicit = runner.invoke(
+        main,
+        [
+            "minima",
+            str(r_xyz),
+            "--backend",
+            "mock",
+            "--no-symmetry",
+            "--steps",
+            "1",
+            "--default-charge",
+            "-1",
+            "--default-spin",
+            "1",
+        ],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.output
+    out_explicit = read_xyz_with_metadata(str(r_xyz.with_suffix(".minima.xyz")))
+    assert not isinstance(out_explicit, list) and out_explicit.info["charge"] == -1
+
+    exp = Explorer.from_reaction("[CH3+].O>>C[OH2+]", backend="mock", target="path", strategy="neb")
+    assert exp.atoms_list[0].info["charge"] == 1 and exp.atoms_list[1].info["charge"] == 1
+
+
+def test_substitution_reaction_keeps_molecules_rigid_and_separated() -> None:
+    reactant = Atoms(
+        ["Cl", "H", "Br"],
+        positions=[[8.0, 2.0, -3.0], [0.0, 0.0, 0.0], [1.42, 0.0, 0.0]],
+    )
+    reactant.info["bonds"] = np.array([[1, 2]], dtype=np.int64)
+    reactant.info["dock"] = True
+
+    product = Atoms(
+        ["Cl", "H", "Br"],
+        positions=[[0.0, 0.0, 0.0], [1.28, 0.0, 0.0], [-7.0, 4.0, 1.0]],
+    )
+    product.info["bonds"] = np.array([[0, 1]], dtype=np.int64)
+    product.info["dock"] = True
+
+    r_aligned, p_aligned = align_endpoints([reactant, product])
+    assert r_aligned.get_distance(1, 2) == pytest.approx(1.42, abs=1e-6)
+    assert p_aligned.get_distance(0, 1) == pytest.approx(1.28, abs=1e-6)
+    assert r_aligned.get_distance(0, 1) > 2.2
+    assert p_aligned.get_distance(1, 2) > 2.2

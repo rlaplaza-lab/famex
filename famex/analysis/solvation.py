@@ -6,14 +6,15 @@ based on the accessible free space in solution.
 
 from __future__ import annotations
 
-import math
-
 from famex.analysis.physics_constants import (
     ATMOS_PA,
     AVOGADRO_CONSTANT,
+    STANDARD_MOLAR_VOLUME_ML_PER_L,
+    STANDARD_SOLUTION_CONCENTRATION_M,
     STANDARD_TEMPERATURE_K,
     ideal_gas_concentration,
 )
+from famex.utils.validation import require_positive_float
 
 __all__ = ["SolvationHandler", "get_free_space", "SUPPORTED_SOLVENTS"]
 
@@ -70,7 +71,7 @@ def get_free_space(solvent: str) -> float:
     molecular_vol = solvent_data["molecular_vol"]
 
     if solvent == "none":
-        return 1000.0  # Gas phase
+        return STANDARD_MOLAR_VOLUME_ML_PER_L  # Gas phase
 
     # GoodVibes / Shakhnovich–Whitesides free-space formula (Å³ → mL/L).
     # Keep 0.333333 (not 1/3) to match GoodVibes.
@@ -105,23 +106,17 @@ class SolvationHandler:
             Gas-phase pressure in pascal. Ignored when ``concentration`` is set
             and ignored in solution.
         """
-        if isinstance(temperature, bool) or not math.isfinite(temperature) or temperature <= 0.0:
-            raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
-        if isinstance(pressure, bool) or not math.isfinite(pressure) or pressure <= 0.0:
-            raise ValueError(f"pressure must be positive and finite, got {pressure!r}")
-        if concentration is not None and (
-            isinstance(concentration, bool)
-            or not math.isfinite(concentration)
-            or concentration <= 0.0
-        ):
-            raise ValueError(f"concentration must be positive and finite, got {concentration!r}")
+        require_positive_float("temperature", temperature)
+        require_positive_float("pressure", pressure)
+        if concentration is not None:
+            require_positive_float("concentration", concentration)
         self.solvent = solvent
         if concentration is not None:
             self.concentration = concentration
         elif solvent == "none":
             self.concentration = ideal_gas_concentration(temperature, pressure)
         else:
-            self.concentration = 1.0
+            self.concentration = STANDARD_SOLUTION_CONCENTRATION_M
         self.free_space_ml_per_l = get_free_space(solvent)
 
     def is_gas_phase(self) -> bool:

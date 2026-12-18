@@ -14,12 +14,13 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_SO3LR, DEFAULT_SO3LR_MODEL
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.utils.logging import get_famex_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from ase import Atoms
 
@@ -69,8 +70,8 @@ class SO3LRPotential(BasePotential):
         device: str | None = None,
         charge: int | None = None,
         mult: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         **kwargs: Any,
     ) -> None:
         self.charge = charge
@@ -223,44 +224,22 @@ class SO3LRPotential(BasePotential):
         if want_hessian and "hessian" in results:
             self._finalize_hessian(np.asarray(results["hessian"], dtype=np.float64))
 
-    def get_potential_energy(
-        self,
-        atoms: Atoms | None = None,
-        force_consistent: bool = False,
-    ) -> float:
-        """Get potential energy with charge/spin prepared."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
+    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
         self._prepare_so3lr_atoms(target)
-        calc = self._active_calculator_for_atoms(target, hessian=False)
-        with _jax_device_context(self.device):
-            if hasattr(calc, "get_potential_energy"):
-                energy = float(calc.get_potential_energy(target, force_consistent))
-                self._record_results(target, energy=energy)
-                return energy
-        self.calculate(target, properties=["energy"], system_changes=all_changes)
-        return float(self.results["energy"])
+        return target
 
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces with charge/spin prepared."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._prepare_so3lr_atoms(target)
-        calc = self._active_calculator_for_atoms(target, hessian=False)
+    def _backend_for_property(self, target: Atoms) -> Any | None:
+        return self._active_calculator_for_atoms(target, hessian=False)
+
+    def _invoke_backend_call(
+        self,
+        fn: Callable[[], Any],
+        *,
+        context: str = "calculation",
+    ) -> Any:
+        _ = context
         with _jax_device_context(self.device):
-            if hasattr(calc, "get_forces"):
-                forces = calc.get_forces(target)
-                if forces is not None:
-                    forces_arr = np.asarray(forces, dtype=np.float64)
-                    self._record_results(target, forces=forces_arr)
-                    return forces_arr
-        self.calculate(target, properties=["forces"], system_changes=all_changes)
-        forces = self.results.get("forces")
-        if forces is None:
-            raise RuntimeError("SO3LR calculator did not return forces")
-        return np.asarray(forces, dtype=np.float64)
+            return fn()
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Analytical Hessian (3N x 3N, eV/Å²) from SO3LR's JAX second derivatives."""

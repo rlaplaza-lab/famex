@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from ase import Atoms
+from ase.mep.neb import IDPP
 
 from famex.interpolation.strategies import (
     GeodesicInterpolation,
     IDPPInterpolation,
     LinearInterpolation,
     get_interpolation_strategy,
+    idpp_energy_and_forces,
 )
-from tests.test_constants import INTERP_EXACT_TOL, INTERP_ITERATIVE_TOL
+
+INTERP_EXACT_TOL = 1e-6
+INTERP_ITERATIVE_TOL = 1e-3
 
 
 class TestLinearInterpolation:
@@ -249,3 +254,22 @@ class TestInterpolationPathQuality:
             assert np.isfinite(frame).all()
         assert np.allclose(path[0], start)
         assert np.allclose(path[-1], end)
+
+    def test_idpp_energy_and_forces_match_ase_and_reject_npoints_lt_2(self):
+        rng = np.random.default_rng(42)
+        positions = rng.normal(size=(5, 3))
+        target = rng.uniform(0.8, 2.5, size=(5, 5))
+        target = 0.5 * (target + target.T)
+        np.fill_diagonal(target, 0.0)
+
+        atoms = Atoms("H" * 5, positions=positions)
+        atoms.calc = IDPP(target, mic=False)
+        energy, forces = idpp_energy_and_forces(positions, target)
+        assert energy == pytest.approx(atoms.get_potential_energy())
+        np.testing.assert_allclose(forces, atoms.get_forces(), atol=1e-12)
+
+        start = np.zeros((2, 3))
+        end = np.ones((2, 3))
+        for strategy in (LinearInterpolation(), GeodesicInterpolation(), IDPPInterpolation()):
+            with pytest.raises(ValueError, match="at least 2 points"):
+                strategy.interpolate(start, end, npoints=1)

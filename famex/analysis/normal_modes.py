@@ -10,6 +10,7 @@ from ase import Atoms, units
 from numpy.typing import NDArray
 
 from famex.analysis.ase_integration import frequencies_via_ase
+from famex.analysis.physics_constants import SPEED_OF_LIGHT
 
 __all__ = ["convert_frequency_unit", "diagonalize_mass_weighted_hessian"]
 
@@ -50,6 +51,6 @@ def convert_frequency_unit(frequencies: np.ndarray, unit: str) -> np.ndarray:
     if unit == "meV":
         return frequencies * units.invcm * 1000
     if unit == "THz":
-        return frequencies * units._c * 100 / 1e12
+        return frequencies * SPEED_OF_LIGHT / 1e12
     msg = f"Unknown frequency unit: {unit} (supported units: cm-1, meV, THz)"
     raise ValueError(msg)

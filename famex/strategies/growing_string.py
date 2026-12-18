@@ -17,12 +17,19 @@ from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.constants import (
+    DEFAULT_FMAX,
+    DEFAULT_GSM_MAX_NODES,
+    DEFAULT_IRC_STEP_SIZE,
+    DEFAULT_STRATEGY_STEPS,
+    DEFAULT_TS_REFINEMENT_STEPS,
+)
 from famex.strategies.helpers import (
-    can_use_batched_lbfgs,
     finalize_ts_frequency_result,
     force_fd_frequency_kwargs,
     resolve_require_ts,
     take_optimization_trajectory,
+    try_batched_minima_lbfgs,
     ts_has_one_imaginary_mode,
 )
 from famex.strategies.kwargs_policy import (
@@ -73,6 +80,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         requires_multiple_structures=True,
     )
 
+    _perp_max_step: float = DEFAULT_IRC_STEP_SIZE
+
     def __init__(self, explorer: Any, profiler: Any | None = None) -> None:
         """Initialize growing string strategy."""
         super().__init__(explorer, profiler)
@@ -84,7 +93,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.all_forces: list[list[np.ndarray]] = []
         self.perp_forces_list: list[np.ndarray] = []
         self.reparam_in: int = 0
-        self.max_nodes: int = 15
+        self.max_nodes: int = DEFAULT_GSM_MAX_NODES
         self.sk: float = 0.0  # Desired spacing on normalized arclength
         self.new_image_inds: list[int] = []  # Track indices of newly added images
         self.reparam_check: str = "rms"  # Method for checking convergence: "rms" or "norm"
@@ -92,7 +101,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.supports_batch: bool = False
         self._endpoint_eval_cache: dict[int, tuple[bytes, float, np.ndarray]] = {}
         self._growth_steps: int = 0
-        self._perp_max_step: float = 0.1
+        self._perp_max_step: float = DEFAULT_IRC_STEP_SIZE
         self._prev_frontier_perp: dict[str, float | None] = {"left": None, "right": None}
         self._relaxed_growth_streak: dict[str, int] = {"left": 0, "right": 0}
         self._energies_valid_for_current_images: bool = False
@@ -396,14 +405,12 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
                 logger.debug("Checking frontier node convergence, threshold=%.6f", perp_thresh)
 
-                prev_frontier = getattr(self, "_prev_frontier_perp", None)
-                if prev_frontier is None:
-                    prev_frontier = {"left": None, "right": None}
-                    self._prev_frontier_perp = prev_frontier
-                relaxed_streak = getattr(self, "_relaxed_growth_streak", None)
-                if relaxed_streak is None:
-                    relaxed_streak = {"left": 0, "right": 0}
-                    self._relaxed_growth_streak = relaxed_streak
+                prev_frontier = self.__dict__.setdefault(
+                    "_prev_frontier_perp", {"left": None, "right": None}
+                )
+                relaxed_streak = self.__dict__.setdefault(
+                    "_relaxed_growth_streak", {"left": 0, "right": 0}
+                )
 
                 def converged(i: int, side: str) -> bool:
                     if i >= len(to_check[self.reparam_check]):
@@ -561,7 +568,9 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         raw_ref_fmax = kwargs.get("ts_refinement_fmax")
         ts_refinement_fmax = 0.01 if raw_ref_fmax is None else float(raw_ref_fmax)
         raw_ref_steps = kwargs.get("ts_refinement_steps")
-        ts_refinement_steps = 500 if raw_ref_steps is None else int(raw_ref_steps)
+        ts_refinement_steps = (
+            DEFAULT_TS_REFINEMENT_STEPS if raw_ref_steps is None else int(raw_ref_steps)
+        )
         raw_max_cand = kwargs.get("ts_refinement_candidates")
         max_candidates = 3 if raw_max_cand is None else int(raw_max_cand)
         ts_refinement_optimizer = local_optimizer_name
@@ -619,15 +628,12 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 )
                 return ts_result, ts_structure, ts_converged
 
-        if best_result is not None and best_structure is not None:
-            logger.warning(
-                "Growing String: TS refinement did not yield a first-order saddle; "
-                "returning best-effort refined structure"
-            )
-            return best_result, best_structure, best_converged
-
-        midpoint = full_path[len(full_path) // 2]
-        return None, ensure_atoms(midpoint, "TS fallback"), False
+        assert best_result is not None and best_structure is not None
+        logger.warning(
+            "Growing String: TS refinement did not yield a first-order saddle; "
+            "returning best-effort refined structure"
+        )
+        return best_result, best_structure, best_converged
 
     def _perpendicular_force(
         self,
@@ -679,7 +685,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             node_energies, node_forces, calculator
         )
 
-        max_step_size = float(getattr(self, "_perp_max_step", 0.1))
+        max_step_size = float(self._perp_max_step)
         min_step_size = min(1e-4, 0.1 * max_step_size)
         active: dict[int, dict[str, Any]] = {}
         for image_i in free_indices:
@@ -770,12 +776,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
     ) -> tuple[list[float], list[np.ndarray]]:
         """Combine tracked interior evaluations with cached fixed-endpoint evaluations."""
         n_images = len(self.images)
-        cache: dict[int, tuple[bytes, float, np.ndarray]] | None = getattr(
-            self, "_endpoint_eval_cache", None
-        )
-        if cache is None:
-            cache = {}
-            self._endpoint_eval_cache = cache
+        cache = self._endpoint_eval_cache
 
         endpoint_slots = (0, n_images - 1) if n_images > 1 else (0,)
         uncached_slots: list[tuple[int, int, bytes]] = []
@@ -816,24 +817,17 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         fmax: float,
     ) -> tuple[Atoms, Atoms]:
         """Relax both endpoints; use one batched TorchSim LBFGS when available."""
-        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
-
-        calc = reactant.calc or product.calc
-        can_batch = can_use_batched_lbfgs(self.explorer, [reactant, product])
-        batched = (
-            try_optimize_independent_lbfgs(calc, [reactant, product], fmax=fmax, max_steps=200)
-            if can_batch
-            else None
+        batched = try_batched_minima_lbfgs(
+            self.explorer,
+            [reactant, product],
+            fmax=fmax,
+            steps=DEFAULT_STRATEGY_STEPS,
         )
         if batched is not None:
             logger.info("Growing String: Batched LBFGS of reactant and product endpoints...")
             optimized, _converged, _steps = batched
             reactant_out = ensure_atoms(optimized[0], "Batched endpoint optimization")
             product_out = ensure_atoms(optimized[1], "Batched endpoint optimization")
-            if reactant_out.calc is None and reactant.calc is not None:
-                reactant_out.calc = reactant.calc
-            if product_out.calc is None and product.calc is not None:
-                product_out.calc = product.calc
             return reactant_out, product_out
 
         logger.info("Growing String: Optimizing reactant to local minimum...")
@@ -841,7 +835,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         r_result = minima_strategy.run(
             [reactant],
             fmax=fmax,
-            steps=200,
+            steps=DEFAULT_STRATEGY_STEPS,
             local_optimizer_name="lbfgs",
             calculate_frequencies=False,
             cleanup_frequencies=False,
@@ -852,7 +846,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         p_result = minima_strategy.run(
             [product],
             fmax=fmax,
-            steps=200,
+            steps=DEFAULT_STRATEGY_STEPS,
             local_optimizer_name="lbfgs",
             calculate_frequencies=False,
             cleanup_frequencies=False,
@@ -882,14 +876,14 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.max_nodes = int(
             raw_max_images
             if raw_max_images is not None
-            else (raw_npoints if raw_npoints is not None else 15)
+            else (raw_npoints if raw_npoints is not None else DEFAULT_GSM_MAX_NODES)
         )
         if self.max_nodes < 3:
             raise ValueError(
                 f"Growing string method requires npoints / max_images >= 3, got {self.max_nodes}"
             )
         raw_fmax = run_extra.get("fmax")
-        fmax = 0.05 if raw_fmax is None else float(raw_fmax)
+        fmax = DEFAULT_FMAX if raw_fmax is None else float(raw_fmax)
         raw_perp_relaxed = run_extra.get("perp_thresh_relaxed")
         perp_thresh_relaxed = 1.0 if raw_perp_relaxed is None else float(raw_perp_relaxed)
         raw_reparam_check = run_extra.get("reparam_check")
@@ -917,8 +911,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         raw_reparam_every_full = run_extra.get("reparam_every_full")
         raw_dist_thresh = run_extra.get("distance_threshold")
         raw_step_size = run_extra.get("step_size")
-        distance_threshold = 0.05 if raw_dist_thresh is None else float(raw_dist_thresh)
-        perp_max_step = 0.1 if raw_step_size is None else float(raw_step_size)
+        distance_threshold = DEFAULT_FMAX if raw_dist_thresh is None else float(raw_dist_thresh)
+        perp_max_step = DEFAULT_IRC_STEP_SIZE if raw_step_size is None else float(raw_step_size)
         if perp_max_step <= 0.0:
             raise ValueError(f"step_size must be positive, got {perp_max_step}")
         self._perp_max_step = perp_max_step
@@ -926,8 +920,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             **run_extra,
             "require_ts": resolved_require_ts,
             "fmax": fmax,
-            "max_steps": 200 if raw_steps is None else int(raw_steps),
-            "perp_thresh": 0.05 if raw_perp_thresh is None else float(raw_perp_thresh),
+            "max_steps": DEFAULT_STRATEGY_STEPS if raw_steps is None else int(raw_steps),
+            "perp_thresh": DEFAULT_FMAX if raw_perp_thresh is None else float(raw_perp_thresh),
             "reparam_every": 2 if raw_reparam_every is None else int(raw_reparam_every),
             "reparam_every_full": (
                 3 if raw_reparam_every_full is None else int(raw_reparam_every_full)
@@ -1114,7 +1108,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         require_ts = bool(growth_settings["require_ts"])
 
         if (
-            getattr(self, "_energies_valid_for_current_images", False)
+            self._energies_valid_for_current_images
             and self.all_energies
             and len(self.all_energies[-1]) == len(full_path)
         ):
@@ -1137,7 +1131,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             )
         else:
             ts_structure = ts_guess
-            ts_converged = bool(strings_met or getattr(self, "_perp_converged", False))
+            ts_converged = bool(strings_met or self._perp_converged)
 
         ts_structure = ensure_atoms(ts_structure, "Growing string TS candidate")
 

@@ -20,6 +20,8 @@ from famex.constraints.constraints import (
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_OPT_STEPS,
+    LBFGS_OPTIMIZER_ALIASES,
+    STATE_CHANGE_TOL,
     validate_optimizer_path,
 )
 from famex.optimizers.messages import (
@@ -198,7 +200,7 @@ class ProfilerCalculatorWrapper(Calculator):
     def calculation_required(self, atoms: Any, quantities: Any) -> bool:
         return self._wrapped_calculation_required(atoms, quantities)
 
-    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+    def check_state(self, atoms: Atoms, tol: float = STATE_CHANGE_TOL) -> list[str]:
         check_fn = getattr(self.calculator, "check_state", None)
         if callable(check_fn):
             return list(check_fn(atoms, tol))
@@ -447,7 +449,7 @@ class SymmetryCalculatorWrapper(Calculator):
             return bool(calc_req(atoms, quantities))
         return True
 
-    def check_state(self, atoms: Atoms, tol: float = 1e-15) -> list[str]:
+    def check_state(self, atoms: Atoms, tol: float = STATE_CHANGE_TOL) -> list[str]:
         check_fn = getattr(self.calculator, "check_state", None)
         if callable(check_fn):
             return list(check_fn(atoms, tol))
@@ -804,7 +806,7 @@ class VerboseSellaAnalytical(VerboseSella):
 def get_verbose_ase_optimizer_class(name: str) -> type[Optimizer] | None:
     """Return a verbosity-wrapped ASE optimizer class for a normalized name, if known."""
     normalized = (name or "").lower()
-    if normalized in ("lbfgs", "l-bfgs", "l_bfgs"):
+    if normalized in LBFGS_OPTIMIZER_ALIASES:
         return VerboseLBFGS
     if normalized == "bfgs":
         return VerboseBFGS

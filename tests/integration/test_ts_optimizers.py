@@ -15,8 +15,8 @@ from ase.io import read
 from famex.backends.constants import DEFAULT_UMA_MODEL
 from famex.optimizers.rfo_optimizer import RFOTransitionState
 from famex.potentials import get_uma_calculator
-from tests.test_constants import DEFAULT_FMAX, LONG_STEPS
-from tests.test_utils import requires_backend
+from tests.constants import DEFAULT_FMAX, LONG_STEPS
+from tests.helpers import requires_backend
 
 BH28_DATASET = Path(__file__).resolve().parents[2] / "examples" / "bh28_benchmark" / "bh28_dataset"
 BH28_TS_SUBSET = [

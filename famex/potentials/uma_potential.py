@@ -9,8 +9,11 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
-from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA, CalculatorProtocol, HessianCalculator
-from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
+from famex.analysis.hessian import CalculatorProtocol, HessianCalculator
+from famex.analysis.physics_constants import (
+    DEFAULT_FD_HESSIAN_DELTA,
+    HESSIAN_ASYMMETRY_WARN_THRESHOLD,
+)
 from famex.backends.cache import evict_cached_calculator
 from famex.backends.constants import (
     BACKEND_UMA,
@@ -19,12 +22,19 @@ from famex.backends.constants import (
     format_install_command,
 )
 from famex.backends.dependencies import deps
-from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    effective_uma_default_spin,
+    ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
+    resolve_charge_and_spin,
+)
 from famex.core.exceptions import FAMEXError
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin, calculate_batch_via_torchsim
-from famex.utils.hessian_ops import coerce_square_hessian_shape, optional_int
+from famex.utils.hessian_ops import coerce_square_hessian_shape
 from famex.utils.logging import get_famex_logger
 
 if TYPE_CHECKING:
@@ -89,8 +99,8 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         device: str | None = None,
         charge: int | None = None,
         mult: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         needs_hessian: bool = False,
         task_name: str = DEFAULT_UMA_TASK,
         dftd3_functional: str | None = None,
@@ -127,38 +137,19 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
 
     def _effective_default_spin(self) -> int:
         """Spin default for the active task; non-omol FairChem heads expect 0."""
-        if self.task_name == DEFAULT_UMA_TASK or self.default_spin != 1:
-            return self.default_spin
-        return 0
+        return effective_uma_default_spin(self.task_name, self.default_spin)
 
     def _resolve_charge_mult(self, atoms: Atoms | None = None) -> tuple[int, int]:
-        default_spin = self._effective_default_spin()
-        if atoms is not None:
-            atoms_charge, atoms_spin, _c_pres, s_pres = extract_charge_spin_from_atoms(
-                atoms,
-                default_charge=self.default_charge,
-                default_spin=default_spin,
-                return_presence=True,
-            )
-            if not s_pres:
-                atoms_spin = default_spin
-        else:
-            atoms_charge, atoms_spin = self.default_charge, default_spin
-
-        explicit_charge = optional_int(self.charge) if self.charge is not None else None
-        if self.charge is not None and explicit_charge is None:
-            raise ValueError(f"Invalid charge value: {self.charge!r}")
-        explicit_mult = optional_int(self.mult) if self.mult is not None else None
-        if self.mult is not None and explicit_mult is None:
-            raise ValueError(f"Invalid spin multiplicity value: {self.mult!r}")
-
-        resolved_charge = explicit_charge if explicit_charge is not None else atoms_charge
-        resolved_spin = explicit_mult if explicit_mult is not None else atoms_spin
-        if resolved_spin < 0 or (self.task_name == DEFAULT_UMA_TASK and resolved_spin < 1):
-            raise ValueError(
-                f"Invalid spin multiplicity {resolved_spin} for task {self.task_name!r}"
-            )
-        return resolved_charge, resolved_spin
+        return resolve_charge_and_spin(
+            atoms,
+            explicit_charge=self.charge,
+            explicit_spin=self.mult,
+            default_charge=self.default_charge,
+            default_spin=self._effective_default_spin(),
+            allow_zero_spin=(self.task_name != DEFAULT_UMA_TASK),
+            coerce_zero_spin_to_one=False,
+            task_label=self.task_name,
+        )
 
     def _prepare_atoms_charge_spin(self, atoms: Atoms) -> tuple[int, int]:
         _c, _s, _c_pres, s_pres = extract_charge_spin_from_atoms(
@@ -284,7 +275,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             return
 
         with load_backend_calculator(
-            "UMA",
+            BACKEND_UMA,
             self.model_name,
             None,
             self.device,
@@ -347,10 +338,6 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
 
     def _torchsim_batch_allowed(self) -> bool:
         return self.dftd3_functional is None
-
-    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
-        for atoms in atoms_list:
-            self._prepare_atoms_charge_spin(atoms)
 
     def calculate_batch(
         self,
@@ -416,47 +403,22 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         if "hessian" in props:
             self.get_hessian(target)
 
-    def get_potential_energy(
-        self,
-        atoms: Atoms | None = None,
-        force_consistent: bool = False,
-    ) -> float:
-        """Get potential energy with charge/spin setup and dtype fallback."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
+    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
         self._prepare_atoms_charge_spin(target)
-        calc = self._require_calc()
-        fairchem_atoms = _atoms_for_fairchem(target)
-        if hasattr(calc, "get_potential_energy"):
-            energy = float(
-                self._run_with_dtype_fallback(
-                    lambda: calc.get_potential_energy(fairchem_atoms, force_consistent)
-                )
-            )
-            self._record_results(target, energy=energy)
-            return energy
-        self.calculate(target, properties=["energy"], system_changes=all_changes)
-        return float(self.results["energy"])
+        return _atoms_for_fairchem(target)
 
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces as a numpy array (required by HessianCalculator protocol)."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._prepare_atoms_charge_spin(target)
-        calc = self._require_calc()
-        fairchem_atoms = _atoms_for_fairchem(target)
-        if hasattr(calc, "get_forces"):
-            forces = self._run_with_dtype_fallback(lambda: calc.get_forces(fairchem_atoms))
-        else:
-            self.calculate(target, properties=["forces"], system_changes=all_changes)
-            forces = self.results.get("forces")
-        if forces is None:
-            raise RuntimeError("UMA calculator did not return forces")
-        forces_arr = np.asarray(forces, dtype=np.float64)
-        self._record_results(target, forces=forces_arr)
-        return forces_arr
+    def _backend_for_property(self, target: Atoms) -> Any | None:
+        _ = target
+        return self._require_calc()
+
+    def _invoke_backend_call(
+        self,
+        fn: Callable[[], Any],
+        *,
+        context: str = "calculation",
+    ) -> Any:
+        _ = context
+        return self._run_with_dtype_fallback(fn)
 
     def get_hessian(
         self,
@@ -497,7 +459,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                 len(self.atoms),
             )
             max_asymmetry = float(np.max(np.abs(shaped - shaped.T)))
-            if max_asymmetry > DEFAULT_SYMMETRY_TOLERANCE:
+            if max_asymmetry > HESSIAN_ASYMMETRY_WARN_THRESHOLD:
                 logger.warning(
                     "Hessian asymmetry detected (max deviation: %.2e). "
                     "Symmetrization will be applied.",

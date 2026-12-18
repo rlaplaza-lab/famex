@@ -7,16 +7,25 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
-from famex.utils.calculation_errors import CALCULATION_ERRORS
-from famex.utils.logging import get_famex_logger
-
-logger = get_famex_logger(__name__)
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
+)
+from famex.potentials.torchsim_batch import (
+    check_calculator_batch_support,
+    evaluate_atoms_batch_properties,
+)
 
 
 class StrategyUtils:
     @staticmethod
-    def ensure_charge_spin_info(atoms: Atoms, charge: int = 0, spin: int = 1) -> None:
+    def ensure_charge_spin_info(
+        atoms: Atoms,
+        charge: int = DEFAULT_CHARGE,
+        spin: int = DEFAULT_MULTIPLICITY,
+    ) -> None:
         resolved_charge, resolved_spin = extract_charge_spin_from_atoms(
             atoms,
             default_charge=charge,
@@ -57,11 +66,7 @@ class StrategyUtils:
 
     @staticmethod
     def check_batch_support(calculator: Any) -> bool:
-        return (
-            calculator is not None
-            and callable(getattr(calculator, "calculate_batch", None))
-            and getattr(calculator, "supports_batch_evaluation", False) is True
-        )
+        return check_calculator_batch_support(calculator)
 
     @staticmethod
     def calculate_batch_energies_forces(
@@ -69,42 +74,20 @@ class StrategyUtils:
         calculator: Any,
         supports_batch: bool,
     ) -> tuple[list[float], list[np.ndarray], bool]:
-        energies: list[float] = []
-        forces_list: list[np.ndarray] = []
-        batch_ok = supports_batch
+        batch_entries = evaluate_atoms_batch_properties(
+            path,
+            calculator,
+            properties=("energy", "forces"),
+            supports_batch=supports_batch,
+        )
+        if batch_entries is not None:
+            energies = [float(item["energy"]) for item in batch_entries]
+            forces_list = [np.asarray(item["forces"], dtype=np.float64) for item in batch_entries]
+            return energies, forces_list, True
 
-        if batch_ok:
-            try:
-                batch_results = calculator.calculate_batch(path, properties=["energy", "forces"])
-                if len(batch_results) != len(path):
-                    raise ValueError(
-                        f"Batch result length {len(batch_results)} != path length {len(path)}"
-                    )
-
-                for atoms, result in zip(path, batch_results, strict=True):
-                    if "energy" not in result or "forces" not in result:
-                        raise KeyError("Batch result missing energy or forces")
-                    energy_val = float(result["energy"])
-                    force_arr = np.asarray(result["forces"], dtype=np.float64).copy()
-                    for constraint in atoms.constraints:
-                        adjust_forces = getattr(constraint, "adjust_forces", None)
-                        if callable(adjust_forces):
-                            adjust_forces(atoms, force_arr)
-                    energies.append(energy_val)
-                    forces_list.append(force_arr)
-
-            except CALCULATION_ERRORS as e:
-                logger.warning(
-                    "Batch evaluation failed, falling back to individual calculations: %s",
-                    e,
-                )
-                energies.clear()
-                forces_list.clear()
-                batch_ok = False
-
-        if not batch_ok:
-            for atoms in path:
-                forces_list.append(np.asarray(atoms.get_forces(), dtype=np.float64))
-                energies.append(float(atoms.get_potential_energy()))
-
-        return energies, forces_list, batch_ok
+        energies = []
+        forces_list = []
+        for atoms in path:
+            forces_list.append(np.asarray(atoms.get_forces(), dtype=np.float64))
+            energies.append(float(atoms.get_potential_energy()))
+        return energies, forces_list, False

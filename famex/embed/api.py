@@ -6,6 +6,7 @@ from typing import Literal, cast, overload
 
 import numpy as np
 
+from famex.backends.constants import DEFAULT_EMBEDDER, EMBEDDERS, EmbedderName
 from famex.embed.dgeom import (
     _chiral_violations,
     _ez_penalty,
@@ -22,10 +23,6 @@ from famex.utils.hessian_ops import bond_key
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
-
-EmbedderName = Literal["pysmiles", "rdkit"]
-EMBEDDERS: tuple[EmbedderName, ...] = ("pysmiles", "rdkit")
-DEFAULT_EMBEDDER: EmbedderName = "pysmiles"
 
 
 def normalize_embedder(embedder: str) -> EmbedderName:

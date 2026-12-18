@@ -15,13 +15,13 @@ from ase.calculators.calculator import all_changes
 
 from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.potentials._load_utils import (
     load_backend_calculator,
     validate_local_checkpoint_path,
 )
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
-from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
@@ -81,8 +81,8 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         version: str = "latest",
         charge: int | None = None,
         mult: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         **kwargs: Any,
     ) -> None:
         self._calc: Any | None = None
@@ -117,10 +117,6 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             **kwargs,
         )
 
-    def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
-        for atoms in atoms_list:
-            self._prepare_atoms_charge_spin(atoms)
-
     def _load_calculator(self) -> None:
         """Load the UPET calculator implementation."""
         if self._calc is not None:
@@ -129,7 +125,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         if self.model_path is not None:
             validate_local_checkpoint_path(self.model_path, must_exist=False, allow_absolute=True)
         with load_backend_calculator(
-            "pet",
+            BACKEND_PET,
             self.pet_model,
             self.model_path,
             self.device,
@@ -166,7 +162,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             else None
         )
         with quiet_backend_loading(
-            "pet",
+            BACKEND_PET,
             self.pet_model,
             resolved_path,
             self.device,
@@ -242,29 +238,6 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         if "hessian" in props:
             self.get_hessian(target)
 
-    def get_potential_energy(
-        self,
-        atoms: Atoms | None = None,
-        force_consistent: bool = False,
-    ) -> float:
-        """Get potential energy."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._prepare_atoms_charge_spin(target)
-        return super().get_potential_energy(target, force_consistent)
-
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces as a numpy array (required by HessianCalculator protocol)."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._prepare_atoms_charge_spin(target)
-        forces = super().get_forces(target)
-        if forces is None:
-            raise RuntimeError("PET calculator did not return forces")
-        return np.asarray(forces, dtype=np.float64)
-
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return the analytical Hessian (3N x 3N) in eV/Å²."""
         if atoms is not None:
@@ -272,17 +245,12 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         target = self._require_atoms()
         self._prepare_atoms_charge_spin(target)
 
-        try:
-            hessian = self._compute_analytical_hessian(target)
-        except (ImportError, *CALCULATION_ERRORS) as exc:
-            logger.warning(
-                "PET analytical Hessian failed (%s); falling back to finite differences.",
-                exc,
-            )
-            hessian = self._hessian_via_finite_differences()
-            self.atoms = target
-
-        return self._finalize_hessian(hessian)
+        return self._compute_hessian_with_fd_fallback(
+            target,
+            lambda: self._compute_analytical_hessian(target),
+            backend_label="PET",
+            extra_exceptions=(ImportError,),
+        )
 
     def _compute_analytical_hessian(self, atoms: Atoms) -> np.ndarray:
         import torch

@@ -29,6 +29,7 @@ from famex.analysis.quasiharmonic import (
 from famex.analysis.solvation import SolvationHandler
 from famex.analysis.statistical_thermo import StatisticalThermodynamics
 from famex.analysis.symmetry import SymmetryHandler
+from famex.utils.validation import require_positive_float
 
 __all__ = ["ThermodynamicProperties", "read_free_energy_correction"]
 
@@ -125,20 +126,18 @@ class ThermodynamicProperties:
     ) -> None:
         if len(atoms) == 0:
             raise ValueError("Atoms object must contain at least one atom")
-        if isinstance(temperature, bool) or not np.isfinite(temperature) or temperature <= 0.0:
-            raise ValueError(f"temperature must be positive and finite, got {temperature!r}")
-        if isinstance(pressure, bool) or not np.isfinite(pressure) or pressure <= 0.0:
-            raise ValueError(f"pressure must be positive and finite, got {pressure!r}")
+        temp = require_positive_float("temperature", temperature)
+        press = require_positive_float("pressure", pressure)
         self.frequencies = filter_positive_frequencies(frequencies)
         self.atoms = atoms
-        self.temperature = float(temperature)
+        self.temperature = temp
 
         self.qh_handler = QuasiHarmonicHandler(method, freq_cutoff, freq_scale_factor)
         self.solvation_handler = SolvationHandler(
             solvent,
             concentration=concentration,
             temperature=self.temperature,
-            pressure=float(pressure),
+            pressure=press,
         )
         self.symmetry_handler = SymmetryHandler(
             symmetry_number=symmetry_number,

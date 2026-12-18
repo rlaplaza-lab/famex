@@ -15,14 +15,20 @@ import numpy as np
 from ase.calculators.calculator import all_changes
 
 from famex.backends.cache import download_and_cache_model
-from famex.backends.constants import BACKEND_AIMNET2, format_install_command
+from famex.backends.constants import (
+    BACKEND_AIMNET2,
+    DEFAULT_AIMNET2_MODEL,
+    format_install_command,
+)
 from famex.backends.dependencies import deps
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.potentials._load_utils import (
     load_backend_calculator,
     validate_local_checkpoint_path,
 )
 from famex.potentials.base_potential import BasePotential
 from famex.utils.calculation_errors import CALCULATION_ERRORS
+from famex.utils.device import BYTES_PER_GB, BYTES_PER_MB
 from famex.utils.logging import get_famex_logger
 
 if TYPE_CHECKING:
@@ -467,12 +473,12 @@ class AIMNet2Potential(BasePotential):
 
     def __init__(
         self,
-        model_name: str = "aimnet2",
+        model_name: str = DEFAULT_AIMNET2_MODEL,
         device: str | None = None,
         charge: int | None = None,
         mult: int | None = None,
-        default_charge: int = 0,
-        default_spin: int = 1,
+        default_charge: int = DEFAULT_CHARGE,
+        default_spin: int = DEFAULT_MULTIPLICITY,
         model_path: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -536,7 +542,7 @@ class AIMNet2Potential(BasePotential):
             charge, _mult = self._resolve_charge_mult(atoms)
             validate_aimnet2_rxn_system(charge, atoms.numbers)
 
-    def _prepare_evaluation(self, atoms: Atoms | None = None) -> Atoms:
+    def _prepare_evaluation_atoms(self, atoms: Atoms | None = None) -> Atoms:
         """Load calculator, validate scope, sync charge/mult; return atoms."""
         if atoms is not None:
             self.atoms = atoms
@@ -615,14 +621,14 @@ class AIMNet2Potential(BasePotential):
         if free is None:
             return True
         total_atoms = sum(len(atoms) for atoms in atoms_list)
-        estimated = total_atoms * 2 * 1024 * 1024
+        estimated = total_atoms * 2 * BYTES_PER_MB
         fits = estimated <= int(free * GPU_CAPACITY_SAFETY)
         if not fits:
             logger.info(
                 "AIMNet2 packed forward of %d systems (~%.2f GiB estimate) exceeds "
                 "free GPU memory; using serial evaluation.",
                 len(atoms_list),
-                estimated / (1024**3),
+                estimated / BYTES_PER_GB,
             )
         return fits
 
@@ -633,8 +639,6 @@ class AIMNet2Potential(BasePotential):
     ) -> list[dict[str, Any]]:
         """One native AIMNet2 forward over a stacked band isolated by ``mol_idx``."""
         from famex.potentials.torchsim_batch import (
-            apply_ase_energy_constraints,
-            apply_ase_force_constraints,
             is_cuda_oom,
             serial_calculate_batch,
         )
@@ -736,14 +740,14 @@ class AIMNet2Potential(BasePotential):
 
         results: list[dict[str, Any]] = []
         start = 0
-        for system_i, (atoms, n_atoms) in enumerate(zip(atoms_seq, atom_counts, strict=True)):
+        for system_i, (_atoms, n_atoms) in enumerate(zip(atoms_seq, atom_counts, strict=True)):
             entry: dict[str, Any] = {}
             if "energy" in props:
                 raw_e = float(energy_np[0] if energy_np.size == 1 else energy_np[system_i])
-                entry["energy"] = apply_ase_energy_constraints(atoms, raw_e)
+                entry["energy"] = raw_e
             if forces_needed and forces_np is not None:
                 forces_i = forces_np[start : start + n_atoms]
-                entry["forces"] = apply_ase_force_constraints(atoms, forces_i)
+                entry["forces"] = np.asarray(forces_i, dtype=np.float64).copy()
             start += n_atoms
             results.append(entry)
 
@@ -762,7 +766,8 @@ class AIMNet2Potential(BasePotential):
         base_calc = getattr(calc, "base_calc", None)
         if callable(base_calc) and not bool(np.any(target.pbc)):
             charge, mult = self._resolve_charge_mult(target)
-            try:
+
+            def _compute_base_calc_hessian() -> np.ndarray:
                 out = base_calc(
                     {
                         "coord": np.asarray(target.positions, dtype=np.float32),
@@ -773,22 +778,23 @@ class AIMNet2Potential(BasePotential):
                     forces=True,
                     hessian=True,
                 )
-                if isinstance(out, dict) and "hessian" in out and out["hessian"] is not None:
-                    h_raw = out["hessian"]
-                    if hasattr(h_raw, "detach"):
-                        h_raw = h_raw.detach().cpu().numpy()
-                    h_arr = np.asarray(h_raw, dtype=np.float64)
-                    n = len(target)
-                    if h_arr.shape == (n, 3, n, 3):
-                        return h_arr.reshape(3 * n, 3 * n)
-                    if h_arr.shape == (1, n, 3, n, 3):
-                        return h_arr.reshape(3 * n, 3 * n)
-                    return h_arr
-            except CALCULATION_ERRORS as exc:
-                logger.warning(
-                    "AIMNet2 package analytical Hessian failed (%s); falling back to FD.",
-                    exc,
-                )
+                if not isinstance(out, dict) or out.get("hessian") is None:
+                    raise RuntimeError("aimnet package base_calc did not return a hessian")
+                h_raw = out["hessian"]
+                if hasattr(h_raw, "detach"):
+                    h_raw = h_raw.detach().cpu().numpy()
+                h_arr = np.asarray(h_raw, dtype=np.float64)
+                n = len(target)
+                if h_arr.shape in {(n, 3, n, 3), (1, n, 3, n, 3)}:
+                    return h_arr.reshape(3 * n, 3 * n)
+                return h_arr
+
+            return self._compute_hessian_with_fd_fallback(
+                target,
+                _compute_base_calc_hessian,
+                backend_label="AIMNet2 package",
+                finalize=False,
+            )
 
         hessian_fd = self._hessian_via_finite_differences()
         self.atoms = target
@@ -804,7 +810,7 @@ class AIMNet2Potential(BasePotential):
         props = list(properties) if properties is not None else ["energy", "forces"]
         changes = all_changes if system_changes is None else system_changes
         super().calculate(atoms, props, changes)
-        target = self._prepare_evaluation(self.atoms)
+        target = self._prepare_evaluation_atoms(self.atoms)
 
         if self._uses_aimnet_package:
             calc = self._require_calc()
@@ -849,27 +855,9 @@ class AIMNet2Potential(BasePotential):
             hessian = results["hessian"].detach().cpu().numpy()
             self._finalize_hessian(np.asarray(hessian, dtype=np.float64))
 
-    def get_potential_energy(
-        self,
-        atoms: Atoms | None = None,
-        force_consistent: bool = False,
-    ) -> float:
-        """Get potential energy."""
-        atoms = self._prepare_evaluation(atoms)
-        return float(super().get_potential_energy(atoms, force_consistent))
-
-    def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get forces."""
-        atoms = self._prepare_evaluation(atoms)
-        forces = super().get_forces(atoms)
-        if forces is None:
-            msg = "Forces calculation returned None"
-            raise RuntimeError(msg)
-        return np.asarray(forces, dtype=np.float64)
-
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get analytical Hessian matrix (3N x 3N) in eV/Å²."""
-        target = self._prepare_evaluation(atoms)
+        target = self._prepare_evaluation_atoms(atoms)
         calc = self._require_calc()
 
         if self._uses_aimnet_package:

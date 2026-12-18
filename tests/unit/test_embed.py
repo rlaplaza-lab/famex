@@ -10,7 +10,6 @@ from click.testing import CliRunner
 from scipy.linalg import orthogonal_procrustes
 
 import famex
-from famex.backends.availability import is_backend_available
 from famex.cli import main
 from famex.core.file_io import write_atoms_safely
 from famex.embed.bounds import _smooth, torsion_distance
@@ -20,7 +19,7 @@ from famex.embed.parse import parse_smiles
 from famex.embed.typing import AtomParams, angle_force_constant, assign_parameters, bond_length
 from famex.io.geometry import Geometry
 from famex.io.structure_load import load_structure_or_smiles
-from tests.test_utils import min_geometry_distance
+from tests.helpers import min_geometry_distance
 
 pytest.importorskip("pysmiles")
 
@@ -490,41 +489,6 @@ class TestEmbedCLI:
         assert no_embed.exit_code != 0
         no_fetch = runner.invoke(main, ["fetch", "water"])
         assert no_fetch.exit_code != 0
-
-    @pytest.mark.slow
-    def test_minima_smiles_when_mlip_present(self, tmp_path) -> None:
-        if is_backend_available("uma"):
-            backend = "uma"
-        elif is_backend_available("pet"):
-            backend = "pet"
-        else:
-            pytest.skip("neither UMA nor PET is installed")
-
-        out = tmp_path / "water.xyz"
-        result = CliRunner().invoke(
-            main,
-            [
-                "minima",
-                "--strategy",
-                "local",
-                "O",
-                "--output",
-                str(out),
-                "--backend",
-                backend,
-                "--device",
-                "cpu",
-                "--fmax",
-                "0.05",
-                "--steps",
-                "100",
-            ],
-        )
-        assert result.exit_code == 0, result.output
-        loaded = load_structure_or_smiles(str(out))
-        assert len(loaded) == 3
-        oh = float(np.linalg.norm(loaded.positions[0] - loaded.positions[1]))
-        assert 0.85 < oh < 1.15
 
     def test_existing_file_is_not_parsed_as_smiles(self, tmp_path) -> None:
         xyz = tmp_path / "water.xyz"

@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from ase import Atoms
+from ase.io import write as ase_write
 
 import famex
 from famex.core.charge_spin import extract_charge_spin_from_atoms as _extract_charge_spin
 from famex.core.exceptions import StrategyNotFoundError
-from famex.core.explorer import Explorer
+from famex.core.explorer import Explorer, compute_needs_hessian
+from famex.core.registry import REGISTRY
+from famex.io.structure_load import load_atoms_from_path
 from famex.utils.validation import BackendError
-from tests.test_constants import LOOSE_FMAX, QUICK_STEPS, VERY_LOOSE_FMAX
-from tests.test_utils import StandardTestAssertions
+from tests.constants import LOOSE_FMAX, QUICK_STEPS, VERY_LOOSE_FMAX
+from tests.helpers import StandardTestAssertions
 
 
 class TestExplorerInitialization:
@@ -706,36 +710,26 @@ class TestExplorerSaveMethods:
         assert explorer._needs_hessian(local_optimizer_name="rfo", require_ts=True) is True
         assert explorer._needs_hessian(local_optimizer_name="default", require_ts=True) is True
 
-    def test_save_trajectory_clean_atoms_fallback(self, water_molecule):
+    def test_save_trajectory_clean_atoms_fallback(self, water_molecule, tmp_path):
         atoms = water_molecule.copy()
-        # Add some attributes that might cause write issues
         atoms.info = {"charge": 0, "spin": 1}
         explorer = Explorer([atoms], backend="mock")
+        temp_path = tmp_path / "traj.json"
 
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            temp_path = f.name
+        call_count = 0
 
-        try:
-            # First write attempt fails with serialization error, should try clean atoms
-            call_count = 0
+        def failing_write(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise ValueError("Unserializable metadata")
+            temp_path.write_text("{}", encoding="utf-8")
 
-            def failing_write(*args, **kwargs):
-                nonlocal call_count
-                call_count += 1
-                if call_count == 1:
-                    raise ValueError("Unserializable metadata")
-                # Second call succeeds (clean atoms)
-                return None
+        with patch("famex.core.file_io.write", side_effect=failing_write):
+            explorer.save_trajectory([atoms], temp_path, format="json")
 
-            # Patch ase.io.write where it's imported in file_io module
-            with patch("famex.core.file_io.write", side_effect=failing_write):
-                explorer.save_trajectory([atoms], temp_path, format="json")
-
-            # Should have tried twice (original + clean)
-            assert call_count == 2
-            assert Path(temp_path).exists()
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
+        assert call_count == 2
+        assert temp_path.exists()
 
 
 class TestExplorerEffectiveMethods:
@@ -793,3 +787,172 @@ class TestExplorerChargeSpinHandling:
         assert atoms.info.get("charge") == 2
         assert atoms.info.get("spin") == 3
         assert "frequencies" in results
+
+    def test_strategy_rejects_conflicting_explicit_endpoint_charges(self) -> None:
+        a1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        a2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]])
+        a1.info = {"charge": 0, "spin": 1}
+        a2.info = {"charge": -1, "spin": 1}
+        exp = Explorer([a1, a2], backend="mock", target="path", strategy="interpolate")
+        with pytest.raises(ValueError, match="Inconsistent explicit charges"):
+            exp.run(npoints=5)
+
+
+class TestComputeAndExplorerNeedsHessian:
+    @pytest.mark.parametrize(
+        ("target", "optimizer", "freqs", "cleanup", "expected"),
+        [
+            ("minima", "trust-krylov", False, False, True),
+            ("minima", "trust-exact", False, False, True),
+            ("minima", "trust-ncg", False, False, True),
+            ("minima", "newton-cg", False, False, True),
+            ("minima", "lbfgs", False, False, False),
+            ("minima", "bfgs", False, False, False),
+            ("minima", "fire", False, False, False),
+            ("minima", "lbfgs", True, False, True),
+            ("minima", "lbfgs", False, True, True),
+            ("ts", "trust-krylov", False, False, False),
+            ("ts", "trust-ncg", False, False, False),
+            ("ts", "trust-exact", False, False, True),
+            ("ts", "rfo", False, False, True),
+            ("ts", "rational-function", False, False, True),
+            ("ts", "sella-analytical", False, False, True),
+            ("ts", "sella", False, False, False),
+            ("ts", "trust-krylov", True, False, True),
+        ],
+    )
+    def test_compute_needs_hessian_matrix(self, target, optimizer, freqs, cleanup, expected):
+        assert (
+            compute_needs_hessian(
+                target,
+                optimizer,
+                calculate_frequencies=freqs,
+                cleanup_frequencies=cleanup,
+            )
+            is expected
+        )
+
+    def test_explorer_needs_hessian_and_forwarding(self, h2_molecule):
+        exp_tk = Explorer(
+            h2_molecule.copy(), backend="mock", target="minima", local_optimizer="trust-krylov"
+        )
+        assert exp_tk._needs_hessian() is True
+
+        exp_ts_tk = Explorer(
+            h2_molecule.copy(), backend="mock", target="ts", local_optimizer="trust-krylov"
+        )
+        assert exp_ts_tk._needs_hessian() is False
+
+        exp_ts_def = Explorer(h2_molecule.copy(), backend="mock", target="ts")
+        assert exp_ts_def._needs_hessian() is True
+
+        atoms = h2_molecule.copy()
+        with patch.object(
+            exp_tk.calculator_manager,
+            "create_and_attach_calculator",
+            return_value=MagicMock(),
+        ) as mock_create:
+            exp_tk._create_and_attach_calculator(atoms, needs_hessian=True)
+            mock_create.assert_called_once_with(atoms, needs_hessian=True)
+
+
+class TestExplorerStrategySelectionAndLoadingRegressions:
+    @pytest.mark.parametrize(
+        ("strategy_name", "expected_target", "expected_strategy", "expected_requires_multiple"),
+        [
+            ("minima:local", "minima", "local", False),
+            ("minima:interpolate", "minima", "interpolate", True),
+            ("ts:local", "ts", "local", False),
+            ("ts:interpolate", "ts", "interpolate", True),
+            ("ts:cineb", "ts", "cineb", True),
+            ("ts:growing_string", "ts", "growing_string", True),
+            ("ts:dhs", "ts", "dhs", True),
+            ("path:neb", "path", "neb", True),
+            ("path:cineb", "path", "cineb", True),
+            ("path:interpolate", "path", "interpolate", True),
+            ("path:irc", "path", "irc", False),
+        ],
+    )
+    def test_registered_strategy_metadata(
+        self,
+        strategy_name,
+        expected_target,
+        expected_strategy,
+        expected_requires_multiple,
+    ):
+        import famex.strategies  # noqa: F401
+
+        metadata = REGISTRY.get(strategy_name).metadata
+        assert metadata.name == strategy_name == f"{expected_target}:{expected_strategy}"
+        assert metadata.target == expected_target
+        assert metadata.strategy == expected_strategy
+        assert metadata.requires_multiple_structures == expected_requires_multiple
+
+    @pytest.mark.parametrize(
+        ("alias", "expected_target", "expected_strategy"),
+        [
+            ("neb", "path", "neb"),
+            ("cineb", "path", "cineb"),
+            ("minima", "minima", "local"),
+            ("growing_string", "ts", "growing_string"),
+            ("gsm", "ts", "growing_string"),
+            ("dhs", "ts", "dhs"),
+        ],
+    )
+    def test_strategy_aliases_and_explain_run(self, alias, expected_target, expected_strategy):
+        import famex.strategies  # noqa: F401
+
+        assert REGISTRY.get(alias).metadata.name == f"{expected_target}:{expected_strategy}"
+        exp = Explorer(
+            Atoms("H2"), backend="mock", target=expected_target, strategy=expected_strategy
+        )
+        explanation = exp.explain_run()
+        assert explanation["valid"] is True
+        assert explanation["strategy_key"] == f"{expected_target}:{expected_strategy}"
+
+    def test_invalid_strategy_and_ts_mock_rejection(self, water_dissociation_ts_guess):
+        exp_invalid = Explorer(
+            Atoms("H2"), backend="mock", target="invalid", strategy="nonexistent"
+        )
+        with pytest.raises(StrategyNotFoundError):
+            exp_invalid.explain_run()
+        with pytest.raises(StrategyNotFoundError, match="No strategy found"):
+            exp_invalid.run()
+
+        ts_exp = Explorer(
+            water_dissociation_ts_guess.copy(), backend="mock", target="ts", strategy="local"
+        )
+        with pytest.raises(ValueError, match="not suitable"):
+            ts_exp.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
+
+    def test_explorer_does_not_mutate_caller_kwargs(self) -> None:
+        ts_kwargs: dict[str, object] = {}
+        opt_kwargs = {"maxstep": 0.2}
+        explorer = Explorer(
+            atoms=Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]),
+            backend="mock",
+            target="ts",
+            strategy="local",
+            ts_kwargs=ts_kwargs,
+            optimizer_kwargs=opt_kwargs,
+            force_finite_diff_hessian=True,
+        )
+        assert "hessian_method" in explorer.ts_kwargs
+        assert "hessian_method" not in ts_kwargs
+        explorer.optimizer_kwargs["maxstep"] = 0.05
+        assert opt_kwargs["maxstep"] == 0.2
+
+    def test_multi_frame_loader_uses_last_frame_and_warns(
+        self, tmp_path, water_molecule, famex_caplog
+    ):
+        a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        b = Atoms("He", positions=[[1.0, 0.0, 0.0]])
+        path = tmp_path / "traj.xyz"
+        ase_write(path, [a, b])
+        assert load_atoms_from_path(path).get_chemical_symbols() == ["He"]
+
+        with famex_caplog.at_level("WARNING", logger="famex.core.explorer"):
+            exp = Explorer.from_file(path, backend="mock", symmetry=False)
+        assert exp.atoms_list[0].get_chemical_symbols() == ["He"]
+        assert any("using the last frame only" in rec.message for rec in famex_caplog.records)
+        assert exp.load_structure(path).get_chemical_symbols() == ["He"]

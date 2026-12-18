@@ -9,6 +9,7 @@ from typing import Any
 
 from ase.data import atomic_numbers
 
+from famex.backends.constants import format_install_command
 from famex.core.charge_spin import multiplicity_from_electron_count
 from famex.core.exceptions import DependencyError
 from famex.utils.hessian_ops import bond_key
@@ -129,7 +130,7 @@ def _read_smiles(smiles: str, *, explicit_hydrogen: bool, strict: bool) -> Any:
         raise DependencyError(
             "pysmiles",
             "embedder='pysmiles'",
-            "pip install 'famex[smiles]'",
+            format_install_command("pysmiles"),
         ) from exc
     # Nonstandard valence (radicals, carbonyl ligands) is accepted on purpose.
     _configure_pysmiles_logging()

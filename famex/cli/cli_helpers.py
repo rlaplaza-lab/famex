@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -17,11 +16,13 @@ from ase import Atoms
 
 from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV, STANDARD_TEMPERATURE_K
 from famex.analysis.thermodynamics import read_free_energy_correction
+from famex.backends.constants import DEFAULT_EMBEDDER
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY, ensure_atoms_charge_spin
 from famex.io.reaction import align_endpoints, load_complex
 from famex.io.reaction import load_reaction_endpoints as _load_reaction_endpoints
 from famex.io.xyz_io import read_xyz_with_metadata
 from famex.utils.logging import MARK_FAIL, MARK_OK
-from famex.utils.path_security import PathSecurityError, validate_output_path
+from famex.utils.path_security import PathSecurityError, atomic_write_text, validate_output_path
 
 
 def parse_kv_pairs(pairs: Sequence[str] | None) -> dict[str, object]:
@@ -76,7 +77,7 @@ def input_stem(text: str) -> str:
 def load_path_structures(
     structures: tuple[str, ...],
     *,
-    embedder: str = "pysmiles",
+    embedder: str = DEFAULT_EMBEDDER,
     charge: int | None = None,
     spin: int | None = None,
     overwrite_charge: bool = False,
@@ -104,13 +105,11 @@ def load_path_structures(
                 list(geom_result) if isinstance(geom_result, list) else [geom_result]
             )
             if overwrite_charge or overwrite_spin:
-                from famex.core.charge_spin import ensure_atoms_charge_spin
-
                 for frame in frames:
                     ensure_atoms_charge_spin(
                         frame,
-                        0 if charge is None else charge,
-                        1 if spin is None else spin,
+                        DEFAULT_CHARGE if charge is None else charge,
+                        DEFAULT_MULTIPLICITY if spin is None else spin,
                         overwrite_charge=overwrite_charge,
                         overwrite_spin=overwrite_spin,
                     )
@@ -141,7 +140,7 @@ def load_reaction_endpoints(
     reactants: tuple[str, ...] | list[str],
     products: tuple[str, ...] | list[str] | None = None,
     *,
-    embedder: str = "pysmiles",
+    embedder: str = DEFAULT_EMBEDDER,
     charge: int | None = None,
     spin: int | None = None,
     overwrite_charge: bool = False,
@@ -596,32 +595,19 @@ def save_results_json(
         msg = f"Failed to serialize results to JSON: {e}"
         raise ValueError(msg) from e
 
-    tmp_path: str | None = None
     try:
         json_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=json_path.parent,
-            prefix=f".{json_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(payload)
-            tmp_file.flush()
-        os.replace(tmp_path, json_path)
-        tmp_path = None
+        atomic_write_text(
+            json_path,
+            payload,
+            symlink_error_msg=f"Refusing to overwrite symlink: {json_path}",
+        )
         click.echo(f"Results saved to: {json_path}")
+    except PathSecurityError:
+        raise
     except OSError as e:
         msg = f"Failed to write JSON file to {json_path}: {e}"
         raise OSError(msg) from e
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
 
 
 __all__ = [
