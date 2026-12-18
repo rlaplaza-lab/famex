@@ -11,9 +11,8 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import Hookean
 
-from famex.constraints.constraints import HarmonicAngleASEConstraint, HarmonicBondASEConstraint
+from famex.constraints import SOFT_CONSTRAINT_TYPES
 from famex.interpolation.band_fire import (
     FIRE_BAND_DEFAULTS,
     _FIREBandStepper,
@@ -54,7 +53,7 @@ def _is_additive_restraint(constraint: Any) -> bool:
     evaluation; re-applying ``adjust_forces`` after NEB projection would
     double-count the restraint force and reintroduce tangential components.
     """
-    if isinstance(constraint, (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)):
+    if isinstance(constraint, SOFT_CONSTRAINT_TYPES):
         return True
     return callable(getattr(constraint, "adjust_potential_energy", None))
 

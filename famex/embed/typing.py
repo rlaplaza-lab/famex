@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -47,7 +48,13 @@ def _count_orders(orders: list[float]) -> tuple[int, int]:
     return n_double, n_triple
 
 
-def uff_type_name(element: str, aromatic: bool, orders: list[float], cn: int) -> str | None:
+def uff_type_name(
+    element: str,
+    aromatic: bool,
+    orders: list[float],
+    cn: int,
+    charge: int = 0,
+) -> str | None:
     """Map an atom to a tabulated UFF type, or ``None`` to synthesize one.
 
     The digit in names such as ``C_3`` is the UFF geometry label (sp3, sp2,
@@ -61,7 +68,7 @@ def uff_type_name(element: str, aromatic: bool, orders: list[float], cn: int) ->
             return "C_R"
         if n_triple or n_double >= 2:
             return "C_1"
-        if n_double or cn == 3:
+        if n_double or (cn == 3 and charge >= 0):
             return "C_2"
         return "C_3"
     if element == "N":
@@ -83,13 +90,23 @@ def uff_type_name(element: str, aromatic: bool, orders: list[float], cn: int) ->
             return "O_2"
         return "O_3"
     if element == "S":
-        if cn > 3 or (cn == 3 and n_double >= 1):
-            return None
-        return "S_3"
+        if aromatic and cn <= 2:
+            return "S_R"
+        if cn <= 2:
+            return "S_3+2"
+        if cn == 3:
+            return "S_3+4"
+        if cn == 4:
+            return "S_3+6"
+        return None
     if element == "P":
-        if cn > 3 or (cn == 3 and n_double >= 1):
-            return None
-        return "P_3"
+        if cn <= 3 and n_double == 0:
+            return "P_3+3"
+        if cn == 3 and n_double == 1:
+            return "P_3+5"
+        if cn == 4:
+            return "P_3+5"
+        return None
     if element == "B":
         return "B_2" if cn <= 3 else "B_3"
     if element == "Si":
@@ -147,6 +164,17 @@ def _type_table() -> dict[str, dict[str, float]]:
 
 
 @lru_cache(maxsize=1)
+def _element_defaults() -> dict[str, dict[str, float]]:
+    defaults: dict[str, dict[str, float]] = {}
+    for name, row in _type_table().items():
+        match = re.match(r"^[A-Z][a-z]?", name)
+        if match is not None:
+            sym = match.group(0)
+            defaults.setdefault(sym, row)
+    return defaults
+
+
+@lru_cache(maxsize=1)
 def _constants() -> tuple[float, float]:
     data = _load_uff()
     return float(data["lambda_bo"]), float(data["k_scale"])
@@ -167,29 +195,37 @@ def _from_row(name: str, row: dict[str, float], *, z: int, cn: int) -> AtomParam
 
 
 def _synthesize(element: str, z: int, cn: int) -> AtomParams:
+    base = _element_defaults().get(element)
     if 0 <= z < len(covalent_radii):
         r_cov = float(covalent_radii[z])
     else:
         r_cov = float("nan")
     if not math.isfinite(r_cov) or r_cov <= 0.2:
-        r_cov = 1.2
-    if 0 <= z < len(vdw_radii):
-        vdw = float(vdw_radii[z])
+        r_cov = base["r"] if base is not None else 1.2
+    if base is not None:
+        x_value = base["x"]
     else:
-        vdw = float("nan")
-    if not math.isfinite(vdw) or vdw <= 0.2:
-        x_value = max(2.5, 2.0 * r_cov + 0.8)
+        if 0 <= z < len(vdw_radii):
+            vdw = float(vdw_radii[z])
+        else:
+            vdw = float("nan")
+        if not math.isfinite(vdw) or vdw <= 0.2:
+            x_value = max(2.5, 2.0 * r_cov + 0.8)
+        else:
+            x_value = max(2.5, 2.0 * vdw)
+    if cn == 3 and element in {"P", "As", "Sb", "Bi", "S", "Se", "Te"}:
+        theta = 100.0
     else:
-        x_value = max(2.5, 2.0 * vdw)
+        theta = _fallback_theta(cn)
     return AtomParams(
         name=f"{element}{cn}",
         z=z,
         r=r_cov,
-        theta=_fallback_theta(cn),
+        theta=theta,
         x=x_value,
-        d=0.05,
-        zstar=1.5,
-        chi=2.2,
+        d=base["d"] if base is not None else 0.05,
+        zstar=base["zstar"] if base is not None else 1.5,
+        chi=base["chi"] if base is not None else 2.2,
         cn=cn,
     )
 
@@ -204,7 +240,8 @@ def assign_parameters(graph: MolGraph) -> list[AtomParams]:
             graph.bond_orders[(index, nb) if index < nb else (nb, index)] for nb in neigh[index]
         ]
         total_cn = len(orders) + int(graph.implicit_h[index])
-        name = uff_type_name(element, graph.aromatic[index], orders, total_cn)
+        charge = int(graph.charges[index]) if index < len(graph.charges) else 0
+        name = uff_type_name(element, graph.aromatic[index], orders, total_cn, charge=charge)
         if name is not None and name in table:
             params.append(_from_row(name, table[name], z=graph.numbers[index], cn=total_cn))
         else:

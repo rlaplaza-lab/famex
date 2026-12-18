@@ -254,7 +254,7 @@ class HessianCalculator:
 
         self.indices = validate_indices(atoms, indices)
 
-        self.atoms = atoms
+        self.atoms = atoms.copy()
         self.calculator = calculator
         self.atoms.calc = calculator
 
@@ -823,6 +823,7 @@ class HessianCalculator:
             max_iterations=self.max_iterations,
             indices=self.indices,
             n_workers=self.n_workers,
+            verbose=self.verbose,
         )
         logger.info("Adaptive delta selected: %.4f Å (noise %.2e eV/Å²)", best_delta, best_noise)
         if self.richardson:

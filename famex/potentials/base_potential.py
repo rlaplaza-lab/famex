@@ -13,7 +13,7 @@ import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-from ase.calculators.calculator import all_changes, compare_atoms
+from ase.calculators.calculator import Calculator, all_changes, compare_atoms
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -40,25 +40,53 @@ from famex.utils.logging import get_famex_logger
 logger = get_famex_logger(__name__)
 
 
-class BasePotential:
+class BasePotential(Calculator):
     """Abstract base class for ML and QM potential calculators."""
 
     implemented_properties: list[str] = []
 
     def __init__(self, **kwargs: Any) -> None:
         """Initialize the base potential calculator."""
+        existing_charge = getattr(self, "charge", None)
+        existing_mult = getattr(self, "mult", None)
+        existing_default_charge = getattr(self, "default_charge", None)
+        existing_default_spin = getattr(self, "default_spin", None)
+
+        Calculator.__init__(self)
+
         self.backend: str = kwargs.get("backend", "generic")
         self.model_name: str | None = kwargs.get("model_name")
         self.device: str = resolve_backend_device(self.backend, kwargs.get("device"))
 
-        if not hasattr(self, "charge"):
-            self.charge: int | None = kwargs.get("charge")
-        if not hasattr(self, "mult"):
-            self.mult: int | None = kwargs.get("mult")
-        if not hasattr(self, "default_charge"):
-            self.default_charge: int = int(kwargs.get("default_charge", DEFAULT_CHARGE))
-        if not hasattr(self, "default_spin"):
-            self.default_spin: int = int(kwargs.get("default_spin", DEFAULT_MULTIPLICITY))
+        if existing_charge is not None:
+            self.charge: int | None = existing_charge
+        else:
+            self.charge = kwargs.get("charge")
+
+        spin_candidates: list[tuple[str, Any]] = []
+        if existing_mult is not None:
+            spin_candidates.append(("mult", existing_mult))
+        for key in ("mult", "spin", "multiplicity"):
+            val = kwargs.get(key)
+            if val is not None:
+                spin_candidates.append((key, val))
+        if len(spin_candidates) > 1:
+            first_key, first_val = spin_candidates[0]
+            for other_key, other_val in spin_candidates[1:]:
+                if other_val != first_val:
+                    raise ValueError(
+                        f"Conflicting spin values: {first_key}={first_val}, {other_key}={other_val}"
+                    )
+        self.mult: int | None = spin_candidates[0][1] if spin_candidates else None
+
+        if existing_default_charge is not None:
+            self.default_charge: int = int(existing_default_charge)
+        else:
+            self.default_charge = int(kwargs.get("default_charge", DEFAULT_CHARGE))
+        if existing_default_spin is not None:
+            self.default_spin: int = int(existing_default_spin)
+        else:
+            self.default_spin = int(kwargs.get("default_spin", DEFAULT_MULTIPLICITY))
 
         # ASE-style state
         self.atoms: Atoms | None = None
@@ -71,6 +99,17 @@ class BasePotential:
 
         self._supports_batch_evaluation: bool = kwargs.get("supports_batch_evaluation", False)
 
+    def reset(self) -> None:
+        """Clear cached results and reset any wrapped backend calculator."""
+        self.atoms = None
+        self.results = {}
+        self._results_atoms_copy = None
+        self._results_charge_mult = None
+        backend = self._backend_obj()
+        reset_fn = getattr(backend, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+
     def calculate(
         self,
         atoms: Atoms | None = None,
@@ -81,11 +120,12 @@ class BasePotential:
         _ = (properties, system_changes)
         if atoms is not None:
             self.atoms = atoms
-        self.results = {}
-        self._results_atoms_copy = self.atoms.copy() if self.atoms is not None else None
-        self._results_charge_mult = (
-            self._resolve_charge_mult(self.atoms) if self.atoms is not None else None
-        )
+        if self._results_are_stale(self.atoms):
+            self.results = {}
+            self._results_atoms_copy = self.atoms.copy() if self.atoms is not None else None
+            self._results_charge_mult = (
+                self._resolve_charge_mult(self.atoms) if self.atoms is not None else None
+            )
 
     def _record_results(self, atoms: Atoms, **values: Any) -> None:
         """Store calculated property values for ``atoms``, clearing stale entries."""
@@ -300,33 +340,33 @@ class BasePotential:
 
     def calculation_required(self, atoms: Atoms | None, quantities: Sequence[str]) -> bool:
         """Return True if any requested property is missing or cached state is stale."""
-        backend = self._backend_obj()
-        if backend is not None and callable(getattr(backend, "calculation_required", None)):
-            target = atoms if atoms is not None else self.atoms
-            if target is None:
-                return True
-            cached_cm = getattr(self, "_results_charge_mult", None)
-            if cached_cm is not None:
-                try:
-                    if cached_cm != self._resolve_charge_mult(target):
-                        return True
-                except ValueError:
-                    return True
-            return bool(backend.calculation_required(target, list(quantities)))
-        if self._results_are_stale(atoms):
+        target = atoms if atoms is not None else self.atoms
+        if target is None:
             return True
+        if self._results_are_stale(target):
+            return True
+        if all(prop in self.results for prop in quantities):
+            return False
+        if "hessian" in quantities and "hessian" not in self.results:
+            return True
+        non_hessian = [prop for prop in quantities if prop != "hessian"]
+        backend = self._backend_obj()
+        if (
+            non_hessian
+            and backend is not None
+            and callable(getattr(backend, "calculation_required", None))
+        ):
+            return bool(backend.calculation_required(target, non_hessian))
         return any(prop not in self.results for prop in quantities)
 
     def get_property(
         self, prop: str, atoms: Atoms | None = None, allow_calculation: bool = True
     ) -> Any:
-        """Get energy, forces, or hessian via the ASE property protocol."""
+        """Get energy, forces, stress, hessian, charges, or dipole via the ASE protocol."""
         if not allow_calculation:
             if self._results_are_stale(atoms):
                 return None
-            if prop in self.results:
-                return self.results[prop]
-            return None
+            return self.results.get(prop)
 
         if atoms is not None:
             self.atoms = atoms
@@ -335,21 +375,48 @@ class BasePotential:
             return self.get_potential_energy(atoms)
         if prop == "forces":
             return self.get_forces(atoms)
-        if prop == "hessian":
-            get_hessian = getattr(self, "get_hessian", None)
-            if callable(get_hessian):
-                return get_hessian(atoms)
-            msg = f"Property 'hessian' not supported by {self.__class__.__name__}"
-            raise KeyError(msg)
+        if prop == "stress":
+            return self.get_stress(atoms)
+        optional_getters = {
+            "hessian": "get_hessian",
+            "charges": "get_charges",
+            "dipole": "get_dipole_moment",
+        }
+        getter_name = optional_getters.get(prop)
+        if getter_name is not None:
+            getter = getattr(self, getter_name, None)
+            if callable(getter):
+                return getter(atoms)
 
         msg = f"Property '{prop}' not supported by {self.__class__.__name__}"
         raise KeyError(msg)
 
     def get_stress(self, atoms: Atoms | None = None) -> Any:
         """Get stress tensor by delegating to the underlying backend."""
-        backend = self._prepare_calculation(atoms)
+        if atoms is not None:
+            self.atoms = atoms
+        if self.atoms is not None:
+            if not self._results_are_stale(self.atoms) and "stress" in self.results:
+                return np.asarray(self.results["stress"], dtype=np.float64).copy()
+            eval_atoms = self._prepare_evaluation_atoms(self.atoms)
+            backend = self._backend_for_property(self.atoms)
+        else:
+            eval_atoms = None
+            backend = self._prepare_calculation(None)
+
         if backend is not None and hasattr(backend, "get_stress"):
-            return backend.get_stress(self.atoms)
+            stress_backend = backend
+            if self.atoms is not None:
+                charge_mult = self._resolve_charge_mult(self.atoms)
+                self._reset_backend_if_electronic_state_changed(self.atoms, charge_mult)
+            stress = self._invoke_backend_call(
+                lambda: stress_backend.get_stress(eval_atoms),
+                context="stress calculation",
+            )
+            stress_arr = np.asarray(stress, dtype=np.float64)
+            if self.atoms is not None:
+                self._record_results(self.atoms, stress=stress_arr)
+            return stress_arr
         label = self.backend or self.__class__.__name__
         msg = f"Stress calculation not supported by {label}"
         raise NotImplementedError(msg)
@@ -383,6 +450,14 @@ class BasePotential:
         if self.atoms is None:
             raise ValueError("No atoms provided for calculation")
         return self.atoms
+
+    def _get_cached_hessian(self, target: Atoms) -> np.ndarray | None:
+        """Return a defensive copy of cached Hessian when ``target`` matches cached state."""
+        if not self._results_are_stale(target) and "hessian" in self.results:
+            cached = self.results.get("hessian")
+            if cached is not None:
+                return np.asarray(cached, dtype=np.float64).copy()
+        return None
 
     def _finalize_hessian(
         self,

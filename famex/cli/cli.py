@@ -7,7 +7,7 @@ allowing users to perform molecular optimization tasks from the command line.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -57,7 +57,11 @@ from famex.optimizers.constants import (
     DEFAULT_STRATEGY_STEPS,
     DEFAULT_TS_INTERPOLATION,
 )
-from famex.strategies.helpers import ALL_LOCAL_OPTIMIZER_CHOICES, FORBIDDEN_OPTIMIZERS_FOR_TS
+from famex.strategies.helpers import (
+    ALL_LOCAL_OPTIMIZER_CHOICES,
+    FORBIDDEN_OPTIMIZERS_FOR_TS,
+    RFO_OPTIMIZER_ALIASES,
+)
 from famex.utils.device import normalize_device
 from famex.utils.ml_warnings import quiet_backend_loading
 from famex.utils.path_security import PathSecurityError, has_unsafe_components, validate_output_path
@@ -427,6 +431,7 @@ def _load_two_ended_inputs(
     default_spin: int,
     charge_explicit: bool = False,
     spin_explicit: bool = False,
+    remap: bool = False,
 ) -> list[Atoms]:
     """Shared minima/ts loading for reaction SMILES and ``--product`` fragments."""
     product_paths = tuple(p for p in product if p) or None
@@ -463,6 +468,7 @@ def _load_two_ended_inputs(
         spin=default_spin if spin_explicit else None,
         overwrite_charge=charge_explicit,
         overwrite_spin=spin_explicit,
+        remap=remap,
     )
 
 
@@ -478,6 +484,7 @@ def _run_two_ended_target(
     require_ts: bool,
     optimizer_kw: Sequence[str],
     ts_kw: Sequence[str] = (),
+    remap_atoms: bool = False,
     completed_message: str,
     calculate_frequencies: bool,
     cleanup_frequencies: bool,
@@ -504,10 +511,17 @@ def _run_two_ended_target(
         default_spin=default_spin,
         charge_explicit=charge_explicit,
         spin_explicit=spin_explicit,
+        remap=remap_atoms,
     )
 
-    optimizer_kwargs = parse_kv_pairs(optimizer_kw)
-    ts_kwargs = parse_kv_pairs(ts_kw)
+    parsed_opt_kwargs = parse_kv_pairs(optimizer_kw)
+    parsed_ts_kwargs = parse_kv_pairs(ts_kw)
+    if target == "ts":
+        ts_kwargs: dict[str, object] = {**parsed_opt_kwargs, **parsed_ts_kwargs}
+        optimizer_kwargs: dict[str, object] = {}
+    else:
+        optimizer_kwargs = parsed_opt_kwargs
+        ts_kwargs = parsed_ts_kwargs
     if require_ts:
         ts_kwargs["require_ts"] = True
 
@@ -620,6 +634,24 @@ def _build_explorer(
     )
 
 
+def _validate_optimizer_for_target(exp: Explorer, *, prefix: str = "") -> None:
+    """Reject saddle-only or minima-only optimizers used on incompatible targets."""
+    effective_opt = exp._get_effective_optimizer()
+    lead = f"{prefix}: " if prefix else ""
+    if exp.target == "ts" and effective_opt in FORBIDDEN_OPTIMIZERS_FOR_TS:
+        raise click.ClickException(
+            f"{lead}optimizer '{effective_opt}' is not supported for target='ts'"
+        )
+    if (
+        exp.target in ("minima", "") or (exp.target == "path" and exp.strategy == "irc")
+    ) and effective_opt in RFO_OPTIMIZER_ALIASES:
+        scope = "strategy='irc'" if exp.target == "path" else "target='minima'"
+        raise click.ClickException(
+            f"{lead}optimizer '{effective_opt}' is a transition-state saddle optimizer "
+            f"and is not supported for {scope}"
+        )
+
+
 def _handle_dry_run(exp: Explorer) -> None:
     """Print dry-run analysis and exit."""
     try:
@@ -632,11 +664,7 @@ def _handle_dry_run(exp: Explorer) -> None:
             f"Dry-run failed: strategy '{explanation['strategy_key']}' requires at least 2 structures, "
             f"got {len(exp.atoms_list)}"
         )
-    effective_opt = exp._get_effective_optimizer()
-    if exp.target == "ts" and effective_opt in FORBIDDEN_OPTIMIZERS_FOR_TS:
-        raise click.ClickException(
-            f"Dry-run failed: optimizer '{effective_opt}' is not supported for target='ts'"
-        )
+    _validate_optimizer_for_target(exp, prefix="Dry-run failed")
 
     click.echo("Dry-run analysis:")
     click.echo(f"   Target: {explanation['target']}")
@@ -714,9 +742,11 @@ def _prepare_and_run(
             if dry_run:
                 _handle_dry_run(explorer)
                 return
+            _validate_optimizer_for_target(explorer)
             results = run_fn(explorer)
 
-        if results.get("converged") is False:
+        converged = results.get("converged")
+        if converged is False or (isinstance(converged, list) and not all(converged)):
             click.echo(
                 "Warning: Optimization did not reach force convergence within the step limit.",
                 err=True,
@@ -744,8 +774,84 @@ def _prepare_and_run(
         )
     except click.ClickException:
         raise
-    except (FAMEXError, PathSecurityError, ValueError, RuntimeError, OSError) as exc:
+    except (
+        FAMEXError,
+        PathSecurityError,
+        ImportError,
+        ValueError,
+        RuntimeError,
+        OSError,
+    ) as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+_STRATEGY_BASE_RUN_KEYS: tuple[str, ...] = (
+    "calculate_frequencies",
+    "cleanup_frequencies",
+    "temperature",
+    "record_history",
+)
+
+_STRATEGY_RUN_KEYS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("minima", "local"): ("fmax", "steps"),
+    ("minima", "interpolate"): ("npoints", "method", "fmax", "steps"),
+    ("ts", "local"): ("fmax", "steps"),
+    ("ts", "interpolate"): ("npoints", "method", "fmax", "steps"),
+    ("ts", "growing_string"): (
+        "npoints",
+        "max_images",
+        "distance_threshold",
+        "step_size",
+        "fmax",
+        "steps",
+    ),
+    ("ts", "cineb"): ("npoints", "method", "fmax", "steps", "spring_constant"),
+    ("ts", "dhs"): ("fmax", "steps", "dist_tol", "large_step", "small_step", "switch_thresh"),
+    ("path", "interpolate"): ("npoints", "method"),
+    ("path", "neb"): ("npoints", "method", "fmax", "steps", "spring_constant"),
+    ("path", "cineb"): ("npoints", "method", "fmax", "steps", "spring_constant", "climb"),
+    ("path", "irc"): ("fmax", "steps", "step_size", "direction"),
+}
+
+
+def _filter_strategy_run_kwargs(
+    target: str,
+    strategy: str,
+    kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Normalize and filter CLI run kwargs for ``(target, strategy)``, omitting ``None``."""
+    default_interp = DEFAULT_TS_INTERPOLATION if target == "ts" else DEFAULT_PATH_INTERPOLATION
+    interp = kwargs.get("interp")
+    direction = kwargs.get("direction")
+    distance_threshold = kwargs.get("distance_threshold")
+    step_size = kwargs.get("step_size")
+
+    candidates: dict[str, Any] = dict(kwargs)
+    if "method" not in candidates:
+        candidates["method"] = (
+            interp.lower() if isinstance(interp, str) and interp else default_interp
+        )
+    candidates["direction"] = (
+        direction.lower() if isinstance(direction, str) and direction else "both"
+    )
+    candidates["dist_tol"] = (
+        distance_threshold if distance_threshold is not None else DEFAULT_DHS_DIST_TOL
+    )
+    candidates["large_step"] = step_size if step_size is not None else DEFAULT_DHS_LARGE_STEP
+    candidates["small_step"] = kwargs.get("dhs_small_step", kwargs.get("small_step"))
+    candidates["switch_thresh"] = kwargs.get("dhs_switch_thresh", kwargs.get("switch_thresh"))
+
+    fallback_keys: tuple[str, ...] = (
+        ("npoints", "method", "fmax", "steps") if target == "minima" else ()
+    )
+    allowed_keys = _STRATEGY_BASE_RUN_KEYS + _STRATEGY_RUN_KEYS.get(
+        (target, strategy), fallback_keys
+    )
+    return {
+        key: candidates[key]
+        for key in allowed_keys
+        if key in candidates and candidates[key] is not None
+    }
 
 
 def _run_optimization(
@@ -769,114 +875,29 @@ def _run_optimization(
     dhs_switch_thresh: float | None = None,
     record_history: bool = False,
 ) -> dict[str, Any]:
-    run_kwargs: dict[str, Any] = {
-        "calculate_frequencies": calculate_frequencies,
-        "cleanup_frequencies": cleanup_frequencies,
-        "temperature": temperature,
-        "record_history": record_history,
-    }
-
-    if target == "path":
-        if strategy == "interpolate":
-            run_kwargs.update(
-                {
-                    "npoints": npoints,
-                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
-                }
-            )
-        elif strategy == "neb":
-            run_kwargs.update(
-                {
-                    "npoints": npoints,
-                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
-                    "fmax": fmax,
-                    "steps": steps,
-                    "spring_constant": spring_constant,
-                }
-            )
-        elif strategy == "cineb":
-            run_kwargs.update(
-                {
-                    "npoints": npoints,
-                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
-                    "fmax": fmax,
-                    "steps": steps,
-                    "spring_constant": spring_constant,
-                    "climb": climb,
-                }
-            )
-        elif strategy == "irc":
-            run_kwargs.update(
-                {
-                    "fmax": fmax,
-                    "steps": steps,
-                    "step_size": step_size,
-                    "direction": direction.lower() if direction else "both",
-                }
-            )
-    elif target == "ts":
-        if strategy == "local":
-            run_kwargs.update({"fmax": fmax, "steps": steps})
-        elif strategy == "interpolate":
-            run_kwargs.update(
-                {
-                    "npoints": npoints,
-                    "method": interp.lower() if interp else DEFAULT_TS_INTERPOLATION,
-                    "fmax": fmax,
-                    "steps": steps,
-                }
-            )
-        elif strategy == "growing_string":
-            run_kwargs.update(
-                {
-                    "npoints": npoints,
-                    "max_images": max_images,
-                    "distance_threshold": distance_threshold,
-                    "step_size": step_size,
-                    "fmax": fmax,
-                    "steps": steps,
-                }
-            )
-        elif strategy == "cineb":
-            run_kwargs.update(
-                {
-                    "npoints": npoints,
-                    "method": interp.lower() if interp else DEFAULT_TS_INTERPOLATION,
-                    "fmax": fmax,
-                    "steps": steps,
-                    "spring_constant": spring_constant,
-                }
-            )
-        elif strategy == "dhs":
-            run_kwargs.update(
-                {
-                    "fmax": fmax,
-                    "steps": steps,
-                    "dist_tol": (
-                        distance_threshold
-                        if distance_threshold is not None
-                        else DEFAULT_DHS_DIST_TOL
-                    ),
-                    "large_step": (step_size if step_size is not None else DEFAULT_DHS_LARGE_STEP),
-                    "small_step": dhs_small_step,
-                    "switch_thresh": dhs_switch_thresh,
-                }
-            )
-    else:  # minima
-        if strategy == "local":
-            run_kwargs.update({"fmax": fmax, "steps": steps})
-        else:  # interpolate
-            run_kwargs.update(
-                {
-                    "npoints": npoints,
-                    "method": interp.lower() if interp else DEFAULT_PATH_INTERPOLATION,
-                    "fmax": fmax,
-                    "steps": steps,
-                }
-            )
-
-    # Omit unset options so each strategy keeps its own default.
-    return exp.run(**{key: value for key, value in run_kwargs.items() if value is not None})
+    run_kwargs = _filter_strategy_run_kwargs(
+        target,
+        strategy,
+        {
+            "fmax": fmax,
+            "steps": steps,
+            "calculate_frequencies": calculate_frequencies,
+            "cleanup_frequencies": cleanup_frequencies,
+            "temperature": temperature,
+            "npoints": npoints,
+            "interp": interp,
+            "max_images": max_images,
+            "distance_threshold": distance_threshold,
+            "step_size": step_size,
+            "spring_constant": spring_constant,
+            "direction": direction,
+            "climb": climb,
+            "dhs_small_step": dhs_small_step,
+            "dhs_switch_thresh": dhs_switch_thresh,
+            "record_history": record_history,
+        },
+    )
+    return exp.run(**run_kwargs)
 
 
 def _common_explorer_options(*, include_freq: bool = True) -> Callable[[Any], Any]:
@@ -1112,6 +1133,20 @@ def _embedder_option(func: Any) -> Any:
     )(func)
 
 
+def _remap_atoms_option(func: Any) -> Any:
+    """Add ``--remap-atoms/--no-remap-atoms`` for commands aligning endpoint pairs."""
+    return click.option(
+        "--remap-atoms/--no-remap-atoms",
+        "remap_atoms",
+        default=False,
+        show_default=True,
+        help=(
+            "Allow connectivity-based atom remapping when aligning two structure files "
+            "(disabled by default to preserve user atom ordering)."
+        ),
+    )(func)
+
+
 _MAIN_HELP = """\
 FAMEX CLI: Fast mechanistic explorer with ML potentials.
 
@@ -1224,12 +1259,14 @@ def main() -> None:
     show_default=True,
     help="Interpolation method (interpolate strategy only)",
 )
+@_remap_atoms_option
 @_embedder_option
 @_common_explorer_options()
 def minima(
     strategy: str,
     inputs: tuple[str, ...],
     product: tuple[str, ...],
+    remap_atoms: bool,
     embedder: str,
     output: str | None,
     history: bool,
@@ -1281,6 +1318,7 @@ def minima(
         default_spin=default_spin,
         require_ts=False,
         optimizer_kw=optimizer_kw,
+        remap_atoms=remap_atoms,
         completed_message="Minima optimization completed.",
         calculate_frequencies=calculate_frequencies,
         cleanup_frequencies=cleanup_frequencies,
@@ -1300,8 +1338,8 @@ def minima(
             "calculate_frequencies": calculate_frequencies,
             "cleanup_frequencies": cleanup_frequencies,
             "temperature": temperature,
-            "npoints": npoints if strategy == "interpolate" else None,
-            "interp": interp if strategy == "interpolate" else None,
+            "npoints": npoints,
+            "interp": interp,
             "record_history": history,
         },
         backend=backend,
@@ -1442,12 +1480,14 @@ def minima(
     multiple=True,
     help="TS optimizer kwargs as key=value, repeatable",
 )
+@_remap_atoms_option
 @_embedder_option
 @_common_explorer_options()
 def ts(
     strategy: str,
     inputs: tuple[str, ...],
     product: tuple[str, ...],
+    remap_atoms: bool,
     embedder: str,
     output: str | None,
     history: bool,
@@ -1498,28 +1538,6 @@ def ts(
         mode_indices,
     )
 
-    def _ts_run_kwargs(_exp: Explorer) -> dict[str, Any]:
-        return {
-            "strategy": strategy,
-            "target": "ts",
-            "fmax": fmax,
-            "steps": steps,
-            "calculate_frequencies": calculate_frequencies,
-            "cleanup_frequencies": cleanup_frequencies,
-            "temperature": temperature,
-            "npoints": npoints if strategy in ("interpolate", "growing_string", "cineb") else None,
-            "interp": interp if strategy in ("interpolate", "cineb") else None,
-            "spring_constant": spring_constant if strategy == "cineb" else None,
-            "max_images": max_images if strategy == "growing_string" else None,
-            "distance_threshold": (
-                distance_threshold if strategy in ("growing_string", "dhs") else None
-            ),
-            "step_size": (step_size if strategy in ("growing_string", "dhs") else None),
-            "dhs_small_step": dhs_small_step if strategy == "dhs" else None,
-            "dhs_switch_thresh": dhs_switch_thresh if strategy == "dhs" else None,
-            "record_history": history,
-        }
-
     _run_two_ended_target(
         target="ts",
         strategy=strategy,
@@ -1531,6 +1549,7 @@ def ts(
         require_ts=require_ts,
         optimizer_kw=optimizer_kw,
         ts_kw=ts_kw,
+        remap_atoms=remap_atoms,
         completed_message="Transition state optimization completed.",
         calculate_frequencies=calculate_frequencies,
         cleanup_frequencies=cleanup_frequencies,
@@ -1542,7 +1561,24 @@ def ts(
         output=output,
         history=history,
         dry_run=dry_run,
-        build_run_kwargs=_ts_run_kwargs,
+        build_run_kwargs=lambda _exp: {
+            "strategy": strategy,
+            "target": "ts",
+            "fmax": fmax,
+            "steps": steps,
+            "calculate_frequencies": calculate_frequencies,
+            "cleanup_frequencies": cleanup_frequencies,
+            "temperature": temperature,
+            "npoints": npoints,
+            "interp": interp,
+            "spring_constant": spring_constant,
+            "max_images": max_images,
+            "distance_threshold": distance_threshold,
+            "step_size": step_size,
+            "dhs_small_step": dhs_small_step,
+            "dhs_switch_thresh": dhs_switch_thresh,
+            "record_history": history,
+        },
         backend=backend,
         model_name=model_name,
         model_path=model_path,
@@ -1581,6 +1617,7 @@ main.add_command(cache)
         "endpoint (or a multi-frame XYZ). Join fragments in one token with ::."
     ),
 )
+@_remap_atoms_option
 @_embedder_option
 @click.option(
     "--output",
@@ -1661,6 +1698,7 @@ def path(
     spring_constant: float,
     step_size: float,
     direction: str,
+    remap_atoms: bool,
     embedder: str,
     backend: str,
     model_name: str | None,
@@ -1747,6 +1785,7 @@ def path(
                 spin=load_spin,
                 overwrite_charge=charge_explicit,
                 overwrite_spin=spin_explicit,
+                remap=remap_atoms,
             )
             if len(atoms_list) > 1:
                 click.echo(
@@ -1764,6 +1803,7 @@ def path(
                 spin=load_spin,
                 overwrite_charge=charge_explicit,
                 overwrite_spin=spin_explicit,
+                remap=remap_atoms,
             )
         else:
             atoms_list = load_path_structures(
@@ -1773,6 +1813,7 @@ def path(
                 spin=load_spin,
                 overwrite_charge=charge_explicit,
                 overwrite_spin=spin_explicit,
+                remap=remap_atoms,
             )
     except RuntimeError as exc:
         raise click.BadParameter(str(exc)) from exc
@@ -1825,11 +1866,11 @@ def path(
             steps=steps,
             calculate_frequencies=False,
             temperature=STANDARD_TEMPERATURE_K,
-            npoints=npoints if strategy in _PATH_MULTI_STRUCTURE_STRATEGIES else None,
-            interp=interp if strategy in _PATH_MULTI_STRUCTURE_STRATEGIES else None,
-            spring_constant=spring_constant if strategy in ("neb", "cineb") else None,
-            step_size=step_size if strategy == "irc" else None,
-            direction=direction if strategy == "irc" else None,
+            npoints=npoints,
+            interp=interp,
+            spring_constant=spring_constant,
+            step_size=step_size,
+            direction=direction,
             climb=(strategy == "cineb"),
             record_history=history,
         ),

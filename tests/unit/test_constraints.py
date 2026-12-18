@@ -206,11 +206,30 @@ class TestHarmonicConstraintInternals:
         constraint = HarmonicAngleConstraint([1, 0, 2], h2o_molecule, 5.0).to_ase_constraints()[0]
         atoms = h2o_molecule.copy()
         positions = atoms.get_positions()
-        positions[2] = positions[0] + np.array([0.0, 1.5, 0.0])
+        positions[2] = positions[0] + np.array([0.2, 1.4, 0.3])
         atoms.set_positions(positions)
         forces = np.zeros_like(positions)
         constraint.adjust_forces(atoms, forces)
         assert np.linalg.norm(forces) > 0.0
+
+        # Central finite-difference verification: adjust_forces == -grad(adjust_potential_energy)
+        eps = 1e-6
+        fd_forces = np.zeros_like(positions)
+        for atom_idx in range(len(atoms)):
+            for axis in range(3):
+                pos_plus = positions.copy()
+                pos_plus[atom_idx, axis] += eps
+                atoms.set_positions(pos_plus)
+                e_plus = constraint.adjust_potential_energy(atoms)
+
+                pos_minus = positions.copy()
+                pos_minus[atom_idx, axis] -= eps
+                atoms.set_positions(pos_minus)
+                e_minus = constraint.adjust_potential_energy(atoms)
+
+                fd_forces[atom_idx, axis] = -(e_plus - e_minus) / (2.0 * eps)
+        atoms.set_positions(positions)
+        np.testing.assert_allclose(forces, fd_forces, atol=1e-5, rtol=1e-5)
 
     def test_angle_constraint_adjust_potential_energy(self, h2o_molecule):
         wrapper = HarmonicAngleConstraint([1, 0, 2], h2o_molecule, 5.0)

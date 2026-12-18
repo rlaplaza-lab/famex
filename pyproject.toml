@@ -75,11 +75,7 @@ Issues = "https://github.com/rlaplaza-lab/famex/issues"
 include = ["famex*"]
 
 [tool.setuptools.package-data]
-famex = ["*.yml", "*.yaml", "*.json", "embed/*.json"]
-
-[tool.isort]
-profile = "black"
-line_length = 100
+famex = ["py.typed", "*.yml", "*.yaml", "*.json", "embed/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -115,8 +111,6 @@ exclude_lines = [
     "if __name__ == .__main__.:",
     "if TYPE_CHECKING:",
     "@abstractmethod",
-    "@property",
-    "@.*\\.setter",
     "if False:",
     "if .*TYPE_CHECKING.*:",
 ]
@@ -154,9 +148,8 @@ select = [
     "D",  # pydocstyle
 ]
 ignore = [
-    "E501",  # line too long (handled by black)
-    "E203",  # whitespace before ':' (conflicts with black)
-    "T201",  # print statements (allow in tests and examples)
+    "E501",  # line too long (handled by ruff format)
+    "E203",  # whitespace before ':' (formatter compatibility)
     "B904",  # raise without from (allow for now)
     "N806",  # variable names like kT, OptClass are intentional (physics/CS conventions)
     "SIM102",  # nested ifs are sometimes clearer than combined conditions

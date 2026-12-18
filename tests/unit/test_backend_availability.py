@@ -19,6 +19,8 @@ from famex.backends.constants import (
     BACKEND_PET,
     BACKEND_PYSCF,
     BACKEND_REQUIREMENTS,
+    BACKEND_TBLITE,
+    ML_BACKENDS,
 )
 
 
@@ -244,9 +246,12 @@ class TestConflictChecking:
             assert "torch" not in reason
 
     def test_get_available_ml_backends_excludes_pyscf(self):
+        assert BACKEND_TBLITE not in ML_BACKENDS
+        assert BACKEND_PYSCF not in ML_BACKENDS
         with patch("famex.backends.availability.is_backend_available", return_value=True):
             ml_backends = get_available_ml_backends(verbose=False)
         assert BACKEND_PYSCF not in ml_backends
+        assert BACKEND_TBLITE not in ml_backends
         assert BACKEND_MOCK not in ml_backends
 
     def test_get_e3nn_version_uses_importlib_metadata(self):

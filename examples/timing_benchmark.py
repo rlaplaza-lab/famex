@@ -199,7 +199,7 @@ def print_summary(results_list: list[dict[str, Any]]) -> None:
             timings = results["timings"]
             opt_results = results.get("optimization_results", {})
             steps_taken = opt_results.get("steps_taken", 0)
-            time_per_step = timings.get("avg_time_per_step", 0)
+            time_per_step = timings.get("avg_time_per_step") or 0.0
 
             backend = results.get("backend", "unknown")
             total_time = timings.get("total", 0.0)
@@ -258,8 +258,8 @@ def print_performance_summary(results_list: list[dict[str, Any]]) -> None:
             energy_calls = calls.get("energy", 0)
             force_calls = calls.get("forces", 0)
             hessian_calls = calls.get("hessian", 0)
-            peak_mem = memory.get("peak_memory_mb", 0.0)
-            gpu_peak = memory.get("gpu_peak_memory_mb", 0.0)
+            peak_mem = memory.get("peak_mb", 0.0)
+            gpu_peak = memory.get("gpu_peak_mb", 0.0)
 
             print(
                 f"{backend:<12} {energy_calls:<12} {force_calls:<12} "

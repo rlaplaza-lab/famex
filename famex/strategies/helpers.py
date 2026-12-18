@@ -145,6 +145,7 @@ FORBIDDEN_BACKENDS_FOR_TS: frozenset[str] = frozenset({BACKEND_MOCK})
 FORBIDDEN_OPTIMIZERS_FOR_TS: frozenset[str] = (
     ASE_MINIMA_OPTIMIZER_ALIASES | NEWTON_CG_OPTIMIZER_ALIASES
 )
+FORBIDDEN_OPTIMIZERS_FOR_MINIMA: frozenset[str] = RFO_OPTIMIZER_ALIASES
 
 _REQUIRE_TS_KWARG = "require_ts"
 
@@ -362,6 +363,7 @@ def refine_ts_guess_workflow(
     record_history: bool = False,
     search_path: Sequence[Atoms] | None = None,
     ts_strategy_cls: type[Any] | None = None,
+    initial_steps_taken: int = 0,
 ) -> dict[str, Any]:
     """TS guess → local TS optimization → validate → result assembly."""
     if ts_strategy_cls is None:
@@ -387,7 +389,8 @@ def refine_ts_guess_workflow(
 
     optimized_atoms = ts_result["optimized_atoms"]
     raw_steps = ts_result.get("steps_taken")
-    steps_taken = 0 if raw_steps is None else raw_steps
+    local_steps = 0 if raw_steps is None else int(raw_steps)
+    steps_taken = int(initial_steps_taken) + local_steps
 
     extra = prepare_result_kwargs or {}
     if isinstance(optimized_atoms, Atoms) or (
@@ -541,6 +544,21 @@ def validate_ts_structure(
     if return_hessian:
         return validation_result, freq_analysis
     return validation_result
+
+
+def _validate_minima_optimizer(
+    optimizer_name: str,
+    *,
+    context: str = "minima optimization",
+) -> None:
+    normalized_name = (optimizer_name or "").strip().lower()
+    if normalized_name in FORBIDDEN_OPTIMIZERS_FOR_MINIMA:
+        msg = (
+            f"Optimizer '{optimizer_name}' is a saddle-point (transition-state) optimizer "
+            f"and is not suitable for {context}. Use 'lbfgs', 'bfgs', 'fire', 'sella', "
+            "'trust-krylov', 'trust-ncg', 'trust-exact', or 'newton-cg' instead."
+        )
+        raise ValueError(msg)
 
 
 def _validate_ts_optimization_setup(backend: str, optimizer_name: str) -> None:

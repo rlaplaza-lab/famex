@@ -81,7 +81,7 @@ target/
 profile_default/
 ipython_config.py
 
-# pyenv
+# pdm
 .pdm.toml
 
 .python-version
@@ -91,9 +91,6 @@ Pipfile.lock
 
 # poetry
 poetry.lock
-
-# pdm
-.pdm.toml
 
 # PEP 582
 __pypackages__/
@@ -172,6 +169,7 @@ optimizer_comparison_benchmark_results.json
 # Test output files
 test_*.xyz
 test_*.json
+!tests/data/**/*.xyz
 *test_results.md
 example_test_results.md
 
@@ -203,7 +201,6 @@ py312_env/
 *.swp
 *.swo
 *~
-.DS_Store
 Thumbs.db
 
 # Pre-commit cache
@@ -211,15 +208,6 @@ Thumbs.db
 
 # Ruff cache
 .ruff_cache/
-
-# Coverage reports
-htmlcov/
-.coverage
-coverage.xml
-*.cover
-
-# Jupyter notebook checkpoints
-.ipynb_checkpoints/
 
 # Local configuration files
 .env.local

@@ -29,8 +29,6 @@ from famex.io.reaction_mapping import (
 )
 from famex.utils.kabsch import kabsch_rmsd
 
-pytest.importorskip("pysmiles")
-
 
 def _water(**info: object) -> Atoms:
     atoms = Atoms(
@@ -79,6 +77,7 @@ def _assert_docked(
     min_pieces: int | None = None,
 ) -> list[Atoms]:
     """Align endpoints and verify bond changes, rigid intact molecules, and pre-reactive contacts."""
+    pytest.importorskip("pysmiles")
     reactant = Geometry.from_smiles(reactant_smi)
     product = Geometry.from_smiles(product_smi)
     mapping = solve_mapping(reactant, product)
@@ -154,11 +153,14 @@ def test_split_reaction_smiles() -> None:
 
 
 def test_formula_mismatch_raises() -> None:
+    c_atom = Atoms("C", positions=[[0.0, 0.0, 0.0]])
+    o_atom = Atoms("O", positions=[[0.0, 0.0, 0.0]])
     with pytest.raises(ValueError, match="formulas do not match"):
-        align_endpoints([Geometry.from_smiles("C"), Geometry.from_smiles("O")])
+        align_endpoints([c_atom, o_atom])
 
 
 def test_explicit_atom_map_preserves_hydroxyl_after_rotation() -> None:
+    pytest.importorskip("pysmiles")
     reactant = Geometry.from_smiles("[CH3:1][OH:2]")
     product = Geometry.from_smiles("[OH:2][CH3:1]")
     product.set_positions(
@@ -258,6 +260,7 @@ def test_claisen_rearrangement_keeps_intact_molecule_rigid() -> None:
 
 
 def test_rigid_copy_preserves_pairwise_distances() -> None:
+    pytest.importorskip("pysmiles")
     reactant = Geometry.from_smiles("CCO")
     product = reactant.copy()
     product.set_positions(
@@ -297,7 +300,18 @@ def test_conserved_components_and_subfragment_rmsd() -> None:
     pieces = conserved_components(6, list(range(6)), get_bonds(reactant), get_bonds(product))
     assert {frozenset(p) for p in pieces} == {frozenset({0, 2, 3}), frozenset({1, 4, 5})}
 
-    same = Geometry.from_smiles("CCO")
+    same = Atoms(
+        "CCOHHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.52, 0.0, 0.0],
+            [2.10, 1.25, 0.0],
+            [-0.5, 0.9, 0.0],
+            [-0.5, -0.5, 0.8],
+            [2.9, 1.25, 0.4],
+        ],
+    )
+    same.info["bonds"] = [[0, 1], [1, 2], [0, 3], [0, 4], [2, 5]]
     other = same.copy()
     other.set_positions(other.get_positions() @ _proper_rotation(3).T + np.array([1.0, 2.0, -0.5]))
     identity = list(range(len(same)))
@@ -369,6 +383,7 @@ def test_overlapping_xyz_fragments_are_separated() -> None:
 
 
 def test_index_aligned_pair_keeps_identity_map() -> None:
+    pytest.importorskip("pysmiles")
     reactant = Geometry.from_smiles("CCO")
     product = reactant.copy()
     product.positions = product.positions + np.array([0.01, 0.0, 0.0])
@@ -377,6 +392,7 @@ def test_index_aligned_pair_keeps_identity_map() -> None:
 
 
 def test_partial_atom_map_raises() -> None:
+    pytest.importorskip("pysmiles")
     reactant = Geometry.from_smiles("[C:1]O")
     product = Geometry.from_smiles("[C:1]O")
     reactant.info["atom_map"] = [
@@ -388,8 +404,8 @@ def test_partial_atom_map_raises() -> None:
 
 
 def test_charge_spin_conflict_raises() -> None:
-    reactant = Geometry.from_smiles("CCO")
-    product = reactant.copy()
+    reactant = _water()
+    product = _water()
     reactant.charge = 0
     product.charge = 1
     reactant.info["charge"] = 0
@@ -412,6 +428,9 @@ def test_assembled_complex_sums_charges_and_spins_unless_overridden() -> None:
     assert int(overridden.info["charge"]) == -1
     assert int(overridden.info["spin"]) == 1
 
+
+def test_assembled_smiles_complex_sums_charges_and_spins() -> None:
+    pytest.importorskip("pysmiles")
     # SMILES fragments sum formal charges and reconcile parity-inferred spins
     ion_pair = load_complex(["[NH4+]", "[Cl-]"])
     assert int(ion_pair.info["charge"]) == 0
@@ -427,6 +446,7 @@ def test_assembled_complex_sums_charges_and_spins_unless_overridden() -> None:
 
 
 def test_load_complex_single_keeps_smiles_charge_unless_overridden() -> None:
+    pytest.importorskip("pysmiles")
     atoms = load_complex(["[NH4+]"], charge=0, spin=1)
     assert int(atoms.info["charge"]) == 1
     overridden = load_complex(["[NH4+]"], charge=0, spin=1, overwrite_charge=True)
@@ -452,6 +472,7 @@ def test_load_complex_single_keeps_smiles_charge_unless_overridden() -> None:
     ],
 )
 def test_cli_reaction_dry_run(args: list[str]) -> None:
+    pytest.importorskip("pysmiles")
     result = CliRunner().invoke(main, args)
     assert result.exit_code == 0, result.output
 
@@ -498,6 +519,7 @@ def test_dock_fragments_preserves_reference_centroid() -> None:
 
 
 def test_file_reactant_with_smiles_product_docks_product() -> None:
+    pytest.importorskip("pysmiles")
     reactant = Geometry.from_smiles("CCO")
     reactant.info.pop("embedder", None)  # simulate file-loaded geometry
     reactant.set_positions(reactant.get_positions() + np.array([12.0, -5.0, 3.0]))
@@ -583,7 +605,6 @@ def test_align_endpoints_three_structures_reconciles_charge_spin_in_one_pass() -
 
 
 def test_permute_atoms_reorders_atom_maps_and_fragment_charge_spin_summation(tmp_path) -> None:
-    from famex.core.explorer import Explorer
     from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
 
     atoms = Atoms("OH", positions=[[0, 0, 0], [1.0, 0, 0]])
@@ -636,8 +657,53 @@ def test_permute_atoms_reorders_atom_maps_and_fragment_charge_spin_summation(tmp
     out_explicit = read_xyz_with_metadata(str(r_xyz.with_suffix(".minima.xyz")))
     assert not isinstance(out_explicit, list) and out_explicit.info["charge"] == -1
 
+
+def test_explorer_from_reaction_propagates_cation_charge() -> None:
+    pytest.importorskip("pysmiles")
+    from famex.core.explorer import Explorer
+
     exp = Explorer.from_reaction("[CH3+].O>>C[OH2+]", backend="mock", target="path", strategy="neb")
     assert exp.atoms_list[0].info["charge"] == 1 and exp.atoms_list[1].info["charge"] == 1
+
+
+def test_pre_indexed_degenerate_sn2_preserves_identity_order_by_default() -> None:
+    """Non-dockable 3D Cl- + CH3Cl -> ClCH3 + Cl- keeps identity map unless remap=True."""
+    reactant = Atoms(
+        ["Cl", "C", "Cl", "H", "H", "H"],
+        positions=[
+            [-3.20, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.78, 0.0, 0.0],
+            [-0.36, 1.03, 0.0],
+            [-0.36, -0.515, 0.892],
+            [-0.36, -0.515, -0.892],
+        ],
+    )
+    reactant.info = {"charge": -1, "spin": 1}
+
+    product = Atoms(
+        ["Cl", "C", "Cl", "H", "H", "H"],
+        positions=[
+            [-1.78, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [3.20, 0.0, 0.0],
+            [0.36, 1.03, 0.0],
+            [0.36, -0.515, 0.892],
+            [0.36, -0.515, -0.892],
+        ],
+    )
+    product.info = {"charge": -1, "spin": 1}
+
+    r_default, p_default = align_endpoints([reactant, product])
+    assert p_default.info["endpoint_map"] == [0, 1, 2, 3, 4, 5]
+    np.testing.assert_allclose(p_default.get_positions(), product.get_positions())
+    assert r_default.info["formed_bonds"] == [[0, 1]]
+    assert r_default.info["broken_bonds"] == [[1, 2]]
+
+    # When remap=True is explicitly requested, graph solver finds the 0-bond-change Cl swap
+    _r_remap, p_remap = align_endpoints([reactant, product], remap=True)
+    assert p_remap.info["endpoint_map"][0] == 2
+    assert p_remap.info["endpoint_map"][2] == 0
 
 
 def test_substitution_reaction_keeps_molecules_rigid_and_separated() -> None:

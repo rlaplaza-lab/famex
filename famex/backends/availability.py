@@ -197,7 +197,7 @@ def get_backend_error_message(backend: str) -> str:
 
 
 def get_available_ml_backends(verbose: bool = False) -> list[str]:
-    """Get list of ML backends that are available (excludes mock and pyscf)."""
+    """Get list of ML backends that are available (excludes mock, tblite, and pyscf)."""
     available = [b for b in ML_BACKENDS if is_backend_available(b)]
     if verbose:
         for backend in ML_BACKENDS:

@@ -191,27 +191,18 @@ class TestConvergedErrorHandling:
         atoms = h2o_molecule_with_mock
 
         opt = TrustKrylov(atoms, logfile=None)
-
-        # Set up to converge
-        opt.fmax = LOOSE_FMAX
+        opt.fmax = 100.0
         x = opt._positions_to_x()
-        opt.nsteps = 1
+        opt.nsteps = 0
         opt.max_steps = DEFAULT_STEPS
-
-        # Create very small forces by manipulating the calculator
-        # Actually forces come from calculator, so we need to ensure small forces
-        # Mock calculator should give reasonable forces, but we can test
-        # that if forces are small enough, converged() returns True
         atoms.set_positions(opt._x_to_positions(x))
 
-        # Get actual forces and check if they're small enough
-        forces = atoms.get_forces()
-        forces_flat = forces.ravel()
+        forces_flat = atoms.get_forces().ravel()
+        assert bool(opt.converged(forces_flat)) is True
 
-        # If forces are small enough, callback should raise ConvergedError
-        if opt.converged(forces_flat):
-            with pytest.raises(ConvergedError):
-                opt.callback(x)
+        with pytest.raises(ConvergedError):
+            opt.callback(x)
+        assert opt.nsteps == 1
 
     def test_converged_error_caught_in_run(self, h2o_molecule_with_mock):
         atoms = h2o_molecule_with_mock

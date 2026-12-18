@@ -190,6 +190,51 @@ def _improper_planar_energy(
     return energy
 
 
+def _chiral_volume_energy(
+    coords: np.ndarray,
+    grad: np.ndarray,
+    chi_a: np.ndarray,
+    chi_b: np.ndarray,
+    chi_c: np.ndarray,
+    chi_d: np.ndarray,
+    chi_vmin: np.ndarray,
+    k_chiral: float = 60.0,
+) -> float:
+    """One-sided signed tetrahedral volume penalty ``0.5 * k * max(0, v_min - vol)^2``."""
+    if chi_a.size == 0:
+        return 0.0
+    v1 = coords[chi_a] - coords[chi_d]
+    v2 = coords[chi_b] - coords[chi_d]
+    v3 = coords[chi_c] - coords[chi_d]
+    v2_x_v3 = np.cross(v2, v3)
+    vol = 0.25 * np.einsum("ij,ij->i", v1, v2_x_v3)
+    diff = vol - chi_vmin
+    violated = diff < 0.0
+    if not np.any(violated):
+        return 0.0
+
+    idx_a = chi_a[violated]
+    idx_b = chi_b[violated]
+    idx_c = chi_c[violated]
+    idx_d = chi_d[violated]
+    v1_v = v1[violated]
+    v2_v = v2[violated]
+    v3_v = v3[violated]
+    diff_v = diff[violated]
+
+    energy = 0.5 * k_chiral * float(np.sum(diff_v * diff_v))
+    scale = (0.25 * k_chiral * diff_v)[:, None]
+    ga = scale * v2_x_v3[violated]
+    gb = scale * np.cross(v3_v, v1_v)
+    gc = scale * np.cross(v1_v, v2_v)
+    gd = -(ga + gb + gc)
+    np.add.at(grad, idx_a, ga)
+    np.add.at(grad, idx_b, gb)
+    np.add.at(grad, idx_c, gc)
+    np.add.at(grad, idx_d, gd)
+    return energy
+
+
 class _UFFModel:
     """Cached vectorized bond, angle, torsion, improper, and nonbonded terms for one graph."""
 
@@ -291,8 +336,14 @@ class _UFFModel:
         imp_a: list[int] = []
         imp_b: list[int] = []
         imp_d: list[int] = []
+        pyramidal_elements = {"P", "As", "Sb", "Bi", "S", "Se", "Te"}
         for center, nbs in enumerate(neigh):
-            if len(nbs) == 3 and params[center].cn == 3 and 115.0 <= params[center].theta <= 125.0:
+            if (
+                len(nbs) == 3
+                and params[center].cn == 3
+                and 115.0 <= params[center].theta <= 125.0
+                and graph.elements[center] not in pyramidal_elements
+            ):
                 imp_c.append(center)
                 imp_a.append(nbs[0])
                 imp_b.append(nbs[1])
@@ -301,6 +352,23 @@ class _UFFModel:
         self.imp_a = np.asarray(imp_a, dtype=np.intp)
         self.imp_b = np.asarray(imp_b, dtype=np.intp)
         self.imp_d = np.asarray(imp_d, dtype=np.intp)
+
+        chi_a: list[int] = []
+        chi_b: list[int] = []
+        chi_c: list[int] = []
+        chi_d: list[int] = []
+        chi_vmin: list[float] = []
+        for spec in graph.chiral:
+            chi_a.append(spec.neighbors[0])
+            chi_b.append(spec.neighbors[1])
+            chi_c.append(spec.neighbors[2])
+            chi_d.append(spec.neighbors[3])
+            chi_vmin.append(0.08 if spec.center in spec.neighbors else 0.15)
+        self.chi_a = np.asarray(chi_a, dtype=np.intp)
+        self.chi_b = np.asarray(chi_b, dtype=np.intp)
+        self.chi_c = np.asarray(chi_c, dtype=np.intp)
+        self.chi_d = np.asarray(chi_d, dtype=np.intp)
+        self.chi_vmin = np.asarray(chi_vmin, dtype=float)
 
         n = graph.n_atoms
         topo = np.asarray([_topo_distance(neigh, i) for i in range(n)], dtype=int)
@@ -410,6 +478,15 @@ class _UFFModel:
             self.imp_a,
             self.imp_b,
             self.imp_d,
+        )
+        energy += _chiral_volume_energy(
+            coords,
+            grad,
+            self.chi_a,
+            self.chi_b,
+            self.chi_c,
+            self.chi_d,
+            self.chi_vmin,
         )
         energy += _nonbonded_energy(
             coords, grad, self.pair_i, self.pair_j, self.pair_x, self.pair_d, self.pair_w

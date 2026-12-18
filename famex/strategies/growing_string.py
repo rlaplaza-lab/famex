@@ -91,11 +91,9 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.images: list[Atoms] = []
         self.all_energies: list[list[float]] = []
         self.all_forces: list[list[np.ndarray]] = []
-        self.perp_forces_list: list[np.ndarray] = []
         self.reparam_in: int = 0
         self.max_nodes: int = DEFAULT_GSM_MAX_NODES
         self.sk: float = 0.0  # Desired spacing on normalized arclength
-        self.new_image_inds: list[int] = []  # Track indices of newly added images
         self.reparam_check: str = "rms"  # Method for checking convergence: "rms" or "norm"
         self.perp_thresh_relaxed: float = 1.0
         self.supports_batch: bool = False
@@ -386,16 +384,11 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         # If this counter reaches 0 reparametrization will occur
         self.reparam_in -= 1
 
-        self.new_image_inds = []
-
         # Check if new images can be added for incomplete strings
         if not self.fully_grown:
             perp_forces = self.get_perpendicular_forces()
             if len(perp_forces) > 0:
                 perp_forces_reshaped = np.array([pf.flatten() for pf in perp_forces])
-                self.perp_forces_list.append(perp_forces_reshaped)
-                if len(self.perp_forces_list) > 2:
-                    del self.perp_forces_list[:-2]
 
                 # Calculate norm and rms of the perpendicular force for every node/image
                 to_check = {
@@ -425,7 +418,11 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     if not is_converged_strict and relaxed_streak.get(side, 0) < 2:
                         if self.string_size < 6:
                             is_converged_relaxed = cur_val <= self.perp_thresh_relaxed
-                        elif prev_val is not None and cur_val < prev_val * 0.9:
+                        elif (
+                            prev_val is not None
+                            and cur_val < prev_val * 0.9
+                            and cur_val <= max(1.0, perp_thresh * 5.0)
+                        ):
                             is_converged_relaxed = True
 
                     is_converged = is_converged_strict or is_converged_relaxed
@@ -446,10 +443,11 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
                 lf, rf = self.lf_ind, self.rf_ind
                 rf_force_idx = rf
+                new_image_inds: list[int] = []
 
                 if converged(lf, "left"):
                     new_left_frontier = self.get_new_image(lf)
-                    self.new_image_inds.append(self.left_size)
+                    new_image_inds.append(self.left_size)
                     self.left_string.append(new_left_frontier)
                     self._set_images_from_strings()
                     self._energies_valid_for_current_images = False
@@ -460,7 +458,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
                 if (not self.fully_grown) and converged(rf_force_idx, "right"):
                     new_right_frontier = self.get_new_image(rf)
-                    self.new_image_inds.append(self.left_size)
+                    new_image_inds.append(self.left_size)
                     self.right_string.append(new_right_frontier)
                     self._set_images_from_strings()
                     self._energies_valid_for_current_images = False
@@ -468,7 +466,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     logger.info("Added new right frontier node.")
                     self.reparam_in = 0
 
-                logger.debug("New image indices: %s", self.new_image_inds)
+                logger.debug("New image indices: %s", new_image_inds)
 
         if self.fully_grown:
             logger.debug("String is fully grown.")
@@ -749,11 +747,12 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     continue
                 new_energy = float(new_energies[local_i])
                 energy_change = new_energy - float(active[image_i]["previous_energy"])
-                if energy_change < 0:
+                if np.isfinite(new_energy) and energy_change <= 1e-4:
                     new_force_arr = np.asarray(new_forces[local_i], dtype=float)
-                    active[image_i]["step_size"] = min(
-                        max_step_size, float(active[image_i]["step_size"]) * 1.2
-                    )
+                    if energy_change < 0.0:
+                        active[image_i]["step_size"] = min(
+                            max_step_size, float(active[image_i]["step_size"]) * 1.2
+                        )
                     active[image_i]["previous_energy"] = new_energy
                     active[image_i]["forces"] = new_force_arr
                     node_energies[image_i] = new_energy
@@ -935,8 +934,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
     ) -> None:
         self.all_energies = []
         self.all_forces = []
-        self.perp_forces_list = []
-        self.new_image_inds = []
         self._endpoint_eval_cache = {}
         self._growth_steps = 0
         self._prev_frontier_perp = {"left": None, "right": None}
@@ -991,6 +988,13 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         strings_met = False
         logged_full_growth = False
 
+        def _total_string_arc_length() -> float:
+            if len(self.images) < 2:
+                return 0.0
+            positions = np.stack([img.positions for img in self.images], axis=0)
+            diffs = np.diff(positions, axis=0)
+            return float(np.sum(np.linalg.norm(diffs.reshape(len(diffs), -1), axis=1)))
+
         def _check_strings_met() -> bool:
             if len(self.left_string) == 0 or len(self.right_string) == 0:
                 return False
@@ -998,9 +1002,20 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             backward_tip = self.right_string[-1].positions
             distance = float(np.linalg.norm(forward_tip - backward_tip))
             min_images_for_convergence = min(6, self.max_nodes // 2)
-            if distance < distance_threshold and (
-                self.string_size >= min_images_for_convergence or self.fully_grown
-            ):
+            if self.fully_grown:
+                arc_spacing = _total_string_arc_length() / max(self.max_nodes - 1, 1)
+                effective_threshold = max(distance_threshold, 1.5 * arc_spacing)
+                if distance <= effective_threshold:
+                    logger.info(
+                        "Strings met (fully grown): distance=%.6f Å <= threshold=%.6f Å, "
+                        "string_size=%s",
+                        distance,
+                        effective_threshold,
+                        self.string_size,
+                    )
+                    return True
+                return False
+            if distance < distance_threshold and self.string_size >= min_images_for_convergence:
                 logger.info(
                     "Strings met: distance=%.6f Å < threshold=%.6f Å, string_size=%s",
                     distance,
@@ -1056,6 +1071,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
             if not strings_met or was_fully_grown:
                 self.reparametrize(perp_thresh, reparam_every, reparam_every_full)
+                if not strings_met and _check_strings_met():
+                    strings_met = True
 
             if (iteration + 1) % 10 == 0:
                 size_str = f"{self.left_size}+{self.right_size}"

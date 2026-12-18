@@ -38,6 +38,14 @@ class TSDriverOptions:
     log_stopped_without_converging: bool = False
 
 
+def _eval_optimizer_forces(optimizer: Optimizer, atoms: Atoms) -> np.ndarray:
+    """Return constrained forces from ``optimizer._constrained_forces()`` when available."""
+    constrained_fn = getattr(optimizer, "_constrained_forces", None)
+    if callable(constrained_fn):
+        return np.asarray(constrained_fn(), dtype=float)
+    return np.asarray(atoms.get_forces(), dtype=float)
+
+
 def run_ts_optimization_loop(
     optimizer: Optimizer,
     x: np.ndarray,
@@ -85,7 +93,6 @@ def run_ts_optimization_loop(
                 energy_change = new_energy - baseline
                 quality = compute_step_quality(energy_change, step_result.predicted_energy_change)
 
-            prev_trust = current_trust
             actual_step_norm = float(np.linalg.norm(x_actual - x))
             effective_step_norm = actual_step_norm if actual_step_norm > 0.0 else step_norm
             current_trust = adjust_trust_radius(
@@ -102,10 +109,7 @@ def run_ts_optimization_loop(
                 atoms.set_positions(x_to_positions(x))
                 log_rejected_poor_ts_step(quality)
                 consecutive_rejections += 1
-                if (
-                    consecutive_rejections >= max_consecutive_rejections
-                    or current_trust >= prev_trust
-                ):
+                if consecutive_rejections >= max_consecutive_rejections:
                     break
                 continue
 
@@ -118,7 +122,7 @@ def run_ts_optimization_loop(
                 accept_transition_mode(step_result.transition_mode)
 
             optimizer.nsteps += 1
-            forces = atoms.get_forces()
+            forces = _eval_optimizer_forces(optimizer, atoms)
             optimizer.log(forces)
             optimizer.call_observers()
 
@@ -130,7 +134,7 @@ def run_ts_optimization_loop(
         return True, x, current_trust, prev_energy
 
     if forces is None:
-        forces = atoms.get_forces()
+        forces = _eval_optimizer_forces(optimizer, atoms)
     converged = bool(optimizer.converged(forces.ravel()))
 
     if converged:

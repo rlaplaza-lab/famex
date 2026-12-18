@@ -10,13 +10,9 @@ from typing import IO, Any, TextIO, cast
 import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes, compare_atoms
-from ase.constraints import Hookean
 from ase.optimize.optimize import Optimizer
 
-from famex.constraints.constraints import (
-    HarmonicAngleASEConstraint,
-    HarmonicBondASEConstraint,
-)
+from famex.constraints import SOFT_CONSTRAINT_TYPES
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_OPT_STEPS,
@@ -205,6 +201,35 @@ class ProfilerCalculatorWrapper(Calculator):
         if callable(check_fn):
             return list(check_fn(atoms, tol))
         return list(all_changes)
+
+    @property
+    def supports_batch_evaluation(self) -> bool:
+        return getattr(self.calculator, "supports_batch_evaluation", False) is True
+
+    def calculate_batch(
+        self,
+        atoms_list: Sequence[Atoms],
+        properties: Sequence[str] | None = ("energy", "forces"),
+    ) -> list[dict[str, Any]]:
+        """Delegate batched evaluation to wrapped calculator and record call counts."""
+        calculate_batch = getattr(self.calculator, "calculate_batch", None)
+        if not callable(calculate_batch):
+            raise NotImplementedError(
+                f"Batch evaluation not supported by {type(self.calculator).__name__}"
+            )
+        atoms_batch = list(atoms_list)
+        props = ["energy", "forces"] if properties is None else list(properties)
+        results = cast(list[dict[str, Any]], calculate_batch(atoms_batch, props))
+        n_items = len(atoms_batch)
+        if n_items > 0:
+            if "energy" in props:
+                self.profiler.increment_call("energy", n_items)
+            if "forces" in props:
+                self.profiler.increment_call("forces", n_items)
+            if "hessian" in props:
+                self.profiler.increment_call("hessian", n_items)
+        self._sync_state()
+        return results
 
 
 class SymmetryCalculatorWrapper(Calculator):
@@ -711,13 +736,12 @@ def _prepare_sella_constraints_and_internal(atoms: Atoms, kwargs: dict[str, Any]
     if "internal" not in kwargs and (len(atoms) <= 2 or bool(np.any(atoms.pbc))):
         kwargs["internal"] = False
 
-    _soft_types = (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)
     if "constraints" not in kwargs and atoms.constraints:
-        has_soft = any(isinstance(c, _soft_types) for c in atoms.constraints)
+        has_soft = any(isinstance(c, SOFT_CONSTRAINT_TYPES) for c in atoms.constraints)
         if has_soft:
             from sella import Constraints as SellaConstraints
 
-            holonomic = [c for c in atoms.constraints if not isinstance(c, _soft_types)]
+            holonomic = [c for c in atoms.constraints if not isinstance(c, SOFT_CONSTRAINT_TYPES)]
             atoms_view = atoms.copy()
             atoms_view.set_constraint(holonomic)
             sella_cons = SellaConstraints(atoms_view)

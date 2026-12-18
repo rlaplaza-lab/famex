@@ -82,6 +82,7 @@ def load_path_structures(
     spin: int | None = None,
     overwrite_charge: bool = False,
     overwrite_spin: bool = False,
+    remap: bool = False,
 ) -> list[Atoms]:
     """Load path endpoints from files, PubChem IDs, or SMILES strings.
 
@@ -92,7 +93,7 @@ def load_path_structures(
     if not structures:
         raise ValueError("At least one structure must be provided")
 
-    if len(structures) == 1 and structures[0].lower().endswith(".xyz"):
+    if len(structures) == 1 and structures[0].lower().endswith((".xyz", ".extxyz")):
         path = Path(structures[0])
         if _path_is_file(path):
             try:
@@ -128,7 +129,7 @@ def load_path_structures(
             for text in structures
         ]
         if len(atoms_list) == 2:
-            return align_endpoints(atoms_list)
+            return align_endpoints(atoms_list, remap=remap)
     except ImportError as exc:
         raise click.ClickException(str(exc)) from exc
     except ValueError as exc:
@@ -145,6 +146,7 @@ def load_reaction_endpoints(
     spin: int | None = None,
     overwrite_charge: bool = False,
     overwrite_spin: bool = False,
+    remap: bool = False,
 ) -> list[Atoms]:
     """CLI wrapper around :func:`famex.io.reaction.load_reaction_endpoints`."""
     try:
@@ -156,6 +158,7 @@ def load_reaction_endpoints(
             spin=spin,
             overwrite_charge=overwrite_charge,
             overwrite_spin=overwrite_spin,
+            remap=remap,
         )
     except ImportError as exc:
         raise click.ClickException(str(exc)) from exc

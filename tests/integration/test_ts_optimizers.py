@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from ase.io import read
 
+from famex.analysis.frequency import FrequencyAnalysis
 from famex.backends.constants import DEFAULT_UMA_MODEL
 from famex.optimizers.rfo_optimizer import RFOTransitionState
 from famex.potentials import get_uma_calculator
@@ -70,20 +71,24 @@ class TestRFOTSOptimizer:
         rfo_force = _max_force(atoms_rfo)
         rfo_energy = atoms_rfo.get_potential_energy()
 
-        assert rfo_force <= initial_force * 2.0, (
-            f"RFO should not dramatically increase the force. "
-            f"Initial: {initial_force:.6f} eV/Å, Final: {rfo_force:.6f} eV/Å"
+        assert rfo_force < DEFAULT_FMAX, (
+            f"RFO should converge below {DEFAULT_FMAX} eV/Å. "
+            f"Got {rfo_force:.6f} eV/Å (started at {initial_force:.6f} eV/Å)"
         )
-        if rfo_force < initial_force:
-            assert rfo_force < DEFAULT_FMAX, (
-                f"RFO should converge when making progress. "
-                f"Got {rfo_force:.6f} eV/Å (started at {initial_force:.6f} eV/Å)"
-            )
 
-        energy_window = max(0.05, 0.05 * abs(initial_energy))
-        assert abs(rfo_energy - initial_energy) < energy_window, (
-            f"RFO energy {rfo_energy:.6f} should be within {energy_window:.6f} of initial"
+        assert abs(rfo_energy - initial_energy) < 2.0, (
+            f"RFO energy {rfo_energy:.6f} eV should be within 2.0 eV of "
+            f"initial {initial_energy:.6f} eV"
         )
+
+        freq = FrequencyAnalysis(atoms=atoms_rfo, calculator=atoms_rfo.calc, verbose=0)
+        freq.calculate_hessian(method="auto")
+        freq.diagonalize_hessian()
+        ts_check = freq.is_transition_state()
+        assert ts_check["is_transition_state"] is True, (
+            f"Converged RFO geometry must be a first-order TS (1 imaginary mode), got {ts_check}"
+        )
+        assert ts_check["n_imaginary_frequencies"] == 1
 
     @requires_backend("uma")
     def test_bh28_subset_success_rate(self):

@@ -266,6 +266,7 @@ def _search_optimal_delta(
     max_iterations: int = DEFAULT_ADAPTIVE_FD_MAX_ITER,
     indices: list[int] | None = None,
     n_workers: int | None = None,
+    verbose: int = 0,
 ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64]]:
     """Search for optimal delta and return ``(delta, noise, H(delta), H(delta/2))``.
 
@@ -300,6 +301,8 @@ def _search_optimal_delta(
     eval2_done = False
     hessian_cache: dict[float, NDArray[np.float64]] = {}
 
+    log_progress = logger.info if verbose >= 1 else logger.debug
+
     def _eval_cached(step_delta: float) -> NDArray[np.float64]:
         key = round(float(step_delta), 12)
         cached = hessian_cache.get(key)
@@ -322,7 +325,7 @@ def _search_optimal_delta(
             break
 
         half_delta = current_delta / 2.0
-        logger.info(
+        log_progress(
             "Iteration %s: trying delta=%.4f, half=%.4f",
             iteration + 1,
             current_delta,
@@ -338,7 +341,7 @@ def _search_optimal_delta(
             if not np.isfinite(noise_estimate):
                 raise ValueError(f"Non-finite Richardson noise estimate: {noise_estimate}")
 
-            logger.info("Noise estimate: %.2e eV/Å²", noise_estimate)
+            log_progress("Noise estimate: %.2e eV/Å²", noise_estimate)
 
             if noise_estimate < best_noise:
                 best_noise = noise_estimate
@@ -400,7 +403,7 @@ def _search_optimal_delta(
             "All adaptive delta iterations failed; could not estimate optimal delta."
         )
 
-    logger.info("Final delta: %.4f, noise: %.2e eV/Å²", best_delta, best_noise)
+    log_progress("Final delta: %.4f, noise: %.2e eV/Å²", best_delta, best_noise)
 
     return best_delta, best_noise, best_hessian_current, best_hessian_half
 
@@ -440,7 +443,7 @@ def estimate_optimal_delta(
         Indices of atoms to include
         If None, all atoms are included
     verbose : int, default 0
-        Verbosity level (retained for API compatibility)
+        Verbosity level (0 logs progress at DEBUG, >= 1 logs at INFO)
     n_workers : int, optional
         Number of parallel worker threads forwarded to ``HessianCalculator``
 
@@ -462,7 +465,6 @@ def estimate_optimal_delta(
     >>> hessian_calc = HessianCalculator(atoms, calc, delta=opt_delta)
     >>> hessian = hessian_calc.calculate_numerical_hessian()
     """
-    _ = verbose
     best_delta, best_noise, _h_cur, _h_half = _search_optimal_delta(
         atoms=atoms,
         calculator=calculator,
@@ -472,6 +474,7 @@ def estimate_optimal_delta(
         max_iterations=max_iterations,
         indices=indices,
         n_workers=n_workers,
+        verbose=verbose,
     )
     return best_delta, best_noise
 

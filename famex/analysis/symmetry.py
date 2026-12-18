@@ -417,10 +417,8 @@ class MolecularSymmetry:
                 structures[0], primary=self.policy.primary
             )
 
-        if is_path:
-            if len(structures) < 2:
-                shared_axis = False
-            elif symmetrized_positions is not None:
+        if is_path and len(structures) >= 2:
+            if symmetrized_positions is not None:
                 cand_a = structures[0].copy()
                 cand_a.set_constraint()
                 cand_a.positions = symmetrized_positions[0]

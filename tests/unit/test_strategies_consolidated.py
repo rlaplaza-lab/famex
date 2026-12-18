@@ -363,12 +363,17 @@ class TestLocalMinimaStrategy:
         assert result["optimized_atoms"] is not None
 
     def test_with_constraints(self, water_molecule):
-        atoms = water_molecule
+        atoms = water_molecule.copy()
+        initial_pos0 = atoms.positions[0].copy()
+        initial_pos1 = atoms.positions[1].copy()
         explorer = Explorer(atoms, backend="mock", constraints="fix 0")
         strategy = LocalMinimaStrategy(explorer)
 
         result = strategy.run([atoms], steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX)
-        assert result["optimized_atoms"] is not None
+        opt_atoms = result["optimized_atoms"]
+        assert opt_atoms is not None
+        assert np.allclose(opt_atoms.positions[0], initial_pos0)
+        assert not np.allclose(opt_atoms.positions[1], initial_pos1)
 
     def test_handles_optimizer_failure(self, water_molecule):
         atoms = water_molecule

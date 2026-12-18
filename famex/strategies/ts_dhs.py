@@ -57,27 +57,28 @@ def _constrained_tangential_force(
     return tangential
 
 
-def distance_constrained_minimize(
+def _distance_constrained_minimize_with_steps(
     atoms: Atoms,
     pivot: Atoms,
     *,
     fmax: float = DEFAULT_FMAX,
     max_steps: int = 50,
     trust_radius: float = 0.1,
-) -> bool:
-    """Minimize ``atoms`` at fixed Euclidean distance from ``pivot``."""
+) -> tuple[bool, int]:
+    """Minimize ``atoms`` at fixed Euclidean distance from ``pivot``, returning ``(ok, steps)``."""
     if trust_radius <= 0:
         msg = f"trust_radius must be positive, got {trust_radius}"
         raise ValueError(msg)
 
     target_dist = _euclidean_distance(atoms, pivot)
     if target_dist < 1e-8:
-        return True
+        return True, 0
 
     pivot_pos = pivot.positions.copy()
     step_scale = 0.1
     min_step_scale = 1e-6
     max_backtracks = 8
+    micro_steps = 0
 
     forces = np.asarray(atoms.get_forces(), dtype=float)
     energy = float(atoms.get_potential_energy())
@@ -85,11 +86,11 @@ def distance_constrained_minimize(
     for _ in range(max_steps):
         tangential = _constrained_tangential_force(atoms, forces, atoms.positions - pivot_pos)
         if max_atomic_force(tangential) < fmax:
-            return True
+            return True, micro_steps
 
         tangential_norm = float(np.linalg.norm(tangential))
         if tangential_norm < 1e-12:
-            return True
+            return True, micro_steps
 
         base_pos = atoms.positions.copy()
         accepted = False
@@ -101,21 +102,34 @@ def distance_constrained_minimize(
             if step_norm > trust_radius:
                 step = step * (trust_radius / step_norm)
 
-            new_pos = base_pos + step
-            radial = new_pos - pivot_pos
-            radial_norm = float(np.linalg.norm(radial))
-            if radial_norm > 1e-12:
-                new_pos = pivot_pos + radial * (target_dist / radial_norm)
+            atoms.set_positions(base_pos + step)
+            constrained_pos = atoms.positions.copy()
+            radial = constrained_pos - pivot_pos
+            radial_active = radial.copy()
+            apply_holonomic_force_constraints(atoms, radial_active)
+            radial_frozen = radial - radial_active
+            frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
+            active_norm = float(np.linalg.norm(radial_active))
+            if active_norm > 1e-12:
+                target_active_dist = float(np.sqrt(max(0.0, target_dist * target_dist - frozen_sq)))
+                projected_pos = (
+                    pivot_pos + radial_frozen + radial_active * (target_active_dist / active_norm)
+                )
+                atoms.set_positions(projected_pos)
 
-            atoms.set_positions(new_pos)
             trial_forces = np.asarray(atoms.get_forces(), dtype=float)
             trial_energy = float(atoms.get_potential_energy())
 
-            if np.isfinite(trial_energy) and trial_energy <= energy + 1e-12:
+            if (
+                np.isfinite(trial_energy)
+                and np.all(np.isfinite(trial_forces))
+                and trial_energy <= energy + 1e-12
+            ):
                 energy = trial_energy
                 forces = trial_forces
                 step_scale = min(1.0, trial_scale * 1.5)
                 accepted = True
+                micro_steps += 1
                 break
 
             trial_scale *= 0.5
@@ -124,10 +138,29 @@ def distance_constrained_minimize(
 
         if not accepted:
             atoms.set_positions(base_pos)
-            return False
+            return False, micro_steps
 
     tangential = _constrained_tangential_force(atoms, forces, atoms.positions - pivot_pos)
-    return max_atomic_force(tangential) < fmax
+    return max_atomic_force(tangential) < fmax, micro_steps
+
+
+def distance_constrained_minimize(
+    atoms: Atoms,
+    pivot: Atoms,
+    *,
+    fmax: float = DEFAULT_FMAX,
+    max_steps: int = 50,
+    trust_radius: float = 0.1,
+) -> bool:
+    """Minimize ``atoms`` at fixed Euclidean distance from ``pivot``."""
+    converged, _steps = _distance_constrained_minimize_with_steps(
+        atoms,
+        pivot,
+        fmax=fmax,
+        max_steps=max_steps,
+        trust_radius=trust_radius,
+    )
+    return converged
 
 
 class MultiStructureTSDHSStrategy(BaseStrategy):
@@ -206,6 +239,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
 
         _record_bracket(0)
         left_energy, right_energy = self._pair_energies(left, right)
+        dhs_steps = 0
 
         for macro in range(max_macro):
             dist = _euclidean_distance(left, right)
@@ -218,37 +252,59 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             move_left = left_energy <= right_energy
             moving, pivot = (left, right) if move_left else (right, left)
 
-            direction = pivot.positions - moving.positions
+            direction = (pivot.positions - moving.positions).copy()
+            apply_holonomic_force_constraints(moving, direction)
             direction_norm = float(np.linalg.norm(direction))
             if direction_norm < 1e-12:
-                converged_bracket = True
+                converged_bracket = dist <= dist_tol
                 break
             actual_step = min(step_size, 0.5 * direction_norm)
             moving.set_positions(moving.positions + direction * (actual_step / direction_norm))
 
-            constrained_ok = distance_constrained_minimize(
+            constrained_ok, micro_steps = _distance_constrained_minimize_with_steps(
                 moving,
                 pivot,
                 fmax=constrain_fmax,
                 max_steps=constrain_steps,
                 trust_radius=min(actual_step, trust_radius),
             )
+            dhs_steps += 1 + micro_steps
+            updated_forces = np.asarray(moving.get_forces(), dtype=float)
             updated_energy = float(moving.get_potential_energy())
+            forces_finite = np.isfinite(updated_energy) and bool(
+                np.all(np.isfinite(updated_forces))
+            )
             if move_left:
                 left_energy = updated_energy
             else:
                 right_energy = updated_energy
 
-            if not constrained_ok:
+            dist_after = _euclidean_distance(left, right)
+            if not forces_finite:
                 logger.warning(
-                    "DHS constrained minimization failed to converge at macro step %d; "
+                    "DHS encountered non-finite energy/forces at macro step %d; "
                     "stopping bracket search",
                     macro + 1,
                 )
                 converged_bracket = False
                 break
+            if not constrained_ok:
+                if dist_after >= dist - 1e-12:
+                    logger.warning(
+                        "DHS constrained minimization stalled without reducing distance at "
+                        "macro step %d; stopping bracket search",
+                        macro + 1,
+                    )
+                    converged_bracket = False
+                    break
+                logger.debug(
+                    "DHS constrained minimization reached step limit at macro step %d "
+                    "(dist %.4f -> %.4f Å); continuing bracket search",
+                    macro + 1,
+                    dist,
+                    dist_after,
+                )
             _record_bracket(macro + 1)
-            dist_after = _euclidean_distance(left, right)
             logger.info(
                 "DHS macro %d: dist=%.4f Å",
                 macro + 1,
@@ -292,6 +348,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             record_history=record_history,
             search_path=search_path if record_history and search_path else None,
             ts_strategy_cls=LocalTSStrategy,
+            initial_steps_taken=dhs_steps,
         )
 
 

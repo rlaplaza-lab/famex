@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.mep.neb import IDPP
+from scipy.spatial.distance import cdist
 
 from famex.interpolation.strategies import (
     GeodesicInterpolation,
@@ -17,49 +18,74 @@ INTERP_EXACT_TOL = 1e-6
 INTERP_ITERATIVE_TOL = 1e-3
 
 
+def _bent_triatomic_endpoints() -> tuple[np.ndarray, np.ndarray]:
+    """Bent triatomic geometry undergoing large internal rotation + bond stretch."""
+    start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    end = np.array([[0.0, 0.0, 0.0], [-1.0, 0.4, 0.0], [-0.4, -1.1, 0.0]])
+    return start, end
+
+
+def _interior_distance_rms_error(
+    path: list[np.ndarray],
+    start: np.ndarray,
+    end: np.ndarray,
+) -> float:
+    d_start = cdist(start, start, metric="euclidean")
+    d_end = cdist(end, end, metric="euclidean")
+    npoints = len(path)
+    sq_errors: list[float] = []
+    tri = np.triu_indices(start.shape[0], k=1)
+    for idx in range(1, npoints - 1):
+        alpha = idx / (npoints - 1)
+        target = (1.0 - alpha) * d_start + alpha * d_end
+        actual = cdist(path[idx], path[idx], metric="euclidean")
+        diff = actual[tri] - target[tri]
+        sq_errors.append(float(np.mean(diff * diff)))
+    return float(np.sqrt(np.mean(sq_errors)))
+
+
 class TestLinearInterpolation:
     def test_linear_interpolation_basic(self):
         interp = LinearInterpolation()
-        start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        end = np.array([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+        start, end = _bent_triatomic_endpoints()
 
         path = interp.interpolate(start, end, npoints=3)
 
         assert len(path) == 3
         assert np.allclose(path[0], start)
         assert np.allclose(path[-1], end)
-        # Middle point should be average
         assert np.allclose(path[1], 0.5 * (start + end))
 
     def test_linear_interpolation_continuity(self):
         interp = LinearInterpolation()
-        start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        end = np.array([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+        start, end = _bent_triatomic_endpoints()
 
         path = interp.interpolate(start, end, npoints=10)
 
-        # Check endpoints
         assert np.allclose(path[0], start)
         assert np.allclose(path[-1], end)
-
-        # Check that path is monotonic for each atom
-        for atom_idx in range(len(start)):
-            x_coords = [p[atom_idx, 0] for p in path]
-            assert all(x_coords[i] <= x_coords[i + 1] for i in range(len(x_coords) - 1))
+        for idx, frame in enumerate(path):
+            alpha = idx / (len(path) - 1)
+            assert np.allclose(frame, (1.0 - alpha) * start + alpha * end)
 
 
 class TestGeodesicInterpolation:
-    def test_geodesic_interpolation_basic(self):
-        interp = GeodesicInterpolation()
-        start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        end = np.array([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    def test_geodesic_improves_internal_distances_over_linear(self):
+        start, end = _bent_triatomic_endpoints()
+        lin_path = LinearInterpolation().interpolate(start, end, npoints=5)
+        geo_path = GeodesicInterpolation().interpolate(start, end, npoints=5)
 
-        path = interp.interpolate(start, end, npoints=5)
+        assert len(geo_path) == 5
+        assert np.allclose(geo_path[0], start, atol=INTERP_EXACT_TOL)
+        assert np.allclose(geo_path[-1], end, atol=INTERP_EXACT_TOL)
 
-        assert len(path) == 5
-        # Tightened tolerance: geodesic interpolation should preserve endpoints more accurately
-        assert np.allclose(path[0], start, atol=INTERP_ITERATIVE_TOL)
-        assert np.allclose(path[-1], end, atol=INTERP_ITERATIVE_TOL)
+        lin_err = _interior_distance_rms_error(lin_path, start, end)
+        geo_err = _interior_distance_rms_error(geo_path, start, end)
+        assert geo_err < 0.25 * lin_err
+        for frame in geo_path[1:-1]:
+            dmat = cdist(frame, frame, metric="euclidean")
+            np.fill_diagonal(dmat, np.inf)
+            assert float(dmat.min()) > 0.7
 
     def test_geodesic_distance_matrix(self):
         interp = GeodesicInterpolation()
@@ -80,43 +106,37 @@ class TestGeodesicInterpolation:
         refined = interp._refine_coordinates(coords.copy(), target_dists, max_iter=5)
 
         assert refined.shape == coords.shape
-        # Distance should be closer to target
         refined_dist = np.linalg.norm(refined[1] - refined[0])
         assert abs(refined_dist - 2.0) < abs(np.linalg.norm(coords[1] - coords[0]) - 2.0)
 
 
 class TestIDPPInterpolation:
-    def test_idpp_interpolation_basic(self):
+    def test_idpp_improves_internal_distances_over_linear(self):
+        start, end = _bent_triatomic_endpoints()
+        lin_path = LinearInterpolation().interpolate(start, end, npoints=5)
+        idpp_path = IDPPInterpolation().interpolate(start, end, npoints=5)
+
+        assert len(idpp_path) == 5
+        assert np.allclose(idpp_path[0], start, atol=INTERP_EXACT_TOL)
+        assert np.allclose(idpp_path[-1], end, atol=INTERP_EXACT_TOL)
+
+        lin_err = _interior_distance_rms_error(lin_path, start, end)
+        idpp_err = _interior_distance_rms_error(idpp_path, start, end)
+        assert idpp_err < 0.25 * lin_err
+        for frame in idpp_path[1:-1]:
+            dmat = cdist(frame, frame, metric="euclidean")
+            np.fill_diagonal(dmat, np.inf)
+            assert float(dmat.min()) > 0.7
+
+    def test_idpp_preserves_exact_endpoints_under_bond_stretch_and_bend(self):
         interp = IDPPInterpolation()
-        start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        end = np.array([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+        start, end = _bent_triatomic_endpoints()
 
-        path = interp.interpolate(start, end, npoints=5)
+        path = interp.interpolate(start, end, npoints=7)
 
-        assert len(path) == 5
-        # Tightened tolerance: IDPP should preserve endpoints more accurately
-        assert np.allclose(path[0], start, atol=INTERP_ITERATIVE_TOL)
-        assert np.allclose(path[-1], end, atol=INTERP_ITERATIVE_TOL)
-
-    def test_idpp_preserves_endpoints(self):
-        interp = IDPPInterpolation()
-        start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        end = np.array([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
-
-        path = interp.interpolate(start, end, npoints=5)
-
-        # First and last should be exact (not refined)
-        assert np.allclose(path[0], start)
-        assert np.allclose(path[-1], end)
-
-    def test_get_distance_matrix(self):
-        from scipy.spatial.distance import cdist
-
-        coords = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        dist_matrix = cdist(coords, coords, metric="euclidean")
-
-        assert dist_matrix.shape == (2, 2)
-        assert np.allclose(dist_matrix[0, 1], 1.0)
+        assert len(path) == 7
+        np.testing.assert_allclose(path[0], start, atol=1e-12)
+        np.testing.assert_allclose(path[-1], end, atol=1e-12)
 
 
 class TestInterpolationRegistry:
@@ -157,8 +177,7 @@ class TestInterpolationPathQuality:
     )
     def test_all_methods_preserve_endpoints(self, method, tolerance):
         strategy = get_interpolation_strategy(method)
-        start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        end = np.array([[2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+        start, end = _bent_triatomic_endpoints()
 
         path = strategy.interpolate(start, end, npoints=7)
 

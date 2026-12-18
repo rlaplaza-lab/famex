@@ -242,15 +242,11 @@ class ThermodynamicProperties:
         u_vib, _ = self.qh_handler.vibrational_energy(self.frequencies, self.temperature)
         s_vib_actual, _ = self.qh_handler.vibrational_entropy(self.frequencies, self.temperature)
 
-        # U_vib already includes the model's ZPE; do not add harmonic ZPE again.
-        # RRHO/Truhlar: report thermal vib separately so zpe + enthalpy_vib == U_vib.
-        # Grimme: U_vib is the full contribution (ZPE folded into the handler energy).
-        if self.qh_handler.method == "grimme":
-            enthalpy_vib = u_vib
-            zpe = 0.0
-        else:
-            enthalpy_vib = u_vib - zpe_harmonic_j
-            zpe = zpe_harmonic
+        # U_vib already includes the model's ZPE; report harmonic ZPE in zpe and
+        # thermal vibrational contribution (U_vib - ZPE) in enthalpy_vib across all
+        # methods ("rrho", "truhlar", "grimme") so zpe + enthalpy_vib == U_vib.
+        enthalpy_vib = u_vib - zpe_harmonic_j
+        zpe = zpe_harmonic
 
         enthalpy_trans = self.stat_thermo.translational_energy(self.temperature)
         enthalpy_rot = self.stat_thermo.rotational_energy(self.temperature)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, overload
 
+import numpy as np
 from ase import Atoms
 
 from famex.io.xyz_io import parse_xyz_comment
@@ -77,33 +78,20 @@ def _read_charge_spin_sources(
     *,
     include_comment: bool = True,
 ) -> tuple[int | None, int | None, bool, bool]:
-    """Values and presence flags from XYZ comment (optional), explicit attrs, then info."""
+    """Values and presence flags from explicit attrs, ``atoms.info``, XYZ comment, then charges."""
     charge: int | None = None
     spin: int | None = None
     charge_present = False
     spin_present = False
 
-    info = getattr(atoms, "info", None)
-    if include_comment and isinstance(info, dict):
-        comment = info.get("comment", "")
-        if isinstance(comment, str) and comment:
-            metadata = parse_xyz_comment(comment)
-            if "charge" in metadata:
-                charge, charge_present = _apply_source(
-                    charge, charge_present, metadata["charge"], prefer_existing=False
-                )
-            if "spin" in metadata:
-                spin, spin_present = _apply_source(
-                    spin, spin_present, metadata["spin"], prefer_existing=False
-                )
-
     if hasattr(atoms, "charge") and getattr(atoms, "_charge_explicit", True):
         charge, charge_present = _apply_source(
-            charge, charge_present, atoms.charge, prefer_existing=True
+            charge, charge_present, atoms.charge, prefer_existing=False
         )
     if hasattr(atoms, "mult") and getattr(atoms, "_mult_explicit", True):
-        spin, spin_present = _apply_source(spin, spin_present, atoms.mult, prefer_existing=True)
+        spin, spin_present = _apply_source(spin, spin_present, atoms.mult, prefer_existing=False)
 
+    info = getattr(atoms, "info", None)
     if isinstance(info, dict):
         if "charge" in info:
             charge, charge_present = _apply_source(
@@ -118,6 +106,30 @@ def _read_charge_spin_sources(
                 spin, spin_present = _apply_source(
                     spin, spin_present, info.get(alt_key), prefer_existing=True
                 )
+
+    if include_comment and isinstance(info, dict):
+        comment = info.get("comment", "")
+        if isinstance(comment, str) and comment:
+            metadata = parse_xyz_comment(comment)
+            if "charge" in metadata:
+                charge, charge_present = _apply_source(
+                    charge, charge_present, metadata["charge"], prefer_existing=True
+                )
+            if "spin" in metadata:
+                spin, spin_present = _apply_source(
+                    spin, spin_present, metadata["spin"], prefer_existing=True
+                )
+
+    if not charge_present and hasattr(atoms, "has") and atoms.has("initial_charges"):
+        try:
+            total_initial_charge = float(np.sum(atoms.get_initial_charges()))
+        except (TypeError, ValueError):
+            total_initial_charge = 0.0
+        if np.isfinite(total_initial_charge):
+            rounded_charge = int(round(total_initial_charge))
+            if rounded_charge != 0:
+                charge = rounded_charge
+                charge_present = True
 
     return charge, spin, charge_present, spin_present
 
@@ -152,7 +164,7 @@ def extract_charge_spin_from_atoms(
     return_presence: bool = False,
     include_comment: bool = True,
 ) -> tuple[int, int] | tuple[int, int, bool, bool]:
-    """Extract charge/spin. Precedence: XYZ comment → explicit attrs → info."""
+    """Extract charge/spin. Precedence: explicit attrs → info → XYZ comment → initial_charges."""
     charge, spin, charge_present, spin_present = _read_charge_spin_sources(
         atoms,
         include_comment=include_comment,

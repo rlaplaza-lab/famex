@@ -113,6 +113,7 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
             prepare_result_kwargs={"climb": True, "ts_guess_index": ts_index},
             record_history=record_history,
             search_path=search_path,
+            initial_steps_taken=neb_opt.steps_taken,
         )
 
 

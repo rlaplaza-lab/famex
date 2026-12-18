@@ -98,6 +98,17 @@ class SO3LRPotential(BasePotential):
             **kwargs,
         )
 
+    def reset(self) -> None:
+        super().reset()
+        for extra_calc in (
+            self._calc_periodic,
+            self._hessian_calc,
+            self._hessian_calc_periodic,
+        ):
+            reset_fn = getattr(extra_calc, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+
     def _prepare_so3lr_atoms(self, atoms: Atoms) -> None:
         _charge, mult = self._prepare_atoms_charge_spin(atoms)
         if mult > 1 and not self._warned_open_shell:
@@ -114,11 +125,12 @@ class SO3LRPotential(BasePotential):
         calculate_hessian: bool,
         dtype: Any,
         lr_cutoff: float = _GAS_PHASE_LR_CUTOFF,
+        calculate_stress: bool = False,
     ) -> Any:
         so3lr = deps.require(BACKEND_SO3LR, purpose="SO3LR potentials")
         with _jax_device_context(self.device):
             return so3lr.So3lrCalculator(
-                calculate_stress=False,
+                calculate_stress=calculate_stress,
                 calculate_hessian=calculate_hessian,
                 lr_cutoff=lr_cutoff,
                 dtype=dtype,
@@ -159,6 +171,7 @@ class SO3LRPotential(BasePotential):
                         calculate_hessian=False,
                         dtype=np.float32,
                         lr_cutoff=_PERIODIC_LR_CUTOFF,
+                        calculate_stress=True,
                     )
             return self._calc_periodic
 
@@ -219,6 +232,8 @@ class SO3LRPotential(BasePotential):
             recorded["energy"] = results["energy"]
         if "forces" in props and "forces" in results:
             recorded["forces"] = results["forces"]
+        if "stress" in props and "stress" in results:
+            recorded["stress"] = results["stress"]
         if recorded:
             self._record_results(target, **recorded)
         if want_hessian and "hessian" in results:
@@ -248,7 +263,17 @@ class SO3LRPotential(BasePotential):
         target = self._require_atoms()
 
         self._prepare_so3lr_atoms(target)
+        cached_hessian = self._get_cached_hessian(target)
+        if cached_hessian is not None:
+            return cached_hessian
         hessian_calc = self._active_calculator_for_atoms(target, hessian=True)
         with _jax_device_context(self.device):
             hessian_calc.calculate(target, ["energy", "forces", "hessian"], all_changes)
+        recorded: dict[str, Any] = {}
+        if "energy" in hessian_calc.results:
+            recorded["energy"] = hessian_calc.results["energy"]
+        if "forces" in hessian_calc.results:
+            recorded["forces"] = hessian_calc.results["forces"]
+        if recorded:
+            self._record_results(target, **recorded)
         return self._finalize_hessian(np.asarray(hessian_calc.results["hessian"], dtype=np.float64))

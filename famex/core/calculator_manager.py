@@ -72,6 +72,11 @@ class CalculatorManager:
         self._warned_parity = False
         self._created_calculators: list[Any] = []
 
+    def reset_structure_warnings(self) -> None:
+        """Reset per-structure default/parity warning flags when a new structure is loaded."""
+        self._warned_about_defaults = False
+        self._warned_parity = False
+
     def _effective_default_spin(self) -> int:
         if self.backend.lower() == BACKEND_UMA and self.task_name is not None:
             return effective_uma_default_spin(self.task_name, self.default_spin)
@@ -91,7 +96,7 @@ class CalculatorManager:
         if backend_lower == BACKEND_ORB:
             return DEFAULT_ORB_MODEL
         if backend_lower == BACKEND_SO3LR:
-            return self.model_path or DEFAULT_SO3LR_MODEL
+            return DEFAULT_SO3LR_MODEL
         if backend_lower == BACKEND_PET:
             return self.model_path or DEFAULT_PET_MODEL
         if backend_lower == BACKEND_MOCK:
@@ -164,8 +169,8 @@ class CalculatorManager:
             device=self.device,
             default_charge=self.default_charge,
             default_spin=effective_default_spin,
-            charge=charge,
-            mult=spin,
+            charge=None,
+            mult=None,
             verbose=self.verbose,
             needs_hessian=needs_hessian,
             task_name=self.task_name,

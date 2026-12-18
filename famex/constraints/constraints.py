@@ -104,6 +104,38 @@ def _atoms_angle_geometry(
     return bond_angle_geometry(positions[i], positions[j], positions[k])
 
 
+def _shuffle_constraint_indices(
+    current_indices: Sequence[int],
+    n_atoms: int,
+    ind: Sequence[int] | np.ndarray | slice,
+) -> list[int]:
+    if isinstance(ind, slice):
+        selected = list(range(*ind.indices(n_atoms)))
+    elif isinstance(ind, np.ndarray) and ind.dtype == bool:
+        selected = [int(i) for i in np.flatnonzero(ind)]
+    else:
+        selected = [int(i) for i in ind]
+    old_to_new: dict[int, int] = {}
+    for new_idx, raw_old in enumerate(selected):
+        old_idx = raw_old + n_atoms if raw_old < 0 else raw_old
+        if old_idx not in old_to_new:
+            old_to_new[old_idx] = new_idx
+    try:
+        remapped = [old_to_new[int(old_idx)] for old_idx in current_indices]
+    except KeyError as exc:
+        raise IndexError("Constrained atom dropped during index_shuffle") from exc
+    if len(set(remapped)) != len(remapped):
+        raise IndexError("Duplicate constrained atom indices after index_shuffle")
+    return remapped
+
+
+def _perpendicular_unit_vector(u: np.ndarray) -> np.ndarray:
+    axis = np.zeros(3, dtype=np.float64)
+    axis[int(np.argmin(np.abs(u)))] = 1.0
+    perp = axis - float(np.dot(axis, u)) * u
+    return np.asarray(perp / float(np.linalg.norm(perp)), dtype=np.float64)
+
+
 class HarmonicBondASEConstraint(FixConstraint):
     """Symmetric two-sided harmonic bond restraint: E = 0.5 * k * (r - r0)²."""
 
@@ -126,6 +158,12 @@ class HarmonicBondASEConstraint(FixConstraint):
 
     def get_removed_dof(self, _atoms: Atoms) -> int:
         return 0
+
+    def get_indices(self) -> np.ndarray:
+        return np.asarray(self.indices, dtype=int)
+
+    def index_shuffle(self, atoms: Atoms, ind: Sequence[int] | np.ndarray | slice) -> None:
+        self.indices = _shuffle_constraint_indices(self.indices, len(atoms), ind)
 
     def copy(self) -> HarmonicBondASEConstraint:
         cloned = HarmonicBondASEConstraint(list(self.indices), self.r0, self.k)
@@ -190,6 +228,12 @@ class HarmonicAngleASEConstraint(FixConstraint):
     def get_removed_dof(self, _atoms: Atoms) -> int:
         return 0
 
+    def get_indices(self) -> np.ndarray:
+        return np.asarray(self.indices, dtype=int)
+
+    def index_shuffle(self, atoms: Atoms, ind: Sequence[int] | np.ndarray | slice) -> None:
+        self.indices = _shuffle_constraint_indices(self.indices, len(atoms), ind)
+
     def copy(self) -> HarmonicAngleASEConstraint:
         cloned = HarmonicAngleASEConstraint(list(self.indices), self.theta0, self.k)
         for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
@@ -216,15 +260,24 @@ class HarmonicAngleASEConstraint(FixConstraint):
             return
         theta, cos_theta, r1, r2, n1, n2 = geom
         sin_theta = float(np.sin(theta))
-        if abs(sin_theta) < 1e-8:
-            return
-
         i, j, k = self.indices
         dE_dtheta = self.k * (theta - self.theta0)
-        # dθ/dcos = -1/sin(θ); force = -dE/dx
-        dE_dcos = -dE_dtheta / sin_theta
         u1 = r1 / n1
         u2 = r2 / n2
+        if abs(sin_theta) < 1e-8:
+            if abs(theta - self.theta0) <= 1e-6:
+                return
+            perp = _perpendicular_unit_vector(u1)
+            fi = (dE_dtheta / n1) * perp
+            fk = (-1.0 if cos_theta > 0.0 else 1.0) * (dE_dtheta / n2) * perp
+            fj = -(fi + fk)
+            forces[i] += fi
+            forces[j] += fj
+            forces[k] += fk
+            return
+
+        # dθ/dcos = -1/sin(θ); force = -dE/dx
+        dE_dcos = -dE_dtheta / sin_theta
         dcos_dr1 = (u2 - cos_theta * u1) / n1
         dcos_dr2 = (u1 - cos_theta * u2) / n2
         fi = -dE_dcos * dcos_dr1
@@ -243,6 +296,9 @@ class HarmonicAngleASEConstraint(FixConstraint):
                 "k": self.k,
             },
         }
+
+
+SOFT_CONSTRAINT_TYPES = (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)
 
 
 class FAMEXConstraintManager:
@@ -309,12 +365,17 @@ class FAMEXConstraintManager:
         target_value: float | None = None,
     ) -> None:
         """Hold an internal coordinate at a fixed value with ASE ``FixInternals``."""
-        constraint = FixInternalsConstraint(constraint_type, atom_indices, target_value)
+        constraint = FixInternalsConstraint(
+            constraint_type,
+            atom_indices,
+            target_value,
+            reference_atoms=self.reference_atoms,
+        )
         logger.debug(
             "Adding FixInternals constraint: type=%s, atoms=%s, value=%s",
             constraint_type,
             atom_indices,
-            target_value,
+            constraint.target_value,
         )
         self.constraints.append(constraint)
 
@@ -343,7 +404,7 @@ class FAMEXConstraintManager:
                 ase_constraints.extend(constraint.to_ase_constraints())
 
         if fi_bonds or fi_angles or fi_dihedrals:
-            fi_kwargs: dict[str, Any] = {}
+            fi_kwargs: dict[str, Any] = {"mic": bool(np.any(atoms.pbc))}
             if fi_bonds:
                 fi_kwargs["bonds"] = fi_bonds
             if fi_angles:
@@ -356,9 +417,8 @@ class FAMEXConstraintManager:
         # holonomic projection constraints so fixed DOFs remain strictly zero-force.
         existing_constraints = list(getattr(atoms, "constraints", []) or [])
         raw_constraints = existing_constraints + ase_constraints
-        soft_types = (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)
-        all_constraints = [c for c in raw_constraints if isinstance(c, soft_types)] + [
-            c for c in raw_constraints if not isinstance(c, soft_types)
+        all_constraints = [c for c in raw_constraints if isinstance(c, SOFT_CONSTRAINT_TYPES)] + [
+            c for c in raw_constraints if not isinstance(c, SOFT_CONSTRAINT_TYPES)
         ]
         atoms.set_constraint(all_constraints)
         logger.debug(
@@ -523,6 +583,8 @@ class FixInternalsConstraint:
         constraint_type: str,
         atom_indices: Sequence[int],
         target_value: float | None = None,
+        *,
+        reference_atoms: Atoms | None = None,
     ) -> None:
         expected_atoms = {"bond": 2, "angle": 3, "dihedral": 4}
         if constraint_type not in expected_atoms:
@@ -537,7 +599,37 @@ class FixInternalsConstraint:
             )
             raise ValueError(msg)
 
-        self.atom_indices = _validate_atom_indices(atom_indices, distinct=True)
+        n_ref = len(reference_atoms) if reference_atoms is not None else None
+        self.atom_indices = _validate_atom_indices(atom_indices, n_ref, distinct=True)
+        self._use_mic = bool(np.any(reference_atoms.pbc)) if reference_atoms is not None else False
+
+        if target_value is None and reference_atoms is not None:
+            if constraint_type == "bond":
+                target_value = float(
+                    reference_atoms.get_distance(
+                        self.atom_indices[0], self.atom_indices[1], mic=self._use_mic
+                    )
+                )
+            elif constraint_type == "angle":
+                target_value = float(
+                    reference_atoms.get_angle(
+                        self.atom_indices[0],
+                        self.atom_indices[1],
+                        self.atom_indices[2],
+                        mic=self._use_mic,
+                    )
+                )
+            elif constraint_type == "dihedral":
+                target_value = float(
+                    reference_atoms.get_dihedral(
+                        self.atom_indices[0],
+                        self.atom_indices[1],
+                        self.atom_indices[2],
+                        self.atom_indices[3],
+                        mic=self._use_mic,
+                    )
+                )
+
         if target_value is not None:
             if isinstance(target_value, bool) or not np.isfinite(float(target_value)):
                 raise ValueError(
@@ -550,20 +642,26 @@ class FixInternalsConstraint:
                     f"Target bond length for FixInternals bond must be positive, "
                     f"got {target_value!r}"
                 )
+            if constraint_type == "angle" and not (0.0 < target_value < 180.0):
+                raise ValueError(
+                    f"Target angle for FixInternals angle must satisfy 0 < value < 180 degrees, "
+                    f"got {target_value!r}"
+                )
 
         self.constraint_type = constraint_type
         self.target_value = target_value
 
-    def to_ase_constraints(self) -> list[FixConstraint]:
+    def to_ase_constraints(self, atoms: Atoms | None = None) -> list[FixConstraint]:
         """Return the equivalent ASE constraint objects."""
+        use_mic = bool(np.any(atoms.pbc)) if atoms is not None else self._use_mic
         internal_coordinate = [self.target_value, list(self.atom_indices)]
 
         if self.constraint_type == "bond":
-            return [FixInternals(bonds=[internal_coordinate])]
+            return [FixInternals(bonds=[internal_coordinate], mic=use_mic)]
         if self.constraint_type == "angle":
-            return [FixInternals(angles_deg=[internal_coordinate])]
+            return [FixInternals(angles_deg=[internal_coordinate], mic=use_mic)]
         if self.constraint_type == "dihedral":
-            return [FixInternals(dihedrals_deg=[internal_coordinate])]
+            return [FixInternals(dihedrals_deg=[internal_coordinate], mic=use_mic)]
         raise RuntimeError(f"Unhandled FixInternals constraint type: {self.constraint_type}")
 
 
@@ -648,6 +746,12 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
                     msg = (
                         f"Target bond length for '{constraint_type}' must be positive, "
                         f"got {target_value!r}"
+                    )
+                    raise ValueError(msg)
+                if fixinternals_type == "angle" and not (0.0 < target_value < 180.0):
+                    msg = (
+                        f"Target angle for '{constraint_type}' must satisfy 0 < value < 180 "
+                        f"degrees, got {target_value!r}"
                     )
                     raise ValueError(msg)
 

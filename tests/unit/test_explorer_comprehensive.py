@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.io import write as ase_write
@@ -43,28 +44,67 @@ class TestExplorerInitialization:
             assert explorer.atoms_list[expected_index] == atoms
 
     @pytest.mark.parametrize(
-        ("target", "strategy", "expected_target", "expected_strategy"),
+        ("target", "strategy", "expected_target", "expected_strategy", "expected_key"),
         [
-            ("", "", "minima", "local"),  # defaults
-            ("minima", "local", "minima", "local"),
-            ("ts", "local", "ts", "local"),
-            ("  minima  ", "  local  ", "minima", "local"),  # whitespace stripped
+            ("", "", "", "", "minima:local"),
+            ("minima", "local", "minima", "local", "minima:local"),
+            ("ts", "local", "ts", "local", "ts:local"),
+            ("  minima  ", "  local  ", "minima", "local", "minima:local"),
         ],
     )
     def test_init_with_target_strategy(
-        self, water_molecule, target, strategy, expected_target, expected_strategy
+        self,
+        water_molecule,
+        target,
+        strategy,
+        expected_target,
+        expected_strategy,
+        expected_key,
     ):
         atoms = water_molecule
         explorer = Explorer(atoms, backend="mock", target=target, strategy=strategy)
 
-        # Empty strings get defaults, others get stripped
-        if target == "" and strategy == "":
-            # Defaults applied
-            assert explorer.target in ("minima", "")
-            assert explorer.strategy in ("local", "")
-        else:
-            assert explorer.target == expected_target
-            assert explorer.strategy == expected_strategy
+        assert explorer.target == expected_target
+        assert explorer.strategy == expected_strategy
+        assert explorer.explain_run()["strategy_key"] == expected_key
+
+    @pytest.mark.parametrize(
+        ("incomplete_target", "incomplete_strategy"),
+        [
+            ("minima", ""),
+            ("", "local"),
+        ],
+    )
+    def test_init_with_incomplete_target_strategy_raises_on_resolve(
+        self,
+        water_molecule,
+        incomplete_target,
+        incomplete_strategy,
+    ):
+        explorer = Explorer(
+            water_molecule.copy(),
+            backend="mock",
+            target=incomplete_target,
+            strategy=incomplete_strategy,
+        )
+        with pytest.raises(ValueError, match="Incomplete strategy selection"):
+            explorer.explain_run()
+
+    def test_point_group_projection_does_not_mutate_caller_atoms(self, water_c2v):
+        caller_atoms = water_c2v.copy()
+        caller_atoms.positions[1, 1] += 0.01
+        caller_before = caller_atoms.positions.copy()
+
+        explorer = Explorer(
+            caller_atoms,
+            backend="mock",
+            point_group="C2v",
+            symmetry_tolerance=0.05,
+        )
+
+        np.testing.assert_array_equal(caller_atoms.positions, caller_before)
+        assert explorer.atoms_list[0] is not caller_atoms
+        assert not np.allclose(explorer.atoms_list[0].positions, caller_before, atol=1e-6)
 
     @pytest.mark.parametrize(
         ("profile", "has_profiler"),
@@ -206,11 +246,13 @@ class TestExplorerErrorHandling:
     def test_constraints_parsing_error(self, water_molecule):
         atoms = water_molecule.copy()
 
-        # Invalid constraints should be caught during run, not init
         explorer = Explorer(atoms, backend="mock", constraints="invalid_constraint_string")
-
-        # Constraints are parsed during run, not init
         assert explorer.constraint_manager.constraints_spec == "invalid_constraint_string"
+
+        with pytest.raises(ValueError, match="Invalid constraint specification"):
+            explorer._apply_constraints(atoms.copy())
+        with pytest.raises(ValueError, match="Invalid constraint specification"):
+            explorer.run(steps=QUICK_STEPS)
 
     def test_strategy_not_found_error(self, water_molecule):
         from famex.core.exceptions import StrategyNotFoundError
@@ -239,7 +281,8 @@ class TestExtractChargeSpin:
             ("charge=2", None, None, {}, 0, 1, 2, 1),
             (None, 2, 3, {}, 0, 1, 2, 3),
             (None, None, None, {"charge": 3, "spin": 4}, 0, 1, 3, 4),
-            ("charge=5 spin=6", 10, 20, {}, 0, 1, 5, 6),  # XYZ comment wins
+            ("charge=5 spin=6", 10, 20, {}, 0, 1, 10, 20),  # attrs beat comment
+            ("charge=5 spin=6", None, None, {"charge": 3, "spin": 4}, 0, 1, 3, 4),  # info wins
             (None, 7, 8, {"charge": 9, "spin": 10}, 0, 1, 7, 8),  # attributes win
             ("charge=invalid", 11, 12, {}, 0, 1, 11, 12),  # Invalid comment falls back
             (None, None, None, {}, 99, 88, 99, 88),  # Uses defaults
@@ -249,7 +292,8 @@ class TestExtractChargeSpin:
             "partial_comment",
             "attributes",
             "info_dict",
-            "comment_priority",
+            "attr_beats_comment",
+            "info_beats_comment",
             "attr_priority",
             "invalid_comment",
             "defaults",

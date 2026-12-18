@@ -21,6 +21,7 @@ from famex.optimizers.constants import (
 from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import (
     _get_local_optimizer_class,
+    _validate_minima_optimizer,
     build_optimizer_kwargs,
     optimizer_context,
     profiler_section,
@@ -75,6 +76,7 @@ class LocalIRCStrategy(BaseStrategy):
 
         run_extra = take_allowed_kwargs(kwargs, IRC_RUN_KEYS, context="path:irc")
         local_optimizer_name = str(run_extra.get("local_optimizer_name", "lbfgs"))
+        _validate_minima_optimizer(local_optimizer_name, context="IRC endpoint optimization")
         verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))
         raw_imag = run_extra.get("imag_threshold", IMAGINARY_MODE_THRESHOLD_CM)
         imag_threshold = require_non_negative_float("imag_threshold", raw_imag)
@@ -137,19 +139,17 @@ class LocalIRCStrategy(BaseStrategy):
             displaced = cast(Atoms, ts_atoms.copy())
             mode_3d = transition_mode.reshape((-1, 3))
             masses = np.maximum(np.asarray(displaced.get_masses(), dtype=float), 1e-12)
-            mw_disp = mode_3d / np.sqrt(masses[:, np.newaxis])
-            new_positions = displaced.get_positions() + sign * step_size * mw_disp
+            sqrt_m = np.sqrt(masses[:, np.newaxis])
+            q_vec = mode_3d * sqrt_m
+            q_norm = float(np.linalg.norm(q_vec))
+            if q_norm < 1e-12:
+                raise RuntimeError("IRC transition vector has zero mass-weighted norm")
+            q_hat = q_vec / q_norm
+            cart_disp = sign * step_size * (q_hat / sqrt_m)
+            new_positions = displaced.get_positions() + cart_disp
             displaced.set_positions(new_positions)
             self.explorer._create_and_attach_calculator(displaced)
             return displaced
-
-        def _polish_endpoint(current: Atoms) -> Atoms:
-            return self._polish_irc_endpoints(
-                [current],
-                fmax=fmax,
-                local_optimizer_name=local_optimizer_name,
-                verbose=verbose,
-            )[0]
 
         def _mass_weighted_forces(current: Atoms, forces: np.ndarray) -> np.ndarray:
             if not np.all(np.isfinite(forces)):
@@ -170,111 +170,52 @@ class LocalIRCStrategy(BaseStrategy):
             displacement = effective_step * step_direction / np.sqrt(masses[:, np.newaxis])
             next_atoms = current.copy()
             next_atoms.set_positions(current.get_positions() + displacement)
-            self.explorer._create_and_attach_calculator(next_atoms)
+            if current.calc is not None:
+                next_atoms.calc = current.calc
+            else:
+                self.explorer._create_and_attach_calculator(next_atoms)
             return cast(Atoms, next_atoms)
 
-        def follow_irc_downhill(initial_atoms: Atoms, max_steps: int) -> tuple[list[Atoms], bool]:
-            nonlocal total_irc_steps
-            path: list[Atoms] = []
-            current = initial_atoms.copy()
-            if current.calc is None:
-                self.explorer._create_and_attach_calculator(current)
-
-            current_forces = np.asarray(current.get_forces(), dtype=float)
-            prev_mw = _mass_weighted_forces(current, current_forces)
-            current_energy = float(current.get_potential_energy())
-            path.append(snapshot(current, energy=current_energy))
-
-            effective_step = step_size
-            min_damped_step = 0.1 * step_size
-            branch_converged = False
-
-            for _step in range(max_steps):
-                max_force = max_atomic_force(current_forces)
-                if max_force < fmax:
-                    logger.debug(
-                        "IRC converged to minimum (max force: %.6f eV/Å), optimizing endpoint",
-                        max_force,
-                    )
-                    polished = _polish_endpoint(current)
-                    polished_forces = np.asarray(polished.get_forces(), dtype=float)
-                    _ = _mass_weighted_forces(polished, polished_forces)
-                    polished_energy = float(polished.get_potential_energy())
-                    path.append(snapshot(polished, energy=polished_energy))
-                    branch_converged = True
-                    break
-
-                next_atoms = _advance_one_step(current, prev_mw, effective_step)
-                if next_atoms is None:
-                    break
-                total_irc_steps += 1
-                next_forces = np.asarray(next_atoms.get_forces(), dtype=float)
-                next_mw = _mass_weighted_forces(next_atoms, next_forces)
-                next_energy = float(next_atoms.get_potential_energy())
-
-                overshot = (
-                    float(np.dot(next_mw.ravel(), prev_mw.ravel())) < 0.0
-                    or next_energy > current_energy + 1e-6
-                )
-                if overshot:
-                    effective_step *= 0.5
-                    if effective_step < min_damped_step:
-                        best_tip = next_atoms if next_energy <= current_energy else current
-                        polished = _polish_endpoint(best_tip)
-                        polished_forces = np.asarray(polished.get_forces(), dtype=float)
-                        _ = _mass_weighted_forces(polished, polished_forces)
-                        polished_energy = float(polished.get_potential_energy())
-                        path.append(snapshot(polished, energy=polished_energy))
-                        branch_converged = max_atomic_force(polished_forces) < fmax
-                        break
-
-                path.append(snapshot(next_atoms, energy=next_energy))
-                current = next_atoms
-                current_forces = next_forces
-                current_energy = next_energy
-                prev_mw = next_mw
-
-            return path, branch_converged
-
-        def follow_irc_downhill_both(
-            forward_start: Atoms,
-            backward_start: Atoms,
+        def _follow_irc_branches(
+            branch_starts: dict[str, Atoms],
             max_steps: int,
-        ) -> tuple[list[Atoms], bool, list[Atoms], bool]:
-            """Advance forward and backward tips in lockstep with batched force evals."""
+        ) -> tuple[dict[str, list[Atoms]], dict[str, bool]]:
+            """Advance one or two IRC tips in lockstep with optional batched force evals."""
             nonlocal total_irc_steps
+            branch_labels = tuple(branch_starts.keys())
             tips: dict[str, Atoms] = {
-                "forward": forward_start.copy(),
-                "backward": backward_start.copy(),
+                label: start_atoms.copy() for label, start_atoms in branch_starts.items()
             }
-            paths: dict[str, list[Atoms]] = {"forward": [], "backward": []}
-            active = {"forward": True, "backward": True}
-            converged = {"forward": False, "backward": False}
-            eff_steps = {"forward": step_size, "backward": step_size}
+            paths: dict[str, list[Atoms]] = {label: [] for label in branch_labels}
+            active: dict[str, bool] = dict.fromkeys(branch_labels, True)
+            converged: dict[str, bool] = dict.fromkeys(branch_labels, False)
+            eff_steps: dict[str, float] = dict.fromkeys(branch_labels, step_size)
             min_damped_step = 0.1 * step_size
             prev_mw_map: dict[str, np.ndarray] = {}
             prev_energy_map: dict[str, float] = {}
 
+            calculator: Any = None
             for tip in tips.values():
                 if tip.calc is None:
                     self.explorer._create_and_attach_calculator(tip)
+                if calculator is None and tip.calc is not None:
+                    calculator = tip.calc
 
-            calculator = tips["forward"].calc or tips["backward"].calc
-            supports_batch = StrategyUtils.check_batch_support(calculator)
+            supports_batch = len(branch_labels) > 1 and StrategyUtils.check_batch_support(
+                calculator
+            )
             pending_polish: list[tuple[str, Atoms]] = []
 
-            # Evaluate and record initial displaced frames before taking further steps.
-            init_labels = ["forward", "backward"]
             init_energies, init_forces, supports_batch = (
                 StrategyUtils.calculate_batch_energies_forces(
-                    [tips[label] for label in init_labels],
+                    [tips[label] for label in branch_labels],
                     calculator,
                     supports_batch,
                 )
             )
             cur_forces_map: dict[str, np.ndarray] = {}
             for label, energy_val, force_val in zip(
-                init_labels, init_energies, init_forces, strict=True
+                branch_labels, init_energies, init_forces, strict=True
             ):
                 f_arr = np.asarray(force_val, dtype=float)
                 prev_mw_map[label] = _mass_weighted_forces(tips[label], f_arr)
@@ -282,14 +223,22 @@ class LocalIRCStrategy(BaseStrategy):
                 cur_forces_map[label] = f_arr
                 paths[label].append(snapshot(tips[label], energy=float(energy_val)))
 
-            for _step in range(max_steps):
+            accepted_steps_map: dict[str, int] = dict.fromkeys(branch_labels, 0)
+            while any(active.values()):
                 step_labels: list[str] = []
                 next_tips: dict[str, Atoms] = {}
-                for label in ("forward", "backward"):
+                for label in branch_labels:
                     if not active[label]:
                         continue
-                    f_arr = cur_forces_map[label]
-                    if max_atomic_force(f_arr) < fmax:
+                    if accepted_steps_map[label] >= max_steps:
+                        active[label] = False
+                        continue
+                    max_force = max_atomic_force(cur_forces_map[label])
+                    if max_force < fmax:
+                        logger.debug(
+                            "IRC converged to minimum (max force: %.6f eV/Å), optimizing endpoint",
+                            max_force,
+                        )
                         pending_polish.append((label, tips[label]))
                         active[label] = False
                         converged[label] = True
@@ -304,15 +253,18 @@ class LocalIRCStrategy(BaseStrategy):
                 if not step_labels:
                     break
 
-                total_irc_steps += 1
-                batch_energies, forces_list, supports_batch = (
+                eval_batch = supports_batch and len(step_labels) > 1
+                batch_energies, forces_list, batch_used = (
                     StrategyUtils.calculate_batch_energies_forces(
                         [next_tips[label] for label in step_labels],
                         calculator,
-                        supports_batch,
+                        eval_batch,
                     )
                 )
+                if eval_batch:
+                    supports_batch = batch_used
 
+                accepted_any = False
                 for label, energy_val, force_val in zip(
                     step_labels, batch_energies, forces_list, strict=True
                 ):
@@ -331,13 +283,18 @@ class LocalIRCStrategy(BaseStrategy):
                             )
                             pending_polish.append((label, best_tip))
                             active[label] = False
-                            continue
+                        continue
 
                     paths[label].append(snapshot(next_tips[label], energy=e_new))
                     tips[label] = next_tips[label]
                     cur_forces_map[label] = f_arr
                     prev_mw_map[label] = mw_new
                     prev_energy_map[label] = e_new
+                    accepted_steps_map[label] += 1
+                    accepted_any = True
+
+                if accepted_any:
+                    total_irc_steps += 1
 
             if pending_polish:
                 labels = [label for label, _atoms in pending_polish]
@@ -355,6 +312,21 @@ class LocalIRCStrategy(BaseStrategy):
                     if not converged[label]:
                         converged[label] = max_atomic_force(p_forces) < fmax
 
+            return paths, converged
+
+        def follow_irc_downhill(initial_atoms: Atoms, max_steps: int) -> tuple[list[Atoms], bool]:
+            paths, converged = _follow_irc_branches({"single": initial_atoms}, max_steps)
+            return paths["single"], converged["single"]
+
+        def follow_irc_downhill_both(
+            forward_start: Atoms,
+            backward_start: Atoms,
+            max_steps: int,
+        ) -> tuple[list[Atoms], bool, list[Atoms], bool]:
+            paths, converged = _follow_irc_branches(
+                {"forward": forward_start, "backward": backward_start},
+                max_steps,
+            )
             return (
                 paths["forward"],
                 converged["forward"],
@@ -432,6 +404,7 @@ class LocalIRCStrategy(BaseStrategy):
         verbose: int = 1,
     ) -> list[Atoms]:
         """Polish one or two IRC endpoints; use batched LBFGS when possible."""
+        _validate_minima_optimizer(local_optimizer_name, context="IRC endpoint optimization")
         if not tips:
             return []
 
@@ -504,7 +477,13 @@ class LocalIRCStrategy(BaseStrategy):
             raise RuntimeError(msg)
 
         mode_idx = int(np.argmin(np.where(imag, frequencies, np.inf)))
-        mode = np.asarray(modes[:, mode_idx], dtype=np.float64)
+        raw_mode = np.asarray(modes[:, mode_idx], dtype=np.float64)
+        if len(freq.indices) < len(ts_atoms):
+            full_mode = np.zeros((len(ts_atoms), 3), dtype=np.float64)
+            full_mode[np.asarray(freq.indices, dtype=int)] = raw_mode.reshape(-1, 3)
+            mode = full_mode.ravel()
+        else:
+            mode = raw_mode
         norm = float(np.linalg.norm(mode))
         if norm < 1e-12:
             msg = "IRC transition vector has zero norm"

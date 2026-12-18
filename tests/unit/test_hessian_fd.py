@@ -227,6 +227,95 @@ class TestNumericalHessianAndRichardson:
             error_rich, error_no_rich, rtol=TIGHT_TOL[0]
         )
 
+    def test_anharmonic_quartic_sextic_stencil_and_richardson_order(self) -> None:
+        """Away from x=0 on anharmonic E(x), 5-point/7-point/Richardson beat 2-point central."""
+
+        class _AnharmonicCalculator:
+            """E(x) = sum_i (0.5*k*x_i^2 + (gamma/24)*x_i^4 + (beta/720)*x_i^6)."""
+
+            def __init__(
+                self,
+                k: float = 2.0,
+                gamma: float = 24.0,
+                beta: float = 720.0,
+            ) -> None:
+                self.k = k
+                self.gamma = gamma
+                self.beta = beta
+
+            def get_potential_energy(
+                self, atoms: Atoms | None = None, force_consistent: bool = False
+            ) -> float:
+                _ = force_consistent
+                assert atoms is not None
+                x = atoms.get_positions().ravel()
+                return float(
+                    np.sum(
+                        0.5 * self.k * x**2
+                        + (self.gamma / 24.0) * x**4
+                        + (self.beta / 720.0) * x**6
+                    )
+                )
+
+            def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+                assert atoms is not None
+                x = atoms.get_positions()
+                return np.asarray(
+                    -self.k * x - (self.gamma / 6.0) * x**3 - (self.beta / 120.0) * x**5,
+                    dtype=np.float64,
+                )
+
+            def exact_hessian(self, atoms: Atoms) -> np.ndarray:
+                x = atoms.get_positions().ravel()
+                diag = self.k + 0.5 * self.gamma * x**2 + (self.beta / 24.0) * x**4
+                return np.diag(diag)
+
+        atoms = Atoms("CH", positions=[[0.30, -0.20, 0.15], [-0.25, 0.35, -0.10]])
+        calc = _AnharmonicCalculator(k=2.0, gamma=24.0, beta=720.0)
+        atoms.calc = calc
+        h_exact = calc.exact_hessian(atoms)
+        delta = 0.05
+
+        hc_central = HessianCalculator(atoms, calc, delta=delta, method="central", verbose=0)
+        h_central_raw = hc_central._calculate_hessian_fixed()
+        h_central = 0.5 * (h_central_raw + h_central_raw.T)
+
+        h_5point = HessianCalculator(
+            atoms, calc, delta=delta, method="5point", verbose=0
+        ).calculate_numerical_hessian()
+        h_7point = HessianCalculator(
+            atoms, calc, delta=delta, method="7point", verbose=0
+        ).calculate_numerical_hessian()
+        h_central_rich = HessianCalculator(
+            atoms,
+            calc,
+            delta=delta,
+            method="central",
+            richardson=True,
+            delta2=0.025,
+            verbose=0,
+        ).calculate_numerical_hessian()
+        hc_7_rich = HessianCalculator(
+            atoms,
+            calc,
+            delta=delta,
+            method="7point",
+            richardson=True,
+            delta2=0.025,
+            verbose=0,
+        )
+        assert hc_7_rich._richardson_order == 6
+
+        err_central = float(np.max(np.abs(h_central - h_exact)))
+        err_5point = float(np.max(np.abs(h_5point - h_exact)))
+        err_7point = float(np.max(np.abs(h_7point - h_exact)))
+        err_central_rich = float(np.max(np.abs(h_central_rich - h_exact)))
+
+        assert err_central > 1e-2
+        assert err_5point < 0.02 * err_central
+        assert err_central_rich < 0.005 * err_central
+        assert err_7point < 1e-5 * err_5point
+
 
 class TestMockCalculatorCopyAndParallelFD:
     def test_copy_preserves_nondefault_physics_and_parallel_clones(self, water_molecule) -> None:

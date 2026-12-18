@@ -90,6 +90,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
     """ASE Calculator interface for Orb neural network potential."""
 
     implemented_properties = ["energy", "forces", "hessian"]
+    _torchsim_wrapper_module = "torch_sim.models.orb"
 
     def __init__(
         self,
@@ -227,6 +228,9 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         target = self._require_atoms()
 
         self._apply_charge_spin(target)
+        cached_hessian = self._get_cached_hessian(target)
+        if cached_hessian is not None:
+            return cached_hessian
         if self._compile_model and self._calc is not None:
             self._compile_model = False
             self._calc = None

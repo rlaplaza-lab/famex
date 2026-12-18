@@ -15,7 +15,7 @@ from famex.core.charge_spin import (
     ensure_atoms_charge_spin,
     extract_charge_spin_from_atoms,
 )
-from famex.io.reaction_assemble import get_bonds
+from famex.io.reaction_assemble import get_atom_map, get_bonds
 from famex.io.reaction_mapping import (
     bond_changes,
     check_same_formula,
@@ -26,6 +26,9 @@ from famex.io.reaction_mapping import (
 )
 from famex.utils.hessian_ops import bond_key
 from famex.utils.kabsch import kabsch_transform, proper_rotation_about_origin
+from famex.utils.logging import get_famex_logger
+
+logger = get_famex_logger(__name__)
 
 _REACTIVE_CONTACT_COV_SCALE = 1.45
 _NONBONDED_CLEARANCE_COV_SCALE = 1.35
@@ -392,7 +395,7 @@ def _sync_charge_spin(
         atoms.mult = spin
 
 
-def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
+def align_endpoints(structures: Sequence[Atoms], *, remap: bool = False) -> list[Atoms]:
     """Index-match endpoints and rigidly dock multi-fragment molecules into reactive poses."""
     if len(structures) < 2:
         return [atoms.copy() for atoms in structures]
@@ -402,6 +405,8 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
         reactant.info["bonds"] = _as_bond_lists(get_bonds(reactant))
     r_symbols = list(reactant.get_chemical_symbols())
     r_bonds = get_bonds(reactant)
+    r_dockable = _is_dockable(reactant)
+    r_has_map = get_atom_map(reactant) is not None
 
     for idx, endpoint in enumerate(structures[1:], start=1):
         check_same_formula(
@@ -416,7 +421,19 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
     reordered_endpoints: list[Atoms] = []
     endpoint_bond_lists: list[tuple[list[list[int]], list[list[int]]]] = []
     for idx, endpoint in enumerate(structures[1:], start=1):
-        mapping = solve_mapping(reactant, endpoint)
+        e_symbols = list(endpoint.get_chemical_symbols())
+        use_identity = (
+            not remap
+            and not r_dockable
+            and not _is_dockable(endpoint)
+            and not r_has_map
+            and get_atom_map(endpoint) is None
+            and e_symbols == r_symbols
+        )
+        if use_identity:
+            mapping = list(range(len(reactant)))
+        else:
+            mapping = solve_mapping(reactant, endpoint)
         reordered = permute_atoms(endpoint, mapping)
         _sync_charge_spin(
             reordered, charge, spin, charge_explicit=c_explicit, spin_explicit=s_explicit
@@ -425,6 +442,16 @@ def align_endpoints(structures: Sequence[Atoms]) -> list[Atoms]:
         if list(reordered.get_chemical_symbols()) != r_symbols:
             raise ValueError(f"Mapping failed to produce matching symbol order for structure {idx}")
         formed, broken = bond_changes(mapping, r_bonds, get_bonds(endpoint))
+        if use_identity and len(formed) + len(broken) > 6:
+            logger.warning(
+                "Detected %d bond changes (%d formed, %d broken) under input atom order for "
+                "structure %d; pass remap=True (or --remap-atoms) if atom indices are not "
+                "pre-matched.",
+                len(formed) + len(broken),
+                len(formed),
+                len(broken),
+                idx,
+            )
         formed_lists = _as_bond_lists(formed)
         broken_lists = _as_bond_lists(broken)
         endpoint_bond_lists.append((formed_lists, broken_lists))

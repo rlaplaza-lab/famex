@@ -629,3 +629,60 @@ class TestRunFrequencyCleanup:
 
         assert summary["is_clean"] is False
         assert summary["converged"] is True
+
+    def test_perturbs_before_attempt_1_when_already_force_converged(self, h2_equilibrium_molecule):
+        atoms = h2_equilibrium_molecule.copy()
+        # k=0.01 -> max force = 0.0074 <= fmax=0.05, so already_force_converged is True
+        atoms.calc = HarmonicCalculator(k=0.01)
+        start_pos = atoms.positions.copy()
+        explorer = MagicMock()
+        explorer.optimizer_kwargs = {}
+        explorer.ts_kwargs = {
+            "cleanup_frequency_max_attempts": 1,
+            "cleanup_frequency_steps": 2,
+        }
+        mode = np.array([0.0, 0.0, 1.0, 0.0, 0.0, -1.0]).reshape(6, 1).tolist()
+        explorer.calculate_frequencies.side_effect = [
+            {
+                "is_minimum": False,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 1},
+                "frequencies": [-250.0],
+                "normal_modes": mode,
+            },
+            {
+                "is_minimum": True,
+                "minima_analysis": {"n_significant_imaginary_frequencies": 0},
+                "frequencies": [250.0],
+                "normal_modes": mode,
+            },
+        ]
+
+        seen_pos: dict[str, np.ndarray] = {}
+
+        def _fake_opt_factory(target_atoms, **_kwargs):
+            seen_pos["pos"] = target_atoms.positions.copy()
+            opt = MagicMock()
+            opt.run.return_value = True
+            opt.get_number_of_steps.return_value = 2
+            opt.converged.return_value = True
+            return opt
+
+        with patch(
+            "famex.strategies.frequency_cleanup._get_local_optimizer_class",
+            return_value=_fake_opt_factory,
+        ):
+            _, _, total_steps, summary = run_frequency_cleanup(
+                atoms,
+                explorer,
+                target="minima",
+                fmax=0.05,
+                temperature=298.15,
+                verbose=0,
+                prepare_optimizer_kwargs=lambda _n, _e: {},
+                prepare_frequency_kwargs=None,
+            )
+
+        assert summary["is_clean"] is True
+        assert total_steps == 2
+        assert summary["attempts"][0]["perturbation"] == "mode"
+        assert not np.allclose(seen_pos["pos"], start_pos)

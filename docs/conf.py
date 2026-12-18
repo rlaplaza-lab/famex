@@ -51,6 +51,12 @@ autodoc_mock_imports = [
     "rdkit",
     "pysmiles",
     "aimnet",
+    "metatomic",
+    "metatomic_ase",
+    "metatomic_torchsim",
+    "torch_sim",
+    "psutil",
+    "tqdm",
 ]
 napoleon_numpy_docstring = True
 napoleon_google_docstring = False

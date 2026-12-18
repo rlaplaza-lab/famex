@@ -15,6 +15,7 @@ from ase.data import chemical_symbols
 from ase.io import read
 
 from famex.backends.constants import DEFAULT_EMBEDDER
+from famex.constraints.constants import MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
@@ -25,37 +26,141 @@ from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
 from famex.utils.hessian_ops import optional_int
 
 
-def _remap_constraints_for_order(constraints: Sequence[Any], inverse: list[int]) -> list[Any]:
-    """Remap supported atom-index constraints through ``inverse[old] = new``."""
+def _copy_managed_constraint_attrs(source: Any, target: Any) -> Any:
+    for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
+        if hasattr(source, attr):
+            setattr(target, attr, getattr(source, attr))
+    return target
+
+
+def _sync_info_comment_token(
+    info: dict[str, Any],
+    aliases: tuple[str, ...],
+    canonical_key: str,
+    value: int,
+) -> None:
+    comment = info.get("comment")
+    if not isinstance(comment, str) or not comment.strip():
+        return
+    pattern = re.compile(
+        rf"""(?<!\w)(?:{"|".join(re.escape(k) for k in aliases)})=(?:"[^"]*"|'[^']*'|[^\s"';,]+)"""
+        r"""(?=\s|$|["';,])""",
+        re.IGNORECASE,
+    )
+    replaced = False
+
+    def _repl(_match: re.Match[str]) -> str:
+        nonlocal replaced
+        if not replaced:
+            replaced = True
+            return f"{canonical_key}={value}"
+        return ""
+
+    updated = pattern.sub(_repl, comment)
+    if replaced:
+        info["comment"] = re.sub(r" {2,}", " ", updated).strip()
+
+
+def _remap_constraints_for_order(
+    constraints: Sequence[Any],
+    inverse: list[int],
+    atoms: Atoms | None = None,
+) -> list[Any]:
+    """Remap atom-index constraints through ``inverse[old] = new``."""
+    n_atoms = len(inverse)
+    order_list = [0] * n_atoms
+    for old_idx, new_idx in enumerate(inverse):
+        order_list[new_idx] = old_idx
+    ref_atoms = atoms if atoms is not None else Atoms(numbers=[1] * n_atoms)
+
     remapped: list[Any] = []
     for constraint in constraints:
-        if isinstance(constraint, FixAtoms):
-            new_indices = sorted(inverse[int(idx)] for idx in constraint.get_indices())
-            remapped.append(FixAtoms(indices=new_indices))
-        elif isinstance(constraint, FixInternals):
+        if isinstance(constraint, FixInternals):
+            raw_kwargs: dict[str, Any] = {}
+            if callable(getattr(constraint, "todict", None)):
+                raw_dict = constraint.todict()
+                if isinstance(raw_dict, dict) and isinstance(raw_dict.get("kwargs"), dict):
+                    raw_kwargs = raw_dict["kwargs"]
+
             bonds = [
-                [val, [inverse[int(i)] for i in idxs]] for val, idxs in (constraint.bonds or [])
+                [val, [inverse[int(i)] for i in idxs]]
+                for val, idxs in (raw_kwargs.get("bonds") or [])
             ]
-            angles = [
-                [val, [inverse[int(i)] for i in idxs]] for val, idxs in (constraint.angles or [])
+            if raw_kwargs.get("angles_deg"):
+                angles_deg = [
+                    [val, [inverse[int(i)] for i in idxs]] for val, idxs in raw_kwargs["angles_deg"]
+                ]
+            elif raw_kwargs.get("angles"):
+                angles_deg = [
+                    [float(np.degrees(val)), [inverse[int(i)] for i in idxs]]
+                    for val, idxs in raw_kwargs["angles"]
+                ]
+            else:
+                angles_deg = []
+
+            if raw_kwargs.get("dihedrals_deg"):
+                dihedrals_deg = [
+                    [val, [inverse[int(i)] for i in idxs]]
+                    for val, idxs in raw_kwargs["dihedrals_deg"]
+                ]
+            elif raw_kwargs.get("dihedrals"):
+                dihedrals_deg = [
+                    [float(np.degrees(val)), [inverse[int(i)] for i in idxs]]
+                    for val, idxs in raw_kwargs["dihedrals"]
+                ]
+            else:
+                dihedrals_deg = []
+
+            bondcombos = [
+                [
+                    val,
+                    [[inverse[int(term[0])], inverse[int(term[1])], *term[2:]] for term in terms],
+                ]
+                for val, terms in (raw_kwargs.get("bondcombos") or [])
             ]
-            dihedrals = [
-                [val, [inverse[int(i)] for i in idxs]] for val, idxs in (constraint.dihedrals or [])
-            ]
-            remapped.append(
-                FixInternals(
-                    bonds=bonds or None,
-                    angles_deg=None,
-                    dihedrals_deg=None,
-                    angles=angles or None,
-                    dihedrals=dihedrals or None,
-                    epsilon=getattr(constraint, "epsilon", 1e-7),
-                )
-            )
-        elif hasattr(constraint, "indices") and hasattr(constraint, "copy"):
-            cloned = copy.deepcopy(constraint)
-            with_new = [inverse[int(i)] for i in cloned.indices]
-            cloned.indices = with_new
+
+            fi_kwargs: dict[str, Any] = {
+                "epsilon": raw_kwargs.get("epsilon", getattr(constraint, "epsilon", 1e-7)),
+            }
+            if "mic" in raw_kwargs or hasattr(constraint, "mic"):
+                fi_kwargs["mic"] = bool(raw_kwargs.get("mic", getattr(constraint, "mic", False)))
+            if bonds:
+                fi_kwargs["bonds"] = bonds
+            if angles_deg:
+                fi_kwargs["angles_deg"] = angles_deg
+            if dihedrals_deg:
+                fi_kwargs["dihedrals_deg"] = dihedrals_deg
+            if bondcombos:
+                fi_kwargs["bondcombos"] = bondcombos
+            remapped.append(_copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
+            continue
+
+        cloned = (
+            constraint.copy()
+            if callable(getattr(constraint, "copy", None))
+            else copy.deepcopy(constraint)
+        )
+        _copy_managed_constraint_attrs(constraint, cloned)
+        shuffle = getattr(cloned, "index_shuffle", None)
+        if callable(shuffle):
+            try:
+                shuffle(ref_atoms, order_list)
+                remapped.append(cloned)
+                continue
+            except NotImplementedError:
+                pass
+            except IndexError:
+                continue
+
+        if hasattr(cloned, "indices"):
+            was_array = isinstance(cloned.indices, np.ndarray)
+            new_idxs = [inverse[int(i)] for i in cloned.indices]
+            cloned.indices = np.asarray(new_idxs, dtype=int) if was_array else new_idxs
+            remapped.append(cloned)
+        elif hasattr(cloned, "index"):
+            was_array = isinstance(cloned.index, np.ndarray)
+            new_idxs = [inverse[int(i)] for i in cloned.index]
+            cloned.index = np.asarray(new_idxs, dtype=int) if was_array else new_idxs
             remapped.append(cloned)
     return remapped
 
@@ -125,6 +230,16 @@ class Geometry(Atoms):
         self._mult = resolved_mult
         self._charge_explicit = charge_explicit
         self._mult_explicit = mult_explicit
+        if charge is not None and isinstance(getattr(self, "info", None), dict):
+            self.info["charge"] = resolved_charge
+            _sync_info_comment_token(self.info, ("charge",), "charge", resolved_charge)
+        if mult is not None and isinstance(getattr(self, "info", None), dict):
+            self.info["spin"] = resolved_mult
+            self.info.pop("mult", None)
+            self.info.pop("multiplicity", None)
+            _sync_info_comment_token(
+                self.info, ("spin", "mult", "multiplicity"), "spin", resolved_mult
+            )
         self._energy: float | None = None
         self._forces: np.ndarray | None = None
 
@@ -140,6 +255,9 @@ class Geometry(Atoms):
             raise ValueError(f"Invalid charge value: {value!r}")
         self._charge = parsed
         self._charge_explicit = True
+        if isinstance(getattr(self, "info", None), dict):
+            self.info["charge"] = parsed
+            _sync_info_comment_token(self.info, ("charge",), "charge", parsed)
 
     @property
     def mult(self) -> int:
@@ -153,6 +271,12 @@ class Geometry(Atoms):
             raise ValueError(f"Invalid spin multiplicity value: {value!r}")
         self._mult = parsed
         self._mult_explicit = True
+        if isinstance(getattr(self, "info", None), dict):
+            self.info["spin"] = parsed
+            self.info.pop("mult", None)
+            self.info.pop("multiplicity", None)
+            self.info.pop("spin_inferred", None)
+            _sync_info_comment_token(self.info, ("spin", "mult", "multiplicity"), "spin", parsed)
 
     @property
     def coords3d(self) -> np.ndarray:
@@ -243,7 +367,9 @@ class Geometry(Atoms):
             inverse[old] = new
 
         if self.constraints:
-            remapped_constraints = _remap_constraints_for_order(self.constraints, inverse)
+            remapped_constraints = _remap_constraints_for_order(
+                self.constraints, inverse, atoms=self
+            )
             if remapped_constraints:
                 geom.set_constraint(remapped_constraints)
 
@@ -352,6 +478,32 @@ def _parse_gaussian_float(token: str) -> float:
     return float(token.replace("D", "e").replace("d", "e"))
 
 
+def _looks_like_gaussian_coord_line(line: str) -> bool:
+    parts = line.strip().split()
+    if len(parts) == 4:
+        coord_tokens = parts[1:4]
+    elif len(parts) == 5:
+        try:
+            int(parts[1])
+        except ValueError:
+            return False
+        coord_tokens = parts[2:5]
+    else:
+        return False
+    sym = parts[0].strip()
+    if sym.isdigit():
+        if not (1 <= int(sym) < len(chemical_symbols)):
+            return False
+    elif sym.capitalize() not in chemical_symbols[1:]:
+        return False
+    try:
+        for tok in coord_tokens:
+            _parse_gaussian_float(tok)
+    except ValueError:
+        return False
+    return True
+
+
 def _parse_gaussian_input(
     filename: str | Path, *, require_opt_route: bool = True
 ) -> tuple[Geometry, str]:
@@ -386,8 +538,31 @@ def _parse_gaussian_input(
         route_end = route_start + len(route_lines)
     route_line = " ".join(route_lines)
 
-    if re.search(
-        r"\bopt\s*(?:=\s*\([^)]*\b(?:ts|saddle)\b[^)]*\)|=\s*(?:ts|saddle)\b|\([^)]*\b(?:ts|saddle)\b[^)]*\))",
+    higher_saddle_match = re.search(
+        r"\bopt\s*(?:=\s*\([^)]*\bsaddle\s*=\s*(\d+)\b[^)]*\)"
+        r"|=\s*saddle\s*=\s*(\d+)\b"
+        r"|\([^)]*\bsaddle\s*=\s*(\d+)\b[^)]*\))",
+        route_line,
+    )
+    higher_saddle_order = (
+        int(next(g for g in higher_saddle_match.groups() if g is not None))
+        if higher_saddle_match is not None
+        else None
+    )
+
+    if higher_saddle_order is not None and higher_saddle_order != 1:
+        if require_opt_route:
+            msg = (
+                f"Unsupported higher-order saddle={higher_saddle_order} in Gaussian route; "
+                "only first-order transition states ('opt=ts' or 'opt=(saddle=1)') and minima "
+                "('opt') are supported."
+            )
+            raise ValueError(msg)
+        job_type = f"saddle_{higher_saddle_order}"
+    elif re.search(
+        r"\bopt\s*(?:=\s*\([^)]*\b(?:ts|qst2|qst3|saddle(?:\s*=\s*1)?)\b(?!\s*=)[^)]*\)"
+        r"|=\s*(?:ts|qst2|qst3|saddle(?:\s*=\s*1)?)\b(?!\s*=)"
+        r"|\([^)]*\b(?:ts|qst2|qst3|saddle(?:\s*=\s*1)?)\b(?!\s*=)[^)]*\))",
         route_line,
     ):
         job_type = "transition_state"
@@ -399,22 +574,35 @@ def _parse_gaussian_input(
         msg = "Could not determine job type. Route line must contain 'opt' or 'opt=ts'."
         raise ValueError(msg)
 
-    idx = route_end + 1
-    while idx < len(lines) and not lines[idx].strip():
-        idx += 1
-    while idx < len(lines) and lines[idx].strip():
-        idx += 1
-    while idx < len(lines) and not lines[idx].strip():
-        idx += 1
+    title_start = route_end + 1
+    while title_start < len(lines) and not lines[title_start].strip():
+        title_start += 1
+    title_end = title_start
+    while title_end < len(lines) and lines[title_end].strip():
+        title_end += 1
+    mol_start = title_end
+    while mol_start < len(lines) and not lines[mol_start].strip():
+        mol_start += 1
 
     charge_mult_line_index = -1
-    for scan_start in (idx, route_end + 1):
-        for i in range(scan_start, len(lines)):
+    if mol_start < len(lines):
+        # Standard Gaussian layout: blank line separates title block from molecule specification.
+        # Never scan back into the title block so a two-integer title line is not misparsed.
+        for i in range(mol_start, len(lines)):
+            if not lines[i].strip():
+                break
             if _is_charge_mult_line(lines[i]):
                 charge_mult_line_index = i
                 break
-        if charge_mult_line_index != -1:
-            break
+    else:
+        # Compact layout without blank line after title: first non-blank line is title.
+        for i in range(title_start + 1, title_end):
+            if _is_charge_mult_line(lines[i]) and (
+                i + 1 >= title_end or _looks_like_gaussian_coord_line(lines[i + 1])
+            ):
+                charge_mult_line_index = i
+                break
+
     if charge_mult_line_index == -1:
         msg = "Could not find charge and multiplicity line."
         raise ValueError(msg)
@@ -426,23 +614,29 @@ def _parse_gaussian_input(
         raise ValueError(f"Invalid spin multiplicity in Gaussian input: {multiplicity}")
 
     coord_lines = lines[charge_mult_line_index + 1 :]
-    symbols = []
-    positions = []
+    symbols: list[str] = []
+    positions: list[list[float]] = []
+    frozen_indices: list[int] = []
     for line in coord_lines:
         parts = line.strip().split()
         if not parts:
             break
+        freeze_flag = 0
         if len(parts) == 4:
-            symbol_token = parts[0]
+            symbol_token = parts[0].strip()
             coord_tokens = parts[1:4]
         elif len(parts) == 5:
             try:
-                int(parts[1])
+                freeze_flag = int(parts[1])
             except ValueError:
                 break
-            symbol_token = parts[0]
+            symbol_token = parts[0].strip()
             coord_tokens = parts[2:5]
         else:
+            break
+        try:
+            pos = [_parse_gaussian_float(p) for p in coord_tokens]
+        except ValueError:
             break
         if symbol_token.isdigit():
             atomic_num = int(symbol_token)
@@ -451,12 +645,15 @@ def _parse_gaussian_input(
             else:
                 msg = f"Invalid atomic number in Gaussian input: {symbol_token!r}"
                 raise ValueError(msg)
-        try:
-            pos = [_parse_gaussian_float(p) for p in coord_tokens]
-        except ValueError:
-            break
+        else:
+            symbol_token = symbol_token.capitalize()
+            if symbol_token not in chemical_symbols[1:]:
+                msg = f"Invalid element symbol in Gaussian input: {parts[0]!r}"
+                raise ValueError(msg)
         if not all(np.isfinite(pos)):
             raise ValueError("Gaussian input contains non-finite atomic coordinates.")
+        if freeze_flag == -1:
+            frozen_indices.append(len(symbols))
         symbols.append(symbol_token)
         positions.append(pos)
 
@@ -466,6 +663,8 @@ def _parse_gaussian_input(
 
     atoms = Atoms(symbols=symbols, positions=positions)
     geom = Geometry(ase_atoms=atoms, charge=charge, mult=multiplicity)
+    if frozen_indices:
+        geom.set_constraint(FixAtoms(indices=frozen_indices))
     geom.info["charge"] = charge
     geom.info["spin"] = multiplicity
     return geom, job_type

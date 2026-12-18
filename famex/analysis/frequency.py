@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 from numpy.typing import NDArray
 
 from famex.analysis.hessian import HessianCalculator
@@ -30,6 +31,7 @@ from famex.analysis.quasiharmonic import harmonic_zero_point_energy_ev
 from famex.analysis.symmetry import finalize_assembled_hessian, unwrap_symmetry_calculator
 from famex.analysis.thermodynamics import ThermodynamicProperties
 from famex.analysis.utils import (
+    compute_soft_constraint_hessian,
     displaced_atoms,
     get_calculator_property,
     has_calculator_property,
@@ -37,7 +39,7 @@ from famex.analysis.utils import (
 )
 from famex.analysis.validation import validate_hessian
 from famex.utils.calculation_errors import CALCULATION_ERRORS
-from famex.utils.hessian_ops import frequencies_from_hessian
+from famex.utils.hessian_ops import coerce_square_hessian_shape, frequencies_from_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import FAMEXError
 
@@ -110,6 +112,8 @@ class FrequencyAnalysis:
         nfree: int | None = None,
         indices: list[int] | None = None,
         verbose: int = 1,
+        *,
+        include_soft_constraints: bool = True,
     ) -> None:
         if len(atoms) == 0:
             msg = "Atoms object must contain at least one atom"
@@ -118,13 +122,28 @@ class FrequencyAnalysis:
             msg = f"delta must be positive and finite, got {delta}"
             raise ValueError(msg)
 
-        self.atoms = atoms
+        self._orig_constraints = list(atoms.constraints)
+        self._include_soft_constraints = bool(include_soft_constraints)
+        self.atoms = atoms.copy()
         self.calculator = calculator
         self.atoms.calc = calculator
         self.delta = float(delta)
         self.richardson = richardson
         self.delta2 = delta2
-        self.indices = validate_indices(atoms, indices)
+        if indices is None and self._orig_constraints:
+            fixed_set: set[int] = set()
+            for constraint in self._orig_constraints:
+                if isinstance(constraint, FixAtoms):
+                    for idx in np.asarray(constraint.get_indices(), dtype=int).ravel():
+                        if 0 <= int(idx) < len(atoms):
+                            fixed_set.add(int(idx))
+            if 0 < len(fixed_set) < len(atoms):
+                free_indices = [i for i in range(len(atoms)) if i not in fixed_set]
+                self.indices = validate_indices(atoms, free_indices)
+            else:
+                self.indices = validate_indices(atoms, None)
+        else:
+            self.indices = validate_indices(atoms, indices)
         self.verbose = verbose
         max_nfree = 3 * len(self.indices)
         if nfree is not None:
@@ -265,6 +284,7 @@ class FrequencyAnalysis:
             if method == "direct_frequencies":
                 self._hessian = None
                 self._direct_frequencies = self._calculate_direct_frequencies()
+                self._frequencies = normalize_frequencies_cm1(self._direct_frequencies)
                 self._is_calculated = True
                 return None
 
@@ -286,6 +306,17 @@ class FrequencyAnalysis:
                 self._hessian = hessian_calc.calculate_numerical_hessian()
 
         assert self._hessian is not None
+        if self._include_soft_constraints:
+            active_constraints = (
+                self.atoms.constraints if self.atoms.constraints else self._orig_constraints
+            )
+            soft_h = compute_soft_constraint_hessian(
+                self.atoms,
+                indices=self.indices,
+                constraints=active_constraints,
+            )
+            if soft_h is not None:
+                self._hessian = self._hessian + soft_h
         warn = not self._hessian_validation_warned
         kwargs: dict[str, Any] = {
             "warn_on_issues": warn,
@@ -425,31 +456,50 @@ class FrequencyAnalysis:
 
         return symmetrized
 
+    def _finalize_assembled_hessian(self, hessian: np.ndarray) -> np.ndarray:
+        return finalize_assembled_hessian(
+            self.atoms,
+            hessian,
+            calculator=self.calculator,
+            indices=self.indices,
+        )
+
     def _calculate_direct_frequencies(self) -> np.ndarray:
         return cast(
             NDArray[np.float64],
             get_calculator_property(self.calculator, "frequencies", self.atoms),
         )
 
-    def _calculate_direct_hessian(self) -> np.ndarray:
+    def _calculate_raw_direct_hessian(self) -> np.ndarray:
         hessian = np.asarray(
             get_calculator_property(self.calculator, "hessian", self.atoms),
             dtype=np.float64,
         )
         n_atoms = len(self.atoms)
+        n_subset = len(self.indices)
         expected_full = (3 * n_atoms, 3 * n_atoms)
-        expected_subset = (3 * len(self.indices), 3 * len(self.indices))
+        expected_subset = (3 * n_subset, 3 * n_subset)
 
-        if len(self.indices) < n_atoms and hessian.shape == expected_subset:
-            return hessian
-        if hessian.size == expected_full[0] * expected_full[1]:
-            hessian = hessian.reshape(expected_full)
-        elif hessian.shape != expected_full:
+        if n_subset < n_atoms and hessian.size == expected_subset[0] * expected_subset[1]:
+            try:
+                return np.asarray(
+                    coerce_square_hessian_shape(hessian, n_subset),
+                    dtype=np.float64,
+                )
+            except ValueError:
+                pass
+
+        try:
+            hessian = np.asarray(
+                coerce_square_hessian_shape(hessian, n_atoms),
+                dtype=np.float64,
+            )
+        except ValueError as exc:
             msg = (
                 f"Analytical Hessian shape {hessian.shape} does not match "
                 f"full {expected_full} or subset {expected_subset}"
             )
-            raise ValueError(msg)
+            raise ValueError(msg) from exc
 
         if list(self.indices) == list(range(n_atoms)):
             return hessian
@@ -460,10 +510,14 @@ class FrequencyAnalysis:
         )
         return np.asarray(hessian[np.ix_(coords, coords)], dtype=np.float64)
 
+    def _calculate_direct_hessian(self) -> np.ndarray:
+        raw_hessian = self._calculate_raw_direct_hessian()
+        return self._finalize_assembled_hessian(raw_hessian)
+
     def _calculate_hessian_autoselect(self) -> np.ndarray:
         if has_calculator_property(self.calculator, "hessian"):
             try:
-                analytical_hessian = self._calculate_direct_hessian()
+                analytical_hessian = self._calculate_raw_direct_hessian()
                 if np.any(np.isnan(analytical_hessian)) or np.any(np.isinf(analytical_hessian)):
                     logger.warning(
                         "Analytical Hessian contains NaN/Inf, falling back to finite differences"
@@ -478,12 +532,7 @@ class FrequencyAnalysis:
                         )
                     else:
                         logger.info("Using analytical Hessian")
-                        return finalize_assembled_hessian(
-                            self.atoms,
-                            analytical_hessian,
-                            calculator=self.calculator,
-                            indices=self.indices,
-                        )
+                        return self._finalize_assembled_hessian(analytical_hessian)
             except CALCULATION_ERRORS as e:
                 logger.warning("Analytical Hessian failed: %s, falling back to FD", e)
 
@@ -558,6 +607,18 @@ class FrequencyAnalysis:
 
         """
         if self._hessian is None:
+            if self._frequencies is not None or self._direct_frequencies is not None:
+                if self._frequencies is None:
+                    self._frequencies = normalize_frequencies_cm1(
+                        cast(np.ndarray, self._direct_frequencies)
+                    )
+                self._is_calculated = True
+                modes_fallback = (
+                    self._normal_modes
+                    if self._normal_modes is not None
+                    else np.zeros((0, len(self.atoms), 3), dtype=np.float64)
+                )
+                return self._frequencies, modes_fallback
             msg = "Hessian not calculated. Call calculate_hessian() first."
             raise FAMEXError(msg)
 
@@ -966,13 +1027,8 @@ class FrequencyAnalysis:
             concentration=concentration,
         )
         complete = thermo_props.calculate_complete_thermodynamics()
-        # contributions["zero_point"] is 0 for Grimme (ZPE folded into enthalpy_vib).
         internal_energy = complete["enthalpy_vib"] + complete["contributions"]["zero_point"]
-        zero_point_energy = (
-            complete["zpe"]
-            if thermo_props.qh_handler.method != "grimme"
-            else thermo_props.calculate_zero_point_energy()
-        )
+        zero_point_energy = complete["zpe"]
 
         report: dict[str, Any] = {
             "temperature": temperature,

@@ -13,15 +13,19 @@ import famex
 from famex.cli import main
 from famex.core.file_io import write_atoms_safely
 from famex.embed.bounds import _smooth, torsion_distance
-from famex.embed.cleanup import _UFFModel
+from famex.embed.cleanup import (
+    _chiral_volume_energy,
+    _improper_planar_energy,
+    _nonbonded_energy,
+    _torsion_energy,
+    _UFFModel,
+)
 from famex.embed.dgeom import _classical_mds, embed_coordinates
-from famex.embed.parse import parse_smiles
+from famex.embed.parse import ChiralCenter, EZBond, MolGraph, parse_smiles
 from famex.embed.typing import AtomParams, angle_force_constant, assign_parameters, bond_length
 from famex.io.geometry import Geometry
 from famex.io.structure_load import load_structure_or_smiles
 from tests.helpers import min_geometry_distance
-
-pytest.importorskip("pysmiles")
 
 
 def _symbols(atoms: Geometry) -> list[str]:
@@ -30,35 +34,6 @@ def _symbols(atoms: Geometry) -> list[str]:
 
 def _dist(atoms: Geometry, i: int, j: int) -> float:
     return float(np.linalg.norm(atoms.positions[i] - atoms.positions[j]))
-
-
-def _closed_form_bond(r_i: float, chi_i: float, r_j: float, chi_j: float, order: float) -> float:
-    lam = 0.1332
-    rij = r_i + r_j
-    if abs(order - 1.0) > 1e-8:
-        rij -= lam * (r_i + r_j) * math.log(order)
-    denom = chi_i * r_i + chi_j * r_j
-    ren = r_i * r_j * (math.sqrt(chi_i) - math.sqrt(chi_j)) ** 2 / denom
-    return rij - ren
-
-
-def _closed_form_angle_k(
-    z_i: float, z_k: float, r_ij: float, r_jk: float, theta_deg: float
-) -> float:
-    k_scale = 664.12
-    theta = math.radians(theta_deg)
-    cos_t = math.cos(theta)
-    rik2 = r_ij * r_ij + r_jk * r_jk - 2.0 * r_ij * r_jk * cos_t
-    rik = math.sqrt(rik2)
-    return (
-        k_scale
-        * z_i
-        * z_k
-        / rik**5
-        * r_ij
-        * r_jk
-        * (3.0 * r_ij * r_jk * (1.0 - cos_t * cos_t) - rik2 * cos_t)
-    )
 
 
 def _parsed_volume(geom: Geometry, center: int, neighbors: tuple[int, int, int, int]) -> float:
@@ -91,26 +66,129 @@ def _assert_numeric_gradient(smiles: str) -> None:
 
 class TestUFFParameters:
     def test_single_bond_lengths(self) -> None:
-        carbon = AtomParams("C_3", 6, 0.757, 109.471, 3.851, 0.105, 1.912, 5.343, 4)
+        # Reference UFF bond lengths from Rappé et al., J. Am. Chem. Soc. 1992, 114, 10024
+        carbon_sp3 = AtomParams("C_3", 6, 0.757, 109.471, 3.851, 0.105, 1.912, 5.343, 4)
+        carbon_ar = AtomParams("C_R", 6, 0.729, 120.0, 3.851, 0.105, 1.912, 5.343, 3)
         alkene = AtomParams("C_2", 6, 0.732, 120.0, 3.851, 0.105, 1.912, 5.343, 3)
         hydrogen = AtomParams("H_", 1, 0.354, 180.0, 2.886, 0.044, 0.712, 4.528, 1)
         oxygen = AtomParams("O_3", 8, 0.658, 104.51, 3.500, 0.060, 2.300, 8.741, 2)
-        assert bond_length(carbon, carbon, 1.0) == pytest.approx(
-            _closed_form_bond(0.757, 5.343, 0.757, 5.343, 1.0)
-        )
-        assert bond_length(alkene, alkene, 2.0) == pytest.approx(
-            _closed_form_bond(0.732, 5.343, 0.732, 5.343, 2.0)
-        )
-        assert bond_length(oxygen, hydrogen, 1.0) == pytest.approx(
-            _closed_form_bond(0.658, 8.741, 0.354, 4.528, 1.0)
-        )
+        assert bond_length(carbon_sp3, carbon_sp3, 1.0) == pytest.approx(1.514, abs=1e-4)
+        assert bond_length(carbon_ar, carbon_ar, 1.5) == pytest.approx(1.3793, abs=5e-4)
+        assert bond_length(alkene, alkene, 2.0) == pytest.approx(1.3288, abs=5e-4)
+        assert bond_length(oxygen, hydrogen, 1.0) == pytest.approx(0.9903, abs=5e-4)
 
     def test_linear_angle_constant(self) -> None:
         linear = angle_force_constant(1.912, 1.912, 1.2, 1.2, 180.0)
         near = angle_force_constant(1.912, 1.912, 1.2, 1.2, 179.0)
-        assert linear == pytest.approx(_closed_form_angle_k(1.912, 1.912, 1.2, 1.2, 180.0))
-        assert near == pytest.approx(_closed_form_angle_k(1.912, 1.912, 1.2, 1.2, 179.0))
+        assert linear > 0.0
+        assert linear == pytest.approx(252.9013, abs=1e-2)
         assert abs(linear - near) < 1.0
+
+    def test_uff_model_all_terms_match_central_finite_differences(self) -> None:
+        """Verify _UFFModel.energy_grad against FD across bond/angle/torsion/improper/LJ/chiral."""
+        graph = MolGraph(
+            elements=["F", "C", "C", "C", "H", "Cl", "F", "H", "H"],
+            numbers=[9, 6, 6, 6, 1, 17, 9, 1, 1],
+            charges=[0] * 9,
+            aromatic=[False] * 9,
+            bond_orders={
+                (0, 1): 1.0,
+                (1, 2): 2.0,
+                (1, 4): 1.0,
+                (2, 3): 1.0,
+                (2, 8): 1.0,
+                (3, 5): 1.0,
+                (3, 6): 1.0,
+                (3, 7): 1.0,
+            },
+            chiral=[ChiralCenter(center=3, neighbors=(2, 6, 5, 7))],
+            ez=[EZBond(ligand_a=0, anchor_a=1, anchor_b=2, ligand_b=3, kind="trans")],
+            total_charge=0,
+            multiplicity=1,
+            implicit_h=[0] * 9,
+            atom_maps=[0] * 9,
+        )
+        params = assign_parameters(graph)
+        model = _UFFModel(graph, params)
+        assert model.bond_i.size == 8
+        assert model.ang_i.size == 12
+        assert model.tor_i.size == 4
+        assert model.imp_c.size == 2
+        assert model.chi_a.size == 1
+        assert model.pair_i.size == 6
+
+        coords = np.array(
+            [
+                [-0.68, 1.15, 0.18],
+                [0.00, 0.00, 0.00],
+                [1.36, 0.00, 0.00],
+                [2.12, -1.22, 0.35],
+                [-0.55, -0.94, -0.10],
+                [3.65, -1.35, -0.15],
+                [1.60, -2.40, -0.10],
+                [2.12, -1.22, 1.45],
+                [1.92, 0.93, -0.15],
+            ],
+            dtype=float,
+        )
+        scratch = np.zeros_like(coords)
+        assert (
+            _torsion_energy(
+                coords,
+                scratch,
+                model.tor_i,
+                model.tor_j,
+                model.tor_k,
+                model.tor_l,
+                model.tor_v2,
+                model.tor_v1,
+                model.tor_v1_sign,
+            )
+            > 0.0
+        )
+        assert (
+            _improper_planar_energy(
+                coords, scratch, model.imp_c, model.imp_a, model.imp_b, model.imp_d
+            )
+            > 0.0
+        )
+        assert (
+            _chiral_volume_energy(
+                coords,
+                scratch,
+                model.chi_a,
+                model.chi_b,
+                model.chi_c,
+                model.chi_d,
+                model.chi_vmin,
+            )
+            > 0.0
+        )
+        assert (
+            _nonbonded_energy(
+                coords,
+                scratch,
+                model.pair_i,
+                model.pair_j,
+                model.pair_x,
+                model.pair_d,
+                model.pair_w,
+            )
+            != 0.0
+        )
+
+        x = coords.reshape(-1).copy()
+        _energy, grad = model.energy_grad(x)
+        eps = 1e-6
+        numeric = np.zeros_like(grad)
+        for idx in range(len(x)):
+            x[idx] += eps
+            e_plus, _ = model.energy_grad(x)
+            x[idx] -= 2.0 * eps
+            e_minus, _ = model.energy_grad(x)
+            x[idx] += eps
+            numeric[idx] = (e_plus - e_minus) / (2.0 * eps)
+        np.testing.assert_allclose(grad, numeric, rtol=1e-4, atol=1e-4)
 
     def test_torsion_distances(self) -> None:
         cis = torsion_distance(1.5, 1.34, 1.5, 120.0, 120.0, 0.0)
@@ -147,6 +225,10 @@ class TestUFFParameters:
 
 
 class TestEmbedMolecules:
+    @pytest.fixture(autouse=True)
+    def _require_pysmiles(self) -> None:
+        pytest.importorskip("pysmiles")
+
     def test_water_geometry(self) -> None:
         geom = famex.smiles_to_atoms("O", seed=0)
         assert isinstance(geom, Geometry)
@@ -388,6 +470,7 @@ class TestEmbedMolecules:
 
 class TestEmbedCLI:
     def test_smiles_api_writes_xyz(self, tmp_path) -> None:
+        pytest.importorskip("pysmiles")
         out = tmp_path / "ethanol.xyz"
         geom = famex.smiles_to_atoms("CCO", seed=0)
         write_atoms_safely(geom, out)
@@ -396,6 +479,7 @@ class TestEmbedCLI:
         assert len(loaded) == 9
 
     def test_minima_accepts_smiles_and_rejects_missing_files(self) -> None:
+        pytest.importorskip("pysmiles")
         runner = CliRunner()
         dry = runner.invoke(
             main,

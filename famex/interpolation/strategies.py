@@ -164,10 +164,16 @@ class GeodesicInterpolation(InterpolationStrategy):
             (1.0 - (i / (npoints - 1))) * start_dists + (i / (npoints - 1)) * end_dists
             for i in range(npoints)
         ]
-        _break_collinear_symmetry(path, targets)
+        seeded_path = [np.asarray(c, dtype=float).copy() for c in path]
+        _break_collinear_symmetry(seeded_path, targets)
 
         for i in range(1, npoints - 1):
-            path[i] = self._refine_coordinates(path[i], targets[i])
+            step_frac = 1.0 / (npoints - i)
+            continuation_seed: np.ndarray = (1.0 - step_frac) * path[i - 1] + step_frac * end
+            sym_delta: np.ndarray = seeded_path[i] - (
+                (1.0 - step_frac) * seeded_path[i - 1] + step_frac * end
+            )
+            path[i] = self._refine_coordinates(continuation_seed + sym_delta, targets[i])
 
         return path
 

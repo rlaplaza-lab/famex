@@ -14,26 +14,28 @@ from famex.strategies.helpers import (
 class TestValidateTSStructure:
     """Tests for validate_ts_structure function."""
 
-    def test_validate_ts_structure_with_valid_ts(self, mock_backend, water_dissociation_ts_guess):
-        """Test validate_ts_structure with a structure that has 1 imaginary frequency."""
-        # Create a TS-like structure (highly distorted)
-        atoms = water_dissociation_ts_guess.copy()
-        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
-        atoms.calc = mock_backend
+    def test_validate_ts_structure_with_valid_ts(self):
+        """Test validate_ts_structure with an analytical 1-imaginary-mode saddle."""
+        from ase import Atoms
 
-        # Mock the frequency analysis to return a TS
+        from tests.helpers import QuadraticCalculator
+
+        atoms = Atoms("H2", positions=[[0.0, 0.0, -0.37], [0.0, 0.0, 0.37]])
+        atoms.calc = QuadraticCalculator(k=-4.0)
+        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
+
         result = validate_ts_structure(atoms, explorer, threshold=50.0)
 
         assert isinstance(result, dict)
-        assert "is_transition_state" in result
-        assert "n_imaginary_frequencies" in result
-        assert "assessment" in result
+        assert result["is_transition_state"] is True
+        assert result["n_imaginary_frequencies"] == 1
+        assert len(result["imaginary_frequencies"]) == 1
+        assert result["imaginary_frequencies"][0] < -50.0
 
     def test_validate_ts_structure_without_calculator(self, water_dissociation_ts_guess):
         """Test validate_ts_structure attaches calculator if missing."""
         atoms = water_dissociation_ts_guess.copy()
         explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
-        # Don't attach calculator - should be attached automatically
 
         result = validate_ts_structure(atoms, explorer, threshold=50.0)
 
@@ -68,21 +70,23 @@ class TestValidateTSStructure:
         assert isinstance(freq, FrequencyAnalysis)
         assert freq._hessian is not None
 
-    def test_validate_ts_structure_with_invalid_structure(
-        self, mock_backend, h2_equilibrium_molecule
-    ):
-        """Test validate_ts_structure with structure that has no imaginary frequencies."""
-        # Create a minimum-like structure
-        atoms = h2_equilibrium_molecule.copy()
-        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
-        atoms.calc = mock_backend
+    def test_validate_ts_structure_with_invalid_structure(self, h2_equilibrium_molecule, water_c2v):
+        """Test validate_ts_structure rejects minima (0 imag) and higher-order saddles (3 imag)."""
+        from tests.helpers import QuadraticCalculator
 
-        result = validate_ts_structure(atoms, explorer, threshold=50.0)
+        minimum = h2_equilibrium_molecule.copy()
+        minimum.calc = QuadraticCalculator(k=4.0)
+        explorer_min = Explorer(minimum, backend="mock", target="ts", strategy="local")
+        res_min = validate_ts_structure(minimum, explorer_min, threshold=50.0)
+        assert res_min["is_transition_state"] is False
+        assert res_min["n_imaginary_frequencies"] == 0
 
-        assert isinstance(result, dict)
-        # Should not be a TS (no imaginary frequencies)
-        # The exact value depends on the mock calculator, but structure should be invalid
-        assert "is_transition_state" in result
+        multi_saddle = water_c2v.copy()
+        multi_saddle.calc = QuadraticCalculator(k=-4.0)
+        explorer_multi = Explorer(multi_saddle, backend="mock", target="ts", strategy="local")
+        res_multi = validate_ts_structure(multi_saddle, explorer_multi, threshold=50.0)
+        assert res_multi["is_transition_state"] is False
+        assert res_multi["n_imaginary_frequencies"] == 3
 
 
 class TestValidateTSOptimizationSetup:

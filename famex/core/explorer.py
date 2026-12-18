@@ -34,6 +34,9 @@ from famex.io.modes import write_vibrational_modes
 from famex.io.reaction import load_reaction_endpoints
 from famex.optimizers.constants import DEFAULT_MODE_AMPLITUDE, DEFAULT_MODE_FRAMES
 from famex.strategies.helpers import (
+    FORBIDDEN_BACKENDS_FOR_TS,
+    FORBIDDEN_OPTIMIZERS_FOR_TS,
+    RFO_OPTIMIZER_ALIASES,
     SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES,
     SELLA_ANALYTICAL_ALIASES,
     TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
@@ -93,8 +96,7 @@ class Explorer:
         Name of the specific model to use. If None, uses backend defaults.
     model_path : str, optional
         Path to a local model file (supported by ``aimnet2`` and ``pet``;
-        ignored with a warning for other backends; ``aimnet2`` requires a safe
-        relative path under the working directory).
+        ignored with a warning for other backends).
     device : str, optional
         Device for computations ("cpu" or "cuda"). For MLIP backends, defaults
         to CUDA when available. TBLite and PySCF are CPU-only and raise if CUDA
@@ -229,15 +231,16 @@ class Explorer:
             labels = [f"structure {i}" for i in range(len(self.atoms_list))]
             require_compatible_structures(self.atoms_list, labels)
 
-        self.backend = backend
-        self.model_name = model_name
-        self.model_path = model_path
-        self.device = resolve_backend_device(backend, device)
-        self.default_charge = default_charge
-        self.default_spin = default_spin
-        self.task_name = task_name
-        self.dftd3_functional = dftd3_functional
-        self.verbose = verbose
+        self._requested_device: str | None = device
+        self._backend = backend
+        self._model_name = model_name
+        self._model_path = model_path
+        self._device = resolve_backend_device(backend, device)
+        self._default_charge = default_charge
+        self._default_spin = default_spin
+        self._task_name = task_name
+        self._dftd3_functional = dftd3_functional
+        self._verbose = verbose
 
         # Initialize performance profiler if requested
         self._profile_enabled = bool(profile)
@@ -270,6 +273,8 @@ class Explorer:
             point_group=point_group,
             primary=symmetry_tolerance,
         )
+        if self._symmetry_policy.enabled and self._symmetry_policy.point_group is not None:
+            self.atoms_list = [self._clone_input_atoms(a) for a in self.atoms_list]
         self.molecular_symmetry = MolecularSymmetry(
             self._symmetry_policy,
             atoms_list=self.atoms_list,
@@ -280,7 +285,7 @@ class Explorer:
             backend=backend,
             model_name=model_name,
             model_path=model_path,
-            device=self.device,
+            device=self._device,
             default_charge=default_charge,
             default_spin=default_spin,
             verbose=verbose,
@@ -292,12 +297,146 @@ class Explorer:
             constraints_spec=constraints,
         )
 
+    @staticmethod
+    def _clone_input_atoms(atoms: Atoms) -> Atoms:
+        """Clone an input ``Atoms`` or ``Geometry`` before in-place symmetry projection."""
+        copied: Atoms = atoms.copy()
+        if atoms.calc is not None:
+            copied.calc = atoms.calc
+        if not isinstance(atoms, Geometry):
+            own_dict = getattr(atoms, "__dict__", {})
+            for attr in ("charge", "mult", "_charge_explicit", "_mult_explicit"):
+                if attr in own_dict:
+                    setattr(copied, attr, getattr(atoms, attr))
+        return copied
+
+    # --- Synchronized Configuration Properties ---
+
+    @property
+    def backend(self) -> str:
+        return self._backend
+
+    @backend.setter
+    def backend(self, value: str) -> None:
+        resolved_device = resolve_backend_device(value, self._requested_device)
+        self._backend = value
+        self._device = resolved_device
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.backend = value
+            cm.device = resolved_device
+            cm._model_info_printed = False
+
+    @property
+    def model_name(self) -> str | None:
+        return self._model_name
+
+    @model_name.setter
+    def model_name(self, value: str | None) -> None:
+        self._model_name = value
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.model_name = value
+            cm._model_info_printed = False
+
+    @property
+    def model_path(self) -> str | None:
+        return self._model_path
+
+    @model_path.setter
+    def model_path(self, value: str | None) -> None:
+        self._model_path = value
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.model_path = value
+            cm._model_info_printed = False
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    @device.setter
+    def device(self, value: str | None) -> None:
+        resolved = resolve_backend_device(self._backend, value)
+        self._requested_device = value
+        self._device = resolved
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.device = resolved
+            cm._model_info_printed = False
+
+    @property
+    def default_charge(self) -> int:
+        return self._default_charge
+
+    @default_charge.setter
+    def default_charge(self, value: int) -> None:
+        self._default_charge = value
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.default_charge = value
+            cm.reset_structure_warnings()
+
+    @property
+    def default_spin(self) -> int:
+        return self._default_spin
+
+    @default_spin.setter
+    def default_spin(self, value: int) -> None:
+        self._default_spin = value
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.default_spin = value
+            cm.reset_structure_warnings()
+
+    @property
+    def task_name(self) -> str | None:
+        return self._task_name
+
+    @task_name.setter
+    def task_name(self, value: str | None) -> None:
+        self._task_name = value
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.task_name = value
+            cm._model_info_printed = False
+            cm.reset_structure_warnings()
+
+    @property
+    def dftd3_functional(self) -> str | None:
+        return self._dftd3_functional
+
+    @dftd3_functional.setter
+    def dftd3_functional(self, value: str | None) -> None:
+        self._dftd3_functional = value
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.dftd3_functional = value
+            cm._model_info_printed = False
+
+    @property
+    def verbose(self) -> int:
+        return self._verbose
+
+    @verbose.setter
+    def verbose(self, value: int) -> None:
+        self._verbose = value
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            cm.verbose = value
+
     # --- Calculator & Constraints Management ---
 
     @property
     def constraints(self) -> str | list[Any] | None:
         """Active constraint specification configured on this Explorer."""
         return self.constraint_manager.constraints_spec
+
+    @constraints.setter
+    def constraints(self, value: str | list[Any] | None) -> None:
+        self.constraint_manager.constraints_spec = value
+        for atoms in self.atoms_list:
+            self.constraint_manager.apply_constraints(atoms)
 
     def _get_effective_optimizer(self) -> str:
         """Get effective optimizer name after applying defaults."""
@@ -424,7 +563,30 @@ class Explorer:
         strategy_class = REGISTRY.get(strategy_name)
         metadata = strategy_class.metadata
         effective_optimizer = self._get_effective_optimizer()
-        if metadata.name == "path:interpolate":
+
+        valid = True
+        invalid_reasons: list[str] = []
+        if metadata.target == "ts" and self.backend.lower() in FORBIDDEN_BACKENDS_FOR_TS:
+            valid = False
+            invalid_reasons.append(f"Backend '{self.backend}' is not supported for target='ts'")
+        if metadata.target == "ts" and effective_optimizer in FORBIDDEN_OPTIMIZERS_FOR_TS:
+            valid = False
+            invalid_reasons.append(
+                f"Optimizer '{effective_optimizer}' is not supported for target='ts'"
+            )
+        if (
+            metadata.target == "minima" or metadata.name == "path:irc"
+        ) and effective_optimizer in RFO_OPTIMIZER_ALIASES:
+            valid = False
+            scope = "strategy='irc'" if metadata.name == "path:irc" else "target='minima'"
+            invalid_reasons.append(
+                f"Optimizer '{effective_optimizer}' is a TS saddle optimizer "
+                f"and is not supported for {scope}"
+            )
+
+        if invalid_reasons:
+            notes = "; ".join(invalid_reasons)
+        elif metadata.name == "path:interpolate":
             notes = "Path interpolation only (no local optimizer)"
         elif metadata.name in {"path:neb", "path:cineb"}:
             notes = "Will use Band FIRE path optimizer"
@@ -436,7 +598,7 @@ class Explorer:
             "strategy": metadata.strategy,
             "strategy_key": strategy_name,
             "runner": strategy_class.__name__,
-            "valid": True,
+            "valid": valid,
             "strategy_type": (
                 "multi-structure" if metadata.requires_multiple_structures else "local"
             ),
@@ -519,10 +681,21 @@ class Explorer:
                 call_kwargs["cleanup_frequencies"] = cleanup_frequencies
             else:
                 call_kwargs.setdefault("cleanup_frequencies", self.cleanup_frequencies)
-            result = runner(self.atoms_list, **call_kwargs)
+            if self.profiler is not None:
+                self.profiler.snapshot_memory()
+                with self.profiler.profile_section("custom_runner"):
+                    result = runner(self.atoms_list, **call_kwargs)
+                self.profiler.snapshot_memory()
+            else:
+                result = runner(self.atoms_list, **call_kwargs)
             if isinstance(result, dict):
+                if self.profiler is not None and "performance" not in result:
+                    result["performance"] = self.profiler.get_summary()
                 return result
-            return {"optimized_atoms": result, "strategy": "custom"}
+            custom_result: dict[str, Any] = {"optimized_atoms": result, "strategy": "custom"}
+            if self.profiler is not None:
+                custom_result["performance"] = self.profiler.get_summary()
+            return custom_result
 
         strategy_name = self._resolve_strategy_name()
 
@@ -773,6 +946,7 @@ class Explorer:
         profile: bool = False,
         *,
         embedder: str = DEFAULT_EMBEDDER,
+        remap: bool = False,
         **kwargs: Any,
     ) -> Explorer:
         """Create an Explorer from reactant/product fragments or reaction SMILES.
@@ -798,6 +972,7 @@ class Explorer:
             spin=default_spin,
             overwrite_charge=default_charge is not None,
             overwrite_spin=default_spin is not None,
+            remap=remap,
         )
         return cls(
             atoms=atoms_list,
@@ -920,6 +1095,8 @@ class Explorer:
             source_label=f"Explorer.load_structure({filename_or_geom})",
             warn_multi_frame=True,
         )
+        if self._symmetry_policy.enabled and self._symmetry_policy.point_group is not None:
+            atoms_result = self._clone_input_atoms(atoms_result)
         self.atoms_list = [atoms_result]
         self.molecular_symmetry = MolecularSymmetry(
             self._symmetry_policy,
@@ -927,6 +1104,7 @@ class Explorer:
             is_path=is_path_workflow(target=self.target, strategy=self.strategy),
         )
         self.calculator_manager.molecular_symmetry = self.molecular_symmetry
+        self.calculator_manager.reset_structure_warnings()
         return atoms_result
 
     def save_structure(
@@ -1132,11 +1310,18 @@ class Explorer:
             default_charge=self.default_charge,
             default_spin=self.default_spin,
         )
+        thermo_multiplicity = max(1, int(multiplicity))
+        if self._symmetry_policy.point_group is not None and sym.active:
+            thermo_symmetry_number: int | None = sym.symmetry_number
+            thermo_point_group: str | None = sym.resolved_point_group
+        else:
+            thermo_symmetry_number = None
+            thermo_point_group = None
         thermo = freq_analysis.get_thermodynamic_properties(
             temperature,
-            symmetry_number=sym.symmetry_number,
-            point_group=sym.resolved_point_group,
-            multiplicity=multiplicity,
+            symmetry_number=thermo_symmetry_number,
+            point_group=thermo_point_group,
+            multiplicity=thermo_multiplicity,
         )
         ts_analysis = freq_analysis.is_transition_state()
         minima_analysis = freq_analysis.is_minima()

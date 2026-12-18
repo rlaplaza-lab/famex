@@ -9,7 +9,10 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
-from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
+from famex.analysis.physics_constants import (
+    DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
+    DEFAULT_SYMMETRY_TOLERANCE,
+)
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     _centered_positions,
@@ -193,10 +196,16 @@ def evaluate_symmetry_reduced_hessian(
     raw_calculator = unwrap_symmetry_calculator(calculator)
 
     if batch:
-        batch_results = raw_calculator.calculate_batch(
-            plus_atoms + minus_atoms,
-            properties=["forces"],
-        )
+        all_displaced = plus_atoms + minus_atoms
+        batch_results: list[Any] = []
+        for start in range(0, len(all_displaced), DEFAULT_HESSIAN_BATCH_CHUNK_SIZE):
+            chunk = all_displaced[start : start + DEFAULT_HESSIAN_BATCH_CHUNK_SIZE]
+            batch_results.extend(
+                raw_calculator.calculate_batch(
+                    chunk,
+                    properties=["forces"],
+                )
+            )
         n_unique = len(plus_atoms)
         expected_results = 2 * n_unique
         if len(batch_results) != expected_results:

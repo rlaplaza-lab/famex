@@ -169,10 +169,10 @@ def warn_closed_shell_mult(model_name: str, mult: int) -> None:
 
 def get_model_path(model_name: str) -> str:
     """Get the path to a model file, downloading if necessary."""
-    validate_local_checkpoint_path(model_name, must_exist=False)
+    validate_local_checkpoint_path(model_name, must_exist=False, allow_absolute=True)
 
     if os.path.exists(model_name) or os.path.islink(model_name):
-        resolved = validate_local_checkpoint_path(model_name, must_exist=True)
+        resolved = validate_local_checkpoint_path(model_name, must_exist=True, allow_absolute=True)
         logger.info("Found model file: %s", resolved)
         return resolved
 
@@ -485,7 +485,7 @@ class AIMNet2Potential(BasePotential):
         deps.require("torch", purpose="AIMNet2 potentials")
 
         if model_path is not None:
-            validate_local_checkpoint_path(model_path, must_exist=False)
+            validate_local_checkpoint_path(model_path, must_exist=False, allow_absolute=True)
 
         self._calc: Any | None = None
         self._uses_aimnet_package = False
@@ -567,7 +567,9 @@ class AIMNet2Potential(BasePotential):
         if getattr(self, "model_path", None) is not None:
             assert self.model_path is not None
             kind: Aimnet2BackendKind = "torchscript"
-            identifier = validate_local_checkpoint_path(self.model_path, must_exist=True)
+            identifier = validate_local_checkpoint_path(
+                self.model_path, must_exist=True, allow_absolute=True
+            )
         else:
             kind, identifier = resolve_aimnet2_backend(self.model_name)
         with load_backend_calculator(
@@ -601,12 +603,13 @@ class AIMNet2Potential(BasePotential):
             return False
         if self._uses_aimnet_package:
             return False
-        try:
-            self.ensure_loaded()
-        except (ImportError, RuntimeError, OSError, ValueError):
-            self._batch_probe_failed = True
+        if self._calc is not None:
+            return True
+        if getattr(self, "model_path", None) is not None:
+            return deps.has("torch")
+        if is_aimnet_package_model(self.model_name or BACKEND_AIMNET2):
             return False
-        return not self._uses_aimnet_package and self._calc is not None
+        return deps.has("torch")
 
     def _native_pack_fits(self, atoms_list: list[Atoms]) -> bool:
         """Heuristic GPU-capacity gate for the native stacked forward."""
@@ -858,6 +861,9 @@ class AIMNet2Potential(BasePotential):
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get analytical Hessian matrix (3N x 3N) in eV/Å²."""
         target = self._prepare_evaluation_atoms(atoms)
+        cached_hessian = self._get_cached_hessian(target)
+        if cached_hessian is not None:
+            return cached_hessian
         calc = self._require_calc()
 
         if self._uses_aimnet_package:

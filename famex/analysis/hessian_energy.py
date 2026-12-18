@@ -107,7 +107,7 @@ class EnergyBasedHessianCalculator:
 
         self.indices = validate_indices(atoms, indices)
 
-        self.atoms = atoms
+        self.atoms = atoms.copy()
         self.calculator = calculator
         self.atoms.calc = calculator
 

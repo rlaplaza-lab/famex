@@ -31,36 +31,84 @@ logger = get_famex_logger(__name__)
 _TBLITE_OUTPUT_LOCK = threading.Lock()
 
 
+def _resolve_stream_fd(stream: Any, fallback_stream: Any) -> int | None:
+    """Return a valid OS file descriptor from ``stream`` or ``fallback_stream``."""
+    for candidate in (stream, fallback_stream):
+        if candidate is None:
+            continue
+        try:
+            fd = candidate.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            continue
+        if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+            continue
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        return fd
+    return None
+
+
+def _flush_quietly(*streams: Any) -> None:
+    seen: set[int] = set()
+    for stream in streams:
+        if stream is None or id(stream) in seen:
+            continue
+        seen.add(id(stream))
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            stream.flush()
+
+
 @contextlib.contextmanager
 def suppress_tblite_output() -> Iterator[None]:
     """Context manager to suppress TBLite stdout/stderr at the OS FD level."""
     with _TBLITE_OUTPUT_LOCK:
-        try:
-            stdout_fd = sys.stdout.fileno()
-            stderr_fd = sys.stderr.fileno()
-        except (AttributeError, OSError, io.UnsupportedOperation):
+        stdout_fd = _resolve_stream_fd(sys.stdout, getattr(sys, "__stdout__", None))
+        stderr_fd = _resolve_stream_fd(sys.stderr, getattr(sys, "__stderr__", None))
+        if stdout_fd is None and stderr_fd is None:
             yield
             return
 
+        if stderr_fd == stdout_fd:
+            stderr_fd = None
+
         devnull_fd = os.open(os.devnull, os.O_WRONLY)
-        saved_stdout_fd = None
-        saved_stderr_fd = None
+        saved_stdout_fd: int | None = None
+        saved_stderr_fd: int | None = None
         try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            saved_stdout_fd = os.dup(stdout_fd)
-            saved_stderr_fd = os.dup(stderr_fd)
-            os.dup2(devnull_fd, stdout_fd)
-            os.dup2(devnull_fd, stderr_fd)
+            _flush_quietly(
+                sys.stdout,
+                sys.stderr,
+                getattr(sys, "__stdout__", None),
+                getattr(sys, "__stderr__", None),
+            )
+            if stdout_fd is not None:
+                saved_stdout_fd = os.dup(stdout_fd)
+                os.dup2(devnull_fd, stdout_fd)
+            if stderr_fd is not None:
+                saved_stderr_fd = os.dup(stderr_fd)
+                os.dup2(devnull_fd, stderr_fd)
             yield
         finally:
-            if saved_stdout_fd is not None:
-                os.dup2(saved_stdout_fd, stdout_fd)
-                os.close(saved_stdout_fd)
-            if saved_stderr_fd is not None:
-                os.dup2(saved_stderr_fd, stderr_fd)
-                os.close(saved_stderr_fd)
-            os.close(devnull_fd)
+            _flush_quietly(
+                sys.stdout,
+                sys.stderr,
+                getattr(sys, "__stdout__", None),
+                getattr(sys, "__stderr__", None),
+            )
+            if saved_stdout_fd is not None and stdout_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.dup2(saved_stdout_fd, stdout_fd)
+                with contextlib.suppress(OSError):
+                    os.close(saved_stdout_fd)
+            if saved_stderr_fd is not None and stderr_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.dup2(saved_stderr_fd, stderr_fd)
+                with contextlib.suppress(OSError):
+                    os.close(saved_stderr_fd)
+            with contextlib.suppress(OSError):
+                os.close(devnull_fd)
 
 
 class TBLitePotential(BasePotential):
@@ -269,30 +317,3 @@ class TBLitePotential(BasePotential):
     def get_stress(self, atoms: Atoms | None = None) -> np.ndarray:
         """Get stress tensor (if supported)."""
         return self._get_backend_property("get_stress", atoms)
-
-    def get_property(
-        self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
-    ) -> Any:
-        """Get a property from the calculator."""
-        if not allow_calculation:
-            if self._results_are_stale(atoms):
-                return None
-            return self.results.get(name)
-
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-
-        if name == "energy":
-            return self.get_potential_energy(target)
-        if name == "forces":
-            return self.get_forces(target)
-        if name == "charges":
-            return self.get_charges(target)
-        if name == "dipole":
-            return self.get_dipole_moment(target)
-        if name == "stress":
-            return self.get_stress(target)
-
-        msg = f"Property '{name}' not available from TBLite calculator"
-        raise KeyError(msg)

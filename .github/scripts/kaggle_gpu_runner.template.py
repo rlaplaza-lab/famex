@@ -30,8 +30,12 @@ SOURCE_ARCHIVE = "famex-src.tar.gz"
 PYTORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu124"
 PYPI_INDEX = "https://pypi.org/simple"
 
-# Suites that install via a famex optional-dependency extra.
-_EXTRA_SUITES = frozenset({"pet", "uma"})
+# Map CI suite names to famex optional-dependency extras in pyproject.toml.
+_SUITE_TO_EXTRA: dict[str, str] = {
+    "aimnet2": "aimnet",
+    "pet": "pet",
+    "uma": "uma",
+}
 # Suites that need an extra pip package outside famex extras.
 _PIP_EXTRA_PACKAGES: dict[str, list[str]] = {
     "mace": ["mace-torch"],
@@ -155,14 +159,21 @@ def _resolve_dataset_dir() -> Path | None:
 
 
 def _find_dataset_archive() -> Path | None:
-    dataset_dir = _resolve_dataset_dir()
-    if dataset_dir is None:
-        return None
-    direct = dataset_dir / SOURCE_ARCHIVE
-    if direct.is_file():
-        return direct
-    matches = sorted(dataset_dir.rglob(SOURCE_ARCHIVE))
-    return matches[0] if matches else None
+    """Locate ``famex-src.tar.gz`` across Kaggle dataset mount layouts."""
+    candidates = [
+        DATASET_INPUT,
+        Path("/kaggle/input/datasets") / DATASET_OWNER / DATASET_SLUG,
+    ]
+    for cand in candidates:
+        direct = cand / SOURCE_ARCHIVE
+        if direct.is_file():
+            return direct
+    root = Path("/kaggle/input")
+    if root.is_dir():
+        matches = sorted(p for p in root.rglob(SOURCE_ARCHIVE) if p.is_file())
+        if matches:
+            return matches[0]
+    return None
 
 
 def _dataset_tree_ready() -> bool:
@@ -273,15 +284,16 @@ def _install_famex_suite(py: list[str], pip: list[str], *, mlip_extra: str) -> N
     deps = list(data["project"]["dependencies"])
     optional = data["project"]["optional-dependencies"]
     deps.extend(optional["dev"])
-    if mlip_extra in _EXTRA_SUITES:
-        deps.extend(optional[mlip_extra])
+    extra_name = _SUITE_TO_EXTRA.get(mlip_extra)
+    if extra_name is not None:
+        deps.extend(optional[extra_name])
 
     install_deps = [dep for dep in deps if not _should_skip_dep(dep)]
     # pytest-timeout is used by the kernel runner but not in famex[dev].
     install_deps.append("pytest-timeout>=2.3.0")
 
-    if mlip_extra in _EXTRA_SUITES:
-        editable = f".[{mlip_extra},dev]"
+    if extra_name is not None:
+        editable = f".[{extra_name},dev]"
     else:
         editable = ".[dev]"
 

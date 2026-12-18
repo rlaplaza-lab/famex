@@ -1,5 +1,5 @@
 12
-Properties=species:S:1:pos:R:3 Coordinates=T from=T ORCA-job=T run=T charge=0 spin=1 pbc="F F F"
+charge=-1 spin=1
 C        0.29930885       0.00248932       0.00891967
 H        1.75661702       1.79136639      -0.07620925
 F       -1.08094676       0.10176812       0.11807536

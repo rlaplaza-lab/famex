@@ -18,7 +18,10 @@ from scipy.linalg import eigh as scipy_eigh
 from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
 
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
-from famex.analysis.symmetry import unwrap_symmetry_calculator
+from famex.analysis.symmetry import (
+    molecular_symmetry_from_calculator,
+    unwrap_symmetry_calculator,
+)
 from famex.utils.hessian_ops import (
     build_translation_rotation_basis,
     project_gradient,
@@ -81,8 +84,18 @@ def select_transition_mode(
     if previous_mode is None:
         tv_index = int(candidates[int(np.argmin(eigenvalues[candidates]))])
     else:
-        overlaps = np.abs(eigenvectors[:, candidates].T @ previous_mode)
-        tv_index = int(candidates[int(np.argmax(overlaps))])
+        prev_norm = float(np.linalg.norm(previous_mode))
+        prev_unit = previous_mode / prev_norm if prev_norm > 1e-12 else previous_mode
+        overlaps = np.abs(eigenvectors[:, candidates].T @ prev_unit)
+        best_pos = int(np.argmax(overlaps))
+        max_overlap = float(overlaps[best_pos])
+        tv_index = int(candidates[best_pos])
+        if (
+            float(eigenvalues[tv_index]) > 0.0
+            and max_overlap < 0.5
+            and bool(np.any(eigenvalues[candidates] < -null_threshold))
+        ):
+            tv_index = int(candidates[int(np.argmin(eigenvalues[candidates]))])
 
     mode = eigenvectors[:, tv_index].copy()
     norm = np.linalg.norm(mode)
@@ -294,10 +307,12 @@ def _predict_energy_change(
 
 def compute_step_quality(actual_energy_change: float, predicted_energy_change: float) -> float:
     """TS step quality factor Q in [-inf, 1]."""
-    if abs(predicted_energy_change) < 1e-12:
-        if abs(actual_energy_change) < 1e-12:
+    err = abs(actual_energy_change - predicted_energy_change)
+    if abs(predicted_energy_change) < 1e-6:
+        if err < 1e-4:
             return 1.0
-        return float(1.0 - abs(actual_energy_change) / 1e-12)
+        denom = max(abs(predicted_energy_change), 1e-5)
+        return float(1.0 - err / denom)
     ratio = actual_energy_change / predicted_energy_change
     return float(1.0 - abs(ratio - 1.0))
 
@@ -407,6 +422,9 @@ def _lowest_eigenpair_with_optional_dense(
             if np.any(free_cols):
                 eigenvalues = eigenvalues[free_cols]
                 eigenvectors = eigenvectors[:, free_cols]
+        if not np.any(np.abs(eigenvalues) > null_threshold):
+            dense_h = _assemble_dense_hessian(hessp, n)
+            eigenvalues, eigenvectors = np.linalg.eigh(dense_h)
         order = np.argsort(eigenvalues)
         eigenvalues = eigenvalues[order]
         eigenvectors = eigenvectors[:, order]
@@ -569,12 +587,31 @@ def make_atoms_hessp(
     delta: float = DEFAULT_FD_HESSIAN_DELTA,
     basis: np.ndarray | None = None,
 ) -> HessianVectorProduct:
-    """Finite-difference Hessian-vector product from forces."""
-    cached_x: np.ndarray | None = None
-    cached_forces0: np.ndarray | None = None
+    """Central finite-difference Hessian-vector product from forces."""
 
     def _project(vec: np.ndarray) -> np.ndarray:
         return project_gradient(vec, basis) if basis is not None else vec
+
+    def _project_symmetry(vec: np.ndarray) -> np.ndarray:
+        orig_calc = atoms.calc
+        mol_sym = molecular_symmetry_from_calculator(orig_calc)
+        if mol_sym is not None:
+            if mol_sym.should_project:
+                return np.asarray(
+                    mol_sym.project_forces(atoms, vec.reshape(-1, 3)),
+                    dtype=float,
+                ).ravel()
+            return vec
+        alt_sym = getattr(orig_calc, "symmetry", None)
+        project_fn = getattr(alt_sym, "project_forces", None) if alt_sym is not None else None
+        if callable(project_fn):
+            forces_3d = vec.reshape(-1, 3)
+            try:
+                projected_f = project_fn(forces_3d)
+            except TypeError:
+                projected_f = project_fn(atoms, forces_3d)
+            return np.asarray(projected_f, dtype=float).ravel()
+        return vec
 
     def _eval_unwrapped_forces(positions: np.ndarray) -> np.ndarray:
         orig_calc = atoms.calc
@@ -589,28 +626,20 @@ def make_atoms_hessp(
             if swapped:
                 atoms.calc = orig_calc
 
-    def _ensure_base_forces() -> np.ndarray:
-        nonlocal cached_x, cached_forces0
-        if cached_x is None or cached_forces0 is None or not np.array_equal(cached_x, x):
-            cached_forces0 = _eval_unwrapped_forces(x_to_positions(x))
-            cached_x = x.copy()
-        if cached_forces0 is None:
-            raise RuntimeError("Failed to compute reference forces for Hessian-vector product")
-        return cached_forces0
-
     def hessp(vec: np.ndarray) -> np.ndarray:
         projected = _project(np.asarray(vec, dtype=float))
         v_norm = float(np.linalg.norm(projected))
         if v_norm < 1e-12:
             return np.zeros_like(projected)
-        forces0 = _ensure_base_forces()
         unit_vec = projected / v_norm
         step = delta * unit_vec
         try:
-            forces1 = _eval_unwrapped_forces(x_to_positions(x + step))
+            forces_plus = _eval_unwrapped_forces(x_to_positions(x + step))
+            forces_minus = _eval_unwrapped_forces(x_to_positions(x - step))
         finally:
             atoms.set_positions(x_to_positions(x))
-        result = -(forces1 - forces0) * (v_norm / delta)
+        result = -(forces_plus - forces_minus) * (v_norm / (2.0 * delta))
+        result = _project_symmetry(result)
         return _project(result)
 
     return hessp

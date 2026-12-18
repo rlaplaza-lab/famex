@@ -16,8 +16,8 @@ from famex.utils.device import (
 class TestDeviceUtilities:
     def test_normalize_device_aliases(self):
         assert normalize_device("gpu") == "cuda"
-        assert normalize_device("cuda:0") == "cuda"
-        assert normalize_device("CUDA:1") == "cuda"
+        assert normalize_device("cuda:0") == "cuda:0"
+        assert normalize_device("CUDA:1") == "cuda:1"
         assert normalize_device("cpu") == "cpu"
 
     def test_normalize_device_rejects_unknown(self):
@@ -30,7 +30,8 @@ class TestDeviceUtilities:
         assert get_optimal_device("cpu") == "cpu"
         assert get_optimal_device("CUDA") == "cuda"  # Should lowercase
         assert get_optimal_device("cuda") == "cuda"
-        assert get_optimal_device("cuda:0") == "cuda"
+        assert get_optimal_device("cuda:0") == "cuda:0"
+        assert get_optimal_device("CUDA:1") == "cuda:1"
         assert get_optimal_device("  ") == get_optimal_device(None)
 
     @patch("famex.utils.device.is_cuda_available", return_value=True)
@@ -63,14 +64,20 @@ class TestDeviceUtilities:
         assert resolve_backend_device("tblite", None) == "cpu"
         assert resolve_backend_device("tblite", "cpu") == "cpu"
         assert resolve_backend_device("TBLite", "CPU") == "cpu"
+        assert resolve_backend_device("pyscf", None) == "cpu"
+        assert resolve_backend_device("pyscf", "cpu") == "cpu"
 
     def test_resolve_backend_device_tblite_explicit_cuda_errors(self):
         with pytest.raises(ValueError, match="does not support CUDA"):
             resolve_backend_device("tblite", "cuda")
         with pytest.raises(ValueError, match="does not support CUDA"):
+            resolve_backend_device("tblite", "cuda:1")
+        with pytest.raises(ValueError, match="does not support CUDA"):
             resolve_backend_device("TBLite", "CUDA")
         with pytest.raises(ValueError, match="does not support CUDA"):
             resolve_backend_device("tblite", "gpu")
+        with pytest.raises(ValueError, match="does not support CUDA"):
+            resolve_backend_device("pyscf", "cuda:0")
 
     @patch("famex.utils.device.get_optimal_device", return_value="cuda")
     def test_resolve_backend_device_mlip_auto_cuda(self, _mock_optimal):
@@ -86,7 +93,8 @@ class TestDeviceUtilities:
         assert resolve_backend_device("uma", "CPU") == "cpu"
 
     def test_resolve_backend_device_uma_cuda_index(self):
-        assert resolve_backend_device("uma", "cuda:0") == "cuda"
+        assert resolve_backend_device("uma", "cuda:0") == "cuda:0"
+        assert resolve_backend_device("uma", "CUDA:1") == "cuda:1"
         assert resolve_backend_device("uma", "gpu") == "cuda"
 
     @patch("famex.backends.dependencies.deps")

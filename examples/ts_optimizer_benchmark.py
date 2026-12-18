@@ -539,7 +539,7 @@ def print_optimizer_summary(results_list: list[dict[str, Any]]) -> None:
         opt_results = results.get("optimization_results", {})
         freq_results = results.get("frequency_results", {})
         steps_taken = opt_results.get("steps_taken", 0)
-        time_per_step = timings.get("avg_time_per_step", 0)
+        time_per_step = timings.get("avg_time_per_step") or 0.0
         backend = results.get("backend", "unknown")
         optimizer = results.get("optimizer", "unknown")
         converged = opt_results.get("converged", False)

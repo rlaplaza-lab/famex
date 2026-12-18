@@ -91,12 +91,9 @@ def validate_hessian(
                 tolerance_symmetry,
             )
 
-        from famex.utils.hessian_ops import condition_number_and_vibrational_eigenvalues
-
-        cond_val, vibrational, n_null = condition_number_and_vibrational_eigenvalues(
-            hessian_arr, positions=positions, masses=masses
-        )
-        n_nonzero = int(np.count_nonzero(vibrational)) if len(vibrational) else 0
+        cond_val = float(metrics["condition_number"])
+        n_nonzero = int(metrics["n_nonzero_vibrational"])
+        n_null = int(metrics["n_null"])
         results["condition_number"] = cond_val
         if hessian_arr.shape[0] > n_null and n_nonzero == 0:
             if warn_on_issues:

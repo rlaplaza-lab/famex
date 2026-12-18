@@ -113,6 +113,7 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
     """MACE potential calculator using foundation models."""
 
     implemented_properties = ["energy", "forces", "hessian"]
+    _torchsim_wrapper_module = "torch_sim.models.mace"
 
     def __init__(
         self,
@@ -281,6 +282,9 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
             self.atoms = atoms
         target = self._require_atoms()
         self._prepare_atoms_charge_spin(target)
+        cached_hessian = self._get_cached_hessian(target)
+        if cached_hessian is not None:
+            return cached_hessian
 
         calc = self._require_calc()
 

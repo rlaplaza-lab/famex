@@ -11,8 +11,6 @@ from famex.core.explorer import Explorer
 from famex.io.geometry import read_geometry
 from famex.io.reaction import align_endpoints, load_complex, split_reaction_smiles
 
-pytest.importorskip("pysmiles")
-
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "diels_alder"
 REACTANT_XYZ = DATA_DIR / "reactant.xyz"
 PRODUCT_XYZ = DATA_DIR / "product.xyz"
@@ -51,6 +49,7 @@ def _opt_minima(atoms, *, fmax: float = 0.05, steps: int = 200):
 @pytest.mark.integration
 def test_diels_alder_from_smiles_mapping_and_minima():
     """Assemble unmapped DA from SMILES, dock poses, and optimize both ends with UMA."""
+    pytest.importorskip("pysmiles")
     left, right = split_reaction_smiles(DIELS_ALDER_RXN)
     assert left is not None and right is not None
 
@@ -151,8 +150,37 @@ def test_diels_alder_from_xyz_fixtures():
 @requires_uma
 @pytest.mark.slow
 @pytest.mark.integration
-def test_diels_alder_cli_smiles_dry_run_and_xyz_load(tmp_path):
-    """CLI accepts the mapped reaction SMILES and the XYZ fixture pair."""
+def test_diels_alder_cli_xyz_load():
+    """CLI accepts the XYZ fixture pair without requiring pysmiles."""
+    from click.testing import CliRunner
+
+    from famex.cli import main
+
+    runner = CliRunner()
+    xyz = runner.invoke(
+        main,
+        [
+            "ts",
+            "--strategy",
+            "interpolate",
+            "--dry-run",
+            "--backend",
+            "uma",
+            "--no-symmetry",
+            str(REACTANT_XYZ),
+            "--product",
+            str(PRODUCT_XYZ),
+        ],
+    )
+    assert xyz.exit_code == 0, xyz.output
+
+
+@requires_uma
+@pytest.mark.slow
+@pytest.mark.integration
+def test_diels_alder_cli_smiles_dry_run():
+    """CLI accepts the reaction SMILES when pysmiles is available."""
+    pytest.importorskip("pysmiles")
     from click.testing import CliRunner
 
     from famex.cli import main
@@ -172,20 +200,3 @@ def test_diels_alder_cli_smiles_dry_run_and_xyz_load(tmp_path):
         ],
     )
     assert smiles.exit_code == 0, smiles.output
-
-    xyz = runner.invoke(
-        main,
-        [
-            "ts",
-            "--strategy",
-            "interpolate",
-            "--dry-run",
-            "--backend",
-            "uma",
-            "--no-symmetry",
-            str(REACTANT_XYZ),
-            "--product",
-            str(PRODUCT_XYZ),
-        ],
-    )
-    assert xyz.exit_code == 0, xyz.output

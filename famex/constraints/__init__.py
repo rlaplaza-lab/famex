@@ -6,6 +6,7 @@ Also includes ASE FixInternals wrappers for bonds, angles, and dihedrals.
 """
 
 from famex.constraints.constraints import (
+    SOFT_CONSTRAINT_TYPES,
     FAMEXConstraintManager,
     FixedAtomsConstraint,
     FixInternalsConstraint,
@@ -26,5 +27,6 @@ __all__ = [
     "HarmonicBondASEConstraint",
     "HarmonicBondConstraint",
     "HarmonicPositionConstraint",
+    "SOFT_CONSTRAINT_TYPES",
     "parse_constraints",
 ]

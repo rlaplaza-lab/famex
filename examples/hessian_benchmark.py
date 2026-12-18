@@ -119,16 +119,43 @@ def compute_metrics(
     return metrics
 
 
+def _free_tr_dof(n_atoms: int, positions: np.ndarray | None = None) -> int:
+    if n_atoms <= 1:
+        return max(0, 3 * n_atoms)
+    if n_atoms == 2:
+        return 5
+    if positions is not None and len(positions) == n_atoms:
+        centered = np.asarray(positions, dtype=float) - np.mean(positions, axis=0)
+        singular_vals = np.linalg.svd(centered, compute_uv=False)
+        if len(singular_vals) >= 2 and float(singular_vals[1]) < 1e-3:
+            return 5
+    return 6
+
+
 def analyze_frequencies(
     hessian: np.ndarray,
     masses: np.ndarray,
     label: str = "",
+    positions: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Analyze frequencies from Hessian."""
+    _ = label
     frequencies = compute_frequencies_from_hessian(hessian, masses)
 
-    # Skip translational/rotational modes (first 6 for non-linear molecule)
-    vib_freqs = frequencies[6:]
+    # Drop the nfree translational/rotational modes closest to 0.0 cm^-1 so imaginary TS
+    # modes and linear molecules are preserved rather than sliced off by index.
+    nfree = min(_free_tr_dof(len(masses), positions=positions), len(frequencies))
+    keep_idx = np.sort(np.argsort(np.abs(frequencies))[nfree:])
+    vib_freqs = frequencies[keep_idx]
+
+    if vib_freqs.size == 0:
+        return {
+            "n_negative_frequencies": 0,
+            "n_small_negative": 0,
+            "min_frequency": 0.0,
+            "max_frequency": 0.0,
+            "mean_abs_frequency": 0.0,
+        }
 
     stats = {
         "n_negative_frequencies": np.sum(vib_freqs < 0),
@@ -253,7 +280,12 @@ def compare_backend_methods(
             )
 
         # Analyze frequencies
-        freq_stats = analyze_frequencies(analytical_hessian, masses, method_name)
+        freq_stats = analyze_frequencies(
+            analytical_hessian,
+            masses,
+            method_name,
+            positions=atoms.get_positions(),
+        )
 
         results[method_name] = {
             "metrics": metrics,

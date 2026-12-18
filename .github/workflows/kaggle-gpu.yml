@@ -40,7 +40,7 @@ on:
     - cron: "0 6 * * 0"
 
 concurrency:
-  group: kaggle-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'smoke' }}
+  group: kaggle-gpu-${{ github.workflow }}
   cancel-in-progress: true
 
 jobs:
@@ -172,17 +172,20 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           python - <<'PY'
-          from pathlib import Path
+          import json
           import os
+          from pathlib import Path
+
           template = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text()
           hf_token = os.environ.get("HF_TOKEN", "")
           rendered = (
-              template.replace("__GIT_REF__", os.environ["GIT_REF"])
-              .replace("__PYTEST_MARKER__", os.environ["PYTEST_MARKER"])
-              .replace("__MLIP_EXTRA__", os.environ["MLIP_EXTRA"])
-              .replace("__HF_TOKEN__", hf_token)
+              template.replace('"__GIT_REF__"', json.dumps(os.environ["GIT_REF"]))
+              .replace('"__PYTEST_MARKER__"', json.dumps(os.environ["PYTEST_MARKER"]))
+              .replace('"__MLIP_EXTRA__"', json.dumps(os.environ["MLIP_EXTRA"]))
+              .replace('"__HF_TOKEN__"', json.dumps(hf_token))
           )
           out = Path(".github/scripts/kaggle_gpu_runner.py")
+          compile(rendered, str(out), "exec")
           out.write_text(rendered)
           print(f"Wrote {out} ({len(rendered)} bytes)")
           print(f"suite={os.environ['MLIP_EXTRA']} marker={os.environ['PYTEST_MARKER']!r}")

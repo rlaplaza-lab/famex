@@ -101,15 +101,25 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         if self.explorer is not None:
             PathManager.attach_calculators(self.explorer, working_path)
 
-        batched = try_batched_minima_lbfgs(
-            self.explorer,
-            working_path,
-            fmax=fmax,
-            steps=steps,
-            local_optimizer_name=local_optimizer_name,
-            record_history=record_history,
-            cleanup_frequencies=cleanup_frequencies,
-            initial_hessian=run_extra.get("initial_hessian"),
+        batched = (
+            try_batched_minima_lbfgs(
+                self.explorer,
+                working_path,
+                fmax=fmax,
+                steps=steps,
+                local_optimizer_name=local_optimizer_name,
+                record_history=record_history,
+                cleanup_frequencies=cleanup_frequencies,
+                initial_hessian=run_extra.get("initial_hessian"),
+            )
+            if self._can_use_batched_lbfgs(
+                working_path,
+                local_optimizer_name=local_optimizer_name,
+                record_history=record_history,
+                cleanup_frequencies=cleanup_frequencies,
+                run_extra=run_extra,
+            )
+            else None
         )
         if batched is not None:
             batched_atoms, converged_flags, steps_taken = batched

@@ -294,8 +294,9 @@ def requires_backend(backend_name: str) -> pytest.MarkDecorator:
 
 
 class NoisyCalculator:
-    def __init__(self, noise_level: float = 0.0) -> None:
+    def __init__(self, noise_level: float = 0.0, seed: int = 0) -> None:
         self.noise_level = noise_level
+        self._rng = np.random.default_rng(seed)
         self.atoms: Atoms | None = None
 
     def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
@@ -303,7 +304,7 @@ class NoisyCalculator:
         assert target is not None
         forces = -1.0 * target.positions
         if self.noise_level > 0:
-            forces = forces + np.random.normal(0, self.noise_level, forces.shape)
+            forces = forces + self._rng.normal(0.0, self.noise_level, forces.shape)
         return np.asarray(forces, dtype=np.float64)
 
     def get_potential_energy(

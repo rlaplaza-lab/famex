@@ -164,11 +164,50 @@ def _smiles_from_properties(props: dict[str, Any]) -> str:
     return ""
 
 
-def _normalize_sdf_and_extract_bonds(sdf: str) -> tuple[str, list[list[int]] | None, list[float]]:
-    """Normalize V2000 ``D``/``T`` isotope symbols to ``H`` (preserving masses) and parse bonds."""
+def _parse_v2000_rad_line(line: str, n_atoms: int, rad_codes: dict[int, int]) -> bool:
+    """Parse one V2000 ``M  RAD`` property line into ``rad_codes[atom_idx_0based] = code``."""
+    if not line.startswith("M  RAD"):
+        return False
+    tail = line[6:]
+    tokens = tail.split()
+    pairs: list[tuple[int, int]] = []
+    if tokens:
+        try:
+            count = int(tokens[0])
+            if count >= 0 and len(tokens) >= 1 + 2 * count:
+                for k in range(count):
+                    pairs.append((int(tokens[1 + 2 * k]), int(tokens[2 + 2 * k])))
+        except ValueError:
+            pairs = []
+    if not pairs and len(tail) >= 3:
+        try:
+            count = int(tail[0:3].strip())
+            for k in range(max(0, count)):
+                base = 3 + 8 * k
+                if len(tail) < base + 8:
+                    break
+                pairs.append(
+                    (
+                        int(tail[base : base + 4].strip()),
+                        int(tail[base + 4 : base + 8].strip()),
+                    )
+                )
+        except ValueError:
+            return False
+    for atom_1based, code in pairs:
+        atom_idx = atom_1based - 1
+        if 0 <= atom_idx < n_atoms and code in (0, 1, 2, 3):
+            rad_codes[atom_idx] = code
+    return True
+
+
+def _normalize_sdf_and_extract_bonds(
+    sdf: str,
+) -> tuple[str, list[list[int]] | None, list[float], int | None]:
+    """Normalize V2000 ``D``/``T`` isotopes, parse bonds, and extract ``M  RAD`` unpaired counts."""
     lines = sdf.splitlines()
     if len(lines) < 4:
-        return sdf, None, []
+        return sdf, None, [], None
     counts_line = lines[3]
     try:
         n_atoms = int(counts_line[0:3].strip())
@@ -176,14 +215,14 @@ def _normalize_sdf_and_extract_bonds(sdf: str) -> tuple[str, list[list[int]] | N
     except ValueError:
         parts = counts_line.split()
         if len(parts) < 2:
-            return sdf, None, []
+            return sdf, None, [], None
         try:
             n_atoms, n_bonds = int(parts[0]), int(parts[1])
         except ValueError:
-            return sdf, None, []
+            return sdf, None, [], None
 
     if n_atoms <= 0 or len(lines) < 4 + n_atoms:
-        return sdf, None, []
+        return sdf, None, [], None
 
     isotope_masses: dict[int, float] = {}
     out_lines = list(lines)
@@ -196,7 +235,9 @@ def _normalize_sdf_and_extract_bonds(sdf: str) -> tuple[str, list[list[int]] | N
             out_lines[line_idx] = f"{match.group(1)}H{match.group(3)}"
 
     bonds: list[tuple[int, int]] = []
+    prop_start = 4 + n_atoms
     if n_bonds >= 0 and len(out_lines) >= 4 + n_atoms + n_bonds:
+        prop_start = 4 + n_atoms + n_bonds
         for bond_idx in range(n_bonds):
             bline = out_lines[4 + n_atoms + bond_idx]
             try:
@@ -213,13 +254,30 @@ def _normalize_sdf_and_extract_bonds(sdf: str) -> tuple[str, list[list[int]] | N
             if 0 <= a1 < n_atoms and 0 <= a2 < n_atoms and a1 != a2:
                 bonds.append(bond_key(a1, a2))
 
+    rad_codes: dict[int, int] = {}
+    saw_m_rad = False
+    for pline in out_lines[prop_start:]:
+        stripped = pline.strip()
+        if stripped in ("M  END", "$$$$"):
+            break
+        if _parse_v2000_rad_line(pline.lstrip(), n_atoms, rad_codes):
+            saw_m_rad = True
+
+    radical_unpaired: int | None = None
+    if saw_m_rad:
+        radical_unpaired = sum(
+            1 if code == 2 else (2 if code == 3 else 0) for code in rad_codes.values()
+        )
+
     masses = [isotope_masses.get(i, 0.0) for i in range(n_atoms)] if isotope_masses else []
     bond_lists = [list(pair) for pair in sorted(set(bonds))] if bonds else None
-    return "\n".join(out_lines) + "\n", bond_lists, masses
+    return "\n".join(out_lines) + "\n", bond_lists, masses, radical_unpaired
 
 
 def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
-    normalized_sdf, sdf_bonds, isotope_masses = _normalize_sdf_and_extract_bonds(sdf)
+    normalized_sdf, sdf_bonds, isotope_masses, radical_unpaired = _normalize_sdf_and_extract_bonds(
+        sdf
+    )
     try:
         loaded = ase_read(StringIO(normalized_sdf), format="sdf")
     except (OSError, ValueError, IndexError, KeyError) as exc:
@@ -241,22 +299,33 @@ def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
                 cur_masses[idx] = iso_m
         atoms.set_masses(cur_masses)
     numbers = [int(number) for number in atoms.get_atomic_numbers()]
-    mult = multiplicity_from_electron_count(sum(numbers) - charge)
+    n_electrons = sum(numbers) - charge
+    if (
+        radical_unpaired is not None
+        and 0 <= radical_unpaired <= n_electrons
+        and (n_electrons - radical_unpaired) % 2 == 0
+    ):
+        mult = 1 + radical_unpaired
+        spin_inferred = False
+    else:
+        mult = multiplicity_from_electron_count(n_electrons)
+        spin_inferred = True
     geom = Geometry(ase_atoms=atoms, charge=charge, mult=mult)
-    geom.info["spin_inferred"] = True
+    geom.info["spin_inferred"] = spin_inferred
     if sdf_bonds is not None:
         geom.info["bonds"] = sdf_bonds
     return geom
 
 
 def _stamp(geom: Geometry, *, cid: int, title: str, smiles: str, coordinates: str) -> None:
+    spin_inferred = bool(geom.info.get("spin_inferred", True))
     geom.info["source"] = "pubchem"
     geom.info["pubchem_cid"] = int(cid)
     geom.info["pubchem_title"] = title
     geom.info["coordinates"] = coordinates
     geom.info["charge"] = int(geom.charge)
     geom.info["spin"] = int(geom.mult)
-    geom.info["spin_inferred"] = True
+    geom.info["spin_inferred"] = spin_inferred
     if smiles:
         geom.info["smiles"] = smiles
 

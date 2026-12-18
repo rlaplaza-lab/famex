@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 logger = get_famex_logger(__name__)
 _VALID_SYMBOLS: frozenset[str] = frozenset(atomic_numbers.keys())
 _KEYVAL_RE = re.compile(
-    r"""(?<!\w)(\w+)=(?:"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"|'([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)'|([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))(?=\s|$|["';,])"""
+    r"""(?<!\w)(\w+)=(?:"([+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)"|'([+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)'|([+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?))(?=\s|$|["';,])"""
 )
 _EXTXYZ_HEADER_RE = re.compile(r"(?:^|\s)Properties=", re.IGNORECASE)
 
@@ -285,6 +285,19 @@ def _sanitize_info_value(value: Any) -> Any:
     return value
 
 
+def _parse_string_slice(index_str: str) -> slice | None:
+    if ":" not in index_str:
+        return None
+    parts = index_str.split(":")
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        vals = [int(p) if p.strip() else None for p in parts]
+    except ValueError:
+        return None
+    return slice(*vals)
+
+
 def read_xyz_with_metadata(
     filename: str | Path,
     frame: str | int = "last",
@@ -297,17 +310,65 @@ def read_xyz_with_metadata(
         logger.debug("XYZ file not found: %s", filename)
         raise FileNotFoundError(f"XYZ file not found: {filename}")
 
-    if frame == "all":
-        ase_index: int | str = ":"
+    return_multiple = False
+    comment_selector: int | slice | None = None
+    ase_index: int | str | slice
+
+    if "index" in kwargs:
+        explicit_index = kwargs.pop("index")
+        if explicit_index is None:
+            explicit_index = frame
+        if isinstance(explicit_index, bool):
+            raise ValueError(f"Invalid frame selection: {explicit_index}")
+        if isinstance(explicit_index, slice):
+            ase_index = explicit_index
+            return_multiple = True
+            comment_selector = explicit_index
+        elif isinstance(explicit_index, int):
+            ase_index = explicit_index
+            comment_selector = explicit_index
+        elif isinstance(explicit_index, str):
+            if explicit_index in ("all", ":"):
+                ase_index = ":"
+                return_multiple = True
+                comment_selector = slice(None)
+            elif explicit_index == "first":
+                ase_index = 0
+                comment_selector = 0
+            elif explicit_index == "last":
+                ase_index = -1
+                comment_selector = -1
+            else:
+                parsed_slice = _parse_string_slice(explicit_index)
+                if parsed_slice is not None:
+                    ase_index = explicit_index
+                    return_multiple = True
+                    comment_selector = parsed_slice
+                else:
+                    try:
+                        int_idx = int(explicit_index)
+                    except ValueError as exc:
+                        raise ValueError(f"Invalid frame selection: {explicit_index}") from exc
+                    ase_index = int_idx
+                    comment_selector = int_idx
+        else:
+            raise ValueError(f"Invalid frame selection: {explicit_index}")
+    elif frame == "all":
+        ase_index = ":"
+        return_multiple = True
+        comment_selector = slice(None)
     elif frame == "first":
         ase_index = 0
+        comment_selector = 0
     elif frame == "last":
         ase_index = -1
+        comment_selector = -1
     elif isinstance(frame, int) and not isinstance(frame, bool):
         if frame < 0:
             logger.debug("Frame index %d out of range for file %s", frame, filename)
             raise ValueError(f"Frame index {frame} out of range")
         ase_index = frame
+        comment_selector = frame
     else:
         logger.debug("Invalid frame selection '%s' for file %s", frame, filename)
         raise ValueError(f"Invalid frame selection: {frame}")
@@ -325,24 +386,23 @@ def read_xyz_with_metadata(
         atoms_list = [atoms_list]
 
     if not atoms_list:
+        if return_multiple:
+            return []
         logger.debug("XYZ file %s contains no structures", filename)
         raise ValueError(f"XYZ file {filename} contains no structures")
 
     raw_comments = _extract_raw_xyz_comments(filename)
     selected_comments: list[str | None]
     if raw_comments:
-        if frame == "all":
+        if isinstance(comment_selector, slice):
+            sliced: list[str | None] = list(raw_comments[comment_selector])
             selected_comments = (
-                list(raw_comments)
-                if len(raw_comments) == len(atoms_list)
-                else [None] * len(atoms_list)
+                sliced if len(sliced) == len(atoms_list) else [None] * len(atoms_list)
             )
-        elif frame == "first":
-            selected_comments = [raw_comments[0]]
-        elif frame == "last":
-            selected_comments = [raw_comments[-1]]
-        elif isinstance(frame, int) and 0 <= frame < len(raw_comments):
-            selected_comments = [raw_comments[frame]]
+        elif isinstance(comment_selector, int) and -len(raw_comments) <= comment_selector < len(
+            raw_comments
+        ):
+            selected_comments = [raw_comments[comment_selector]]
         else:
             selected_comments = [None] * len(atoms_list)
     else:
@@ -430,7 +490,7 @@ def read_xyz_with_metadata(
 
         geometries.append(geom)
 
-    if len(geometries) == 1 and frame != "all":
+    if len(geometries) == 1 and not return_multiple:
         return geometries[0]
     return geometries
 

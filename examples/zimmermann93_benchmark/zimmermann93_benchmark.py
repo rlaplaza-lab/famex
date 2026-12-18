@@ -108,6 +108,24 @@ class Zimmermann93Benchmark:
 
         self.results: dict[str, dict] = {}
 
+        charges_path = self.dataset_dir / "charges.json"
+        if charges_path.exists():
+            with open(charges_path) as f:
+                raw = json.load(f)
+            self.charges = {
+                rid: {"charge": int(v["charge"]), "spin": int(v["spin"])} for rid, v in raw.items()
+            }
+        else:
+            self.charges = {}
+
+    def _apply_charge_spin(self, atoms: Atoms, reaction_name: str) -> Atoms:
+        """Stamp total charge and spin multiplicity when specified in charges.json."""
+        meta = self.charges.get(reaction_name)
+        if meta is not None:
+            atoms.info["charge"] = int(meta["charge"])
+            atoms.info["spin"] = int(meta["spin"])
+        return atoms
+
     @staticmethod
     def _to_serializable(obj: object) -> object:
         """Convert numpy / ASE objects into JSON-safe types."""
@@ -242,11 +260,14 @@ class Zimmermann93Benchmark:
     def get_reactant_and_product(self, reaction_name: str) -> tuple[Atoms, Atoms]:
         reactant_file = f"{reaction_name}_reactant.xyz"
         product_file = f"{reaction_name}_product.xyz"
-        return self.load_structure(reactant_file), self.load_structure(product_file)
+        return (
+            self._apply_charge_spin(self.load_structure(reactant_file), reaction_name),
+            self._apply_charge_spin(self.load_structure(product_file), reaction_name),
+        )
 
     def get_reference_ts(self, reaction_name: str) -> Atoms:
         ts_file = f"{reaction_name}_ts.xyz"
-        return self.load_structure(ts_file)
+        return self._apply_charge_spin(self.load_structure(ts_file), reaction_name)
 
     def get_available_backends(self) -> list[str]:
         """Get list of available ML backends (excluding mock)."""

@@ -18,7 +18,6 @@ from famex.backends.cache import (
     get_unified_cache,
 )
 from famex.core.exceptions import DownloadError
-from famex.utils.path_security import PathSecurityError
 
 
 class _WeakCalc:
@@ -135,23 +134,38 @@ class TestCalculatorCacheEdgeCases:
         assert len(cache._access_order) == 0
 
     def test_cache_with_weak_references(self):
-        cache = CalculatorCache()
+        from famex.potentials.mock_potential import MockCalculator
 
-        # Create calculator and cache it
-        calc = MagicMock()
-        cache.put(calc, "test", "model", "cpu")
+        cache = CalculatorCache(max_size=2)
 
-        # Calculator should be retrievable
-        assert cache.get("test", "model", "cpu") == calc
-
-        # Delete the calculator reference
+        # Real calculator objects retain strong refs until LRU-evicted or evict_instance()
+        calc = MockCalculator()
+        cache.put(calc, "mock", "model-a", "cpu")
+        assert cache.get("mock", "model-a", "cpu") is calc
         del calc
+        gc.collect()
 
-        # With weak references, the cache entry may be gone
-        # This is expected behavior - weak references allow GC
-        # May be None if GC occurred, or may still be there if GC hasn't run
-        # Both behaviors are acceptable with weak references
-        _ = cache.get("test", "model", "cpu")
+        hit = cache.get("mock", "model-a", "cpu")
+        assert isinstance(hit, MockCalculator)
+        assert cache.evict_instance(hit) == 1
+        assert cache.get("mock", "model-a", "cpu") is None
+
+        # LRU eviction drops oldest strong-referenced calculator when max_size is exceeded
+        c1, c2, c3 = MockCalculator(), MockCalculator(), MockCalculator()
+        cache.put(c1, "mock", "m1", "cpu")
+        cache.put(c2, "mock", "m2", "cpu")
+        cache.get("mock", "m1", "cpu")  # m1 becomes most-recently used; m2 is oldest
+        cache.put(c3, "mock", "m3", "cpu")
+        assert cache.get("mock", "m2", "cpu") is None
+        assert cache.get("mock", "m1", "cpu") is c1
+        assert cache.get("mock", "m3", "cpu") is c3
+
+        # Non-calculator weak objects do not retain strong refs and collect cleanly
+        weak_obj = _WeakCalc()
+        cache.put(weak_obj, "weak", "ephemeral", "cpu")
+        del weak_obj
+        gc.collect()
+        assert cache.get("weak", "ephemeral", "cpu") is None
 
     def test_access_order_pruned_after_gc(self):
         cache = CalculatorCache(max_size=2)
@@ -202,14 +216,14 @@ class TestCalculatorCacheEdgeCases:
 class TestModelCacheEdgeCases:
     def test_cache_model_rejects_null_byte_in_name(self, tmp_path):
         cache = ModelCache(cache_dir=str(tmp_path))
-        try:
-            cache.cache_model("model\x00name", "http://example.com/model", b"payload")
-        except (ValueError, PathSecurityError):
-            pass
-        else:
-            cached = list(tmp_path.glob("*.jpt"))
-            assert cached
-            assert "\x00" not in str(cached[0])
+        cached_path = cache.cache_model("model\x00name", "https://example.com/model", b"payload")
+        assert cached_path.parent == tmp_path
+        assert "\x00" not in cached_path.name
+        assert cached_path.name.startswith("model_name_")
+        assert cached_path.read_bytes() == b"payload"
+
+        with pytest.raises(ValueError, match="Invalid model name"):
+            cache.cache_model("...", "https://example.com/model", b"payload")
 
     def test_model_cache_metadata_corruption_handling(self, tmp_path):
         cache = ModelCache(cache_dir=str(tmp_path))

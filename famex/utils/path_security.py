@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Generator
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -91,20 +92,38 @@ def validate_safe_path(
         raise PathSecurityError(f"Invalid path: {e}") from e
 
     path_str = str(path)
+    if "\x00" in path_str:
+        raise PathSecurityError("Path contains null bytes")
+
+    raw_base_obj: Path | None = None
     if base_dir is not None:
         base_str = str(base_dir)
         if not base_str.strip():
             raise PathSecurityError("Base directory cannot be empty")
-        base_path: Path | None = Path(base_dir).resolve()
+        raw_base_obj = Path(base_dir)
+        base_path: Path | None = raw_base_obj.resolve()
     else:
         base_path = None
 
     effective_allow_absolute = (base_path is not None) if allow_absolute is None else allow_absolute
     reject_parent_refs = base_path is None
-    if has_unsafe_components(path_obj, reject_parent_refs=reject_parent_refs):
-        if "\x00" in path_str:
-            raise PathSecurityError("Path contains null bytes")
-        if reject_parent_refs and ".." in path_obj.parts:
+
+    check_target: Path | None = path_obj
+    if base_path is not None and path_obj.is_absolute():
+        check_target = None
+        for candidate_base in (raw_base_obj, base_path):
+            if candidate_base is None:
+                continue
+            try:
+                check_target = path_obj.relative_to(candidate_base)
+                break
+            except ValueError:
+                continue
+
+    if check_target is not None and has_unsafe_components(
+        check_target, reject_parent_refs=reject_parent_refs
+    ):
+        if reject_parent_refs and ".." in check_target.parts:
             raise PathSecurityError("Path contains parent-directory components")
         raise PathSecurityError(f"Unsafe path detected: {path_str}")
 
@@ -183,6 +202,29 @@ def validate_output_path(output_file: str | Path) -> Path:
     return output_path
 
 
+def _current_process_umask() -> int:
+    try:
+        status_text = Path("/proc/self/status").read_text(encoding="utf-8")
+        for line in status_text.splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    current = os.umask(0o077)
+    os.umask(current)
+    return current
+
+
+def _resolve_target_file_mode(target: Path, symlink_error_msg: str) -> int:
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return 0o666 & ~_current_process_umask()
+    if stat.S_ISLNK(st.st_mode):
+        raise PathSecurityError(symlink_error_msg)
+    return stat.S_IMODE(st.st_mode)
+
+
 @contextlib.contextmanager
 def atomic_temp_path(
     target: Path,
@@ -191,8 +233,7 @@ def atomic_temp_path(
 ) -> Generator[Path, None, None]:
     """Yield a sibling temp ``Path`` and atomically ``os.replace`` onto ``target``."""
     err_msg = symlink_error_msg or f"Refusing to write through symlink: {target}"
-    if target.is_symlink():
-        raise PathSecurityError(err_msg)
+    target_mode = _resolve_target_file_mode(target, err_msg)
 
     tmp_path: str | None = None
     try:
@@ -204,8 +245,8 @@ def atomic_temp_path(
         ) as tmp_file:
             tmp_path = tmp_file.name
         yield Path(tmp_path)
-        if target.is_symlink():
-            raise PathSecurityError(err_msg)
+        target_mode = _resolve_target_file_mode(target, err_msg)
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, target)
         tmp_path = None
     finally:

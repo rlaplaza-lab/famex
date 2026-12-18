@@ -80,16 +80,19 @@ class TestCompareHessianMethods:
         hessian = results["hessians"]["force_fd"]
         assert hessian.shape == (6, 6)
 
-    def test_verbose_output(self, water_molecule_with_mock, caplog):
+    def test_verbose_output(self, water_molecule_with_mock, famex_caplog):
         """Test verbose logging."""
         atoms = water_molecule_with_mock
 
-        with caplog.at_level("INFO"):
+        with famex_caplog.at_level("INFO", logger="famex.analysis.hessian_comparison"):
             results = compare_hessian_methods(atoms, atoms.calc, methods=["force_fd"], verbose=1)
 
-        # Verbose logging may or may not be captured depending on logger configuration
-        # Just verify the function completes successfully with verbose=1
         assert "force_fd" in results["hessians"]
+        text = "\n".join(record.message for record in famex_caplog.records)
+        assert "Testing method: force_fd" in text
+        assert "RMS value:" in text
+        assert "Max asymmetry:" in text
+        assert "Method recommendations" in text
 
 
 class TestQualityMetrics:
@@ -292,15 +295,27 @@ class TestHessianComparisonReport:
         assert "HESSIAN METHOD COMPARISON SUMMARY" in text
         assert "FORCE_FD" in text or "force_fd" in text
 
-    def test_compare_frequencies(self, water_molecule_with_mock):
-        """Test frequency comparison."""
+    def test_compare_frequencies(self, water_molecule_with_mock, famex_caplog):
+        """Test frequency comparison logs RMS and max differences across methods."""
         atoms = water_molecule_with_mock
 
-        results = compare_hessian_methods(atoms, atoms.calc, methods=["force_fd", "adaptive"])
-        report = HessianComparisonReport(results)
+        results = compare_hessian_methods(
+            atoms, atoms.calc, methods=["force_fd", "adaptive"], verbose=0
+        )
+        assert set(results["methods"]) == {"force_fd", "adaptive"}
+        assert results["hessians"]["force_fd"].shape == (9, 9)
+        assert results["hessians"]["adaptive"].shape == (9, 9)
 
-        # Should not raise error
-        report.compare_frequencies()
+        report = HessianComparisonReport(results)
+        with famex_caplog.at_level("INFO", logger="famex.analysis.hessian_comparison"):
+            ret = report.compare_frequencies()
+
+        assert ret is None
+        text = "\n".join(record.message for record in famex_caplog.records)
+        assert "FREQUENCY COMPARISON" in text
+        assert "adaptive vs force_fd:" in text
+        assert "RMS difference:" in text
+        assert "Max difference:" in text
 
     def test_report_creation_with_none_atoms(self):
         """Regression: HessianComparisonReport must not crash when atoms is None."""

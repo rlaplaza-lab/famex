@@ -261,6 +261,7 @@ class BH28Benchmark:
                         optimized_reactants = []
                         reactant_energies = []
                         minima_steps_total = 0
+                        all_minima_converged = True
                         reactant_timings = []  # Per-reactant timings
 
                         for i, reactant in enumerate(reactants):
@@ -295,10 +296,12 @@ class BH28Benchmark:
                             if isinstance(result, dict):
                                 optimized = result.get("optimized_atoms", reactant)
                                 steps_taken = result.get("steps_taken", None)
-                                result.get("converged", False)
+                                reactant_converged = bool(result.get("converged", False))
                             else:
                                 optimized = result
                                 steps_taken = None
+                                reactant_converged = True
+                            all_minima_converged = all_minima_converged and reactant_converged
 
                             if steps_taken:
                                 minima_steps_total += steps_taken
@@ -351,7 +354,7 @@ class BH28Benchmark:
                         reaction_data["timings"]["reactant_timings"] = reactant_timings
                         reaction_data["optimization_results"].update(
                             {
-                                "minima_converged": True,
+                                "minima_converged": all_minima_converged,
                                 "minima_steps": minima_steps_total,
                                 "total_reactant_energy": total_reactant_energy,
                                 "reactant_energies": reactant_energies,
@@ -461,6 +464,7 @@ class BH28Benchmark:
                                     hessian_start = time.perf_counter()
                                     with suppress_verbose_output():
                                         freq_results = ts_optimizer.calculate_frequencies(
+                                            atoms=ts_atoms_opt,
                                             delta=0.01,
                                             method="auto",
                                             temperature=298.15,
@@ -524,14 +528,18 @@ class BH28Benchmark:
                                 },
                             )
 
-                        # Calculate total time (sum of all backend-dependent timings)
+                        # Calculate total time (sum top-level phases only; avoid double-counting
+                        # child timers like ts_calculator_init or hessian_calculation)
+                        top_level_timing_keys = (
+                            "minima_optimization",
+                            "ts_optimization",
+                            "ts_energy_calculation",
+                            "frequency_analysis",
+                        )
                         total_time = sum(
-                            v
-                            for v in reaction_data["timings"].values()
-                            if v is not None
-                            and isinstance(v, int | float)
-                            and not isinstance(v, dict)
-                            and not isinstance(v, list)
+                            reaction_data["timings"][key]
+                            for key in top_level_timing_keys
+                            if isinstance(reaction_data["timings"].get(key), int | float)
                         )
                         reaction_data["timings"]["total"] = total_time
                         reaction_data["success"] = True

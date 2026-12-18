@@ -9,7 +9,12 @@ import numpy as np
 from ase import Atoms
 
 from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
-from famex.optimizers.constants import DEFAULT_STRATEGY_STEPS, TRUST_RADIUS_BY_MODE
+from famex.analysis.utils import has_calculator_property
+from famex.optimizers.constants import (
+    DEFAULT_STRATEGY_STEPS,
+    TRUST_RADIUS_BY_MODE,
+    max_atomic_force,
+)
 from famex.optimizers.sella_utils import is_sella_optimizer
 from famex.strategies.helpers import (
     INITIAL_HESSIAN_OPTIMIZER_ALIASES,
@@ -17,6 +22,7 @@ from famex.strategies.helpers import (
     TRUST_OPTIMIZER_ALIASES,
     StationaryPointTarget,
     _get_local_optimizer_class,
+    _validate_minima_optimizer,
     optimizer_context,
     strip_cleanup_frequency_kwargs,
     supports_initial_hessian,
@@ -183,7 +189,12 @@ def _perturb_along_modes(
 
     atom_indices = mode_atom_indices(len(atoms), normal_modes, frequency_result)
     if atom_indices is None:
-        return False
+        fixed_set = {int(i) for i in fixed_atom_indices(atoms)}
+        free_candidates = [i for i in range(len(atoms)) if i not in fixed_set]
+        if normal_modes.shape[0] == 3 * len(free_candidates):
+            atom_indices = free_candidates
+        else:
+            return False
 
     modes_to_follow = _select_modes_to_follow(frequencies, target)
     if not modes_to_follow:
@@ -197,13 +208,15 @@ def _perturb_along_modes(
         if norm < 1e-12:
             continue
         sign = 1.0 if rng.random() < 0.5 else -1.0
-        scaled_mode = sign * amplitude * (mode_vec / norm)
+        unit_mode = sign * (mode_vec / norm)
         for local_index, atom_index in enumerate(atom_indices):
-            displacement[atom_index] += scaled_mode[local_index]
+            displacement[atom_index] += unit_mode[local_index]
 
     _zero_fixed_displacements(displacement, fixed_atom_indices(atoms))
-    if not np.any(displacement):
+    total_norm = float(np.linalg.norm(displacement))
+    if total_norm < 1e-12:
         return False
+    displacement = float(amplitude) * (displacement / total_norm)
 
     before_positions = atoms.positions.copy()
     _apply_constrained_displacement(atoms, displacement)
@@ -254,12 +267,22 @@ def run_frequency_cleanup(
     a random Cartesian kick. The perturbation amplitude grows with each attempt.
     """
     cleanup_optimizer, max_attempts, cleanup_steps = _resolve_cleanup_settings(explorer, target)
+    if target == "minima":
+        _validate_minima_optimizer(cleanup_optimizer, context="minima frequency cleanup")
     desired_count = target_imaginary_count(target)
+
+    calc = getattr(atoms, "calc", None)
+    direct_freq_only = (
+        calc is not None
+        and has_calculator_property(calc, "frequencies")
+        and not has_calculator_property(calc, "hessian")
+    )
+    want_initial_hessian = supports_initial_hessian(cleanup_optimizer) and not direct_freq_only
 
     freq_kwargs: dict[str, Any] = {
         "atoms": atoms,
         "temperature": temperature,
-        "save_hessian": False,
+        "save_hessian": want_initial_hessian,
     }
     if prepare_frequency_kwargs is not None:
         freq_kwargs.update(prepare_frequency_kwargs(atoms))
@@ -284,6 +307,14 @@ def run_frequency_cleanup(
         desired_count,
     )
 
+    already_force_converged = False
+    if getattr(atoms, "calc", None) is not None:
+        init_forces = np.asarray(atoms.get_forces(), dtype=float).copy()
+        fixed_idx = fixed_atom_indices(atoms)
+        if fixed_idx.size:
+            init_forces[fixed_idx] = 0.0
+        already_force_converged = max_atomic_force(init_forces) <= fmax
+
     best_positions = atoms.positions.copy()
     best_freq_result = frequency_result
     best_distance = abs(relevant_imaginary_count(frequency_result, target) - desired_count)
@@ -298,14 +329,16 @@ def run_frequency_cleanup(
 
         n_imaginary_before = relevant_imaginary_count(frequency_result, target)
 
-        # The optimizer cannot escape an already-converged stationary point on its
-        # own, so perturb the geometry before every retry after the first.
+        # An optimizer exits immediately in 0 steps when forces are already <= fmax,
+        # so perturb on attempt 1 whenever the input geometry is already force-converged.
         perturbation = None
-        if attempt_idx > 1:
-            amplitude = _BASE_PERTURBATION_AMPLITUDE * (attempt_idx - 1)
+        should_perturb = already_force_converged or attempt_idx > 1
+        if should_perturb:
+            scale_idx = attempt_idx if already_force_converged else (attempt_idx - 1)
+            amplitude = _BASE_PERTURBATION_AMPLITUDE * scale_idx
             perturbation = _apply_perturbation(atoms, frequency_result, target, amplitude, rng)
             logger.info(
-                "Frequency cleanup: applied %s perturbation (amplitude %.3f Å) before retry %d",
+                "Frequency cleanup: applied %s perturbation (amplitude %.3f Å) before attempt %d",
                 perturbation,
                 amplitude,
                 attempt_idx,
@@ -315,8 +348,11 @@ def run_frequency_cleanup(
         opt_kwargs = prepare_optimizer_kwargs(cleanup_optimizer, explorer)
         if attempt_idx == 1 and supports_initial_hessian(cleanup_optimizer):
             init_h = frequency_result.get("hessian")
-            if isinstance(init_h, np.ndarray) and "initial_hessian" not in opt_kwargs:
-                opt_kwargs["initial_hessian"] = init_h
+            if init_h is not None and "initial_hessian" not in opt_kwargs:
+                init_h_arr = np.asarray(init_h, dtype=float)
+                expected_h_shape = (3 * len(atoms), 3 * len(atoms))
+                if init_h_arr.shape == expected_h_shape:
+                    opt_kwargs["initial_hessian"] = init_h_arr
         elif attempt_idx > 1:
             opt_kwargs.pop("initial_hessian", None)
         opt_kwargs.setdefault("verbose", verbose)
@@ -334,6 +370,7 @@ def run_frequency_cleanup(
 
         unchanged_attempt_1 = (
             attempt_idx == 1
+            and perturbation is None
             and steps_taken == 0
             and np.allclose(atoms.positions, positions_before_opt, atol=1e-12, rtol=0.0)
         )
@@ -344,6 +381,7 @@ def run_frequency_cleanup(
             )
         else:
             freq_kwargs["atoms"] = atoms
+            freq_kwargs["save_hessian"] = False
             frequency_result = cast(dict[str, Any], explorer.calculate_frequencies(**freq_kwargs))
 
         n_imaginary_after = relevant_imaginary_count(frequency_result, target)

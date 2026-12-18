@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
+
+from famex.constraints import SOFT_CONSTRAINT_TYPES
+from famex.utils.hessian_ops import symmetrize_hessian
 
 COORD_NAMES = ("x", "y", "z")
 
@@ -141,3 +144,54 @@ def get_calculator_property(
 
 def has_calculator_property(calculator: Any, property_name: str) -> bool:
     return _resolve_calculator_property_getter(calculator, property_name) is not None
+
+
+def compute_soft_constraint_hessian(
+    atoms: Atoms,
+    delta: float = 1e-4,
+    *,
+    indices: Sequence[int] | None = None,
+    constraints: Sequence[Any] | None = None,
+) -> np.ndarray | None:
+    """Return finite-difference Hessian of soft spring constraints on ``atoms``, or ``None``."""
+    raw_constraints = atoms.constraints if constraints is None else constraints
+    soft = [c for c in raw_constraints if isinstance(c, SOFT_CONSTRAINT_TYPES)]
+    if not soft:
+        return None
+
+    base_pos = np.asarray(atoms.get_positions(), dtype=np.float64)
+    if indices is None:
+        active_dofs = np.arange(base_pos.size, dtype=int)
+    else:
+        active_dofs = np.asarray(
+            [3 * int(i) + c for i in indices for c in range(3)],
+            dtype=int,
+        )
+    n_active = int(active_dofs.size)
+    if n_active == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+
+    probe = atoms.copy()
+    probe.set_constraint([])
+    probe.calc = None
+
+    h_soft = np.zeros((n_active, n_active), dtype=np.float64)
+    flat_base = base_pos.ravel()
+    for col_idx, dof in enumerate(active_dofs):
+        trial = flat_base.copy()
+        trial[dof] += delta
+        probe.positions = trial.reshape(base_pos.shape)
+        f_plus = np.zeros_like(base_pos)
+        for constraint in soft:
+            constraint.adjust_forces(probe, f_plus)
+
+        trial[dof] = flat_base[dof] - delta
+        probe.positions = trial.reshape(base_pos.shape)
+        f_minus = np.zeros_like(base_pos)
+        for constraint in soft:
+            constraint.adjust_forces(probe, f_minus)
+
+        col_full = -(f_plus - f_minus).ravel() / (2.0 * delta)
+        h_soft[:, col_idx] = col_full[active_dofs]
+
+    return symmetrize_hessian(h_soft)

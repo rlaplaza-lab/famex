@@ -5,11 +5,10 @@ from __future__ import annotations
 from typing import cast
 
 from ase import Atoms
-from ase.constraints import FixConstraint, Hookean
+from ase.constraints import FixConstraint
 
 from famex.constraints.constraints import (
-    HarmonicAngleASEConstraint,
-    HarmonicBondASEConstraint,
+    SOFT_CONSTRAINT_TYPES,
     parse_constraint_string,
 )
 from famex.utils.logging import get_famex_logger
@@ -53,9 +52,8 @@ def parse_constraints(
             for c in constraints:
                 if not any(existing_c is c for existing_c in combined):
                     combined.append(c)
-            soft_types = (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)
-            ordered = [c for c in combined if isinstance(c, soft_types)] + [
-                c for c in combined if not isinstance(c, soft_types)
+            ordered = [c for c in combined if isinstance(c, SOFT_CONSTRAINT_TYPES)] + [
+                c for c in combined if not isinstance(c, SOFT_CONSTRAINT_TYPES)
             ]
             atoms.set_constraint(ordered)
             return ordered

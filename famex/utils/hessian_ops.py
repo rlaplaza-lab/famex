@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 
 MAX_CONDITION_NUMBER = 1e18
 _TR_BASIS_RANK_TOL = 1e-12
+_LINEARITY_MOMENT_THRESHOLD_AMU_ANG2 = 1e-4
 
 
 def optional_int(value: Any) -> int | None:
@@ -95,42 +96,56 @@ def autograd_hessian_rows_from_forces(forces: Any, positions: Any) -> list[Any]:
 
 def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) -> np.ndarray:
     """Build an orthonormal Cartesian translation/rotation basis."""
-    n_atoms = positions.shape[0]
+    positions_arr = np.asarray(positions, dtype=np.float64)
+    masses_arr = np.asarray(masses, dtype=np.float64)
+    n_atoms = positions_arr.shape[0]
     n_coords = 3 * n_atoms
     if n_atoms == 0:
-        return np.zeros((0, 0))
+        return np.zeros((0, 0), dtype=np.float64)
 
-    total_mass = float(np.sum(masses))
+    pos_masses = np.where(masses_arr > 0.0, masses_arr, 0.0)
+    total_mass = float(np.sum(pos_masses))
     if total_mass > 0.0:
-        com = np.sum(positions * masses[:, None], axis=0) / total_mass
+        eff_masses = pos_masses
     else:
-        com = np.mean(positions, axis=0)
-    rel = positions - com
+        eff_masses = np.ones(n_atoms, dtype=np.float64)
+        total_mass = float(n_atoms)
+    com = np.sum(positions_arr * eff_masses[:, None], axis=0) / total_mass
+    rel = positions_arr - com
 
     modes: list[np.ndarray] = []
 
     for axis in range(3):
-        mode = np.zeros(n_coords)
+        mode = np.zeros(n_coords, dtype=np.float64)
         mode[axis::3] = 1.0
-        norm = np.linalg.norm(mode)
+        norm = float(np.linalg.norm(mode))
         if norm > _TR_BASIS_RANK_TOL:
             modes.append(mode / norm)
 
     if n_atoms >= 2:
-        for axis in range(3):
-            axis_vec = np.zeros(3)
-            axis_vec[axis] = 1.0
-            rot = np.cross(axis_vec, rel).reshape(-1)
-            norm = np.linalg.norm(rot)
-            if norm > _TR_BASIS_RANK_TOL:
-                modes.append(rot / norm)
+        r_sq = np.sum(rel * rel, axis=1)
+        inertia = np.sum(eff_masses * r_sq) * np.eye(3, dtype=np.float64) - (
+            (rel * eff_masses[:, None]).T @ rel
+        )
+        moments, axes = np.linalg.eigh(inertia)
+        max_moment = float(moments[-1])
+        if max_moment > _TR_BASIS_RANK_TOL:
+            moment_tol = max(_LINEARITY_MOMENT_THRESHOLD_AMU_ANG2, 1e-6 * max_moment)
+            for idx in range(3):
+                if float(moments[idx]) < moment_tol:
+                    continue
+                axis_vec = axes[:, idx]
+                rot = np.cross(axis_vec, rel).reshape(-1)
+                norm = float(np.linalg.norm(rot))
+                if norm > _TR_BASIS_RANK_TOL:
+                    modes.append(rot / norm)
 
     if not modes:
-        return np.zeros((n_coords, 0))
+        return np.zeros((n_coords, 0), dtype=np.float64)
 
     basis = np.column_stack(modes)
     q, r = np.linalg.qr(basis)
-    return q[:, np.abs(np.diag(r)) > _TR_BASIS_RANK_TOL]
+    return np.asarray(q[:, np.abs(np.diag(r)) > 1e-8], dtype=np.float64)
 
 
 def project_gradient(gradient: np.ndarray, basis: np.ndarray) -> np.ndarray:
@@ -152,14 +167,16 @@ def compute_hessian_metrics(
     hessian: np.ndarray,
     positions: np.ndarray | None = None,
     masses: np.ndarray | None = None,
-) -> dict[str, float | bool]:
-    """Return RMS, asymmetry, condition number, and NaN/Inf flags for a Hessian."""
+) -> dict[str, float | int | bool]:
+    """Return RMS, asymmetry, condition number, vibrational counts, and NaN/Inf flags."""
     arr = np.asarray(hessian)
     if arr.size == 0:
         return {
             "rms_value": 0.0,
             "max_asymmetry": 0.0,
             "condition_number": 0.0,
+            "n_nonzero_vibrational": 0,
+            "n_null": 0,
             "has_nan": False,
             "has_inf": False,
         }
@@ -173,18 +190,23 @@ def compute_hessian_metrics(
             "rms_value": float("nan"),
             "max_asymmetry": float("nan"),
             "condition_number": float("inf"),
+            "n_nonzero_vibrational": 0,
+            "n_null": 0,
             "has_nan": has_nan,
             "has_inf": has_inf,
         }
 
-    condition_number, _vibrational, _n_null = condition_number_and_vibrational_eigenvalues(
+    condition_number, vibrational, n_null = condition_number_and_vibrational_eigenvalues(
         arr, positions=positions, masses=masses
     )
+    n_nonzero = int(np.count_nonzero(vibrational)) if len(vibrational) else 0
     arr_f64 = np.asarray(arr, dtype=np.float64)
     return {
         "rms_value": float(np.sqrt(np.mean(arr_f64**2))),
         "max_asymmetry": float(np.max(np.abs(arr_f64 - arr_f64.T))),
         "condition_number": condition_number,
+        "n_nonzero_vibrational": n_nonzero,
+        "n_null": n_null,
         "has_nan": False,
         "has_inf": False,
     }
@@ -252,7 +274,7 @@ def frequencies_from_hessian(
         indices = list(range(len(atoms)))
 
     working = np.asarray(hessian, dtype=np.float64)
-    if project_tr:
+    if project_tr and len(set(indices)) == len(atoms):
         positions = atoms.get_positions()[indices]
         masses = atoms.get_masses()[indices]
         basis = build_translation_rotation_basis(positions, masses)

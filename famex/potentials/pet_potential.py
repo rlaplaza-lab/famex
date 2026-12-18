@@ -72,6 +72,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
     """ASE Calculator interface for UPET neural network potentials."""
 
     implemented_properties = ["energy", "forces", "hessian"]
+    _torchsim_wrapper_module = "metatomic_torchsim"
 
     def __init__(
         self,
@@ -116,6 +117,12 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             device=device,
             **kwargs,
         )
+
+    def reset(self) -> None:
+        super().reset()
+        reset_fn = getattr(self._hessian_calc, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
 
     def _load_calculator(self) -> None:
         """Load the UPET calculator implementation."""
@@ -244,6 +251,9 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             self.atoms = atoms
         target = self._require_atoms()
         self._prepare_atoms_charge_spin(target)
+        cached_hessian = self._get_cached_hessian(target)
+        if cached_hessian is not None:
+            return cached_hessian
 
         return self._compute_hessian_with_fd_fallback(
             target,

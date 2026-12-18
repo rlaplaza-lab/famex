@@ -13,7 +13,7 @@ from scipy.spatial import cKDTree
 from famex.embed.bounds import distance_bounds
 from famex.embed.cleanup import _UFFModel, relax_coordinates
 from famex.embed.parse import MolGraph
-from famex.embed.typing import AtomParams, bond_length, preferred_angle
+from famex.embed.typing import AtomParams, bond_length, fragment_vdw_gap, preferred_angle
 
 
 @dataclass(frozen=True)
@@ -180,15 +180,6 @@ def _separate_clashes(coords: np.ndarray, min_dist: float = 0.35) -> None:
             coords[j] += shift
 
 
-def _component_gap(
-    params: Sequence[AtomParams], comp_a: Sequence[int], comp_b: Sequence[int]
-) -> float:
-    x_a = max(params[i].x for i in comp_a)
-    x_b = max(params[i].x for i in comp_b)
-    raw = 0.8 * math.sqrt(max(x_a * x_b, 1e-8))
-    return float(min(4.5, max(2.0, raw)))
-
-
 def _embed_component(
     indices: Sequence[int],
     graph: MolGraph,
@@ -233,7 +224,11 @@ def _pack(
         for local_i, global_i in enumerate(indices):
             coords[global_i] = placed[local_i]
         if comp_i + 1 < len(pieces):
-            gap = _component_gap(params, indices, pieces[comp_i + 1][0])
+            next_indices = pieces[comp_i + 1][0]
+            gap = fragment_vdw_gap(
+                [params[i].z for i in indices],
+                [params[i].z for i in next_indices],
+            )
         else:
             gap = 0.0
         cursor += 2.0 * rad + gap
@@ -363,19 +358,28 @@ def _chiral_violations(coords: np.ndarray, graph: MolGraph) -> int:
     return bad
 
 
+def _reflect_across_origin_normal(
+    coords: np.ndarray,
+    indices: Sequence[int],
+    origin: np.ndarray,
+    normal: np.ndarray,
+) -> bool:
+    norm = float(np.linalg.norm(normal))
+    if norm < 1e-8:
+        return False
+    unit_normal = normal / norm
+    for idx in indices:
+        vector = coords[idx] - origin
+        coords[idx] = coords[idx] - 2.0 * unit_normal * float(np.dot(unit_normal, vector))
+    return True
+
+
 def _reflect_through_plane(
     coords: np.ndarray, indices: Sequence[int], plane: Sequence[int]
 ) -> bool:
     origin = coords[plane[0]]
     normal = np.cross(coords[plane[1]] - origin, coords[plane[2]] - origin)
-    norm = float(np.linalg.norm(normal))
-    if norm < 1e-8:
-        return False
-    normal /= norm
-    for idx in indices:
-        vector = coords[idx] - origin
-        coords[idx] = coords[idx] - 2.0 * normal * float(np.dot(normal, vector))
-    return True
+    return _reflect_across_origin_normal(coords, indices, origin, normal)
 
 
 def _reflect_one_center(
@@ -398,10 +402,51 @@ def _reflect_one_center(
         hits_other_ligand = any(atom in others for atom in branch)
         ranked.append((contains_center, hits_other_ligand, len(branch), neighbor, branch))
     ranked.sort()
+
+    center_pos = coords[center].copy()
+
+    # Prefer swapping two acyclic substituent branches across their bisector plane through
+    # `center`: this preserves every bond length and all tetrahedral angles around `center`.
+    free_branches = [item for item in ranked if not item[1]]
+    for idx_a in range(len(free_branches)):
+        _ca, _ra, _sa, nb_a, branch_a = free_branches[idx_a]
+        set_a = set(branch_a)
+        vec_a = coords[nb_a] - center_pos
+        norm_a = float(np.linalg.norm(vec_a))
+        if norm_a < 1e-8:
+            continue
+        unit_a = vec_a / norm_a
+        for idx_b in range(idx_a + 1, len(free_branches)):
+            _cb, _rb, _sb, nb_b, branch_b = free_branches[idx_b]
+            if not set_a.isdisjoint(branch_b):
+                continue
+            vec_b = coords[nb_b] - center_pos
+            norm_b = float(np.linalg.norm(vec_b))
+            if norm_b < 1e-8:
+                continue
+            unit_b = vec_b / norm_b
+            combined = branch_a + branch_b
+            saved = np.array(coords[combined], copy=True)
+            if _reflect_across_origin_normal(coords, combined, center_pos, unit_a - unit_b):
+                if (
+                    _spec_volume(coords, neighbors) > 0.02
+                    and _chiral_violations(coords, graph) < before_violations
+                ):
+                    return True
+            coords[combined] = saved
+
+    # Fallback for bridgehead/ring stereocenters with a single movable substituent: reflect that
+    # branch across the plane passing through `center` perpendicular to the pyramid axis.
     for _contains, _ring, _size, neighbor, branch in ranked:
         saved = np.array(coords[branch], copy=True)
-        plane = [atom for atom in neighbors if atom != neighbor]
-        if not _reflect_through_plane(coords, branch, plane):
+        other_coords = [coords[atom] for atom in neighbors if atom != neighbor and atom != center]
+        ref_point = (
+            np.mean(np.asarray(other_coords, dtype=float), axis=0) if other_coords else center_pos
+        )
+        normal = coords[neighbor] - ref_point
+        if float(np.linalg.norm(normal)) < 1e-8:
+            normal = coords[neighbor] - center_pos
+        if not _reflect_across_origin_normal(coords, branch, center_pos, normal):
             continue
         if (
             _spec_volume(coords, neighbors) > 0.02

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -110,19 +111,69 @@ def download_kernel_log(slug: str, output_dir: Path) -> Path | None:
     return log_files[0] if log_files else None
 
 
-def wait_for_kernel(slug: str, *, fetch_seconds: int) -> str:
+_KERNEL_STATUS_TOKEN_RE = re.compile(
+    r"""(?:has\s+status|status\s*[:=])\s*["']?([a-z0-9_.-]+)["']?""",
+    re.IGNORECASE,
+)
+
+
+def _classify_kernel_status_output(stdout: str) -> str | None:
+    lowered = stdout.strip().lower()
+    if not lowered:
+        return None
+    match = _KERNEL_STATUS_TOKEN_RE.search(lowered)
+    token = match.group(1) if match is not None else lowered
+    if "complete" in token:
+        return "complete"
+    if "cancel" in token:
+        return "cancel"
+    if "error" in token or "fail" in token:
+        return "error"
+    return None
+
+
+def wait_for_kernel(
+    slug: str,
+    *,
+    fetch_seconds: int,
+    timeout_seconds: int = 10800,
+    max_cli_errors: int = 5,
+) -> str:
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds > 0 else None
+    consecutive_cli_errors = 0
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            print(
+                f"Timed out waiting for Kaggle kernel {slug!r} after {timeout_seconds}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            return "timeout"
+
         completed = run_cmd(["kaggle", "kernels", "status", slug], check=False)
-        status = (completed.stdout or completed.stderr or "").strip()
-        print(status)
-        lowered = status.lower()
-        if "error" in lowered:
-            return "error"
-        if "cancel" in lowered:
-            return "cancel"
-        if "complete" in lowered:
-            return "complete"
-        time.sleep(fetch_seconds)
+        if completed.returncode != 0:
+            consecutive_cli_errors += 1
+            print(
+                f"Transient Kaggle CLI status failure ({consecutive_cli_errors}/{max_cli_errors})",
+                file=sys.stderr,
+                flush=True,
+            )
+            if consecutive_cli_errors >= max_cli_errors:
+                return "error"
+        else:
+            consecutive_cli_errors = 0
+            status_stdout = (completed.stdout or "").strip()
+            terminal = _classify_kernel_status_output(status_stdout)
+            if terminal is not None:
+                return terminal
+
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            time.sleep(min(fetch_seconds, remaining))
+        else:
+            time.sleep(fetch_seconds)
 
 
 def main() -> int:
@@ -169,7 +220,11 @@ def main() -> int:
         machine_shape=args.machine_shape,
     )
 
-    final_status = wait_for_kernel(slug, fetch_seconds=args.fetch_seconds)
+    final_status = wait_for_kernel(
+        slug,
+        fetch_seconds=args.fetch_seconds,
+        timeout_seconds=args.timeout_seconds,
+    )
     log_path = download_kernel_log(slug, Path(args.log_dir))
     if log_path is not None:
         print(f"::group::Kaggle kernel log ({log_path.name})")

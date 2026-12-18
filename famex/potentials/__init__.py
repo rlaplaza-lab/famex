@@ -21,7 +21,7 @@ from famex.backends.constants import (
     BACKEND_TBLITE,
     BACKEND_UMA,
 )
-from famex.backends.registry import BACKEND_CLASSES, calculator_registry
+from famex.backends.registry import BACKEND_CLASSES, create_calculator
 from famex.core.exceptions import BackendError
 from famex.potentials._load_utils import BACKEND_LOAD_EXCEPTIONS, raise_backend_load_error
 from famex.potentials.base_potential import BasePotential
@@ -42,7 +42,7 @@ __all__ = [
 
 
 def _get_calculator_generic(backend: str, **kwargs: Any) -> Any:
-    """Create a calculator instance for the given backend via ``calculator_registry``."""
+    """Create a calculator instance for the given backend via ``create_calculator``."""
     backend_key = backend.lower()
     if backend_key not in BACKEND_CLASSES:
         allowed = sorted(name for name in BACKEND_CLASSES if name != BACKEND_MOCK)
@@ -62,7 +62,7 @@ def _get_calculator_generic(backend: str, **kwargs: Any) -> Any:
         raise TypeError(f"Expected callable, got {type(class_or_func)}")
 
     try:
-        return calculator_registry.create_calculator(backend_key, **kwargs)
+        return create_calculator(backend_key, **kwargs)
     except BackendError:
         raise
     except BACKEND_LOAD_EXCEPTIONS as exc:

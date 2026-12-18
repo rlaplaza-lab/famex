@@ -755,9 +755,16 @@ class TestOrbSO3LRTBLiteCoverage:
             np.testing.assert_allclose(hess, np.eye(6))
             assert pot.get_property("hessian", atoms, allow_calculation=False) is not None
 
+            mock_cls.reset_mock()
             pot_custom = SO3LRPotential(model_path="custom_so3lr.params", device="cpu")
             pot_custom._load_calculator()
-            assert mock_cls.called
+            mock_cls.assert_called_once_with(
+                calculate_stress=False,
+                calculate_hessian=False,
+                lr_cutoff=1000.0,
+                dtype=np.float32,
+            )
+            assert pot_custom._calc is mock_inner
 
     def test_tblite_full_properties_and_calculate(self):
         from famex.potentials.tblite_potential import TBLitePotential

@@ -131,7 +131,6 @@ class TestAIMNet2AnalyticalHessian:
 
 
 @pytest.mark.integration
-@pytest.mark.slow
 class TestAIMNet2PackageSmoke:
     """Gated smoke tests for AIMNet2-2025 / NSE / rxn via the official aimnet package."""
 
@@ -142,25 +141,27 @@ class TestAIMNet2PackageSmoke:
 
     def test_aimnet2_2025_energy_forces(self, water_c2v: Atoms) -> None:
         atoms = water_c2v.copy()
-        atoms.calc = AIMNet2Potential(model_name="aimnet2-2025", device="cpu", charge=0, mult=1)
+        atoms.calc = AIMNet2Potential(model_name="aimnet2-2025", device=None, charge=0, mult=1)
         energy = float(atoms.get_potential_energy())
         forces = atoms.get_forces()
         assert math.isfinite(energy)
         assert forces.shape == (3, 3)
         assert np.all(np.isfinite(forces))
 
+    @pytest.mark.slow
     def test_aimnet2_nse_open_shell_h(self) -> None:
         atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-        atoms.calc = AIMNet2Potential(model_name="aimnet2-nse", device="cpu", charge=0, mult=2)
+        atoms.calc = AIMNet2Potential(model_name="aimnet2-nse", device=None, charge=0, mult=2)
         assert math.isfinite(float(atoms.get_potential_energy()))
         assert atoms.get_forces().shape == (1, 3)
 
+    @pytest.mark.slow
     def test_aimnet2_rxn_water_and_charge_rejection(self, water_c2v: Atoms) -> None:
         neutral = water_c2v.copy()
-        neutral.calc = AIMNet2Potential(model_name="aimnet2-rxn", device="cpu", charge=0, mult=1)
+        neutral.calc = AIMNet2Potential(model_name="aimnet2-rxn", device=None, charge=0, mult=1)
         assert math.isfinite(float(neutral.get_potential_energy()))
 
         charged = water_c2v.copy()
-        charged.calc = AIMNet2Potential(model_name="aimnet2-rxn", device="cpu", charge=-1, mult=1)
+        charged.calc = AIMNet2Potential(model_name="aimnet2-rxn", device=None, charge=-1, mult=1)
         with pytest.raises(ValueError, match="net-neutral"):
             charged.get_potential_energy()

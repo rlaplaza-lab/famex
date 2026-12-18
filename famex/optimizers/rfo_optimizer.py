@@ -103,7 +103,9 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
             atoms=atoms,
             calculator=atoms.calc,
             delta=hessian_delta,
+            indices=list(range(len(atoms))),
             verbose=verbose,
+            include_soft_constraints=False,
         )
 
         self.hessian = validated_initial_hessian
@@ -140,7 +142,7 @@ class RFOTransitionState(ProjectedHessianOptimizerMixin, Optimizer):
         self._previous_energy = float(self.atoms.get_potential_energy())
 
         if self.nsteps == 0:
-            forces = self.atoms.get_forces()
+            forces = self._constrained_forces()
             self.log(forces)
             self.call_observers()
             if self.converged(forces.ravel()):

@@ -103,6 +103,10 @@ class PerformanceProfiler:
 
         self._psutil_module: ModuleType | None = None
         self._process: Any = None
+        self._activity_seq = 0
+        self._cached_cpu_seq = -1
+        self._cached_cpu_percent: float | None = None
+        self._last_cpu_sample_time = self._start_time
         self._prime_process()
 
         self._initial_memory = self._get_memory_info()
@@ -181,6 +185,7 @@ class PerformanceProfiler:
         memory_info = self._get_memory_info()
         current_time = time.perf_counter()
         self._memory_snapshots.append((current_time, memory_info))
+        self._activity_seq += 1
         return memory_info
 
     def increment_call(self, call_type: str, count: int = 1) -> None:
@@ -189,6 +194,7 @@ class PerformanceProfiler:
             self._calculator_calls[call_type] += count
         else:
             self._calculator_calls[call_type] = count
+        self._activity_seq += 1
 
     @contextmanager
     def profile_section(self, name: str) -> Any:
@@ -202,6 +208,7 @@ class PerformanceProfiler:
             if name not in self._timings:
                 self._timings[name] = []
             self._timings[name].append(timing)
+            self._activity_seq += 1
 
     def get_summary(self) -> dict[str, Any]:
         """Get comprehensive performance summary."""
@@ -287,7 +294,17 @@ class PerformanceProfiler:
             process = self._get_process()
             if process is None:
                 return {"error": "psutil not available"}
-            cpu_percent = process.cpu_percent()
+            now = time.perf_counter()
+            if self._cached_cpu_percent is None or (
+                self._activity_seq != self._cached_cpu_seq
+                and (now - self._last_cpu_sample_time) >= 0.01
+            ):
+                cpu_percent = float(process.cpu_percent())
+                self._cached_cpu_percent = cpu_percent
+                self._cached_cpu_seq = self._activity_seq
+                self._last_cpu_sample_time = now
+            else:
+                cpu_percent = self._cached_cpu_percent
 
             stats = {
                 "cpu_percent": cpu_percent,

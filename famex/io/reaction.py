@@ -39,6 +39,7 @@ def load_reaction_endpoints(
     spin: int | None = None,
     overwrite_charge: bool = False,
     overwrite_spin: bool = False,
+    remap: bool = False,
 ) -> list[Atoms]:
     """Load reactant (and optional product) complexes, then align atom indices.
 
@@ -80,5 +81,5 @@ def load_reaction_endpoints(
                 overwrite_spin=overwrite_spin,
             )
         )
-        atoms_list = align_endpoints(atoms_list)
+        atoms_list = align_endpoints(atoms_list, remap=remap)
     return atoms_list

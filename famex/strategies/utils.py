@@ -58,8 +58,9 @@ class StrategyUtils:
                 result = converged_attr()
                 return bool(result)
             except TypeError:
-                forces = atoms.get_forces()
-                result = converged_attr(forces.flatten())
+                constrained_fn = getattr(optimizer, "_constrained_forces", None)
+                forces = constrained_fn() if callable(constrained_fn) else atoms.get_forces()
+                result = converged_attr(np.asarray(forces, dtype=float).flatten())
                 return bool(result)
 
         return bool(converged_attr)

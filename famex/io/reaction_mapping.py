@@ -641,6 +641,7 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     )
 
     if h_classes_match:
+        nodes = 0
         try:
             _run_heavy_search(h_classes, h_p_classes)
         except _MappingBudgetExceededError as exc:
@@ -649,6 +650,7 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
             logger.debug("Hydrogen-count heavy mapping truncated at budget; keeping incumbent")
 
     if not h_classes_match or best_score < max_possible_heavy:
+        nodes = 0
         el_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
         el_p_classes: dict[tuple[str, int], list[int]] = defaultdict(list)
         for i in heavy_r:

@@ -369,10 +369,10 @@ def quiet_backend_loading(
 
     was_already_in_context = is_in_quiet_context()
     enter_quiet_context()
-    if backend.lower() in _PYTORCH_CHECKPOINT_BACKENDS:
-        _allow_torch_legacy_checkpoint_globals()
 
     try:
+        if backend.lower() in _PYTORCH_CHECKPOINT_BACKENDS:
+            _allow_torch_legacy_checkpoint_globals()
         if show_model_info and not was_already_in_context:
             print_model_info(backend, model_name, model_path, device, verbose=verbose)
 
@@ -380,4 +380,5 @@ def quiet_backend_loading(
             yield captured
     finally:
         exit_quiet_context()
-        _silence_torch_structured_logging()
+        if verbose < _ML_NOISE_VERBOSITY_THRESHOLD and _configured_quiet is not False:
+            _silence_torch_structured_logging()

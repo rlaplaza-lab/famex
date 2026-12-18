@@ -19,6 +19,7 @@ from famex.backends.constants import (
     BACKEND_UMA,
     DEFAULT_TBLITE_MODEL,
 )
+from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
 from famex.core.exceptions import BackendError
 from famex.utils.device import resolve_backend_device
 from famex.utils.logging import get_famex_logger
@@ -41,6 +42,25 @@ BACKEND_CLASSES: dict[str, tuple[str, str]] = {
 }
 
 _MODEL_PATH_BACKENDS: frozenset[str] = frozenset({BACKEND_AIMNET2, BACKEND_PET})
+
+
+def _warn_if_model_path_unsupported(
+    backend: str,
+    backend_key: str,
+    model_path: str | None,
+) -> bool:
+    """Return True when ``model_path`` applies to ``backend_key``; warn otherwise."""
+    if model_path is None:
+        return False
+    if backend_key in _MODEL_PATH_BACKENDS or backend_key not in BACKEND_CLASSES:
+        return True
+    logger.warning(
+        "Ignoring model_path=%r for backend=%r (only supported by: %s)",
+        model_path,
+        backend,
+        ", ".join(sorted(_MODEL_PATH_BACKENDS)),
+    )
+    return False
 
 
 class CalculatorRegistry:
@@ -145,20 +165,14 @@ class CalculatorRegistry:
         factory_kwargs = kwargs.copy()
 
         if backend_key == BACKEND_TBLITE:
-            factory_kwargs["method"] = model_name or DEFAULT_TBLITE_MODEL
+            factory_kwargs["method"] = (
+                model_name or factory_kwargs.get("method") or DEFAULT_TBLITE_MODEL
+            )
         elif model_name is not None:
             factory_kwargs["model_name"] = model_name
 
-        if model_path is not None:
-            if backend_key in _MODEL_PATH_BACKENDS or backend_key not in BACKEND_CLASSES:
-                factory_kwargs["model_path"] = model_path
-            else:
-                logger.warning(
-                    "Ignoring model_path=%r for backend=%r (only supported by: %s)",
-                    model_path,
-                    backend,
-                    ", ".join(sorted(_MODEL_PATH_BACKENDS)),
-                )
+        if _warn_if_model_path_unsupported(backend, backend_key, model_path):
+            factory_kwargs["model_path"] = model_path
         # Always resolve: MLIP → CUDA if available; tblite → CPU (error if CUDA).
         factory_kwargs["device"] = resolve_backend_device(backend_key, device)
 
@@ -190,11 +204,11 @@ calculator_registry = CalculatorRegistry()
 
 def create_calculator(
     backend: str,
-    model_name: str | None,
-    model_path: str | None,
-    device: str | None,
-    default_charge: int,
-    default_spin: int,
+    model_name: str | None = None,
+    model_path: str | None = None,
+    device: str | None = None,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
     charge: int | None = None,
     mult: int | None = None,
     use_cache: bool = True,
@@ -202,6 +216,7 @@ def create_calculator(
     needs_hessian: bool = False,
     task_name: str | None = None,
     dftd3_functional: str | None = None,
+    **kwargs: Any,
 ) -> Any:
     """Create an ASE calculator for a backend, reusing a cached one when possible.
 
@@ -242,6 +257,7 @@ def create_calculator(
 
     """
     factory_kwargs: dict[str, Any] = {
+        **kwargs,
         "default_charge": default_charge,
         "default_spin": default_spin,
     }
@@ -251,8 +267,9 @@ def create_calculator(
         factory_kwargs["mult"] = mult
 
     backend_lower = backend.lower()
-    if backend_lower == BACKEND_UMA:
+    if backend_lower in {BACKEND_UMA, BACKEND_ORB}:
         factory_kwargs["needs_hessian"] = needs_hessian
+    if backend_lower == BACKEND_UMA:
         if task_name is not None:
             factory_kwargs["task_name"] = task_name
         if dftd3_functional is not None:
@@ -265,19 +282,9 @@ def create_calculator(
             backend,
         )
 
-    effective_model_path = model_path
-    if (
-        model_path is not None
-        and backend_lower in BACKEND_CLASSES
-        and backend_lower not in _MODEL_PATH_BACKENDS
-    ):
-        logger.warning(
-            "Ignoring model_path=%r for backend=%r (only supported by: %s)",
-            model_path,
-            backend,
-            ", ".join(sorted(_MODEL_PATH_BACKENDS)),
-        )
-        effective_model_path = None
+    effective_model_path = (
+        model_path if _warn_if_model_path_unsupported(backend, backend_lower, model_path) else None
+    )
 
     resolved_device = resolve_backend_device(backend_lower, device)
     cache_kwargs = dict(factory_kwargs)

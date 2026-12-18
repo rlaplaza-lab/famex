@@ -85,6 +85,12 @@ class PySCFPotential(BasePotential):
             **kwargs,
         )
 
+    def reset(self) -> None:
+        super().reset()
+        self._last_mf = None
+        self._last_forces = None
+        self._last_scf_key = None
+
     def _load_calculator(self) -> None:
         if self._calc is not None:
             return
@@ -191,6 +197,9 @@ class PySCFPotential(BasePotential):
         if atoms is not None:
             self.atoms = atoms
         target = self._require_atoms()
+        cached_hessian = self._get_cached_hessian(target)
+        if cached_hessian is not None:
+            return cached_hessian
 
         self._require_calc()
         charge, mult = self._resolve_charge_mult(target)

@@ -13,11 +13,11 @@ logger = get_famex_logger(__name__)
 CPU_ONLY_BACKENDS: frozenset[str] = frozenset({BACKEND_TBLITE, BACKEND_PYSCF})
 BYTES_PER_MB: int = 1024 * 1024
 BYTES_PER_GB: int = 1024**3
-_CUDA_INDEX_PATTERN = re.compile(r"^cuda:\d+$")
+_CUDA_INDEX_PATTERN = re.compile(r"^cuda:(\d+)$")
 
 
 def normalize_device(device: str) -> str:
-    """Normalize ``gpu`` / ``cuda`` / ``cuda:N`` / ``cpu`` to ``cpu`` or ``cuda``."""
+    """Normalize ``gpu`` / ``cuda`` / ``cuda:N`` / ``cpu`` to ``cpu``, ``cuda``, or ``cuda:N``."""
     normalized = device.strip().lower()
     if not normalized:
         raise ValueError("Device cannot be blank")
@@ -25,8 +25,9 @@ def normalize_device(device: str) -> str:
         return "cuda"
     if normalized in {"cpu", "cuda"}:
         return normalized
-    if _CUDA_INDEX_PATTERN.match(normalized):
-        return "cuda"
+    match = _CUDA_INDEX_PATTERN.match(normalized)
+    if match is not None:
+        return f"cuda:{int(match.group(1))}"
     raise ValueError(f"Unknown device: {device!r}")
 
 
@@ -53,7 +54,7 @@ def get_optimal_device(device: str | None = None) -> str:
 def _requests_cuda(device: str | None) -> bool:
     if device is None or not device.strip():
         return False
-    return normalize_device(device) == "cuda"
+    return normalize_device(device).startswith("cuda")
 
 
 def resolve_backend_device(backend: str | None, device: str | None = None) -> str:
@@ -69,7 +70,14 @@ def resolve_backend_device(backend: str | None, device: str | None = None) -> st
     return get_optimal_device(device)
 
 
-def _torch_cuda_info() -> tuple[bool, str | None, int | None]:
+def _parse_cuda_device_index(device: str) -> int | None:
+    match = _CUDA_INDEX_PATTERN.match(device)
+    if match is not None:
+        return int(match.group(1))
+    return None
+
+
+def _torch_cuda_info(device_index: int | None = None) -> tuple[bool, str | None, int | None]:
     try:
         from famex.backends.dependencies import deps
 
@@ -78,26 +86,44 @@ def _torch_cuda_info() -> tuple[bool, str | None, int | None]:
         torch = deps.get("torch")
         if not torch.cuda.is_available():
             return False, None, None
+        if device_index is None:
+            current_fn = getattr(torch.cuda, "current_device", None)
+            raw_current = current_fn() if callable(current_fn) else 0
+            idx = (
+                raw_current
+                if isinstance(raw_current, int) and not isinstance(raw_current, bool)
+                else 0
+            )
+        else:
+            count_fn = getattr(torch.cuda, "device_count", None)
+            raw_count = count_fn() if callable(count_fn) else None
+            if (
+                isinstance(raw_count, int)
+                and not isinstance(raw_count, bool)
+                and device_index >= raw_count
+            ):
+                return False, None, None
+            idx = device_index
         return (
             True,
-            torch.cuda.get_device_name(0),
-            torch.cuda.get_device_properties(0).total_memory,
+            torch.cuda.get_device_name(idx),
+            torch.cuda.get_device_properties(idx).total_memory,
         )
-    except (ImportError, RuntimeError, AttributeError):
+    except (ImportError, RuntimeError, AttributeError, AssertionError, ValueError):
         return False, None, None
 
 
 def print_device_info(device: str) -> None:
     """Log the requested device; does not resolve or switch devices."""
     device = normalize_device(device)
-    if device != "cuda":
+    if not device.startswith("cuda"):
         logger.info("Using CPU device")
         return
-    available, gpu_name, _memory = _torch_cuda_info()
+    available, gpu_name, _memory = _torch_cuda_info(_parse_cuda_device_index(device))
     if available:
-        logger.info("Using CUDA device: %s", gpu_name)
+        logger.info("Using CUDA device (%s): %s", device, gpu_name)
     else:
-        logger.warning("CUDA requested but not available")
+        logger.warning("CUDA device %s requested but not available", device)
 
 
 def get_device_info(device: str) -> dict:
@@ -109,8 +135,8 @@ def get_device_info(device: str) -> dict:
         "gpu_name": None,
         "gpu_memory": None,
     }
-    if device == "cuda":
-        available, gpu_name, memory = _torch_cuda_info()
+    if device.startswith("cuda"):
+        available, gpu_name, memory = _torch_cuda_info(_parse_cuda_device_index(device))
         info["cuda_available"] = available
         info["gpu_name"] = gpu_name
         info["gpu_memory"] = memory

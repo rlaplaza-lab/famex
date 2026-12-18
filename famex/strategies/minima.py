@@ -14,6 +14,7 @@ from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
 from famex.strategies.helpers import (
     OptimizerKwargsTarget,
     _run_local_optimization_common,
+    _validate_minima_optimizer,
     build_optimizer_kwargs,
     force_fd_frequency_kwargs,
     supports_initial_hessian,
@@ -43,7 +44,8 @@ class LocalMinimaStrategy(BaseStrategy):
         **kwargs: Any,
     ) -> dict[str, Any]:
         run_extra = take_allowed_kwargs(kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:local")
-        local_optimizer_name = run_extra.get("local_optimizer_name", "lbfgs")
+        local_optimizer_name = str(run_extra.get("local_optimizer_name", "lbfgs"))
+        _validate_minima_optimizer(local_optimizer_name, context="minima optimization")
         verbose = int(run_extra.get("verbose", getattr(self.explorer, "verbose", 1)))
         temperature = run_extra.get("temperature", STANDARD_TEMPERATURE_K)
         if cleanup_frequencies is None:

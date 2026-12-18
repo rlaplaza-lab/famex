@@ -21,6 +21,7 @@ from famex.analysis.symmetry import (
     molecular_symmetry_from_calculator,
 )
 from famex.backends.constants import format_install_command
+from famex.backends.dependencies import deps
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
@@ -309,7 +310,28 @@ def serial_calculate_batch(
     return results
 
 
-def atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
+def _clear_calculator_results(calc: Any) -> None:
+    """Clear cached results on ``calc`` without unloading its model."""
+    reset_fn = getattr(calc, "reset", None)
+    if callable(reset_fn):
+        reset_fn()
+        return
+    if hasattr(calc, "results") and isinstance(calc.results, dict):
+        calc.results = {}
+    if hasattr(calc, "_results_atoms_copy"):
+        calc._results_atoms_copy = None
+    if hasattr(calc, "_results_charge_mult"):
+        calc._results_charge_mult = None
+
+
+def atoms_to_sim_state(
+    atoms_list: list[Atoms],
+    device: Any,
+    dtype: Any,
+    *,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
+) -> Any:
     """Build a TorchSim ``SimState`` with per-system charge and spin extras."""
     ts = try_import_torch_sim()
     if ts is None:
@@ -319,13 +341,19 @@ def atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
             format_install_command("torch-sim"),
         ) from _TORCH_SIM_IMPORT_ERROR
 
+    prepared_atoms: list[Atoms] = []
+    resolved_pairs: list[tuple[int, int]] = []
     for atoms in atoms_list:
         charge, spin = extract_charge_spin_from_atoms(
             atoms,
-            default_charge=DEFAULT_CHARGE,
-            default_spin=DEFAULT_MULTIPLICITY,
+            default_charge=default_charge,
+            default_spin=default_spin,
         )
-        ensure_atoms_charge_spin(atoms, charge, spin, overwrite=False)
+        resolved_pairs.append((charge, spin))
+        atoms_copy = atoms.copy()
+        atoms_copy.info = dict(getattr(atoms, "info", None) or {})
+        ensure_atoms_charge_spin(atoms_copy, charge, spin, overwrite=True)
+        prepared_atoms.append(atoms_copy)
 
     convert_kwargs: dict[str, Any] = {"device": device, "dtype": dtype}
     convert_params = inspect.signature(ts.io.atoms_to_state).parameters
@@ -338,8 +366,13 @@ def atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
             charge_key: "charge",
             spin_key: "spin",
         }
+    elif any(c != 0 or s != 1 for c, s in resolved_pairs):
+        raise RuntimeError(
+            "Installed torch-sim version does not support system_extras_map for "
+            "non-default charge/spin; falling back to serial evaluation."
+        )
 
-    return ts.io.atoms_to_state(atoms_list, **convert_kwargs)
+    return ts.io.atoms_to_state(prepared_atoms, **convert_kwargs)
 
 
 def _split_forces_by_system(forces: Any, system_idx: Any, n_systems: int) -> list[np.ndarray]:
@@ -483,12 +516,21 @@ def optimize_independent_lbfgs(
     )
 
     optimized: list[Atoms] = []
+    seen_calcs: set[int] = set()
     for system_i, atoms in enumerate(atoms_list):
         out_atoms = atoms.copy()
         out_atoms.set_positions(positions[system_idx == system_i])
         if atoms.calc is not None:
+            if id(atoms.calc) not in seen_calcs:
+                _clear_calculator_results(atoms.calc)
+                seen_calcs.add(id(atoms.calc))
             out_atoms.calc = atoms.calc
         optimized.append(out_atoms)
+
+    moved_flags = [
+        not np.allclose(opt_a.get_positions(), orig_a.get_positions(), atol=1e-12, rtol=0.0)
+        for orig_a, opt_a in zip(atoms_list, optimized, strict=True)
+    ]
 
     conv_fn = _max_atomic_force_convergence_fn(fmax)
     try:
@@ -503,12 +545,20 @@ def optimize_independent_lbfgs(
                 max_norm = float(np.max(np.linalg.norm(f_sys, axis=1))) if len(f_sys) > 0 else 0.0
                 converged_flags.append(max_norm < fmax)
 
+    if len(converged_flags) != len(atoms_list):
+        converged_flags = [False] * len(atoms_list)
+
+    fallback_steps = [
+        (1 if moved else 0) if flag else max_steps
+        for flag, moved in zip(converged_flags, moved_flags, strict=True)
+    ]
+
     step_attr: Any = getattr(final_state, "n_iter", None)
     if step_attr is None:
         step_attr = getattr(final_state, "step", None)
     if step_attr is None:
         logger.warning("TorchSim final_state missing 'n_iter' and 'step'; step counts unavailable")
-        steps_taken: list[int] = [0 if flag else max_steps for flag in converged_flags]
+        steps_taken: list[int] = fallback_steps
     else:
         if hasattr(step_attr, "detach"):
             step_attr = step_attr.detach().cpu().numpy()
@@ -521,15 +571,13 @@ def optimize_independent_lbfgs(
             steps_taken = [int(x) for x in step_attr]
         else:
             steps_taken = [int(step_attr)] * len(atoms_list)
-    if len(converged_flags) != len(atoms_list):
-        converged_flags = [False] * len(atoms_list)
     if len(steps_taken) != len(atoms_list):
         logger.warning(
             "TorchSim reported %d step counts for %d systems; normalizing step counts",
             len(steps_taken),
             len(atoms_list),
         )
-        steps_taken = [0 if flag else max_steps for flag in converged_flags]
+        steps_taken = fallback_steps
     return optimized, converged_flags, steps_taken
 
 
@@ -624,6 +672,11 @@ def try_optimize_independent_lbfgs(
         _prepare_calculator_batch_atoms(calculator, atoms_seq)
         return optimize_independent_lbfgs(model, atoms_seq, fmax=fmax, max_steps=max_steps)
     except _TORCHSIM_PROBE_ERRORS as exc:
+        if is_cuda_oom(exc):
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         logger.debug("Batched LBFGS unavailable; caller should fall back: %s", exc)
         return None
 
@@ -634,6 +687,7 @@ class TorchSimBatchMixin:
     _torchsim_model: Any | None
     _torchsim_probe_failed: bool
     _supports_batch_evaluation: bool
+    _torchsim_wrapper_module: str | None = None
 
     def _init_torchsim_batch_state(self) -> None:
         self._torchsim_model = None
@@ -642,6 +696,23 @@ class TorchSimBatchMixin:
     def _torchsim_batch_allowed(self) -> bool:
         """Override to disable TorchSim batching (e.g. UMA+D3)."""
         return True
+
+    def _torchsim_dependencies_available(self) -> bool:
+        """Return True if TorchSim and backend wrapper packages exist without loading weights."""
+        if not deps.has("torch"):
+            return False
+        if _TORCH_SIM is None and not deps.has("torch_sim"):
+            return False
+        backend_name = getattr(self, "backend", None)
+        if (
+            isinstance(backend_name, str)
+            and backend_name
+            and backend_name != "generic"
+            and not deps.has(backend_name)
+        ):
+            return False
+        wrapper_mod = self._torchsim_wrapper_module
+        return not (wrapper_mod is not None and _TORCH_SIM is None and not deps.has(wrapper_mod))
 
     def _prepare_batch_atoms(self, atoms_list: Sequence[Atoms]) -> None:
         """Prepare atoms before a packed forward (charge/spin, etc.)."""
@@ -679,11 +750,11 @@ class TorchSimBatchMixin:
     def supports_batch_evaluation(self) -> bool:
         if not self._torchsim_batch_allowed():
             return False
-        if self._supports_batch_evaluation:
-            return True
         if self._torchsim_probe_failed:
             return False
-        return self.get_torchsim_model() is not None
+        if self._torchsim_model is not None or self._supports_batch_evaluation:
+            return True
+        return self._torchsim_dependencies_available()
 
     def calculate_batch(
         self,

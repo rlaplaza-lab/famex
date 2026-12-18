@@ -18,9 +18,14 @@ from ase.data import covalent_radii
 from ase.units import Ang, eV
 
 from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
+from famex.utils.device import normalize_device
 
 BOND_TOLERANCE_FACTOR = 1.25  # Multiplier for covalent radius cutoff
 MIN_BOND_CUTOFF = 2.0 * Ang  # Minimum bond cutoff distance
+BOND_SWITCH_ON_RATIO = 0.90  # Quintic bond->LJ taper start fraction of cutoff
+BOND_SWITCH_OFF_RATIO = 1.40  # Quintic bond->LJ taper end fraction of cutoff
+LJ_SOFTCORE_RATIO = 0.80  # Soft-core radius fraction of sigma to avoid short-range LJ blow-up
+LJ_TAPER_ON_RATIO = 0.85  # Quintic taper start fraction of lj_cutoff
 DEFAULT_FORCE_CONSTANT = 1.0 * eV / Ang**2  # Default harmonic force constant
 DEFAULT_ANGLE_FORCE_RATIO = 0.5  # Angle force constant as fraction of bond force constant
 
@@ -28,6 +33,23 @@ DEFAULT_ANGLE_FORCE_RATIO = 0.5  # Angle force constant as fraction of bond forc
 DEFAULT_EPSILON = 0.1 * eV  # LJ well depth
 DEFAULT_SIGMA = 3.4 * Ang  # LJ size parameter
 LJ_CUTOFF = 10.0 * Ang  # Cutoff for non-bonded interactions
+
+
+def _quintic_switch(dist: float, r_on: float, r_off: float) -> tuple[float, float]:
+    """Return C² quintic switching weight ``w(r)`` and ``dw/dr`` over ``[r_on, r_off]``."""
+    if dist <= r_on or r_off <= r_on:
+        return 1.0, 0.0
+    if dist >= r_off:
+        return 0.0, 0.0
+    inv_span = 1.0 / (r_off - r_on)
+    t = (dist - r_on) * inv_span
+    t2 = t * t
+    t3 = t2 * t
+    t4 = t3 * t
+    t5 = t4 * t
+    weight = 1.0 - 10.0 * t3 + 15.0 * t4 - 6.0 * t5
+    dweight_dr = (-30.0 * t2 + 60.0 * t3 - 30.0 * t4) * inv_span
+    return weight, dweight_dr
 
 
 class MockCalculator(Calculator):
@@ -71,12 +93,38 @@ class MockCalculator(Calculator):
             Additional arguments passed to ASE Calculator
 
         """
-        super().__init__(**kwargs)
+        raw_device = kwargs.get("device")
+        resolved_device = (
+            normalize_device(str(raw_device))
+            if isinstance(raw_device, str) and raw_device.strip()
+            else "cpu"
+        )
+        raw_model_name = kwargs.get("model_name")
+        resolved_model_name = str(raw_model_name) if raw_model_name is not None else "mock-model"
+
+        spin_candidates: list[tuple[str, Any]] = []
+        for key in ("mult", "spin", "multiplicity"):
+            val = kwargs.get(key)
+            if val is not None:
+                spin_candidates.append((key, val))
+        if len(spin_candidates) > 1:
+            first_key, first_val = spin_candidates[0]
+            for other_key, other_val in spin_candidates[1:]:
+                if other_val != first_val:
+                    raise ValueError(
+                        f"Conflicting spin values: {first_key}={first_val}, {other_key}={other_val}"
+                    )
+
+        super().__init__()
         self.backend = backend
+        self.device: str = resolved_device
+        self.model_name: str = resolved_model_name
         self.force_constant = float(force_constant)
-        # simple parameters
-        self.charge = kwargs.get("charge", DEFAULT_CHARGE)
-        self.mult = kwargs.get("mult", DEFAULT_MULTIPLICITY)
+        raw_charge = kwargs.get("charge")
+        self.charge = DEFAULT_CHARGE if raw_charge is None else raw_charge
+        self.mult = spin_candidates[0][1] if spin_candidates else DEFAULT_MULTIPLICITY
+        self.default_charge = int(kwargs.get("default_charge", DEFAULT_CHARGE))
+        self.default_spin = int(kwargs.get("default_spin", DEFAULT_MULTIPLICITY))
         # angle force constant (harmonic in angle space). Default is
         # moderately weaker than bond force to avoid over-constraining
         # small test systems.
@@ -92,9 +140,13 @@ class MockCalculator(Calculator):
         """Return an independent calculator with the same physics parameters."""
         return MockCalculator(
             backend=self.backend,
+            model_name=self.model_name,
+            device=self.device,
             force_constant=self.force_constant,
             charge=self.charge,
             mult=self.mult,
+            default_charge=self.default_charge,
+            default_spin=self.default_spin,
             k_angle=self.k_angle,
             epsilon=self.epsilon,
             sigma=self.sigma,
@@ -108,41 +160,31 @@ class MockCalculator(Calculator):
         epsilon: float,
         sigma: float,
     ) -> tuple[float, float]:
-        """Calculate Lennard-Jones energy and force for a given distance.
-
-        Inspired by TinyFF's clean pairwise implementation.
-
-        Parameters
-        ----------
-        dist : float
-            Interatomic distance
-        epsilon : float
-            LJ well depth parameter
-        sigma : float
-            LJ size parameter
-
-        Returns
-        -------
-        tuple
-            (energy, force_magnitude)
-
-        """
-        if dist > self.lj_cutoff:
+        """Calculate smooth soft-core Lennard-Jones energy and force for a given distance."""
+        if dist >= self.lj_cutoff or epsilon == 0.0 or sigma <= 0.0:
             return 0.0, 0.0
 
-        # TinyFF-style calculation: (sigma/r)^6
-        x = sigma / dist
-        x3 = x * x * x
-        x6 = x3 * x3
-        x12 = x6 * x6
+        s2 = sigma * sigma
+        s6 = s2 * s2 * s2
+        rc = LJ_SOFTCORE_RATIO * sigma
+        rc2 = rc * rc
+        rc6 = rc2 * rc2 * rc2
 
-        # Energy: 4 * epsilon * [(sigma/r)^12 - (sigma/r)^6]
-        energy = 4 * epsilon * (x12 - x6)
+        r2 = dist * dist
+        r5 = r2 * r2 * dist
+        r6 = r5 * dist
+        denom = r6 + rc6
+        u = s6 / denom
+        du_dr = -6.0 * u * (r5 / denom)
 
-        # Force magnitude: -dU/dr
-        force_mag = 4 * epsilon * (12 * x12 - 6 * x6) / dist
+        raw_energy = 4.0 * epsilon * (u * u - u)
+        draw_dr = 4.0 * epsilon * (2.0 * u - 1.0) * du_dr
 
-        return energy, force_mag
+        taper_on = LJ_TAPER_ON_RATIO * self.lj_cutoff
+        w_lj, dw_lj = _quintic_switch(dist, taper_on, self.lj_cutoff)
+        energy = w_lj * raw_energy
+        denergy_dr = w_lj * draw_dr + dw_lj * raw_energy
+        return energy, -denergy_dr
 
     def _harmonic_bond_energy_force(self, dist: float, r0: float, k: float) -> tuple[float, float]:
         """Calculate harmonic bond energy and force.
@@ -233,27 +275,9 @@ class MockCalculator(Calculator):
             raise ValueError("atoms cannot be None")
         atoms = self.atoms
 
-        # Pairwise harmonic bond mock: find bonded pairs using covalent radii
-        # and apply harmonic potential around equilibrium bond lengths.
         positions = atoms.get_positions()
         numbers = atoms.get_atomic_numbers()
         natoms = len(atoms)
-
-        # Build neighbor list by distance cutoff based on covalent radii
-        pairs = []  # list of (i, j, r0)
-        for i in range(natoms):
-            for j in range(i + 1, natoms):
-                r0 = covalent_radii[numbers[i]] + covalent_radii[numbers[j]]
-                # Use a tolerance factor; allow a generous minimum cutoff so
-                # stretched bonds (e.g., starting geometries) are still
-                # recognized by the mock calculator.
-                cutoff = max(r0 * BOND_TOLERANCE_FACTOR if r0 > 0 else 1.6, MIN_BOND_CUTOFF)
-                rij = positions[i] - positions[j]
-                dist = np.linalg.norm(rij)
-                if dist <= cutoff:
-                    # Treat as bonded pair
-                    r_eq = r0 if r0 > 0 else dist
-                    pairs.append((i, j, r_eq))
 
         forces = np.zeros_like(positions)
         energy = 0.0
@@ -261,96 +285,104 @@ class MockCalculator(Calculator):
         k = float(self.force_constant)
         k_angle = float(self.k_angle)
 
-        # If no bonds found, use non-bonded interactions only
-        if not pairs:
-            if self.use_nonbonded:
-                energy += self._add_nonbonded_interactions(positions, forces)
-        else:
-            # Track bonded pairs for non-bonded exclusions
-            bonded_pairs = set()
+        # Smooth C² bonded-to-nonbonded pairwise interactions + active bond tracking for angles.
+        # Each active bond stores (neighbor_idx, weight, dweight_dr, unit_vec, dist).
+        neighbors: dict[int, list[tuple[int, float, float, np.ndarray, float]]] = {
+            idx: [] for idx in range(natoms)
+        }
+        active_bond_count = 0
 
-            for i, j, r0 in pairs:
-                bonded_pairs.add((i, j))
-                bonded_pairs.add((j, i))  # Add reverse pair
+        for i in range(natoms):
+            for j in range(i + 1, natoms):
+                r0 = float(covalent_radii[numbers[i]] + covalent_radii[numbers[j]])
+                cutoff = max(r0 * BOND_TOLERANCE_FACTOR if r0 > 0 else 1.6, MIN_BOND_CUTOFF)
+                r_eq = r0 if r0 > 0 else 1.0
 
                 rij = positions[i] - positions[j]
-                dist = np.linalg.norm(rij)
-                if dist == 0:
-                    # small random perturbation to avoid singularity
+                dist = float(np.linalg.norm(rij))
+                if dist == 0.0:
                     rij = np.random.RandomState(0).normal(scale=1e-6, size=3)
-                    dist = np.linalg.norm(rij)
+                    dist = float(np.linalg.norm(rij))
+                uij = rij / dist
 
-                # Use new modular harmonic bond function
-                bond_energy, bond_force_mag = self._harmonic_bond_energy_force(
-                    float(dist),
-                    float(r0),
-                    k,
-                )
-                energy += bond_energy
+                r_on = BOND_SWITCH_ON_RATIO * cutoff
+                r_off = BOND_SWITCH_OFF_RATIO * cutoff
+                w_bond, dw_bond = _quintic_switch(dist, r_on, r_off)
 
-                # force along bond direction
-                fij = bond_force_mag * (rij / dist)
-                forces[i] += fij
-                forces[j] -= fij
+                if w_bond > 0.0:
+                    active_bond_count += 1
+                    neighbors[i].append((j, w_bond, dw_bond, -uij, dist))
+                    neighbors[j].append((i, w_bond, dw_bond, uij, dist))
+                    bond_energy, bond_force_mag = self._harmonic_bond_energy_force(dist, r_eq, k)
+                else:
+                    bond_energy, bond_force_mag = 0.0, 0.0
 
-            # Simplified angle calculation - only if we have bonds
-            if len(pairs) > 1:  # Only calculate angles if we have multiple bonds
-                # Build neighbor lists for angle terms
-                neighbors: dict[int, list[int]] = {i: [] for i in range(natoms)}
-                for i, j, _ in pairs:
-                    neighbors[i].append(j)
-                    neighbors[j].append(i)
+                if w_bond < 1.0 and self.use_nonbonded and dist < self.lj_cutoff:
+                    nb_energy, nb_force_mag = self._lennard_jones_energy_force(
+                        dist,
+                        self.epsilon,
+                        self.sigma,
+                    )
+                else:
+                    nb_energy, nb_force_mag = 0.0, 0.0
 
-                # Calculate angles for each central atom
-                for j in range(natoms):
-                    neigh = neighbors[j]
-                    if len(neigh) < 2:
+                if w_bond == 1.0:
+                    pair_energy = bond_energy
+                    pair_force_mag = bond_force_mag
+                elif w_bond == 0.0:
+                    pair_energy = nb_energy
+                    pair_force_mag = nb_force_mag
+                else:
+                    pair_energy = w_bond * bond_energy + (1.0 - w_bond) * nb_energy
+                    denergy_dr = (
+                        w_bond * (-bond_force_mag)
+                        + (1.0 - w_bond) * (-nb_force_mag)
+                        + dw_bond * (bond_energy - nb_energy)
+                    )
+                    pair_force_mag = -denergy_dr
+
+                energy += pair_energy
+                if pair_force_mag != 0.0:
+                    fij = pair_force_mag * uij
+                    forces[i] += fij
+                    forces[j] -= fij
+
+        if active_bond_count > 1 and k_angle != 0.0:
+            for j in range(natoms):
+                neigh = neighbors[j]
+                if len(neigh) < 2:
+                    continue
+                for a in range(len(neigh)):
+                    i, w1, dw1, r1_norm, n1 = neigh[a]
+                    if n1 < 1e-8:
                         continue
+                    for b in range(a + 1, len(neigh)):
+                        k_idx, w2, dw2, r2_norm, n2 = neigh[b]
+                        if n2 < 1e-8:
+                            continue
 
-                    # Calculate angles for all pairs of neighbors
-                    for a in range(len(neigh)):
-                        for b in range(a + 1, len(neigh)):
-                            i, k = neigh[a], neigh[b]
-                            r1 = positions[i] - positions[j]
-                            r2 = positions[k] - positions[j]
+                        cos_angle = float(np.dot(r1_norm, r2_norm))
+                        cos_angle = max(-1.0, min(1.0, cos_angle))
 
-                            # Normalize vectors
-                            n1 = np.linalg.norm(r1)
-                            n2 = np.linalg.norm(r2)
-                            if n1 < 1e-8 or n2 < 1e-8:
-                                continue
+                        cos_eq = 0.0
+                        dcos = cos_angle - cos_eq
+                        ang_energy_raw = 0.5 * k_angle * dcos * dcos
+                        w_ang = w1 * w2
+                        energy += w_ang * ang_energy_raw
 
-                            r1_norm = r1 / n1
-                            r2_norm = r2 / n2
-                            cos_angle = np.dot(r1_norm, r2_norm)
+                        force_mag = -w_ang * k_angle * dcos
+                        fi = force_mag * (r2_norm - cos_angle * r1_norm) / n1
+                        fk = force_mag * (r1_norm - cos_angle * r2_norm) / n2
 
-                            # Clamp to avoid numerical issues
-                            cos_angle = max(-1.0, min(1.0, cos_angle))
+                        if dw1 != 0.0 and ang_energy_raw != 0.0:
+                            fi += -(dw1 * w2 * ang_energy_raw) * r1_norm
+                        if dw2 != 0.0 and ang_energy_raw != 0.0:
+                            fk += -(w1 * dw2 * ang_energy_raw) * r2_norm
 
-                            # Use cos-based potential instead of angle-based (faster)
-                            # E = 0.5 * k_angle * (cos_angle - cos_equilibrium)^2
-                            # For simplicity, use cos_equilibrium = 0 (90 degrees)
-                            cos_eq = 0.0
-                            dcos = cos_angle - cos_eq
-                            energy += 0.5 * k_angle * dcos * dcos
-
-                            # Forces (simplified cos-based)
-                            force_mag = -k_angle * dcos
-
-                            # Force components
-                            fi = force_mag * (r2_norm - cos_angle * r1_norm) / n1
-                            fk = force_mag * (r1_norm - cos_angle * r2_norm) / n2
-                            fj = -(fi + fk)
-
-                            forces[i] += fi
-                            forces[j] += fj
-                            forces[k] += fk
-
-            # Add non-bonded interactions (TinyFF-inspired)
-            if self.use_nonbonded:
-                energy += self._add_nonbonded_interactions(
-                    positions, forces, skip_pairs=bonded_pairs
-                )
+                        fj = -(fi + fk)
+                        forces[i] += fi
+                        forces[j] += fj
+                        forces[k_idx] += fk
 
         self.results = {"energy": float(energy), "forces": forces}
         return

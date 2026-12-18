@@ -77,6 +77,30 @@ def uma_water_with_hessian(water_molecule):
 
 
 @pytest.mark.integration
+class TestBackendEnergyForceSmoke:
+    """Lightweight non-slow single-point smoke tests on auto device for GPU smoke CI."""
+
+    @parametrize_backends(backends=["mace", "pet", "uma"])
+    def test_single_point_energy_and_forces_smoke(self, water_c2v: Atoms, backend: str) -> None:
+        if not is_backend_available(backend):
+            pytest.skip(f"{backend} backend not available")
+
+        atoms = water_c2v.copy()
+        if backend == "mace":
+            atoms.calc = famex.get_mace_calculator(model_name="mace-omol-0", device=None)
+        elif backend == "pet":
+            atoms.calc = PETPotential(model_name="pet-mad-s", device=None)
+        else:
+            atoms.calc = famex.get_uma_calculator(model_name=DEFAULT_UMA_MODEL, device=None)
+
+        energy = float(atoms.get_potential_energy())
+        forces = np.asarray(atoms.get_forces(), dtype=float)
+        assert np.isfinite(energy)
+        assert forces.shape == (3, 3)
+        assert np.all(np.isfinite(forces))
+
+
+@pytest.mark.integration
 @pytest.mark.slow
 class TestBackendHessianConsistency:
     """Unified tests for backend Hessian consistency across live MLIP backends."""
@@ -296,11 +320,8 @@ class TestUMAHessianMethodsAndReload:
 @requires_backend("pet")
 class TestPETHessianIntegration:
     def test_water_analytical_hessian(self, water_molecule):
-        import torch
-
-        device = "cuda" if torch.cuda.is_available() else "cpu"
         atoms = water_molecule.copy()
-        calc = PETPotential(model_name="pet-mad-s", device=device)
+        calc = PETPotential(model_name="pet-mad-s", device=None)
         atoms.calc = calc
 
         hessian = calc.get_hessian(atoms)
