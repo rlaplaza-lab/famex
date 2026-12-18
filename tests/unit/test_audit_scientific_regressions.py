@@ -236,10 +236,10 @@ def test_partial_fixatoms_ts_basis_and_constrained_forces() -> None:
     assert basis_inv_two.shape == (9, 7)
     assert np.allclose(basis_inv_two.T @ basis_inv_two, np.eye(7), atol=1e-12)
 
-    # 2) Non-rotationally-invariant external lab-frame field (QuadraticCalculator):
-    #    non-zero torque keeps free Cartesian DOFs active (rank 3 and rank 6).
+    # 2) Non-rotationally-invariant external lab-frame field (anisotropic QuadraticCalculator):
+    #    non-zero torque keeps free Cartesian DOFs active (rank 3).
     water_ext = MoleculeFactory.get_water_c2v()
-    water_ext.calc = QuadraticCalculator(k=1.0)
+    water_ext.calc = QuadraticCalculator(np.arange(1.0, 10.0, dtype=np.float64))
     water_ext.set_constraint(FixAtoms(indices=[0]))
     opt_ext = HessianOptimizerBase(water_ext, method="trust-exact", ts_search=True, verbose=0)
     assert opt_ext._get_ts_basis().shape == (9, 3)
