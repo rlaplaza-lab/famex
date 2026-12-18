@@ -228,7 +228,7 @@ class ProjectedHessianOptimizerMixin:
         return bool(Optimizer.converged(cast(Optimizer, self), gradient))
 
     def _get_ts_basis(self) -> np.ndarray:
-        """Build orthonormal null-space basis (frozen DOFs plus residual rigid-body TR)."""
+        """Build orthonormal null-space basis (frozen DOFs or global rigid-body TR)."""
         n_coords = 3 * len(self.atoms)
         frozen_dofs, preserves_tr = extract_linear_frozen_dofs(
             self.atoms, optimizer_name=type(self).__name__
@@ -236,26 +236,6 @@ class ProjectedHessianOptimizerMixin:
         if frozen_dofs.size > 0:
             basis_frozen = np.zeros((n_coords, frozen_dofs.size), dtype=float)
             basis_frozen[frozen_dofs, np.arange(frozen_dofs.size)] = 1.0
-            has_external_tether = any(
-                isinstance(c, Hookean)
-                and not isinstance(getattr(c, "index2", None), (int, np.integer))
-                for c in self.atoms.constraints
-            )
-            if not has_external_tether and n_coords > frozen_dofs.size:
-                b_tr = build_translation_rotation_basis(
-                    self.atoms.get_positions(),
-                    self.atoms.get_masses(),
-                )
-                if b_tr.size > 0:
-                    b_tr_frozen = b_tr[frozen_dofs, :]
-                    _u, s, vt = np.linalg.svd(b_tr_frozen, full_matrices=True)
-                    rank = int(np.sum(s >= 1e-10))
-                    if rank < vt.shape[0]:
-                        v_null = vt[rank:, :].T
-                        residual_tr = b_tr @ v_null
-                        combined = np.column_stack([basis_frozen, residual_tr])
-                        q, r = np.linalg.qr(combined)
-                        return np.asarray(q[:, np.abs(np.diag(r)) > 1e-10], dtype=np.float64)
             return basis_frozen
         if not preserves_tr:
             return np.zeros((n_coords, 0), dtype=float)

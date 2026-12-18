@@ -516,7 +516,12 @@ def validate_ts_structure(
     hessian_method = (
         "finite_differences" if getattr(explorer, "force_finite_diff_hessian", False) else "auto"
     )
-    freq_analysis = FrequencyAnalysis(atoms=atoms, calculator=atoms.calc, verbose=0)
+    freq_analysis = FrequencyAnalysis(
+        atoms=atoms,
+        calculator=atoms.calc,
+        verbose=0,
+        respect_constraints=True,
+    )
     freq_analysis.calculate_hessian(method=hessian_method)
     freq_analysis.diagonalize_hessian()
 

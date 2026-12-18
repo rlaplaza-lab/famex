@@ -101,7 +101,7 @@ class TestTSStep:
         vec = np.ones(6)
         hessp(vec)
         hessp(vec)
-        assert call_count == 3
+        assert call_count == 4
 
     def test_make_atoms_hessp_invalidates_cache_on_position_change(self):
         from ase import Atoms

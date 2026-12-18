@@ -947,12 +947,23 @@ class TestExplorerStrategySelectionAndLoadingRegressions:
         import famex.strategies  # noqa: F401
 
         assert REGISTRY.get(alias).metadata.name == f"{expected_target}:{expected_strategy}"
+        structures = (
+            [Atoms("H2"), Atoms("H2")]
+            if expected_strategy in {"neb", "cineb", "growing_string", "dhs"}
+            else Atoms("H2")
+        )
+        backend = "aimnet2" if expected_target == "ts" else "mock"
         exp = Explorer(
-            Atoms("H2"), backend="mock", target=expected_target, strategy=expected_strategy
+            structures, backend=backend, target=expected_target, strategy=expected_strategy
         )
         explanation = exp.explain_run()
         assert explanation["valid"] is True
         assert explanation["strategy_key"] == f"{expected_target}:{expected_strategy}"
+        if expected_target == "ts":
+            mock_exp = Explorer(
+                structures, backend="mock", target=expected_target, strategy=expected_strategy
+            )
+            assert mock_exp.explain_run()["valid"] is False
 
     def test_invalid_strategy_and_ts_mock_rejection(self, water_dissociation_ts_guess):
         exp_invalid = Explorer(

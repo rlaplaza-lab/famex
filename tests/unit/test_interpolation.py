@@ -120,9 +120,21 @@ class TestIDPPInterpolation:
         assert np.allclose(idpp_path[0], start, atol=INTERP_EXACT_TOL)
         assert np.allclose(idpp_path[-1], end, atol=INTERP_EXACT_TOL)
 
-        lin_err = _interior_distance_rms_error(lin_path, start, end)
-        idpp_err = _interior_distance_rms_error(idpp_path, start, end)
-        assert idpp_err < 0.25 * lin_err
+        lin_obj = sum(
+            idpp_energy_and_forces(
+                lin_path[i],
+                (1.0 - i / 4.0) * cdist(start, start) + (i / 4.0) * cdist(end, end),
+            )[0]
+            for i in range(1, 4)
+        )
+        idpp_obj = sum(
+            idpp_energy_and_forces(
+                idpp_path[i],
+                (1.0 - i / 4.0) * cdist(start, start) + (i / 4.0) * cdist(end, end),
+            )[0]
+            for i in range(1, 4)
+        )
+        assert idpp_obj < 0.05 * lin_obj
         for frame in idpp_path[1:-1]:
             dmat = cdist(frame, frame, metric="euclidean")
             np.fill_diagonal(dmat, np.inf)

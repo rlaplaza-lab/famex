@@ -113,7 +113,8 @@ class FrequencyAnalysis:
         indices: list[int] | None = None,
         verbose: int = 1,
         *,
-        include_soft_constraints: bool = True,
+        respect_constraints: bool = False,
+        include_soft_constraints: bool | None = None,
     ) -> None:
         if len(atoms) == 0:
             msg = "Atoms object must contain at least one atom"
@@ -123,14 +124,19 @@ class FrequencyAnalysis:
             raise ValueError(msg)
 
         self._orig_constraints = list(atoms.constraints)
-        self._include_soft_constraints = bool(include_soft_constraints)
-        self.atoms = atoms.copy()
+        self._respect_constraints = bool(respect_constraints)
+        self._include_soft_constraints = (
+            bool(respect_constraints)
+            if include_soft_constraints is None
+            else bool(include_soft_constraints)
+        )
+        self.atoms = atoms
         self.calculator = calculator
         self.atoms.calc = calculator
         self.delta = float(delta)
         self.richardson = richardson
         self.delta2 = delta2
-        if indices is None and self._orig_constraints:
+        if self._respect_constraints and indices is None and self._orig_constraints:
             fixed_set: set[int] = set()
             for constraint in self._orig_constraints:
                 if isinstance(constraint, FixAtoms):
@@ -1028,7 +1034,9 @@ class FrequencyAnalysis:
         )
         complete = thermo_props.calculate_complete_thermodynamics()
         internal_energy = complete["enthalpy_vib"] + complete["contributions"]["zero_point"]
-        zero_point_energy = complete["zpe"]
+        zero_point_energy = (
+            thermo_props.calculate_zero_point_energy() if method == "grimme" else complete["zpe"]
+        )
 
         report: dict[str, Any] = {
             "temperature": temperature,

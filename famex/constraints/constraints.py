@@ -599,11 +599,14 @@ class FixInternalsConstraint:
             )
             raise ValueError(msg)
 
-        n_ref = len(reference_atoms) if reference_atoms is not None else None
-        self.atom_indices = _validate_atom_indices(atom_indices, n_ref, distinct=True)
+        self.atom_indices = _validate_atom_indices(atom_indices, None, distinct=True)
         self._use_mic = bool(np.any(reference_atoms.pbc)) if reference_atoms is not None else False
 
-        if target_value is None and reference_atoms is not None:
+        if (
+            target_value is None
+            and reference_atoms is not None
+            and max(self.atom_indices) < len(reference_atoms)
+        ):
             if constraint_type == "bond":
                 target_value = float(
                     reference_atoms.get_distance(

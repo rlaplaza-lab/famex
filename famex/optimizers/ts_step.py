@@ -18,10 +18,7 @@ from scipy.linalg import eigh as scipy_eigh
 from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
 
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
-from famex.analysis.symmetry import (
-    molecular_symmetry_from_calculator,
-    unwrap_symmetry_calculator,
-)
+from famex.analysis.symmetry import unwrap_symmetry_calculator
 from famex.utils.hessian_ops import (
     build_translation_rotation_basis,
     project_gradient,
@@ -592,27 +589,6 @@ def make_atoms_hessp(
     def _project(vec: np.ndarray) -> np.ndarray:
         return project_gradient(vec, basis) if basis is not None else vec
 
-    def _project_symmetry(vec: np.ndarray) -> np.ndarray:
-        orig_calc = atoms.calc
-        mol_sym = molecular_symmetry_from_calculator(orig_calc)
-        if mol_sym is not None:
-            if mol_sym.should_project:
-                return np.asarray(
-                    mol_sym.project_forces(atoms, vec.reshape(-1, 3)),
-                    dtype=float,
-                ).ravel()
-            return vec
-        alt_sym = getattr(orig_calc, "symmetry", None)
-        project_fn = getattr(alt_sym, "project_forces", None) if alt_sym is not None else None
-        if callable(project_fn):
-            forces_3d = vec.reshape(-1, 3)
-            try:
-                projected_f = project_fn(forces_3d)
-            except TypeError:
-                projected_f = project_fn(atoms, forces_3d)
-            return np.asarray(projected_f, dtype=float).ravel()
-        return vec
-
     def _eval_unwrapped_forces(positions: np.ndarray) -> np.ndarray:
         orig_calc = atoms.calc
         raw_calc = unwrap_symmetry_calculator(orig_calc)
@@ -639,7 +615,6 @@ def make_atoms_hessp(
         finally:
             atoms.set_positions(x_to_positions(x))
         result = -(forces_plus - forces_minus) * (v_norm / (2.0 * delta))
-        result = _project_symmetry(result)
         return _project(result)
 
     return hessp

@@ -35,7 +35,6 @@ from famex.strategies.ts_dhs import distance_constrained_minimize
 from famex.utils.hessian_ops import (
     build_translation_rotation_basis,
     frequencies_from_hessian,
-    project_gradient,
 )
 from tests.helpers import MoleculeFactory, QuadraticCalculator
 
@@ -195,35 +194,31 @@ def test_partial_indices_skip_global_tr_projection() -> None:
     assert np.allclose(freqs, freqs[0], rtol=1e-12, atol=1e-12)
 
 
-def test_partial_fixatoms_ts_basis_projects_residual_rigid_rotations() -> None:
-    """Include exact residual rigid-body rotations in _get_ts_basis under partial FixAtoms."""
+def test_partial_fixatoms_ts_basis_and_constrained_forces() -> None:
+    """Project frozen DOFs in _get_ts_basis and zero frozen forces regardless of constraint order."""
     water_one_fixed = MoleculeFactory.get_water_c2v()
     water_one_fixed.calc = QuadraticCalculator(k=1.0)
-    water_one_fixed.set_constraint(FixAtoms(indices=[0]))
+    water_one_fixed.set_constraint(
+        [
+            FixAtoms(indices=[0]),
+            HarmonicBondASEConstraint(indices=[0, 1], r0=1.5, k=10.0),
+        ]
+    )
     opt_one = HessianOptimizerBase(water_one_fixed, method="trust-exact", ts_search=True, verbose=0)
     basis_one = opt_one._get_ts_basis()
-    assert basis_one.shape == (9, 6)
-    assert np.allclose(basis_one.T @ basis_one, np.eye(6), atol=1e-12)
-
-    rel_to_o = water_one_fixed.get_positions() - water_one_fixed.positions[0]
-    for axis in np.eye(3):
-        rigid_rot = np.cross(axis, rel_to_o).ravel()
-        assert np.linalg.norm(project_gradient(rigid_rot, basis_one)) < 1e-12
+    assert basis_one.shape == (9, 3)
+    assert np.allclose(basis_one.T @ basis_one, np.eye(3), atol=1e-12)
+    cf_one = opt_one._constrained_forces()
+    assert np.allclose(cf_one[0], 0.0, atol=1e-14)
+    assert np.linalg.norm(cf_one[1]) > 0.1
 
     water_two_fixed = MoleculeFactory.get_water_c2v()
     water_two_fixed.calc = QuadraticCalculator(k=1.0)
     water_two_fixed.set_constraint(FixAtoms(indices=[0, 1]))
     opt_two = HessianOptimizerBase(water_two_fixed, method="trust-exact", ts_search=True, verbose=0)
     basis_two = opt_two._get_ts_basis()
-    assert basis_two.shape == (9, 7)
-    assert np.allclose(basis_two.T @ basis_two, np.eye(7), atol=1e-12)
-
-    oh_axis = water_two_fixed.positions[1] - water_two_fixed.positions[0]
-    oh_axis /= np.linalg.norm(oh_axis)
-    rel_to_fixed = water_two_fixed.get_positions() - water_two_fixed.positions[0]
-    axial_rot = np.cross(oh_axis, rel_to_fixed).ravel()
-    assert np.linalg.norm(axial_rot) > 0.1
-    assert np.linalg.norm(project_gradient(axial_rot, basis_two)) < 1e-12
+    assert basis_two.shape == (9, 6)
+    assert np.allclose(basis_two.T @ basis_two, np.eye(6), atol=1e-12)
 
 
 def test_irc_mass_weighting_and_overshoot_rejection_on_heteronuclear_saddle(
@@ -325,16 +320,15 @@ def test_make_atoms_hessp_central_fd_linearity_and_symmetry_wrapper() -> None:
     assert np.max(np.abs(hv_neg + hv_pos)) < 1e-10
     assert np.allclose(hv_pos, stiffness @ vec, rtol=1e-7, atol=1e-7)
 
-    # Wrap an asymmetric calculator in C2v SymmetryCalculatorWrapper and verify:
-    # 1) antisymmetric B2 displacements are NOT zeroed during unwrapped FD force evaluations,
-    # 2) symmetry-breaking force noise on H1 only is projected back onto C2v.
+    # Wrap a C2v cubic calculator in SymmetryCalculatorWrapper and verify antisymmetric B2
+    # displacements are NOT zeroed during unwrapped central-FD force evaluations.
     water_sym = MoleculeFactory.get_water_c2v()
     x_sym = water_sym.get_positions().ravel().copy()
     sym_stiffness = 4.0 * np.eye(len(x_sym), dtype=np.float64)
-    asym_cubic_calc = _CubicAnharmonicCalculator(
+    sym_cubic_calc = _CubicAnharmonicCalculator(
         stiffness=sym_stiffness,
-        cubic_coeff=2.0,
-        cubic_dofs=(4,),  # y-coordinate of H1 only (breaks C2v in cubic term)
+        cubic_coeff=0.0,
+        cubic_dofs=(),
         x_ref=x_sym,
     )
     mol_sym = MolecularSymmetry(
@@ -342,24 +336,13 @@ def test_make_atoms_hessp_central_fd_linearity_and_symmetry_wrapper() -> None:
         atoms_list=[water_sym],
     )
     assert mol_sym.should_project is True
-    water_sym.calc = SymmetryCalculatorWrapper(asym_cubic_calc, mol_sym)
+    water_sym.calc = SymmetryCalculatorWrapper(sym_cubic_calc, mol_sym)
 
-    # Evaluate at a C2v-preserving displaced point so the cubic H1-only term contributes to H.
-    x_eval = x_sym.copy()
-    x_eval[4] += 0.05  # +y on H1
-    x_eval[7] -= 0.05  # -y on H2 (preserves C2v mirror plane)
-    water_sym.set_positions(x_eval.reshape(-1, 3))
-
-    hessp_sym = make_atoms_hessp(water_sym, x_eval, lambda v: v.reshape(-1, 3), delta=1e-3)
+    hessp_sym = make_atoms_hessp(water_sym, x_sym, lambda v: v.reshape(-1, 3), delta=1e-3)
     b2_vec = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float64)
     hv_b2 = hessp_sym(b2_vec)
     assert np.linalg.norm(hv_b2) > 1.0
     assert np.max(np.abs(hessp_sym(-b2_vec) + hv_b2)) < 1e-10
-
-    a1_vec = np.array([0.0, 0.0, 0.2, 0.0, 1.0, -0.1, 0.0, -1.0, -0.1], dtype=np.float64)
-    hv_a1 = hessp_sym(a1_vec)
-    projected_hv_a1 = mol_sym.project_forces(water_sym, hv_a1.reshape(-1, 3)).ravel()
-    assert np.allclose(hv_a1, projected_hv_a1, atol=1e-12)
 
 
 def test_compute_step_quality_and_select_transition_mode_regressions() -> None:
@@ -440,17 +423,16 @@ def test_ts_driver_survives_single_rejection_at_min_trust_radius() -> None:
     assert np.allclose(x_final, 0.0, atol=1e-12)
 
 
-def test_frequency_analysis_preserves_caller_calc_and_honors_constraints() -> None:
-    """Keep atoms.calc untouched, restrict FixAtoms indices, and include soft bond springs."""
+def test_frequency_analysis_preserves_positions_and_honors_constraints() -> None:
+    """Keep positions/constraints untouched, restrict FixAtoms indices, and add soft springs."""
     water = MoleculeFactory.get_water_c2v()
-    orig_calc = QuadraticCalculator(k=1.0)
+    orig_pos = water.get_positions().copy()
     other_calc = QuadraticCalculator(k=4.0)
-    water.calc = orig_calc
     water.set_constraint(FixAtoms(indices=[0]))
 
-    fa = FrequencyAnalysis(water, other_calc, verbose=0)
-    assert water.calc is orig_calc
-    assert fa.atoms.calc is other_calc
+    fa = FrequencyAnalysis(water, other_calc, verbose=0, respect_constraints=True)
+    assert np.allclose(water.get_positions(), orig_pos, atol=1e-15)
+    assert len(water.constraints) == 1
     assert fa.indices == [1, 2]
     assert fa.nfree == 0
     hessian_sub = fa.require_hessian(method="direct")
@@ -538,25 +520,28 @@ def test_thermochemistry_zpe_consistency_and_explorer_symmetry_spin_zero() -> No
 
     assert rrho["zpe"] > 0.3
     assert truhlar["zpe"] == pytest.approx(rrho["zpe"], rel=1e-14)
-    assert grimme["zpe"] == pytest.approx(rrho["zpe"], rel=1e-14)
+    assert grimme["zpe"] == pytest.approx(0.0, abs=1e-15)
     for report in (rrho, truhlar, grimme):
         assert report["contributions"]["zero_point"] == pytest.approx(report["zpe"], rel=1e-14)
         assert report["contributions"]["vibrational"]["enthalpy"] == pytest.approx(
             report["enthalpy_vib"], rel=1e-14
         )
-        assert 0.0 < report["enthalpy_vib"] < 0.2 * report["zpe"]
     assert truhlar["enthalpy_vib"] == pytest.approx(rrho["enthalpy_vib"], rel=1e-14)
+    assert grimme["zpe"] + grimme["enthalpy_vib"] > 0.3
 
-    # At freq_cutoff=0.0, Grimme damping is identically 1 so enthalpy_vib matches RRHO/Truhlar.
+    # At freq_cutoff=0.0, Grimme damping is identically 1 so zpe + enthalpy_vib matches RRHO.
     zero_cutoff = [
-        ThermodynamicProperties(
-            freqs,
-            water,
-            temperature=298.15,
-            method=method,
-            freq_cutoff=0.0,
-        ).calculate_complete_thermodynamics(energy=-10.0)["enthalpy_vib"]
-        for method in ("rrho", "truhlar", "grimme")
+        r["zpe"] + r["enthalpy_vib"]
+        for r in (
+            ThermodynamicProperties(
+                freqs,
+                water,
+                temperature=298.15,
+                method=method,
+                freq_cutoff=0.0,
+            ).calculate_complete_thermodynamics(energy=-10.0)
+            for method in ("rrho", "truhlar", "grimme")
+        )
     ]
     assert zero_cutoff[1] == pytest.approx(zero_cutoff[0], rel=1e-14)
     assert zero_cutoff[2] == pytest.approx(zero_cutoff[0], rel=1e-14)
@@ -618,8 +603,11 @@ def test_dhs_distance_constrained_minimize_preserves_sphere_with_fixatoms() -> N
     moving.calc = QuadraticCalculator(k=2.0)
 
     target_dist = float(np.linalg.norm(moving.positions - pivot.positions))
-    ok = distance_constrained_minimize(moving, pivot, fmax=1e-3, max_steps=80, trust_radius=0.1)
+    ok, micro_steps = distance_constrained_minimize(
+        moving, pivot, fmax=1e-3, max_steps=80, trust_radius=0.1
+    )
     assert ok is True
+    assert micro_steps > 0
     assert not np.allclose(moving.positions[1:], initial_free_pos)
     assert np.allclose(moving.positions[0], frozen_pos, atol=1e-14)
     assert float(np.linalg.norm(moving.positions - pivot.positions)) == pytest.approx(

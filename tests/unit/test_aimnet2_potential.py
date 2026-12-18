@@ -427,7 +427,7 @@ class TestAimnet2ChargeSpinModelPathAndScalarEnergy:
         with pytest.raises(PathSecurityError):
             AIMNet2Potential(model_path="../escape.jpt", device="cpu")
         with pytest.raises(PathSecurityError):
-            AIMNet2Potential(model_path="/abs/model.jpt", device="cpu")
+            AIMNet2Potential(model_path="/abs/$unsafe/model.jpt", device="cpu")
 
         monkeypatch.chdir(tmp_path)
         local_ckpt = tmp_path / "custom.jpt"

@@ -1289,6 +1289,7 @@ class Explorer:
             delta=delta,
             indices=indices,
             verbose=self.verbose,
+            respect_constraints=True,
         )
         method = method.strip().lower()
         if self.force_finite_diff_hessian and method in {"auto", "autoselect"}:
@@ -1340,7 +1341,7 @@ class Explorer:
             "delta": delta,
             "temperature": temperature,
             "n_atoms": len(atoms),
-            "indices": indices if indices is not None else list(range(len(atoms))),
+            "indices": list(freq_analysis.indices),
         }
         if save_hessian:
             if hessian is None:
