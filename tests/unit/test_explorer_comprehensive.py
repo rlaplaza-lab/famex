@@ -942,17 +942,21 @@ class TestExplorerStrategySelectionAndLoadingRegressions:
         explorer.optimizer_kwargs["maxstep"] = 0.05
         assert opt_kwargs["maxstep"] == 0.2
 
-    def test_multi_frame_loader_uses_last_frame_and_warns(
-        self, tmp_path, water_molecule, famex_caplog
-    ):
+    def test_multi_frame_loader_uses_last_frame_and_warns(self, tmp_path, famex_caplog):
         a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
         b = Atoms("He", positions=[[1.0, 0.0, 0.0]])
         path = tmp_path / "traj.xyz"
         ase_write(path, [a, b])
-        assert load_atoms_from_path(path).get_chemical_symbols() == ["He"]
 
-        with famex_caplog.at_level("WARNING", logger="famex.core.explorer"):
+        with (
+            patch("famex.core.explorer.read_geometry", return_value=[a, b]),
+            famex_caplog.at_level("WARNING", logger="famex.core.explorer"),
+        ):
             exp = Explorer.from_file(path, backend="mock", symmetry=False)
         assert exp.atoms_list[0].get_chemical_symbols() == ["He"]
         assert any("using the last frame only" in rec.message for rec in famex_caplog.records)
-        assert exp.load_structure(path).get_chemical_symbols() == ["He"]
+
+        assert load_atoms_from_path(path).get_chemical_symbols() == ["He"]
+        exp_xyz = Explorer.from_file(path, backend="mock", symmetry=False)
+        assert exp_xyz.atoms_list[0].get_chemical_symbols() == ["He"]
+        assert exp_xyz.load_structure(path).get_chemical_symbols() == ["He"]
