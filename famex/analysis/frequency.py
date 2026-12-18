@@ -130,7 +130,7 @@ class FrequencyAnalysis:
             if include_soft_constraints is None
             else bool(include_soft_constraints)
         )
-        self.atoms = atoms
+        self.atoms = atoms.copy()
         self.calculator = calculator
         self.atoms.calc = calculator
         self.delta = float(delta)

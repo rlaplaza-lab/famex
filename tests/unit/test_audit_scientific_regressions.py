@@ -35,6 +35,7 @@ from famex.strategies.ts_dhs import distance_constrained_minimize
 from famex.utils.hessian_ops import (
     build_translation_rotation_basis,
     frequencies_from_hessian,
+    project_gradient,
 )
 from tests.helpers import MoleculeFactory, QuadraticCalculator
 
@@ -195,30 +196,53 @@ def test_partial_indices_skip_global_tr_projection() -> None:
 
 
 def test_partial_fixatoms_ts_basis_and_constrained_forces() -> None:
-    """Project frozen DOFs in _get_ts_basis and zero frozen forces regardless of constraint order."""
-    water_one_fixed = MoleculeFactory.get_water_c2v()
-    water_one_fixed.calc = QuadraticCalculator(k=1.0)
-    water_one_fixed.set_constraint(
+    """Project residual rigid rotations on invariant PES, keep lab DOFs on external fields."""
+    from famex.potentials.mock_potential import MockCalculator
+
+    # 1) Rotationally invariant molecular PES: 1 fixed atom leaves 3 zero-torque rigid rotations
+    #    (rank 3 + 3 = 6); 2 fixed atoms leave 1 axial rigid rotation (rank 6 + 1 = 7).
+    water_inv_one = MoleculeFactory.get_water_c2v()
+    water_inv_one.positions[1, 1] += 0.08
+    water_inv_one.calc = MockCalculator()
+    water_inv_one.set_constraint(
         [
             FixAtoms(indices=[0]),
             HarmonicBondASEConstraint(indices=[0, 1], r0=1.5, k=10.0),
         ]
     )
-    opt_one = HessianOptimizerBase(water_one_fixed, method="trust-exact", ts_search=True, verbose=0)
-    basis_one = opt_one._get_ts_basis()
-    assert basis_one.shape == (9, 3)
-    assert np.allclose(basis_one.T @ basis_one, np.eye(3), atol=1e-12)
-    cf_one = opt_one._constrained_forces()
+    opt_inv_one = HessianOptimizerBase(
+        water_inv_one, method="trust-exact", ts_search=True, verbose=0
+    )
+    basis_inv_one = opt_inv_one._get_ts_basis()
+    assert basis_inv_one.shape == (9, 6)
+    assert np.allclose(basis_inv_one.T @ basis_inv_one, np.eye(6), atol=1e-12)
+    rel_to_o = water_inv_one.get_positions() - water_inv_one.positions[0]
+    for axis in np.eye(3):
+        rigid_rot = np.cross(axis, rel_to_o).ravel()
+        assert np.linalg.norm(project_gradient(rigid_rot, basis_inv_one)) < 1e-12
+
+    cf_one = opt_inv_one._constrained_forces()
     assert np.allclose(cf_one[0], 0.0, atol=1e-14)
     assert np.linalg.norm(cf_one[1]) > 0.1
 
-    water_two_fixed = MoleculeFactory.get_water_c2v()
-    water_two_fixed.calc = QuadraticCalculator(k=1.0)
-    water_two_fixed.set_constraint(FixAtoms(indices=[0, 1]))
-    opt_two = HessianOptimizerBase(water_two_fixed, method="trust-exact", ts_search=True, verbose=0)
-    basis_two = opt_two._get_ts_basis()
-    assert basis_two.shape == (9, 6)
-    assert np.allclose(basis_two.T @ basis_two, np.eye(6), atol=1e-12)
+    water_inv_two = MoleculeFactory.get_water_c2v()
+    water_inv_two.positions[2, 2] -= 0.08
+    water_inv_two.calc = MockCalculator()
+    water_inv_two.set_constraint(FixAtoms(indices=[0, 1]))
+    opt_inv_two = HessianOptimizerBase(
+        water_inv_two, method="trust-exact", ts_search=True, verbose=0
+    )
+    basis_inv_two = opt_inv_two._get_ts_basis()
+    assert basis_inv_two.shape == (9, 7)
+    assert np.allclose(basis_inv_two.T @ basis_inv_two, np.eye(7), atol=1e-12)
+
+    # 2) Non-rotationally-invariant external lab-frame field (QuadraticCalculator):
+    #    non-zero torque keeps free Cartesian DOFs active (rank 3 and rank 6).
+    water_ext = MoleculeFactory.get_water_c2v()
+    water_ext.calc = QuadraticCalculator(k=1.0)
+    water_ext.set_constraint(FixAtoms(indices=[0]))
+    opt_ext = HessianOptimizerBase(water_ext, method="trust-exact", ts_search=True, verbose=0)
+    assert opt_ext._get_ts_basis().shape == (9, 3)
 
 
 def test_irc_mass_weighting_and_overshoot_rejection_on_heteronuclear_saddle(
@@ -423,14 +447,18 @@ def test_ts_driver_survives_single_rejection_at_min_trust_radius() -> None:
     assert np.allclose(x_final, 0.0, atol=1e-12)
 
 
-def test_frequency_analysis_preserves_positions_and_honors_constraints() -> None:
-    """Keep positions/constraints untouched, restrict FixAtoms indices, and add soft springs."""
+def test_frequency_analysis_preserves_caller_calc_and_honors_constraints() -> None:
+    """Keep caller atoms.calc/positions untouched, restrict FixAtoms indices, and add springs."""
     water = MoleculeFactory.get_water_c2v()
     orig_pos = water.get_positions().copy()
+    orig_calc = QuadraticCalculator(k=1.0)
     other_calc = QuadraticCalculator(k=4.0)
+    water.calc = orig_calc
     water.set_constraint(FixAtoms(indices=[0]))
 
     fa = FrequencyAnalysis(water, other_calc, verbose=0, respect_constraints=True)
+    assert water.calc is orig_calc
+    assert fa.atoms.calc is other_calc
     assert np.allclose(water.get_positions(), orig_pos, atol=1e-15)
     assert len(water.constraints) == 1
     assert fa.indices == [1, 2]

@@ -101,16 +101,15 @@ class TestFrequencyAnalysis:
         # Verify calculator unchanged (same object)
         assert id(atoms.calc) == original_calc_id, "Atoms calculator was replaced!"
 
-        # Test with different calculator (create a new mock calculator instance)
-        # Note: Intentionally creating a new instance (not using mock_backend fixture)
-        # to test that FrequencyAnalysis can replace atoms.calc with a different calculator instance
+        # Passing a separate calculator instance must NOT overwrite caller atoms.calc in place,
+        # while the FrequencyAnalysis working copy uses the requested calculator.
         different_calc = famex.MockCalculator(backend="mock")
-        FrequencyAnalysis(atoms, different_calc)
+        fa_different = FrequencyAnalysis(atoms, different_calc)
 
-        # Calculator should be updated to different one
-        assert id(atoms.calc) == id(different_calc), "Different calculator not applied!"
+        assert id(atoms.calc) == original_calc_id, "Caller atoms.calc was mutated in place!"
+        assert id(fa_different.atoms.calc) == id(different_calc), "Requested calculator not bound!"
 
-        # But positions should still be unchanged
+        # Positions must also remain unchanged
         assert np.allclose(atoms.positions, original_positions), (
             "Positions modified with different calc!"
         )

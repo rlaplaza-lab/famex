@@ -228,7 +228,7 @@ class ProjectedHessianOptimizerMixin:
         return bool(Optimizer.converged(cast(Optimizer, self), gradient))
 
     def _get_ts_basis(self) -> np.ndarray:
-        """Build orthonormal null-space basis (frozen DOFs or global rigid-body TR)."""
+        """Build orthonormal null-space basis (frozen DOFs plus true residual rigid rotations)."""
         n_coords = 3 * len(self.atoms)
         frozen_dofs, preserves_tr = extract_linear_frozen_dofs(
             self.atoms, optimizer_name=type(self).__name__
@@ -236,6 +236,29 @@ class ProjectedHessianOptimizerMixin:
         if frozen_dofs.size > 0:
             basis_frozen = np.zeros((n_coords, frozen_dofs.size), dtype=float)
             basis_frozen[frozen_dofs, np.arange(frozen_dofs.size)] = 1.0
+            has_external_tether = any(
+                isinstance(c, Hookean)
+                and not isinstance(getattr(c, "index2", None), (int, np.integer))
+                for c in self.atoms.constraints
+            )
+            if not has_external_tether and n_coords > frozen_dofs.size:
+                b_tr = build_translation_rotation_basis(
+                    self.atoms.get_positions(),
+                    self.atoms.get_masses(),
+                )
+                if b_tr.size > 0:
+                    b_tr_frozen = b_tr[frozen_dofs, :]
+                    _u, s, vt = np.linalg.svd(b_tr_frozen, full_matrices=True)
+                    rank = int(np.sum(s >= 1e-10))
+                    if rank < vt.shape[0]:
+                        v_null = vt[rank:, :].T
+                        residual_tr = b_tr @ v_null
+                        q_rot, r_rot = np.linalg.qr(residual_tr)
+                        q_rot = q_rot[:, np.abs(np.diag(r_rot)) > 1e-10]
+                        if q_rot.size > 0 and self._is_rotational_symmetry_preserved(q_rot):
+                            combined = np.column_stack([basis_frozen, q_rot])
+                            q, r = np.linalg.qr(combined)
+                            return np.asarray(q[:, np.abs(np.diag(r)) > 1e-10], dtype=np.float64)
             return basis_frozen
         if not preserves_tr:
             return np.zeros((n_coords, 0), dtype=float)
@@ -243,6 +266,20 @@ class ProjectedHessianOptimizerMixin:
             self.atoms.get_positions(),
             self.atoms.get_masses(),
         )
+
+    def _is_rotational_symmetry_preserved(self, q_rot: np.ndarray) -> bool:
+        """Return True when candidate rigid rotations around fixed atoms have zero net torque."""
+        if getattr(self.atoms, "calc", None) is None:
+            return True
+        forces_flat = self._constrained_forces().ravel()
+        f_norm = float(np.linalg.norm(forces_flat))
+        if f_norm > 1e-8:
+            torque_norm = float(np.linalg.norm(q_rot.T @ forces_flat))
+            return torque_norm <= 1e-4 * max(f_norm, 1.0)
+        raw_h = getattr(self, "_raw_hessian", None)
+        if isinstance(raw_h, np.ndarray) and raw_h.shape == (q_rot.shape[0], q_rot.shape[0]):
+            return float(np.linalg.norm(q_rot.T @ (raw_h @ q_rot))) <= 1e-3
+        return True
 
     def _get_ts_gradient(self, x: np.ndarray) -> np.ndarray:
         self.atoms.set_positions(self._x_to_positions(x))
