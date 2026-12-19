@@ -266,7 +266,8 @@ def _enforce_max_bytes(
     if guarded is None:
         return
     body = b"".join(guarded(chunk_size=_STREAM_CHUNK_SIZE))
-    if isinstance(response, requests.Response):
+    is_real_response = isinstance(response, requests.Response)
+    if is_real_response:
         _close_response(response)
         response._content = body
         response._content_consumed = True
