@@ -7,6 +7,7 @@ for legacy TorchScript checkpoints, plus an optional path through the official
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, assert_never
@@ -22,6 +23,7 @@ from famex.backends.constants import (
 )
 from famex.backends.dependencies import deps
 from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
+from famex.core.exceptions import DependencyError
 from famex.potentials._load_utils import (
     load_backend_calculator,
     validate_local_checkpoint_path,
@@ -281,7 +283,14 @@ class NativeAIMNet2Calculator:
         deps.require("torch", purpose="AIMNet2 calculations")
 
         self.device = device
-        self.model = torch.jit.load(model_path, map_location=device)
+        jit_load = getattr(getattr(torch, "jit", None), "load", None)
+        if not callable(jit_load):
+            raise DependencyError(
+                "torch<2.16",
+                "legacy TorchScript AIMNet2 (.jpt) checkpoints (torch.jit.load was removed in PyTorch 2.16)",
+                f'pip install "torch<2.16"  # or use aimnet2-2025 via {format_install_command("aimnet")}',
+            )
+        self.model = jit_load(model_path, map_location=device)
         self.model.eval()
         for param in self.model.parameters():
             param.requires_grad_(False)
@@ -400,17 +409,19 @@ class NativeAIMNet2Calculator:
         data = self.make_nbmat(data)
         data = self.pad_input(data)
 
+        opt_exec = getattr(getattr(torch, "jit", None), "optimized_execution", None)
+        jit_ctx = opt_exec(False) if callable(opt_exec) else contextlib.nullcontext()
         padded_coord: Any | None = None
         if forces:
             data["coord"].requires_grad_(True)
             padded_coord = data["coord"]
-            with torch.jit.optimized_execution(False):
+            with jit_ctx:
                 data = self.model(data)
             energy = data["energy"].sum()
             grad = torch.autograd.grad(energy, padded_coord, create_graph=create_graph)[0]
             data["forces"] = -grad
         else:
-            with torch.no_grad(), torch.jit.optimized_execution(False):
+            with torch.no_grad(), jit_ctx:
                 data = self.model(data)
 
         data = self.unpad_output(data, original_n_atoms)

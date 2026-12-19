@@ -13,6 +13,7 @@ from ase import Atoms
 
 import famex.potentials.aimnet2_potential as aimnet2_mod
 from famex.backends.constants import format_install_command, install_package_spec
+from famex.core.exceptions import DependencyError
 from famex.potentials.aimnet2_potential import (
     AIMNet2Potential,
     NativeAIMNet2Calculator,
@@ -54,7 +55,9 @@ class _SimpleHarmonicModel:
 def test_hessian_sign_convention_on_harmonic_potential(monkeypatch: pytest.MonkeyPatch) -> None:
     """NativeAIMNet2Calculator Hessian should yield +I for E = 0.5 * sum(r^2)."""
     torch = pytest.importorskip("torch")
-    monkeypatch.setattr(torch.jit, "load", lambda *_args, **_kwargs: _SimpleHarmonicModel())
+    monkeypatch.setattr(
+        torch.jit, "load", lambda *_args, **_kwargs: _SimpleHarmonicModel(), raising=False
+    )
     calc = NativeAIMNet2Calculator("dummy.jpt", device="cpu")
     pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
     numbers = np.array([8, 1, 1], dtype=np.int64)
@@ -62,6 +65,16 @@ def test_hessian_sign_convention_on_harmonic_potential(monkeypatch: pytest.Monke
     out = calc({"coord": pos, "numbers": numbers, "charge": 0.0, "mult": 1.0}, hessian=True)
     hessian = out["hessian"].detach().cpu().numpy()
     np.testing.assert_allclose(hessian, np.eye(3 * len(pos)), atol=1e-6)
+
+
+def test_legacy_torchscript_without_jit_load_raises_dependency_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PyTorch >=2.16 removes torch.jit.load; legacy .jpt loader raises DependencyError."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.delattr(torch.jit, "load", raising=False)
+    with pytest.raises(DependencyError, match="torch<2.16"):
+        NativeAIMNet2Calculator("dummy.jpt", device="cpu")
 
 
 class TestAimnet2Routing:

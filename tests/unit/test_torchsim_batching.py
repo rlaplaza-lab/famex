@@ -339,7 +339,14 @@ def _ensure_sim_state_builder(monkeypatch: pytest.MonkeyPatch, tsb: Any) -> None
 
     import torch
 
-    def _stub_atoms_to_sim_state(atoms_list: list[Atoms], device: Any, dtype: Any) -> Any:
+    def _stub_atoms_to_sim_state(
+        atoms_list: list[Atoms],
+        device: Any = None,
+        dtype: Any = None,
+        *,
+        default_charge: int = 0,
+        default_spin: int = 1,
+    ) -> Any:
         positions = torch.cat(
             [torch.as_tensor(a.get_positions(), device=device, dtype=dtype) for a in atoms_list],
             dim=0,
