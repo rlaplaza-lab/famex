@@ -106,10 +106,9 @@ jobs:
           famex --help
           pytest \
             tests/unit/test_aimnet2_potential.py \
-            tests/unit/test_aimnet2_package_models.py \
+            tests/unit/test_mace_hessian.py \
             tests/unit/test_pet_hessian.py \
             tests/unit/test_potentials_basic.py \
             tests/unit/test_torchsim_batching.py \
             tests/unit/test_uma_potential.py \
-            tests/integration/test_backend_hessians.py -k "tblite or TestTBLite" \
-            -v
+            tests/integration/test_backend_hessians.py::TestTBLiteIntegration
