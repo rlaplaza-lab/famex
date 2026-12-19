@@ -36,7 +36,8 @@ class PathInterpolateStrategy(BaseStrategy):
         self.validate_inputs(atoms_list)
         reject_unknown_kwargs(kwargs, frozenset(), context="path:interpolate")
 
-        path_mgr = PathManager(atoms_list)
+        prepared_endpoints = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
+        path_mgr = PathManager(prepared_endpoints)
         path = path_mgr.interpolate(npoints=npoints, method=method)
         return self.prepare_result(
             optimized_atoms=path,

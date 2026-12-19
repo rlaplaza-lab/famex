@@ -312,6 +312,33 @@ class Explorer:
 
     # --- Synchronized Configuration Properties ---
 
+    def _sync_calculator_manager(
+        self,
+        *,
+        reset_model_info: bool = False,
+        reset_warnings: bool = False,
+        **updates: Any,
+    ) -> None:
+        cm = getattr(self, "calculator_manager", None)
+        if cm is not None:
+            for key, val in updates.items():
+                setattr(cm, key, val)
+            if reset_model_info:
+                cm._model_info_printed = False
+            if reset_warnings:
+                cm.reset_structure_warnings()
+            managed_ids = {id(c) for c in cm._created_calculators}
+            if managed_ids:
+                from famex.analysis.symmetry import unwrap_symmetry_calculator
+
+                for atoms in getattr(self, "atoms_list", []):
+                    calc = getattr(atoms, "calc", None)
+                    if calc is not None and (
+                        id(calc) in managed_ids
+                        or id(unwrap_symmetry_calculator(calc)) in managed_ids
+                    ):
+                        atoms.calc = None
+
     @property
     def backend(self) -> str:
         return self._backend
@@ -321,11 +348,7 @@ class Explorer:
         resolved_device = resolve_backend_device(value, self._requested_device)
         self._backend = value
         self._device = resolved_device
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.backend = value
-            cm.device = resolved_device
-            cm._model_info_printed = False
+        self._sync_calculator_manager(backend=value, device=resolved_device, reset_model_info=True)
 
     @property
     def model_name(self) -> str | None:
@@ -334,10 +357,7 @@ class Explorer:
     @model_name.setter
     def model_name(self, value: str | None) -> None:
         self._model_name = value
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.model_name = value
-            cm._model_info_printed = False
+        self._sync_calculator_manager(model_name=value, reset_model_info=True)
 
     @property
     def model_path(self) -> str | None:
@@ -346,10 +366,7 @@ class Explorer:
     @model_path.setter
     def model_path(self, value: str | None) -> None:
         self._model_path = value
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.model_path = value
-            cm._model_info_printed = False
+        self._sync_calculator_manager(model_path=value, reset_model_info=True)
 
     @property
     def device(self) -> str:
@@ -360,10 +377,7 @@ class Explorer:
         resolved = resolve_backend_device(self._backend, value)
         self._requested_device = value
         self._device = resolved
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.device = resolved
-            cm._model_info_printed = False
+        self._sync_calculator_manager(device=resolved, reset_model_info=True)
 
     @property
     def default_charge(self) -> int:
@@ -372,10 +386,7 @@ class Explorer:
     @default_charge.setter
     def default_charge(self, value: int) -> None:
         self._default_charge = value
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.default_charge = value
-            cm.reset_structure_warnings()
+        self._sync_calculator_manager(default_charge=value, reset_warnings=True)
 
     @property
     def default_spin(self) -> int:
@@ -384,10 +395,7 @@ class Explorer:
     @default_spin.setter
     def default_spin(self, value: int) -> None:
         self._default_spin = value
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.default_spin = value
-            cm.reset_structure_warnings()
+        self._sync_calculator_manager(default_spin=value, reset_warnings=True)
 
     @property
     def task_name(self) -> str | None:
@@ -396,11 +404,7 @@ class Explorer:
     @task_name.setter
     def task_name(self, value: str | None) -> None:
         self._task_name = value
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.task_name = value
-            cm._model_info_printed = False
-            cm.reset_structure_warnings()
+        self._sync_calculator_manager(task_name=value, reset_model_info=True, reset_warnings=True)
 
     @property
     def dftd3_functional(self) -> str | None:
@@ -409,10 +413,7 @@ class Explorer:
     @dftd3_functional.setter
     def dftd3_functional(self, value: str | None) -> None:
         self._dftd3_functional = value
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.dftd3_functional = value
-            cm._model_info_printed = False
+        self._sync_calculator_manager(dftd3_functional=value, reset_model_info=True)
 
     @property
     def verbose(self) -> int:
@@ -955,7 +956,9 @@ class Explorer:
         ``>>``. When ``default_charge`` or ``default_spin`` is omitted
         (``None``), multi-fragment formal charges and spins are summed across
         fragments automatically; passing an explicit value overrides them.
-        Remaining keyword arguments go to :class:`Explorer`.
+        Prepared 3D single-complex endpoints preserve their input atom order by
+        default unless ``remap=True`` is passed. Remaining keyword arguments go
+        to :class:`Explorer`.
         """
         reactant_tokens = (reactants,) if isinstance(reactants, str) else tuple(reactants)
         if products is None:

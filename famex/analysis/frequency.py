@@ -38,8 +38,15 @@ from famex.analysis.utils import (
     validate_indices,
 )
 from famex.analysis.validation import validate_hessian
+from famex.constraints import has_external_lab_tether
 from famex.utils.calculation_errors import CALCULATION_ERRORS
-from famex.utils.hessian_ops import coerce_square_hessian_shape, frequencies_from_hessian
+from famex.utils.hessian_ops import (
+    build_residual_tr_basis,
+    coerce_square_hessian_shape,
+    frequencies_from_hessian,
+    project_hessian,
+    symmetrize_hessian,
+)
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import FAMEXError
 
@@ -130,6 +137,11 @@ class FrequencyAnalysis:
             if include_soft_constraints is None
             else bool(include_soft_constraints)
         )
+        self._has_lab_tether = self._include_soft_constraints and has_external_lab_tether(
+            self._orig_constraints
+        )
+        self._explicit_nfree = nfree
+        self._projected_rot_dofs = 0
         self.atoms = atoms.copy()
         self.calculator = calculator
         self.atoms.calc = calculator
@@ -143,7 +155,9 @@ class FrequencyAnalysis:
                     for idx in np.asarray(constraint.get_indices(), dtype=int).ravel():
                         if 0 <= int(idx) < len(atoms):
                             fixed_set.add(int(idx))
-            if 0 < len(fixed_set) < len(atoms):
+            if len(fixed_set) == len(atoms):
+                self.indices = []
+            elif 0 < len(fixed_set) < len(atoms):
                 free_indices = [i for i in range(len(atoms)) if i not in fixed_set]
                 self.indices = validate_indices(atoms, free_indices)
             else:
@@ -162,7 +176,7 @@ class FrequencyAnalysis:
                 msg = f"nfree must be an integer in [0, {max_nfree}], got {nfree!r}"
                 raise ValueError(msg)
             self.nfree = int(nfree)
-        elif len(self.indices) < len(atoms):
+        elif len(self.indices) < len(atoms) or self._has_lab_tether:
             self.nfree = 0
         else:
             self.nfree = determine_degrees_of_freedom(atoms, self.indices)
@@ -184,6 +198,7 @@ class FrequencyAnalysis:
         self._direct_frequencies = None
         self._keep_indices = None
         self._hessian_validation_warned = False
+        self._projected_rot_dofs = 0
 
     def set_hessian(self, hessian: np.ndarray) -> NDArray[np.float64]:
         """Use a precomputed Cartesian Hessian instead of calculating one.
@@ -267,6 +282,9 @@ class FrequencyAnalysis:
             raise ValueError(msg)
 
         self._reset_cached_results()
+        if not self.indices:
+            self._hessian = np.zeros((0, 0), dtype=np.float64)
+            return self._hessian
 
         if method == "autoselect":
             self._hessian = self._calculate_hessian_autoselect()
@@ -313,9 +331,7 @@ class FrequencyAnalysis:
 
         assert self._hessian is not None
         if self._include_soft_constraints:
-            active_constraints = (
-                self.atoms.constraints if self.atoms.constraints else self._orig_constraints
-            )
+            active_constraints = self.atoms.constraints or self._orig_constraints
             soft_h = compute_soft_constraint_hessian(
                 self.atoms,
                 indices=self.indices,
@@ -324,24 +340,26 @@ class FrequencyAnalysis:
             if soft_h is not None:
                 self._hessian = self._hessian + soft_h
         warn = not self._hessian_validation_warned
-        kwargs: dict[str, Any] = {
-            "warn_on_issues": warn,
-            "tolerance_symmetry": HESSIAN_ASYMMETRY_WARN_THRESHOLD,
-        }
-        if len(self.indices) == len(self.atoms) and self._hessian.shape == (
-            3 * len(self.atoms),
-            3 * len(self.atoms),
-        ):
-            kwargs["positions"] = self.atoms.get_positions()[self.indices]
-            kwargs["masses"] = self.atoms.get_masses()[self.indices]
+        if warn:
+            kwargs: dict[str, Any] = {
+                "warn_on_issues": True,
+                "tolerance_symmetry": HESSIAN_ASYMMETRY_WARN_THRESHOLD,
+            }
+            if (
+                not self._has_lab_tether
+                and len(self.indices) == len(self.atoms)
+                and self._hessian.shape == (3 * len(self.atoms), 3 * len(self.atoms))
+            ):
+                kwargs["positions"] = self.atoms.get_positions()[self.indices]
+                kwargs["masses"] = self.atoms.get_masses()[self.indices]
 
-        results = validate_hessian(self._hessian, **kwargs)
-        if warn and not results["is_valid"]:
-            self._hessian_validation_warned = True
-            logger.warning(
-                "Hessian validation detected issues. Results may be unreliable. Validation results: %s",
-                results,
-            )
+            results = validate_hessian(self._hessian, **kwargs)
+            if not results["is_valid"]:
+                self._hessian_validation_warned = True
+                logger.warning(
+                    "Hessian validation detected issues. Results may be unreliable. Validation results: %s",
+                    results,
+                )
 
         return self._hessian
 
@@ -602,6 +620,59 @@ class FrequencyAnalysis:
         logger.info("Using force-based finite-difference Hessian")
         return force_hessian
 
+    def _residual_free_rotation_basis(self) -> np.ndarray:
+        """Return verified residual rigid-rotation basis on ``self.indices`` under partial FixAtoms."""
+        if (
+            not self._respect_constraints
+            or self._explicit_nfree is not None
+            or self._has_lab_tether
+            or bool(np.any(self.atoms.pbc))
+            or not (0 < len(self.indices) < len(self.atoms))
+            or self._hessian is None
+        ):
+            return np.zeros((3 * len(self.indices), 0), dtype=np.float64)
+
+        n_atoms = len(self.atoms)
+        free_set = set(self.indices)
+        frozen_dofs = np.asarray(
+            [3 * i + c for i in range(n_atoms) if i not in free_set for c in range(3)],
+            dtype=int,
+        )
+        free_dofs = np.asarray([3 * i + c for i in self.indices for c in range(3)], dtype=int)
+        residual_full = build_residual_tr_basis(
+            self.atoms.get_positions(),
+            self.atoms.get_masses(),
+            frozen_dofs,
+        )
+        if residual_full.size == 0:
+            return np.zeros((free_dofs.size, 0), dtype=np.float64)
+
+        q_rot, r_rot = np.linalg.qr(residual_full[free_dofs, :])
+        q_rot = np.asarray(q_rot[:, np.abs(np.diag(r_rot)) > 1e-10], dtype=np.float64)
+        if q_rot.size == 0:
+            return np.zeros((free_dofs.size, 0), dtype=np.float64)
+
+        # Reject external lab-frame fields: require near-zero rotational Hessian curvature
+        # (and zero net rotational torque when forces can be evaluated).
+        rot_curv = float(np.max(np.linalg.norm(self._hessian @ q_rot, axis=0)))
+        if rot_curv > 0.25:
+            return np.zeros((free_dofs.size, 0), dtype=np.float64)
+
+        if self.calculator is not None:
+            try:
+                probe = self.atoms.copy()
+                probe.calc = self.calculator
+                forces_free = np.asarray(probe.get_forces(), dtype=np.float64).ravel()[free_dofs]
+                f_norm = float(np.linalg.norm(forces_free))
+                if f_norm > 1e-8:
+                    torque_norm = float(np.linalg.norm(q_rot.T @ forces_free))
+                    if torque_norm > 1e-3 * max(f_norm, 1.0):
+                        return np.zeros((free_dofs.size, 0), dtype=np.float64)
+            except CALCULATION_ERRORS:
+                pass
+
+        return q_rot
+
     def diagonalize_hessian(self) -> tuple[np.ndarray, np.ndarray]:
         """Diagonalize mass-weighted Hessian to get normal modes and frequencies.
 
@@ -612,6 +683,13 @@ class FrequencyAnalysis:
             Frequencies are signed real values: negative for imaginary modes.
 
         """
+        if not self.indices:
+            self._frequencies = np.zeros(0, dtype=np.float64)
+            self._normal_modes = np.zeros((0, 0), dtype=np.float64)
+            self._projected_rot_dofs = 0
+            self._is_calculated = True
+            return self._frequencies, self._normal_modes
+
         if self._hessian is None:
             if self._frequencies is not None or self._direct_frequencies is not None:
                 if self._frequencies is None:
@@ -628,9 +706,27 @@ class FrequencyAnalysis:
             msg = "Hessian not calculated. Call calculate_hessian() first."
             raise FAMEXError(msg)
 
-        project_tr = len(self.indices) == len(self.atoms)
+        working_hessian = self._hessian
+        self._projected_rot_dofs = 0
+        q_rot_sub = self._residual_free_rotation_basis()
+        if q_rot_sub.size > 0:
+            masses = self.atoms.get_masses()[self.indices]
+            if np.all(masses > 0.0):
+                sqrt_m = np.repeat(np.sqrt(masses), 3)
+                inv_sqrt_m = 1.0 / sqrt_m
+                q_mw, r_mw = np.linalg.qr(sqrt_m[:, None] * q_rot_sub)
+                mw_basis = q_mw[:, np.abs(np.diag(r_mw)) > 1e-12]
+                mw_h = (working_hessian * inv_sqrt_m[:, None]) * inv_sqrt_m[None, :]
+                mw_proj = project_hessian(mw_h, mw_basis)
+                working_hessian = symmetrize_hessian((mw_proj * sqrt_m[:, None]) * sqrt_m[None, :])
+                self._projected_rot_dofs = int(mw_basis.shape[1])
+            else:
+                working_hessian = project_hessian(working_hessian, q_rot_sub)
+                self._projected_rot_dofs = int(q_rot_sub.shape[1])
+
+        project_tr = len(self.indices) == len(self.atoms) and not self._has_lab_tether
         self._frequencies, self._normal_modes = frequencies_from_hessian(
-            self._hessian, self.atoms, self.indices, project_tr=project_tr
+            working_hessian, self.atoms, self.indices, project_tr=project_tr
         )
         self._is_calculated = True
 
@@ -672,22 +768,23 @@ class FrequencyAnalysis:
         if self._direct_frequencies is None:
             self._ensure_calculated()
 
+        effective_nfree = self.nfree + self._projected_rot_dofs
         if self._direct_frequencies is not None:
             freq_all = normalize_frequencies_cm1(self._direct_frequencies)
             if not np.all(np.isfinite(freq_all)):
                 raise FAMEXError("Calculator returned non-finite direct frequencies")
-            expected_vib = 3 * len(self.indices) - self.nfree
-            if len(freq_all) == expected_vib and self.nfree > 0:
+            expected_vib = 3 * len(self.indices) - effective_nfree
+            if len(freq_all) == expected_vib and effective_nfree > 0:
                 keep_idx = np.arange(len(freq_all), dtype=int)
             else:
-                keep_idx = select_vibrational_indices(freq_all, self.nfree, imag_threshold)
+                keep_idx = select_vibrational_indices(freq_all, effective_nfree, imag_threshold)
         else:
             if self._frequencies is None:
                 msg = "Frequencies not calculated"
                 raise FAMEXError(msg)
 
             freq_all = self._frequencies
-            keep_idx = select_vibrational_indices(freq_all, self.nfree, imag_threshold)
+            keep_idx = select_vibrational_indices(freq_all, effective_nfree, imag_threshold)
 
         self._keep_indices = keep_idx
         frequencies = freq_all[keep_idx]
@@ -727,13 +824,16 @@ class FrequencyAnalysis:
             msg = "Normal modes not calculated"
             raise FAMEXError(msg)
 
+        effective_nfree = self.nfree + self._projected_rot_dofs
         if imag_threshold is not None:
-            keep_idx = select_vibrational_indices(self._frequencies, self.nfree, imag_threshold)
+            keep_idx = select_vibrational_indices(
+                self._frequencies, effective_nfree, imag_threshold
+            )
             return self._normal_modes[:, keep_idx]
 
         if self._keep_indices is None:
             keep_idx = select_vibrational_indices(
-                self._frequencies, self.nfree, IMAGINARY_MODE_THRESHOLD_CM
+                self._frequencies, effective_nfree, IMAGINARY_MODE_THRESHOLD_CM
             )
             return self._normal_modes[:, keep_idx]
 

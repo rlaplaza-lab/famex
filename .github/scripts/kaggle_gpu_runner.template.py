@@ -3,17 +3,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import traceback
 from pathlib import Path
 
-import tomllib
-
 GIT_REF = "__GIT_REF__"
+RUN_STAMP = "__RUN_STAMP__"
 PYTEST_MARKER = "__PYTEST_MARKER__"
 MLIP_EXTRA = "__MLIP_EXTRA__"
 HF_TOKEN = "__HF_TOKEN__"
@@ -33,13 +34,13 @@ PYPI_INDEX = "https://pypi.org/simple"
 # Map CI suite names to famex optional-dependency extras in pyproject.toml.
 _SUITE_TO_EXTRA: dict[str, str] = {
     "aimnet2": "aimnet",
+    "mace": "mace",
+    "orb": "orb",
     "pet": "pet",
     "uma": "uma",
 }
-# Suites that need an extra pip package outside famex extras.
-_PIP_EXTRA_PACKAGES: dict[str, list[str]] = {
-    "mace": ["mace-torch"],
-}
+# Suites that benefit from optional TorchSim packed-batching verification.
+_TORCHSIM_SUITES = frozenset({"mace", "orb", "pet", "uma"})
 
 
 def log(message: str) -> None:
@@ -216,6 +217,24 @@ def _fetch_repo() -> None:
     log("Using CI source bundle from Kaggle dataset input")
 
 
+def _verify_bundle_stamp() -> None:
+    expected = RUN_STAMP.strip()
+    if not expected or expected.startswith("__"):
+        return
+    stamp_file = WORKDIR / ".ci_bundle_stamp.json"
+    if not stamp_file.is_file():
+        raise RuntimeError(
+            f"CI source bundle missing {stamp_file}; dataset version may be stale (expected {expected!r})"
+        )
+    payload = json.loads(stamp_file.read_text(encoding="utf-8"))
+    actual = str(payload.get("run_stamp", ""))
+    if actual != expected:
+        raise RuntimeError(
+            f"Stale Kaggle dataset bundle: expected run_stamp={expected!r}, found {actual!r}"
+        )
+    log(f"Verified CI source bundle stamp: {actual} (ref={GIT_REF})")
+
+
 def _numpy_requirement() -> str:
     """Match pyproject.toml so Kaggle uses the same NumPy pin as CI tests."""
     data = tomllib.loads((WORKDIR / "pyproject.toml").read_text(encoding="utf-8"))
@@ -273,35 +292,51 @@ def _should_skip_dep(dep: str) -> bool:
     return bool(dep.startswith(("torch>", "torch=")))
 
 
+def _write_torch_constraint(py: list[str]) -> Path:
+    """Pin the installed CUDA torch version so suite installs cannot replace it."""
+    ver = subprocess.check_output(
+        [*py, "-c", "import torch; print(torch.__version__.split('+', 1)[0])"],
+        text=True,
+    ).strip()
+    constraint_file = Path("/tmp/famex-torch-constraint.txt")
+    constraint_file.write_text(f"torch=={ver}\n", encoding="utf-8")
+    log(f"Pinned pip constraint torch=={ver}")
+    return constraint_file
+
+
 def _install_famex_suite(py: list[str], pip: list[str], *, mlip_extra: str) -> None:
-    """Install famex + one GPU suite (``aimnet2``, ``mace``, ``pet``, or ``uma``)."""
-    if mlip_extra not in ("aimnet2", "mace", "pet", "uma"):
+    """Install famex + one GPU suite (``aimnet2``, ``mace``, ``orb``, ``pet``, or ``uma``)."""
+    if mlip_extra not in _SUITE_TO_EXTRA:
         raise SystemExit(
-            f"Unsupported MLIP_EXTRA={mlip_extra!r}; expected 'aimnet2', 'mace', 'pet', or 'uma'."
+            f"Unsupported MLIP_EXTRA={mlip_extra!r}; expected one of {sorted(_SUITE_TO_EXTRA)}."
         )
+
+    constraint_file = _write_torch_constraint(py)
+    constraint_args = ["-c", str(constraint_file)]
 
     data = tomllib.loads((WORKDIR / "pyproject.toml").read_text(encoding="utf-8"))
     deps = list(data["project"]["dependencies"])
     optional = data["project"]["optional-dependencies"]
     deps.extend(optional["dev"])
-    extra_name = _SUITE_TO_EXTRA.get(mlip_extra)
-    if extra_name is not None:
-        deps.extend(optional[extra_name])
+    extra_name = _SUITE_TO_EXTRA[mlip_extra]
+    deps.extend(optional[extra_name])
 
     install_deps = [dep for dep in deps if not _should_skip_dep(dep)]
     # pytest-timeout is used by the kernel runner but not in famex[dev].
     install_deps.append("pytest-timeout>=2.3.0")
 
-    if extra_name is not None:
-        editable = f".[{extra_name},dev]"
-    else:
-        editable = ".[dev]"
-
+    editable = f".[{extra_name},dev]"
     run([*pip, "install", "--no-cache-dir", "-e", editable, "--no-deps"])
-    run([*pip, "install", "--no-cache-dir", *install_deps])
+    run([*pip, "install", "--no-cache-dir", *constraint_args, *install_deps])
 
-    for pkg in _PIP_EXTRA_PACKAGES.get(mlip_extra, []):
-        run([*pip, "install", "--no-cache-dir", pkg])
+    if mlip_extra in _TORCHSIM_SUITES:
+        log("Attempting optional torch-sim-atomistic install for batching smoke tests")
+        ts_proc = subprocess.run(
+            [*pip, "install", "--no-cache-dir", *constraint_args, "torch-sim-atomistic"],
+            check=False,
+        )
+        if ts_proc.returncode != 0:
+            log("Optional torch-sim-atomistic install skipped due to dependency constraints")
 
     if mlip_extra == "pet":
         # metatomic-torchsim (pulled by upet) may need vesin skin= from 0.6.0
@@ -374,9 +409,13 @@ def _apply_hf_token(env: dict[str, str]) -> None:
 
 
 def main() -> int:
+    rc = 1
     try:
+        if RUN_STAMP and not RUN_STAMP.startswith("__"):
+            log(f"FAMEX_KAGGLE_RUN_STAMP={RUN_STAMP}")
         _log_kaggle_inputs()
         _fetch_repo()
+        _verify_bundle_stamp()
         os.chdir(WORKDIR)
 
         py = _resolve_python()
@@ -398,15 +437,16 @@ def main() -> int:
         if MLIP_EXTRA == "uma":
             _apply_hf_token(env)
 
-        pytest_timeout = "1800" if PYTEST_MARKER.strip() else "3600"
-        if "not slow" in PYTEST_MARKER:
-            pytest_timeout = "1800"
+        marker = PYTEST_MARKER.strip()
+        is_smoke = "not slow" in marker
+        pytest_timeout = "1800" if is_smoke else "3600"
+        test_target = "tests/integration/" if is_smoke else "tests/"
 
         pytest_cmd = [
             *py,
             "-m",
             "pytest",
-            "tests/",
+            test_target,
             "-v",
             "--tb=short",
             f"--timeout={pytest_timeout}",
@@ -416,17 +456,20 @@ def main() -> int:
             "-rA",
             "--durations=25",
         ]
-        marker = PYTEST_MARKER.strip()
         if marker:
             pytest_cmd.extend(["-m", marker])
 
         log("+ " + " ".join(pytest_cmd))
         completed = subprocess.run(pytest_cmd, env=env)
-        return int(completed.returncode)
+        rc = int(completed.returncode)
+        return rc
     except Exception:
         log("FAMEX Kaggle runner failed:")
         log(traceback.format_exc())
+        rc = 1
         return 1
+    finally:
+        log(f"FAMEX_KAGGLE_EXIT_CODE={rc}")
 
 
 if __name__ == "__main__":

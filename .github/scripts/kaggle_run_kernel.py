@@ -42,20 +42,27 @@ def _is_gpu_session_limit(text: str) -> bool:
 def write_kernel_metadata(
     *,
     staging_dir: Path,
+    owner: str,
     slug: str,
     title: str,
     code_file: Path,
     dataset_sources: list[str],
     timeout_seconds: int,
     machine_shape: str,
-    push_retries: int = 60,
+    push_retries: int = 30,
     push_retry_seconds: int = 120,
-) -> None:
+) -> str:
     run_cmd(["kaggle", "kernels", "init", "-p", str(staging_dir)])
     metadata_path = staging_dir / "kernel-metadata.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    owner = str(metadata.get("id", slug)).split("/")[0]
-    metadata["id"] = f"{owner}/{slug}"
+    raw_owner = str(metadata.get("id", "")).split("/")[0].strip()
+    resolved_owner = owner.strip() or (
+        raw_owner
+        if raw_owner and "INSERT_" not in raw_owner and "YOUR_" not in raw_owner
+        else "rlaplaza"
+    )
+    full_slug = f"{resolved_owner}/{slug}"
+    metadata["id"] = full_slug
     metadata["title"] = title
     metadata["code_file"] = str(code_file.resolve())
     metadata["language"] = "python"
@@ -82,7 +89,7 @@ def write_kernel_metadata(
         combined = f"{last.stdout or ''}\n{last.stderr or ''}"
         hit_limit = _is_gpu_session_limit(combined)
         if last.returncode == 0 and not hit_limit:
-            return
+            return full_slug
         if hit_limit and attempt < push_retries:
             print(
                 f"GPU session limit hit (attempt {attempt}/{push_retries}); "
@@ -103,6 +110,9 @@ def write_kernel_metadata(
 
 
 def download_kernel_log(slug: str, output_dir: Path) -> Path | None:
+    if output_dir.exists():
+        for old_log in output_dir.rglob("*.log"):
+            old_log.unlink(missing_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     run_cmd(["kaggle", "kernels", "output", slug, "-p", str(output_dir)], check=False)
     log_files = sorted(output_dir.glob("*.log"))
@@ -138,9 +148,26 @@ def wait_for_kernel(
     fetch_seconds: int,
     timeout_seconds: int = 10800,
     max_cli_errors: int = 5,
-) -> str:
+    expected_stamp: str = "",
+    log_dir: Path | None = None,
+) -> tuple[str, Path | None, str]:
     deadline = time.monotonic() + timeout_seconds if timeout_seconds > 0 else None
     consecutive_cli_errors = 0
+    # Give Kaggle's async worker transition a brief grace window after `kernels push`
+    # so we do not immediately observe the previous kernel version's terminal status.
+    initial_grace = max(5, min(fetch_seconds, 15))
+    time.sleep(initial_grace)
+    stale_status_polls = 0
+
+    def _fetch_parsed_log() -> tuple[Path | None, str]:
+        final_log = download_kernel_log(slug, log_dir) if log_dir is not None else None
+        parsed = (
+            parse_kaggle_log(final_log.read_text(encoding="utf-8", errors="replace"))
+            if final_log is not None
+            else ""
+        )
+        return final_log, parsed
+
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             print(
@@ -148,7 +175,7 @@ def wait_for_kernel(
                 file=sys.stderr,
                 flush=True,
             )
-            return "timeout"
+            return "timeout", *_fetch_parsed_log()
 
         completed = run_cmd(["kaggle", "kernels", "status", slug], check=False)
         if completed.returncode != 0:
@@ -159,13 +186,26 @@ def wait_for_kernel(
                 flush=True,
             )
             if consecutive_cli_errors >= max_cli_errors:
-                return "error"
+                return "error", *_fetch_parsed_log()
         else:
             consecutive_cli_errors = 0
             status_stdout = (completed.stdout or "").strip()
             terminal = _classify_kernel_status_output(status_stdout)
             if terminal is not None:
-                return terminal
+                final_log, parsed = _fetch_parsed_log()
+                if (
+                    expected_stamp
+                    and f"FAMEX_KAGGLE_RUN_STAMP={expected_stamp}" not in parsed
+                    and stale_status_polls < 8
+                ):
+                    stale_status_polls += 1
+                    print(
+                        f"Kernel reported {terminal!r} with stale log (missing run stamp "
+                        f"{expected_stamp!r}, retry {stale_status_polls}/8); waiting for new run...",
+                        flush=True,
+                    )
+                else:
+                    return terminal, final_log, parsed
 
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -178,6 +218,7 @@ def wait_for_kernel(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--owner", default="rlaplaza")
     parser.add_argument("--slug", default="famexgpuci")
     parser.add_argument(
         "--slug-suffix",
@@ -186,9 +227,12 @@ def main() -> int:
     )
     parser.add_argument("--title", default="FamexGpuCI")
     parser.add_argument("--code-file", default=".github/scripts/kaggle_gpu_runner.py")
-    parser.add_argument("--dataset", action="append", default=["rlaplaza/famexcisrc"])
+    parser.add_argument("--dataset", action="append", default=None)
     parser.add_argument("--fetch-seconds", type=int, default=15)
     parser.add_argument("--timeout-seconds", type=int, default=10800)
+    parser.add_argument("--push-retries", type=int, default=30)
+    parser.add_argument("--push-retry-seconds", type=int, default=120)
+    parser.add_argument("--expected-stamp", default="")
     parser.add_argument("--log-dir", default="/tmp/kaggle-kernel-log")
     parser.add_argument(
         "--machine-shape",
@@ -210,32 +254,48 @@ def main() -> int:
     staged_code = staging / code_file.name
     staged_code.write_text(code_file.read_text(encoding="utf-8"), encoding="utf-8")
 
-    write_kernel_metadata(
+    datasets = list(dict.fromkeys(args.dataset or ["rlaplaza/famexcisrc"]))
+    full_slug = write_kernel_metadata(
         staging_dir=staging,
+        owner=args.owner,
         slug=slug,
         title=title,
         code_file=staged_code,
-        dataset_sources=args.dataset,
+        dataset_sources=datasets,
         timeout_seconds=args.timeout_seconds,
         machine_shape=args.machine_shape,
+        push_retries=args.push_retries,
+        push_retry_seconds=args.push_retry_seconds,
     )
 
-    final_status = wait_for_kernel(
-        slug,
+    log_dir = Path(args.log_dir)
+    final_status, log_path, parsed_log = wait_for_kernel(
+        full_slug,
         fetch_seconds=args.fetch_seconds,
         timeout_seconds=args.timeout_seconds,
+        expected_stamp=args.expected_stamp,
+        log_dir=log_dir,
     )
-    log_path = download_kernel_log(slug, Path(args.log_dir))
     if log_path is not None:
         print(f"::group::Kaggle kernel log ({log_path.name})")
-        print(redact_text(parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))))
+        print(redact_text(parsed_log))
         print("::endgroup::")
     else:
         print("No Kaggle kernel .log file found", file=sys.stderr)
+        return 1
 
-    if final_status == "complete":
-        return 0
-    return 1
+    if final_status != "complete":
+        return 1
+    if args.expected_stamp and f"FAMEX_KAGGLE_RUN_STAMP={args.expected_stamp}" not in parsed_log:
+        print(
+            f"Kaggle kernel log missing expected run stamp {args.expected_stamp!r}",
+            file=sys.stderr,
+        )
+        return 1
+    if "FAMEX_KAGGLE_EXIT_CODE=" in parsed_log and "FAMEX_KAGGLE_EXIT_CODE=0" not in parsed_log:
+        print("Kaggle kernel runner reported non-zero pytest exit code", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

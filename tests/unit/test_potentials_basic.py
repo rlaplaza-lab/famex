@@ -244,7 +244,7 @@ class TestOrbPotentialLoaders:
         from famex.potentials.orb_potential import _resolve_orb_loader
 
         pretrained = SimpleNamespace(orb_v3_conservative_omol=object())
-        with pytest.raises(ImportError, match="orb-models>=0.7.0"):
+        with pytest.raises(ImportError, match=r"orb-models>=0\.7\.0"):
             _resolve_orb_loader(pretrained, "orbmol-v2")
 
     def test_resolve_orb_loader_unknown_raises_value_error(self):
@@ -264,8 +264,6 @@ class TestGetForcesNoRecursion:
         if backend_name == "pet":
             potential_cls = PETPotential
         else:
-            # uma_potential imports torch at module scope; keep collection torch-free.
-            pytest.importorskip("torch")
             from famex.potentials.uma_potential import UMAPotential
 
             potential_cls = UMAPotential

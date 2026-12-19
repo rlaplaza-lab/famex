@@ -343,7 +343,8 @@ def interpolate_and_preflight(
     method_name: str,
 ) -> list[Atoms]:
     """Interpolate endpoints then run band preflight (shared by TS guess strategies)."""
-    path_mgr = PathManager(atoms_list)
+    prepared_endpoints = PathManager.prepare_constrained_endpoints(explorer, atoms_list)
+    path_mgr = PathManager(prepared_endpoints)
     path = path_mgr.interpolate(npoints=npoints, method=method)
     preflight_band_path(path, explorer, method_name=method_name)
     return list(path)

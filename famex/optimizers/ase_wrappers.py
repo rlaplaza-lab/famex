@@ -149,7 +149,8 @@ class ProfilerCalculatorWrapper(Calculator):
                 raise AttributeError(msg)
 
             def get_hessian(atoms: Atoms | None = None) -> np.ndarray:
-                self.profiler.increment_call("hessian")
+                if self._wrapped_calculation_required(atoms, ["hessian"]):
+                    self.profiler.increment_call("hessian")
                 result = attr(atoms)
                 self._sync_state()
                 return cast(np.ndarray, result)

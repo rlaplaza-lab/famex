@@ -29,7 +29,9 @@ from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
     ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
     resolve_charge_and_spin,
+    sync_atoms_charge_spin,
 )
 from famex.optimizers.constants import STATE_CHANGE_TOL
 from famex.utils.calculation_errors import CALCULATION_ERRORS
@@ -99,16 +101,20 @@ class BasePotential(Calculator):
 
         self._supports_batch_evaluation: bool = kwargs.get("supports_batch_evaluation", False)
 
+    def _reset_backend_calculators(self) -> None:
+        """Reset wrapped backend calculator(s) without unloading models."""
+        backend = self._backend_obj()
+        reset_fn = getattr(backend, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+
     def reset(self) -> None:
         """Clear cached results and reset any wrapped backend calculator."""
         self.atoms = None
         self.results = {}
         self._results_atoms_copy = None
         self._results_charge_mult = None
-        backend = self._backend_obj()
-        reset_fn = getattr(backend, "reset", None)
-        if callable(reset_fn):
-            reset_fn()
+        self._reset_backend_calculators()
 
     def calculate(
         self,
@@ -120,20 +126,28 @@ class BasePotential(Calculator):
         _ = (properties, system_changes)
         if atoms is not None:
             self.atoms = atoms
-        if self._results_are_stale(self.atoms):
+        if self.atoms is not None:
+            new_cm = self._resolve_charge_mult(self.atoms)
+            self._reset_backend_if_electronic_state_changed(self.atoms, new_cm)
+            if self._results_are_stale(self.atoms):
+                self.results = {}
+                self._results_atoms_copy = self.atoms.copy()
+                self._results_charge_mult = new_cm
+        elif self._results_are_stale(None):
             self.results = {}
-            self._results_atoms_copy = self.atoms.copy() if self.atoms is not None else None
-            self._results_charge_mult = (
-                self._resolve_charge_mult(self.atoms) if self.atoms is not None else None
-            )
+            self._results_atoms_copy = None
+            self._results_charge_mult = None
 
     def _record_results(self, atoms: Atoms, **values: Any) -> None:
         """Store calculated property values for ``atoms``, clearing stale entries."""
+        new_cm = self._resolve_charge_mult(atoms)
         if self._results_are_stale(atoms):
             self.results = {}
+            self._results_atoms_copy = atoms.copy()
+        elif self._results_atoms_copy is None:
+            self._results_atoms_copy = atoms.copy()
         self.results.update(values)
-        self._results_atoms_copy = atoms.copy()
-        self._results_charge_mult = self._resolve_charge_mult(atoms)
+        self._results_charge_mult = new_cm
 
     def _reset_backend_if_electronic_state_changed(
         self,
@@ -144,26 +158,29 @@ class BasePotential(Calculator):
         _ = atoms
         cached_cm = getattr(self, "_results_charge_mult", None)
         if cached_cm is not None and cached_cm != charge_mult:
-            backend = self._backend_obj()
-            reset_fn = getattr(backend, "reset", None)
-            if callable(reset_fn):
-                reset_fn()
+            self._reset_backend_calculators()
             self.results = {}
             self._results_atoms_copy = None
             self._results_charge_mult = None
 
     def _prepare_atoms_charge_spin(self, atoms: Atoms) -> tuple[int, int]:
         """Resolve and synchronize ``(charge, mult)`` onto ``atoms.info``."""
+        _c, _s, c_pres, s_pres = extract_charge_spin_from_atoms(
+            atoms,
+            default_charge=int(getattr(self, "default_charge", DEFAULT_CHARGE)),
+            default_spin=int(getattr(self, "default_spin", DEFAULT_MULTIPLICITY)),
+            return_presence=True,
+        )
         charge, mult = self._resolve_charge_mult(atoms)
         self._reset_backend_if_electronic_state_changed(atoms, (charge, mult))
-        overwrite_charge = getattr(self, "charge", None) is not None
-        overwrite_spin = getattr(self, "mult", None) is not None
-        ensure_atoms_charge_spin(
+        sync_atoms_charge_spin(
             atoms,
             charge,
             mult,
-            overwrite_charge=overwrite_charge,
-            overwrite_spin=overwrite_spin,
+            charge_present=c_pres,
+            spin_present=s_pres,
+            force_charge=getattr(self, "charge", None) is not None,
+            force_spin=getattr(self, "mult", None) is not None,
         )
         return charge, mult
 
@@ -237,9 +254,6 @@ class BasePotential(Calculator):
             backend = self._prepare_calculation(None)
 
         if backend is not None and hasattr(backend, "get_potential_energy"):
-            if self.atoms is not None:
-                charge_mult = self._resolve_charge_mult(self.atoms)
-                self._reset_backend_if_electronic_state_changed(self.atoms, charge_mult)
             energy = float(
                 self._invoke_backend_call(
                     lambda: backend.get_potential_energy(eval_atoms, force_consistent),
@@ -271,9 +285,6 @@ class BasePotential(Calculator):
             backend = self._prepare_calculation(None)
 
         if backend is not None and hasattr(backend, "get_forces"):
-            if self.atoms is not None:
-                charge_mult = self._resolve_charge_mult(self.atoms)
-                self._reset_backend_if_electronic_state_changed(self.atoms, charge_mult)
             forces = self._invoke_backend_call(
                 lambda: backend.get_forces(eval_atoms),
                 context="force calculation",

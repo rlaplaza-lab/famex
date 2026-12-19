@@ -638,3 +638,415 @@ def test_dhs_distance_constrained_minimize_preserves_sphere_with_fixatoms() -> N
     assert float(np.linalg.norm(moving.positions - pivot.positions)) == pytest.approx(
         target_dist, rel=1e-10
     )
+
+
+def test_sella_analytical_hessian_callback_includes_soft_constraints() -> None:
+    """Include HarmonicBondASEConstraint second derivatives in make_analytical_hessian_function."""
+    from famex.optimizers.sella_utils import make_analytical_hessian_function
+
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    h2.calc = QuadraticCalculator(k=2.0)
+    hess_fn = make_analytical_hessian_function()
+
+    h_bare = hess_fn(h2).copy()
+    h2.set_constraint(HarmonicBondASEConstraint(indices=[0, 1], r0=0.74, k=9.5))
+    h_with_restraint = hess_fn(h2)
+
+    assert np.allclose(h_with_restraint, h_with_restraint.T, atol=1e-14)
+    assert h_with_restraint[0, 0] - h_bare[0, 0] == pytest.approx(9.5, rel=1e-6)
+    assert h_with_restraint[0, 3] - h_bare[0, 3] == pytest.approx(-9.5, rel=1e-6)
+
+
+def test_path_manager_consistent_reference_constraints_and_frozen_interpolation() -> None:
+    """Share endpoint-0 reference r0 across all images and keep FixAtoms pinned in Geodesic/IDPP."""
+    from famex.io.path_manager import PathManager
+
+    reactant = Atoms(
+        "OHCH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.98, 0.0, 0.0],
+            [2.10, 0.15, 0.0],
+            [2.80, -0.55, 0.35],
+        ],
+    )
+    product = Atoms(
+        "OHCH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.35, 0.25, -0.10],
+            [2.10, 0.15, 0.0],
+            [2.50, 0.85, -0.30],
+        ],
+    )
+    expected_r0 = float(reactant.get_distance(0, 1))
+    exp = Explorer(
+        [reactant, product],
+        backend="mock",
+        device="cpu",
+        constraints="fix 0,2; harmonic_bond 0,1 k=6.0",
+        symmetry=False,
+        verbose=0,
+    )
+
+    endpoints = PathManager.prepare_constrained_endpoints(exp, [reactant, product])
+    pm = PathManager(endpoints)
+    for method in ("geodesic", "idpp"):
+        images = pm.interpolate(npoints=5, method=method)
+        PathManager.attach_calculators(exp, images)
+        for idx, img in enumerate(images):
+            hb = next(c for c in img.constraints if isinstance(c, HarmonicBondASEConstraint))
+            assert hb.r0 == pytest.approx(expected_r0, rel=1e-12)
+            if 0 < idx < len(images) - 1:
+                assert np.allclose(img.positions[0], reactant.positions[0], atol=1e-14)
+                assert np.allclose(img.positions[2], reactant.positions[2], atol=1e-14)
+
+
+def test_constrained_tangent_projection_in_neb_gsm_and_dhs_fixinternals() -> None:
+    """Project tangents onto holonomic FixInternals manifold in CI-NEB, GSM, and DHS sphere step."""
+    from ase.constraints import FixInternals
+
+    from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
+    from famex.strategies.neb_optimizer import NEBOptimizer
+
+    # Construct 3 images where atom 0 is fixed at origin and bond (0, 1) has constant length R=1.0,
+    # moving along an arc in the xy plane while raw chord tangent has a radial component at image 1.
+    r_bond = 1.0
+    angles = [0.0, 0.5 * np.pi, np.pi]
+    images: list[Atoms] = []
+    calc = QuadraticCalculator(k=3.0)
+    for theta in angles:
+        img = Atoms(
+            "OHH",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [r_bond * float(np.cos(theta)), r_bond * float(np.sin(theta)), 0.0],
+                [0.0, 0.0, 1.2 + 0.2 * theta],
+            ],
+        )
+        img.set_constraint(
+            [
+                FixAtoms(indices=[0]),
+                FixInternals(bonds=[[r_bond, [0, 1]]]),
+            ]
+        )
+        img.calc = calc
+        images.append(img)
+
+    neb = NEBOptimizer(images, climb=True, spring_constant=1.0)
+    raw_energies = [0.1, 0.5, 0.2]
+    raw_true_forces = [np.ones((3, 3), dtype=float) for _ in images]
+    neb_forces = neb.compute_forces(raw_energies, raw_true_forces)
+    # At image 1 (pos[1] = [0, 1, 0]), radial direction along y must have zero holonomic force.
+    assert np.allclose(neb_forces[1][0], 0.0, atol=1e-13)
+    assert abs(float(neb_forces[1][1, 1])) < 1e-11
+
+    gsm = MultiStructureGrowingStringStrategy(explorer=None)
+    gsm.images = [img.copy() for img in images]
+    gsm.all_energies = [raw_energies]
+    gsm.all_forces = [raw_true_forces]
+    perp_forces = gsm.get_perpendicular_forces()
+    assert np.allclose(perp_forces[1][0], 0.0, atol=1e-13)
+    assert abs(float(perp_forces[1][1, 1])) < 1e-11
+
+    # DHS sphere minimization with FixInternals preserves BOTH bond length and sphere distance.
+    pivot = images[0].copy()
+    moving = images[1].copy()
+    moving.calc = QuadraticCalculator(k=2.0)
+    target_sphere = float(np.linalg.norm(moving.positions - pivot.positions))
+    ok = distance_constrained_minimize(moving, pivot, fmax=1e-3, max_steps=60, trust_radius=0.08)
+    assert ok is True
+    assert float(moving.get_distance(0, 1)) == pytest.approx(r_bond, abs=1e-6)
+    assert float(np.linalg.norm(moving.positions - pivot.positions)) == pytest.approx(
+        target_sphere, rel=1e-6
+    )
+
+
+def test_scipy_trust_krylov_small_max_trust_radius_and_partial_fd_hessian() -> None:
+    """Support max_trust_radius < 1.0 in trust-krylov without extra post-maxiter Hessian call."""
+    water = MoleculeFactory.get_water_c2v()
+    water.positions[1, 0] += 0.18
+    calc = QuadraticCalculator(k=4.0)
+    water.calc = calc
+
+    opt = HessianOptimizerBase(
+        water,
+        method="trust-krylov",
+        ts_search=False,
+        max_trust_radius=0.5,
+        verbose=0,
+    )
+    opt.fmax = 1e-12  # Ensure max_steps=1 terminates via SciPy maxiter cleanly.
+    opt.run(fmax=1e-12, steps=1)
+    # Initial evaluation + 1 step evaluation = at most 2 Hessian calls (no wasted 3rd post-maxiter call).
+    assert opt.hessian_calls <= 2
+
+    # Partial FD Hessian under FixAtoms evaluates only 6 * n_free force calls instead of 6 * n_total.
+    class _ForceOnlyQuadratic(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.force_evals = 0
+
+        def calculate(
+            self,
+            atoms: Atoms | None = None,
+            properties: list[str] | None = None,
+            system_changes: list[str] | None = None,
+        ) -> None:
+            super().calculate(
+                atoms,
+                properties or ["energy", "forces"],
+                all_changes if system_changes is None else system_changes,
+            )
+            assert self.atoms is not None
+            self.force_evals += 1
+            pos = self.atoms.get_positions()
+            self.results = {
+                "energy": float(np.sum(pos**2)),
+                "forces": -2.0 * pos,
+            }
+
+    methane = Atoms(
+        "CH4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.63, 0.63, 0.63],
+            [-0.63, -0.63, 0.63],
+            [-0.63, 0.63, -0.63],
+            [0.63, -0.63, -0.63],
+        ],
+    )
+    fd_calc = _ForceOnlyQuadratic()
+    methane.calc = fd_calc
+    methane.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))  # Only 1 atom (3 DOFs) free!
+
+    fd_opt = HessianOptimizerBase(methane, method="trust-exact", ts_search=False, verbose=0)
+    raw_h = fd_opt._compute_full_raw_hessian()
+    assert raw_h.shape == (15, 15)
+    # 1 free atom -> 3 active coordinates -> 6 central-difference displacements + 1 reference eval
+    # (7 total force calls vs 31 for all 5 atoms).
+    assert fd_calc.force_evals == 7
+    assert np.allclose(raw_h[12:, 12:], 2.0 * np.eye(3), atol=1e-5)
+
+
+def test_frequency_analysis_partial_fixatoms_all_fixed_pbc_and_hookean() -> None:
+    """Project residual rigid rotations on invariant PES, handle all-fixed, PBC, and Hookean."""
+    from ase.constraints import Hookean
+
+    from famex.potentials.mock_potential import MockCalculator
+
+    # 1. Rotationally invariant PES at a stationary point with 1 fixed atom:
+    # - Linear diatomic CH at its r=2.0 Å minimum: 2 rigid rotations projected -> 1 stretch mode.
+    ch_min = Atoms("CH", positions=[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    ch_calc = _CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0)
+    ch_min.set_constraint(FixAtoms(indices=[0]))
+    fa_ch_fixed = FrequencyAnalysis(ch_min, ch_calc, verbose=0, respect_constraints=True)
+    assert len(fa_ch_fixed.get_frequencies()) == 1
+
+    # - Nonlinear H2O minimized on MockCalculator: 3 rigid rotations projected -> 3 internal modes.
+    from ase.optimize import LBFGS
+
+    water = MoleculeFactory.get_water_c2v()
+    mock_calc = MockCalculator()
+    water_min = water.copy()
+    water_min.calc = mock_calc
+    LBFGS(water_min, logfile=None).run(fmax=1e-5, steps=150)
+    water_one_fixed = water_min.copy()
+    water_one_fixed.set_constraint(FixAtoms(indices=[0]))
+    fa_one_fixed = FrequencyAnalysis(
+        water_one_fixed, mock_calc, verbose=0, respect_constraints=True
+    )
+    freqs_one_fixed = fa_one_fixed.get_frequencies()
+    assert len(freqs_one_fixed) == 3
+
+    # 2. All atoms fixed -> 0 vibrational modes without crashing.
+    water_all_fixed = water.copy()
+    water_all_fixed.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    fa_all_fixed = FrequencyAnalysis(
+        water_all_fixed, mock_calc, verbose=0, respect_constraints=True
+    )
+    assert len(fa_all_fixed.get_frequencies()) == 0
+
+    # 3. Periodic boundary conditions (pbc=True) -> only 3 translations projected (no 3 rotations), leaving 6 modes for 3 atoms.
+    water_pbc = water.copy()
+    water_pbc.set_cell([10.0, 10.0, 10.0])
+    water_pbc.set_pbc(True)
+    fa_pbc = FrequencyAnalysis(water_pbc, mock_calc, verbose=0)
+    assert fa_pbc.nfree == 3
+    assert len(fa_pbc.get_frequencies()) == 6
+
+    # 4. External point Hookean tether breaks translational invariance -> nfree == 0 (all 9 modes physical).
+    water_tethered = water.copy()
+    water_tethered.set_constraint(Hookean(a1=0, a2=(0.0, 0.0, 0.0), k=5.0, rt=0.0))
+    fa_tethered = FrequencyAnalysis(
+        water_tethered,
+        QuadraticCalculator(k=2.0),
+        verbose=0,
+        respect_constraints=True,
+    )
+    assert fa_tethered.nfree == 0
+    assert len(fa_tethered.get_frequencies()) == 9
+
+
+def test_frequency_cleanup_rejects_stale_hessian_and_preserves_converged_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not inject unperturbed initial_hessian after mode kick or overwrite converged geometry."""
+    saddle_atoms = Atoms("CH", positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    calc = _CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0)
+    saddle_atoms.calc = calc
+    stale_hess = 99.0 * np.eye(6, dtype=float)
+
+    explorer = Explorer(
+        saddle_atoms,
+        backend="mock",
+        device="cpu",
+        optimizer_kwargs={
+            "cleanup_frequency_max_attempts": 1,
+            "cleanup_frequency_steps": 1,
+        },
+        symmetry=False,
+        verbose=0,
+    )
+    explorer.initial_hessian = stale_hess
+    monkeypatch.setattr(
+        explorer,
+        "_create_and_attach_calculator",
+        lambda atoms, **_kw: setattr(atoms, "calc", calc) or calc,
+    )
+
+    import famex.strategies.frequency_cleanup as fc_mod
+
+    observed_opt_kwargs: list[dict[str, Any]] = []
+    orig_get_opt_cls = fc_mod._get_local_optimizer_class
+
+    def _spy_get_opt_cls(opt_name: str) -> Any:
+        real_cls = orig_get_opt_cls(opt_name)
+
+        def _wrapped_cls(target_atoms: Atoms, **kw: Any) -> Any:
+            observed_opt_kwargs.append(dict(kw))
+            return real_cls(target_atoms, **kw)
+
+        return _wrapped_cls
+
+    monkeypatch.setattr(fc_mod, "_get_local_optimizer_class", _spy_get_opt_cls)
+
+    working = saddle_atoms.copy()
+    working.calc = calc
+    # With cleanup_frequency_steps=1, the perturbed attempt stops mid-hill (unconverged);
+    # run_frequency_cleanup must NOT overwrite the force-converged input stationary point!
+    cleaned_atoms, _freq_res, _steps_taken, summary = run_frequency_cleanup(
+        working,
+        explorer,
+        target="minima",
+        fmax=1e-4,
+        temperature=298.15,
+        verbose=0,
+        prepare_optimizer_kwargs=prepare_minima_hessian_optimizer_kwargs,
+        prepare_frequency_kwargs=None,
+    )
+    assert len(observed_opt_kwargs) == 1
+    assert "initial_hessian" not in observed_opt_kwargs[0]
+    assert summary["attempts"][0]["perturbation"] == "mode"
+    assert np.allclose(cleaned_atoms.get_positions(), saddle_atoms.get_positions(), atol=1e-12)
+
+
+def test_irc_validate_ts_false_respects_constraints_and_aborts_unconverged_midhill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass respect_constraints=True when validate_ts=False and mark mid-hill abort unconverged."""
+    atoms = Atoms("CH", positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    calc = _CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0)
+    atoms.calc = calc
+    atoms.set_constraint(FixAtoms(indices=[0]))
+
+    exp = Explorer(
+        atoms,
+        backend="mock",
+        device="cpu",
+        symmetry=False,
+        verbose=0,
+    )
+    monkeypatch.setattr(
+        exp,
+        "_create_and_attach_calculator",
+        lambda target, **_kw: setattr(target, "calc", calc) or calc,
+    )
+
+    irc = LocalIRCStrategy(exp)
+    res = irc.run(
+        [atoms],
+        steps=25,
+        step_size=0.08,
+        fmax=0.02,
+        validate_ts=False,
+        direction="forward",
+        verbose=0,
+    )
+    assert res["converged"] is True
+    for frame in res["forward_path"]:
+        assert np.allclose(frame.positions[0], [0.0, 0.0, 0.0], atol=1e-14)
+
+
+def test_secular_rs_prfo_solver_matches_generalized_eigh_across_regimes() -> None:
+    """Match O(3N) _restricted_subspace_lambda against generalized scipy.linalg.eigh to < 1e-11."""
+    from scipy.linalg import eigh as scipy_eigh
+
+    from famex.optimizers.ts_step import (
+        _alpha_for_trust_radius,
+        _restricted_subspace_lambda,
+    )
+
+    def _ref_generalized_eigh(omega: np.ndarray, grad: np.ndarray, alpha_val: float) -> float:
+        m = len(omega)
+        aug_h = np.zeros((m + 1, m + 1), dtype=float)
+        aug_h[:m, :m] = np.diag(omega)
+        aug_h[:m, m] = grad
+        aug_h[m, :m] = grad
+        metric = np.ones(m + 1, dtype=float)
+        metric[:m] = alpha_val
+        eigvals = scipy_eigh(aug_h, np.diag(metric), eigvals_only=True)
+        return float(eigvals[0])
+
+    rng = np.random.default_rng(42)
+    cases = [
+        # Standard positive perpendicular spectrum
+        (np.array([0.4, 1.2, 3.5, 8.0]), np.array([0.15, -0.3, 0.25, 0.05]), 1.0),
+        (np.array([0.4, 1.2, 3.5, 8.0]), np.array([0.15, -0.3, 0.25, 0.05]), 250.0),
+        # Secondary negative eigenvalue with nonzero gradient coupling
+        (np.array([-0.8, 0.5, 2.0, 5.0]), np.array([0.12, 0.4, -0.2, 0.1]), 3.5),
+        # Hard case: secondary negative eigenvalue orthogonal to gradient (g_0 == 0)
+        (np.array([-1.25, -0.3, 1.0, 4.0]), np.array([0.0, 0.2, -0.1, 0.3]), 2.0),
+        # Near-degenerate cluster
+        (
+            np.array([1.0, 1.0 + 1e-9, 1.0 + 2e-9, 4.0]),
+            rng.normal(scale=0.2, size=4),
+            12.0,
+        ),
+        # Very large alpha regime where generalized eigh suffers catastrophic cancellation
+        (np.array([0.5, 2.0, 6.0]), np.array([0.8, -0.6, 0.4]), 1e6),
+    ]
+    for omega, grad, alpha_val in cases:
+        lam_secular = _restricted_subspace_lambda(omega, grad, alpha_val)
+        lam_ref = _ref_generalized_eigh(omega, grad, alpha_val)
+        assert lam_secular == pytest.approx(lam_ref, abs=1e-11, rel=1e-11)
+
+    # Large-gradient tiny-trust-radius regime: log-space _alpha_for_trust_radius reaches alpha >> 2^25
+    # in <= 25 iterations so the raw RS-P-RFO step satisfies ||step|| <= trust_radius * 1.05.
+    eigvals = np.array([-2.0, 0.5, 1.5, 4.0], dtype=float)
+    eigvecs = np.eye(4, dtype=float)
+    huge_grad = np.array([50.0, 80.0, -60.0, 40.0], dtype=float)
+    tiny_radius = 1e-4
+    alpha_found, step_found = _alpha_for_trust_radius(
+        gradient=huge_grad,
+        eigenvalues=eigvals,
+        eigenvectors=eigvecs,
+        tv_index=0,
+        trust_radius=tiny_radius,
+        alpha=1.0,
+        max_iter=25,
+    )
+    assert alpha_found > 1e5
+    assert float(np.linalg.norm(step_found)) <= tiny_radius * 1.05

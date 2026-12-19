@@ -35,6 +35,7 @@ from famex.example_utils import (
     release_cuda_memory,
     setup_example_environment,
 )
+from famex.optimizers.constants import max_atomic_force
 from famex.utils.kabsch import kabsch_rmsd
 
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -451,7 +452,7 @@ class Maiti30Benchmark:
                         if ts_opt_atoms is not None:
                             final_energy = float(ts_opt_atoms.get_potential_energy())
                             forces = ts_opt_atoms.get_forces()
-                            max_force = float(np.max(np.abs(forces)))
+                            max_force = max_atomic_force(forces)
                         else:
                             final_energy = None
                             max_force = float("inf")
@@ -585,9 +586,11 @@ class Maiti30Benchmark:
                         )
                         print(f"  ✓ Completed {result_key}/{reaction}", flush=True)
 
-                        # Calculate total time
+                        # Calculate total time across distinct phases (exclude derived averages)
                         total_time = sum(
-                            v for v in reaction_data["timings"].values() if v is not None
+                            v
+                            for k, v in reaction_data["timings"].items()
+                            if v is not None and k not in {"avg_time_per_step", "total"}
                         )
                         reaction_data["timings"]["total"] = total_time
 

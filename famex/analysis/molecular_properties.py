@@ -80,6 +80,8 @@ def determine_degrees_of_freedom(atoms: Atoms, indices: list[int]) -> int:
         raise ValueError("Atoms object must contain at least one atom")
     if len(indices) == 0:
         return 0
+    if bool(np.any(atoms.pbc)):
+        return min(3, 3 * len(indices))
     if len(indices) == 1:
         return 3  # Only translation for single atom
     if len(indices) == 2:

@@ -28,7 +28,8 @@ from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
 
-_TBLITE_OUTPUT_LOCK = threading.Lock()
+_TBLITE_OUTPUT_LOCK = threading.RLock()
+_TBLITE_SUPPRESS_DEPTH = 0
 
 
 def _resolve_stream_fd(stream: Any, fallback_stream: Any) -> int | None:
@@ -63,7 +64,16 @@ def _flush_quietly(*streams: Any) -> None:
 @contextlib.contextmanager
 def suppress_tblite_output() -> Iterator[None]:
     """Context manager to suppress TBLite stdout/stderr at the OS FD level."""
+    global _TBLITE_SUPPRESS_DEPTH
     with _TBLITE_OUTPUT_LOCK:
+        if _TBLITE_SUPPRESS_DEPTH > 0:
+            _TBLITE_SUPPRESS_DEPTH += 1
+            try:
+                yield
+            finally:
+                _TBLITE_SUPPRESS_DEPTH -= 1
+            return
+
         stdout_fd = _resolve_stream_fd(sys.stdout, getattr(sys, "__stdout__", None))
         stderr_fd = _resolve_stream_fd(sys.stderr, getattr(sys, "__stderr__", None))
         if stdout_fd is None and stderr_fd is None:
@@ -76,6 +86,7 @@ def suppress_tblite_output() -> Iterator[None]:
         devnull_fd = os.open(os.devnull, os.O_WRONLY)
         saved_stdout_fd: int | None = None
         saved_stderr_fd: int | None = None
+        _TBLITE_SUPPRESS_DEPTH = 1
         try:
             _flush_quietly(
                 sys.stdout,
@@ -109,6 +120,7 @@ def suppress_tblite_output() -> Iterator[None]:
                     os.close(saved_stderr_fd)
             with contextlib.suppress(OSError):
                 os.close(devnull_fd)
+            _TBLITE_SUPPRESS_DEPTH = 0
 
 
 class TBLitePotential(BasePotential):
@@ -240,7 +252,7 @@ class TBLitePotential(BasePotential):
 
         target = self._require_atoms()
         calc = self._require_calc()
-        charge, mult = self._resolve_charge_mult(target)
+        charge, mult = self._prepare_atoms_charge_spin(target)
         calc.set(charge=charge, multiplicity=mult)
 
         try:
@@ -263,7 +275,7 @@ class TBLitePotential(BasePotential):
 
     def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
         calc = self._require_calc()
-        charge, mult = self._resolve_charge_mult(target)
+        charge, mult = self._prepare_atoms_charge_spin(target)
         calc.set(charge=charge, multiplicity=mult)
         return target
 
@@ -282,7 +294,7 @@ class TBLitePotential(BasePotential):
             self.atoms = atoms
         target = self._require_atoms()
         calc = self._require_calc()
-        charge, mult = self._resolve_charge_mult(target)
+        charge, mult = self._prepare_atoms_charge_spin(target)
         calc.set(charge=charge, multiplicity=mult)
         result_keys = {
             "get_charges": "charges",

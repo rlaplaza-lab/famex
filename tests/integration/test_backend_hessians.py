@@ -42,6 +42,22 @@ ADAPTIVE_HESSIAN_ASYMMETRY_TOL = 0.001
 _HESSIAN_CALC_CACHE: dict[str, object] = {}
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _release_hessian_calc_cache():
+    yield
+    _HESSIAN_CALC_CACHE.clear()
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
 def get_backend_calculator_with_hessian(backend_name: str, model_name: str | None = None):
     """Get and cache a live backend calculator that supports analytical Hessians."""
     cache_key = f"{backend_name}:{model_name or ''}"
@@ -80,21 +96,30 @@ def uma_water_with_hessian(water_molecule):
 class TestBackendEnergyForceSmoke:
     """Lightweight non-slow single-point smoke tests on auto device for GPU smoke CI."""
 
-    @parametrize_backends(backends=["mace", "pet", "uma"])
+    @parametrize_backends(backends=["aimnet2", "mace", "orb", "pet", "uma"])
     def test_single_point_energy_and_forces_smoke(self, water_c2v: Atoms, backend: str) -> None:
         if not is_backend_available(backend):
             pytest.skip(f"{backend} backend not available")
 
+        from famex.core.exceptions import DownloadError
+
         atoms = water_c2v.copy()
-        if backend == "mace":
+        if backend == "aimnet2":
+            atoms.calc = famex.get_aimnet2_calculator(model_name="aimnet2", device=None)
+        elif backend == "mace":
             atoms.calc = famex.get_mace_calculator(model_name="mace-omol-0", device=None)
+        elif backend == "orb":
+            atoms.calc = famex.get_orb_calculator(device=None)
         elif backend == "pet":
             atoms.calc = PETPotential(model_name="pet-mad-s", device=None)
         else:
             atoms.calc = famex.get_uma_calculator(model_name=DEFAULT_UMA_MODEL, device=None)
 
-        energy = float(atoms.get_potential_energy())
-        forces = np.asarray(atoms.get_forces(), dtype=float)
+        try:
+            energy = float(atoms.get_potential_energy())
+            forces = np.asarray(atoms.get_forces(), dtype=float)
+        except DownloadError as exc:
+            pytest.skip(f"{backend} checkpoint download unavailable offline: {exc}")
         assert np.isfinite(energy)
         assert forces.shape == (3, 3)
         assert np.all(np.isfinite(forces))
@@ -319,15 +344,69 @@ class TestUMAHessianMethodsAndReload:
 @pytest.mark.slow
 @requires_backend("pet")
 class TestPETHessianIntegration:
-    def test_water_analytical_hessian(self, water_molecule):
+    def test_water_analytical_hessian(self, water_molecule, famex_caplog):
+        import logging
+
         atoms = water_molecule.copy()
         calc = PETPotential(model_name="pet-mad-s", device=None)
         atoms.calc = calc
 
-        hessian = calc.get_hessian(atoms)
+        with famex_caplog.at_level(logging.WARNING, logger="famex.potentials"):
+            hessian = calc.get_hessian(atoms)
+        assert not any(
+            "falling back to finite differences" in rec.message.lower()
+            for rec in famex_caplog.records
+        )
         assert hessian.shape == (3 * len(atoms), 3 * len(atoms))
         assert np.all(np.isfinite(hessian))
-        assert float(np.max(np.abs(hessian - hessian.T))) < 1e-8
+        hessian_fd = HessianCalculator(
+            atoms, calc, delta=TIGHT_DELTA, verbose=0
+        ).calculate_numerical_hessian()
+        np.testing.assert_allclose(hessian, hessian_fd, rtol=5e-2, atol=1e-1)
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@requires_backend("orb")
+class TestOrbHessianIntegration:
+    def test_water_conservative_analytical_hessian(self, water_molecule, famex_caplog):
+        import logging
+
+        atoms = water_molecule.copy()
+        calc = famex.get_orb_calculator(needs_hessian=True, device=None)
+        atoms.calc = calc
+
+        with famex_caplog.at_level(logging.WARNING, logger="famex.potentials"):
+            hessian = calc.get_hessian(atoms)
+        assert not any(
+            "falling back to finite differences" in rec.message.lower()
+            for rec in famex_caplog.records
+        )
+        assert hessian.shape == (3 * len(atoms), 3 * len(atoms))
+        assert np.all(np.isfinite(hessian))
+        hessian_fd = HessianCalculator(
+            atoms, calc, delta=TIGHT_DELTA, verbose=0
+        ).calculate_numerical_hessian()
+        np.testing.assert_allclose(hessian, hessian_fd, rtol=5e-2, atol=1e-1)
+
+
+@pytest.mark.integration
+@requires_backend("tblite")
+class TestTBLiteIntegration:
+    def test_tblite_water_energy_forces_and_fd_hessian(self, water_c2v: Atoms) -> None:
+        atoms = water_c2v.copy()
+        calc = famex.get_tblite_calculator(model_name="GFN2-xTB")
+        atoms.calc = calc
+        energy = float(atoms.get_potential_energy())
+        forces = np.asarray(atoms.get_forces(), dtype=float)
+        assert np.isfinite(energy)
+        assert forces.shape == (3, 3)
+        assert np.all(np.isfinite(forces))
+        freq = famex.FrequencyAnalysis(atoms, calc, delta=0.005, verbose=0)
+        freqs = freq.get_frequencies()
+        assert len(freqs) == 3
+        assert np.all(np.isfinite(freqs))
+        assert float(np.max(freqs)) > 3000.0
 
 
 @pytest.mark.integration
@@ -385,4 +464,7 @@ def test_pyscf_h2_energy_forces_and_analytical_hessian() -> None:
     assert np.linalg.norm(forces) > 0.0
     assert hessian.shape == (6, 6)
     assert np.all(np.isfinite(hessian))
-    assert float(np.max(np.abs(hessian - hessian.T))) < 1e-10
+    hessian_fd = HessianCalculator(
+        atoms, calc, delta=0.002, verbose=0
+    ).calculate_numerical_hessian()
+    np.testing.assert_allclose(hessian, hessian_fd, rtol=1e-2, atol=2e-2)

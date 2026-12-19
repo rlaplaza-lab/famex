@@ -98,6 +98,7 @@ def compute_neb_forces(
     true_forces: Sequence[np.ndarray],
     k: float | Sequence[float] | np.ndarray,
     climb: bool = False,
+    tangent_projector: Callable[[int, np.ndarray], np.ndarray] | None = None,
 ) -> tuple[list[np.ndarray], int | None]:
     """Improved-tangent NEB forces; endpoints are zero (fixed).
 
@@ -137,6 +138,8 @@ def compute_neb_forces(
         force = np.asarray(true_forces[i], dtype=float)
         force_flat = force.ravel()
         tangent = improved_tangent(positions, energies_arr, i)
+        if tangent_projector is not None:
+            tangent = tangent_projector(i, tangent)
         tangential_force = float(np.vdot(force_flat, tangent))
 
         if climb and i == climbing_image:

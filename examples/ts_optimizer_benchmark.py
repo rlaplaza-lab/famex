@@ -19,7 +19,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from ase import Atoms
 from ase.io import read
 
@@ -28,6 +27,7 @@ from famex.example_utils import (
     benchmark_optimization,
     create_standard_epilog,
 )
+from famex.optimizers.constants import max_atomic_force
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -199,7 +199,6 @@ def benchmark_ts_optimizer(
             "trust-krylov",
             "trust-ncg",
             "trust-exact",
-            "newton-cg",
         ],
         calculate_frequencies=calculate_frequencies,
         ts_kwargs=ts_kwargs,
@@ -308,7 +307,7 @@ def _run_two_ended(
         "backend": backend,
         "converged": bool(result.get("converged", False)),
         "steps": int(result.get("steps_taken", 0)),
-        "final_force": float(np.max(np.abs(opt_atoms.get_forces()))),
+        "final_force": max_atomic_force(opt_atoms.get_forces()),
         "time_s": elapsed,
         "strings_met": bool(result.get("strings_met", True)),
         "is_valid_ts": bool(freq.get("is_ts", result.get("is_ts", False))),
@@ -1117,7 +1116,7 @@ def main() -> int:
         )
         return 1
 
-    valid_optimizers = list(LOCAL_OPTIMIZERS_DEFAULT) + ["newton-cg"]
+    valid_optimizers = list(LOCAL_OPTIMIZERS_DEFAULT)
     if args.optimizers:
         requested_optimizers = [o.strip().lower() for o in args.optimizers.split(",")]
         ts_optimizers = [opt for opt in requested_optimizers if opt in valid_optimizers]

@@ -194,9 +194,8 @@ class TestCreateCalculatorFunction:
             use_cache=True,
         )
 
-        # Both should work (may or may not be same object depending on cache)
         assert calc1 is not None
-        assert calc2 is not None
+        assert calc2 is calc1
 
     def test_create_calculator_uses_cached_when_available(self):
         mock_cached_calc = MagicMock()

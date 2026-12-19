@@ -24,6 +24,7 @@ from famex.backends.constants import (
     DEFAULT_SO3LR_MODEL,
     DEFAULT_TBLITE_MODEL,
     DEFAULT_UMA_MODEL,
+    DEFAULT_UMA_TASK,
 )
 from famex.backends.registry import calculator_registry, create_calculator
 from famex.core.charge_spin import (
@@ -31,8 +32,8 @@ from famex.core.charge_spin import (
     DEFAULT_MULTIPLICITY,
     check_electron_spin_parity,
     effective_uma_default_spin,
-    ensure_atoms_charge_spin,
     extract_charge_spin_from_atoms,
+    sync_atoms_charge_spin,
 )
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.utils.device import resolve_backend_device
@@ -109,6 +110,13 @@ class CalculatorManager:
             return self.backend
         raise ValueError(f"Unknown backend: {self.backend!r}")
 
+    def _is_non_omol_uma(self) -> bool:
+        return (
+            self.backend.lower() == BACKEND_UMA
+            and self.task_name is not None
+            and self.task_name.strip().lower() != DEFAULT_UMA_TASK
+        )
+
     def create_and_attach_calculator(
         self,
         atoms: Atoms,
@@ -116,11 +124,13 @@ class CalculatorManager:
         needs_hessian: bool = False,
     ) -> Any:
         effective_default_spin = self._effective_default_spin()
+        ignore_inferred_spin = self._is_non_omol_uma()
         charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
             atoms,
             self.default_charge,
             effective_default_spin,
             return_presence=True,
+            ignore_inferred_spin=ignore_inferred_spin,
         )
 
         if (not charge_present or not spin_present) and not self._warned_about_defaults:
@@ -153,12 +163,13 @@ class CalculatorManager:
                 logger.warning("%s", parity_warning)
                 self._warned_parity = True
 
-        ensure_atoms_charge_spin(
+        sync_atoms_charge_spin(
             atoms,
             charge,
             spin,
-            overwrite_charge=charge_present,
-            overwrite_spin=spin_present,
+            charge_present=charge_present,
+            spin_present=spin_present,
+            ignore_inferred_spin=ignore_inferred_spin,
         )
 
         effective_model_name = self.get_effective_model_name()

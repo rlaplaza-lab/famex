@@ -19,6 +19,7 @@ from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
+    DEFAULT_GSM_DISTANCE_THRESHOLD,
     DEFAULT_GSM_MAX_NODES,
     DEFAULT_IRC_STEP_SIZE,
     DEFAULT_STRATEGY_STEPS,
@@ -43,6 +44,7 @@ from famex.strategies.neb_optimizer import (
     apply_holonomic_force_constraints,
     improved_tangent,
     normalize_flat_tangent,
+    project_holonomic_tangent,
 )
 from famex.strategies.ts import LocalTSStrategy
 from famex.strategies.utils import StrategyUtils
@@ -81,6 +83,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
     )
 
     _perp_max_step: float = DEFAULT_IRC_STEP_SIZE
+    _energies_valid_for_current_images: bool = False
 
     def __init__(self, explorer: Any, profiler: Any | None = None) -> None:
         """Initialize growing string strategy."""
@@ -250,23 +253,15 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             return []
 
         forces_list = self.all_forces[-1]
-        perp_forces = []
         live_energies = (
             self.all_energies[-1]
             if len(self.all_energies) > 0 and len(self.all_energies[-1]) == len(self.images)
             else None
         )
-
-        for i, forces in enumerate(forces_list):
-            tangent = self.get_tangent(i, energies=live_energies)
-            forces_flat = np.asarray(forces, dtype=float).flatten()
-            parallel_component = np.dot(forces_flat, tangent) * tangent
-            perp_force = (forces_flat - parallel_component).reshape(forces.shape)
-            if i < len(self.images):
-                apply_holonomic_force_constraints(self.images[i], perp_force)
-            perp_forces.append(perp_force)
-
-        return perp_forces
+        return [
+            self._perpendicular_force(i, forces, energies=live_energies)[0]
+            for i, forces in enumerate(forces_list)
+        ]
 
     def get_new_image(self, ref_index: int) -> Atoms:
         """Get new image by taking a step from ref_index towards the center.
@@ -640,11 +635,16 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         energies: Sequence[float] | None = None,
     ) -> tuple[np.ndarray, float]:
         """Return (perp force, max per-atom |perp|) for a free node."""
-        forces_arr = np.asarray(forces, dtype=float)
-        forces_flat = forces_arr.flatten()
-        tangent = self.get_tangent(image_i, energies=energies)
-        parallel = np.dot(forces_flat, tangent) * tangent
-        perp = (forces_flat - parallel).reshape(forces_arr.shape)
+        active_forces = np.asarray(forces, dtype=float).copy()
+        raw_tangent = self.get_tangent(image_i, energies=energies)
+        if image_i < len(self.images):
+            apply_holonomic_force_constraints(self.images[image_i], active_forces)
+            tangent = project_holonomic_tangent(self.images[image_i], raw_tangent)
+        else:
+            tangent = raw_tangent
+        forces_flat = active_forces.ravel()
+        parallel = float(np.dot(forces_flat, tangent)) * tangent
+        perp = (forces_flat - parallel).reshape(active_forces.shape)
         if image_i < len(self.images):
             apply_holonomic_force_constraints(self.images[image_i], perp)
         max_perp = float(np.max(np.linalg.norm(perp, axis=1)))
@@ -666,22 +666,35 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         if not self.supports_batch and calculator is not None:
             self.supports_batch = StrategyUtils.check_batch_support(calculator)
 
-        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
-            [self.images[i] for i in free_indices],
-            calculator,
-            self.supports_batch,
+        can_reuse_cached_band = (
+            self._energies_valid_for_current_images
+            and len(self.all_energies) > 0
+            and len(self.all_forces) > 0
+            and len(self.all_energies[-1]) == len(self.images)
+            and len(self.all_forces[-1]) == len(self.images)
         )
-        self.supports_batch = batch_ok
-
         node_energies: dict[int, float] = {}
         node_forces: dict[int, np.ndarray] = {}
-        for local_i, image_i in enumerate(free_indices):
-            node_energies[image_i] = float(energies[local_i])
-            node_forces[image_i] = np.asarray(forces_list[local_i], dtype=float)
-
-        band_energies, _band_forces = self._assemble_band_evaluations(
-            node_energies, node_forces, calculator
-        )
+        if can_reuse_cached_band:
+            cached_energies = self.all_energies[-1]
+            cached_forces = self.all_forces[-1]
+            for image_i in range(len(self.images)):
+                node_energies[image_i] = float(cached_energies[image_i])
+                node_forces[image_i] = np.asarray(cached_forces[image_i], dtype=float).copy()
+            band_energies = [node_energies[i] for i in range(len(self.images))]
+        else:
+            energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
+                [self.images[i] for i in free_indices],
+                calculator,
+                self.supports_batch,
+            )
+            self.supports_batch = batch_ok
+            for local_i, image_i in enumerate(free_indices):
+                node_energies[image_i] = float(energies[local_i])
+                node_forces[image_i] = np.asarray(forces_list[local_i], dtype=float)
+            band_energies, _band_forces = self._assemble_band_evaluations(
+                node_energies, node_forces, calculator
+            )
 
         max_step_size = float(self._perp_max_step)
         min_step_size = min(1e-4, 0.1 * max_step_size)
@@ -892,9 +905,10 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.perp_thresh_relaxed = perp_thresh_relaxed
         self.sk = 1.0 / max(self.max_nodes - 1, 1)
 
-        reactant, product = atoms_list[0].copy(), atoms_list[1].copy()
-        if self.explorer is not None:
-            PathManager.attach_calculators(self.explorer, [reactant, product])
+        explorer_obj: Any = self.explorer
+        reactant, product = PathManager.prepare_constrained_endpoints(explorer_obj, atoms_list)
+        if explorer_obj is not None:
+            PathManager.attach_calculators(explorer_obj, [reactant, product])
             StrategyUtils.ensure_charge_spin_info(reactant)
             StrategyUtils.ensure_charge_spin_info(product)
 
@@ -910,7 +924,9 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         raw_reparam_every_full = run_extra.get("reparam_every_full")
         raw_dist_thresh = run_extra.get("distance_threshold")
         raw_step_size = run_extra.get("step_size")
-        distance_threshold = DEFAULT_FMAX if raw_dist_thresh is None else float(raw_dist_thresh)
+        distance_threshold = (
+            DEFAULT_GSM_DISTANCE_THRESHOLD if raw_dist_thresh is None else float(raw_dist_thresh)
+        )
         perp_max_step = DEFAULT_IRC_STEP_SIZE if raw_step_size is None else float(raw_step_size)
         if perp_max_step <= 0.0:
             raise ValueError(f"step_size must be positive, got {perp_max_step}")

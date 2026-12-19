@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms, FixCartesian
 
 from famex.constraints import SOFT_CONSTRAINT_TYPES
 from famex.interpolation.band_fire import (
@@ -38,10 +39,12 @@ __all__ = [
     "NEBOptimizer",
     "_FIREBandStepper",
     "_is_additive_restraint",
+    "apply_holonomic_force_constraints",
     "compute_neb_forces",
     "energy_weighted_spring_constants",
     "improved_tangent",
     "normalize_flat_tangent",
+    "project_holonomic_tangent",
     "run_interior_fire_relaxation",
 ]
 
@@ -60,12 +63,41 @@ def _is_additive_restraint(constraint: Any) -> bool:
 
 def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
     """Apply non-additive (holonomic) ``adjust_forces`` constraints in place."""
-    for constraint in atoms.constraints:
-        if _is_additive_restraint(constraint):
-            continue
-        adjust_forces = getattr(constraint, "adjust_forces", None)
-        if callable(adjust_forces):
-            adjust_forces(atoms, forces)
+    holonomic = [
+        constraint
+        for constraint in atoms.constraints
+        if not _is_additive_restraint(constraint)
+        and callable(getattr(constraint, "adjust_forces", None))
+    ]
+    if not holonomic:
+        return
+    if len(holonomic) == 1:
+        holonomic[0].adjust_forces(atoms, forces)
+        return
+    # Alternate projections when multiple holonomic constraints share atoms
+    # (e.g. FixAtoms + FixInternals), running linear coordinate masks last per pass.
+    ordered = sorted(
+        holonomic,
+        key=lambda c: isinstance(c, (FixAtoms, FixCartesian)),
+    )
+    for _ in range(48):
+        prev = forces.copy()
+        for constraint in ordered:
+            constraint.adjust_forces(atoms, forces)
+        if float(np.max(np.abs(forces - prev))) <= 1e-13:
+            break
+
+
+def project_holonomic_tangent(atoms: Atoms, tangent_flat: np.ndarray) -> np.ndarray:
+    """Project a flattened path tangent onto ``atoms``'s holonomic tangent space and renormalize."""
+    if not atoms.constraints:
+        return normalize_flat_tangent(tangent_flat)
+    active = np.asarray(tangent_flat, dtype=float).reshape(-1, 3).copy()
+    apply_holonomic_force_constraints(atoms, active)
+    norm = float(np.linalg.norm(active))
+    if norm <= 1e-10:
+        return np.zeros(active.size, dtype=float)
+    return np.asarray(active.ravel() / norm, dtype=float)
 
 
 class NEBOptimizer:
@@ -150,12 +182,30 @@ class NEBOptimizer:
         true_forces: Sequence[np.ndarray],
     ) -> list[np.ndarray]:
         positions = [img.positions for img in self.images]
+        active_true_forces: list[np.ndarray] = []
+        has_nonlinear_holonomic = False
+        for idx, (img, force) in enumerate(zip(self.images, true_forces, strict=True)):
+            f_arr = np.asarray(force, dtype=float).copy()
+            if 0 < idx < len(self.images) - 1 and any(
+                not _is_additive_restraint(c)
+                and not isinstance(c, (FixAtoms, FixCartesian))
+                and callable(getattr(c, "adjust_forces", None))
+                for c in img.constraints
+            ):
+                has_nonlinear_holonomic = True
+                apply_holonomic_force_constraints(img, f_arr)
+            active_true_forces.append(f_arr)
+
+        def _project_tangent(image_i: int, tau: np.ndarray) -> np.ndarray:
+            return project_holonomic_tangent(self.images[image_i], tau)
+
         neb_forces, climbing_image = compute_neb_forces(
             positions,
             energies,
-            true_forces,
+            active_true_forces,
             k=self.get_spring_constants(energies),
             climb=self.climb,
+            tangent_projector=_project_tangent if has_nonlinear_holonomic else None,
         )
         for i in range(1, len(self.images) - 1):
             apply_holonomic_force_constraints(self.images[i], neb_forces[i])

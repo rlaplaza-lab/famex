@@ -175,16 +175,51 @@ def _isolate_global_caches(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Prevent unit/security tests from touching or clearing the user's real ~/.famex cache."""
+    """Prevent unit/security tests from touching ~/.famex or leaking global singleton state."""
     if request.node.get_closest_marker("integration") or request.node.get_closest_marker("slow"):
+        yield
         return
-    import famex.backends.cache as cache_mod
-    from famex.backends.cache import ModelCache
+    import logging
 
-    isolated_model_dir = tmp_path_factory.mktemp("isolated_model_cache")
+    import famex.backends.availability as avail_mod
+    import famex.backends.cache as cache_mod
+    import famex.backends.dependencies as deps_mod
+    import famex.potentials.aimnet2_potential as aimnet2_mod
+    import famex.potentials.torchsim_batch as tsb_mod
+    from famex.backends.cache import ModelCache
+    from famex.utils.ml_warnings import _apply_ml_runtime, _capture_ml_runtime
+
+    ml_snapshot = _capture_ml_runtime()
+    famex_logger = logging.getLogger("famex")
+    saved_handlers = famex_logger.handlers[:]
+    saved_level = famex_logger.level
+    saved_propagate = famex_logger.propagate
+    famex_logger.propagate = True
+    lazy_model_cache: ModelCache | None = None
+
+    def _get_isolated_model_cache() -> ModelCache:
+        nonlocal lazy_model_cache
+        if lazy_model_cache is None:
+            isolated_dir = tmp_path_factory.mktemp("isolated_model_cache")
+            lazy_model_cache = ModelCache(cache_dir=str(isolated_dir))
+        return lazy_model_cache
+
     monkeypatch.setattr(cache_mod, "_calculator_cache", None)
-    monkeypatch.setattr(cache_mod, "_model_cache", ModelCache(cache_dir=str(isolated_model_dir)))
+    monkeypatch.setattr(cache_mod, "_model_cache", None)
+    monkeypatch.setattr(cache_mod, "_get_model_cache", _get_isolated_model_cache)
     monkeypatch.setattr(cache_mod, "_unified_cache", None)
+    monkeypatch.setattr(aimnet2_mod, "_CLOSED_SHELL_MULT_WARNED", False)
+    monkeypatch.setattr(tsb_mod, "_SINGLE_FORWARD_BYTES_CACHE", tsb_mod.OrderedDict())
+    monkeypatch.setattr(deps_mod.deps, "_availability_cache", {})
+    deps_mod.deps.clear_failed_cache()
+    avail_mod._checker.clear_cache()
+    try:
+        yield
+    finally:
+        famex_logger.handlers[:] = saved_handlers
+        famex_logger.level = saved_level
+        famex_logger.propagate = saved_propagate
+        _apply_ml_runtime(ml_snapshot)
 
 
 @pytest.fixture

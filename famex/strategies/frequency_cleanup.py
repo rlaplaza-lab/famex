@@ -318,7 +318,7 @@ def run_frequency_cleanup(
     best_positions = atoms.positions.copy()
     best_freq_result = frequency_result
     best_distance = abs(relevant_imaginary_count(frequency_result, target) - desired_count)
-    best_converged: bool | None = None
+    best_converged: bool | None = True if already_force_converged else None
 
     for attempt_idx in range(1, max_attempts + 1):
         # When a previous attempt worsened the stationary-point classification,
@@ -346,14 +346,18 @@ def run_frequency_cleanup(
 
         opt_class = _get_local_optimizer_class(cleanup_optimizer)
         opt_kwargs = prepare_optimizer_kwargs(cleanup_optimizer, explorer)
-        if attempt_idx == 1 and supports_initial_hessian(cleanup_optimizer):
+        if (
+            attempt_idx == 1
+            and perturbation is None
+            and supports_initial_hessian(cleanup_optimizer)
+        ):
             init_h = frequency_result.get("hessian")
             if init_h is not None and "initial_hessian" not in opt_kwargs:
                 init_h_arr = np.asarray(init_h, dtype=float)
                 expected_h_shape = (3 * len(atoms), 3 * len(atoms))
                 if init_h_arr.shape == expected_h_shape:
                     opt_kwargs["initial_hessian"] = init_h_arr
-        elif attempt_idx > 1:
+        else:
             opt_kwargs.pop("initial_hessian", None)
         opt_kwargs.setdefault("verbose", verbose)
         if profiler is not None:
@@ -400,14 +404,18 @@ def run_frequency_cleanup(
         )
 
         attempt_distance = abs(n_imaginary_after - desired_count)
-        if (
-            is_clean
-            or attempt_distance < best_distance
-            or (
-                attempt_distance == best_distance
-                and (
-                    (best_converged is None and (unchanged_attempt_1 or attempt_converged))
-                    or (best_converged is False and attempt_converged)
+        # Never allow an unconverged mid-hill structure to overwrite a force-converged stationary point.
+        can_replace_converged = bool(attempt_converged) or best_converged is not True
+        if is_clean or (
+            can_replace_converged
+            and (
+                attempt_distance < best_distance
+                or (
+                    attempt_distance == best_distance
+                    and (
+                        (best_converged is None and (unchanged_attempt_1 or attempt_converged))
+                        or (best_converged is False and attempt_converged)
+                    )
                 )
             )
         ):

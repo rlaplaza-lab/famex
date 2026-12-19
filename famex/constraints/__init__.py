@@ -15,6 +15,9 @@ from famex.constraints.constraints import (
     HarmonicBondASEConstraint,
     HarmonicBondConstraint,
     HarmonicPositionConstraint,
+    has_external_lab_tether,
+    is_external_lab_tether,
+    linear_frozen_mask,
 )
 from famex.constraints.parser import parse_constraints
 
@@ -28,5 +31,8 @@ __all__ = [
     "HarmonicBondConstraint",
     "HarmonicPositionConstraint",
     "SOFT_CONSTRAINT_TYPES",
+    "has_external_lab_tether",
+    "is_external_lab_tether",
+    "linear_frozen_mask",
     "parse_constraints",
 ]

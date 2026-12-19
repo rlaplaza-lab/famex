@@ -220,10 +220,8 @@ def _silence_torch_structured_logging() -> None:
         import torch._logging as torch_logging
     except ImportError:
         return
-    try:
+    with contextlib.suppress(AttributeError, TypeError, ValueError):
         torch_logging.set_logs(all=logging.ERROR)
-    except (AttributeError, TypeError, ValueError):
-        pass
 
 
 def _install_quiet_ml_state() -> None:
@@ -291,63 +289,128 @@ def install_runtime_ml_filters(verbosity: int = 1) -> None:
         _configured_quiet = quiet
 
 
-@contextlib.contextmanager
-def suppress_ml_warnings() -> Generator[list[str], None, None]:
-    """Context manager to suppress verbose warnings and info messages from ML backends."""
-    with _runtime_lock:
-        token = push_ml_warnings_context()
-        root_logger = logging.getLogger()
-        original_stderr = sys.stderr
-        captured_messages: list[str] = []
+_MAX_CAPTURED_MESSAGES = 512
+_MAX_STDERR_LINE_BUFFER = 8192
 
-        class FilteredStderr(io.TextIOBase):
-            """Filtered stderr that suppresses verbose backend messages."""
 
-            def __init__(self) -> None:
-                self._buffer = ""
+class _FilteredStderr(io.TextIOBase):
+    """Thread-safe filtered stderr delegating TextIOBase properties to the real stderr."""
 
-            def _emit_line(self, line: str) -> None:
-                if not _message_is_ml_noise(line):
-                    if not getattr(original_stderr, "closed", False):
-                        original_stderr.write(line)
-                    captured_messages.append(line)
+    def __init__(self, original_stderr: Any) -> None:
+        self.original_stderr = original_stderr
+        self._buffer = ""
+        self._subscribers: list[list[str]] = []
 
-            def write(self, text: str) -> int:
-                if not text:
-                    return 0
-                self._buffer += text
-                while "\n" in self._buffer:
-                    line, self._buffer = self._buffer.split("\n", 1)
-                    self._emit_line(line + "\n")
-                return len(text)
+    def writable(self) -> bool:
+        return True
 
-            def flush(self) -> None:
-                if self._buffer:
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        enc = getattr(self.original_stderr, "encoding", None)
+        return str(enc) if isinstance(enc, str) and enc else "utf-8"
+
+    @property
+    def errors(self) -> str:  # type: ignore[override]
+        err = getattr(self.original_stderr, "errors", None)
+        return str(err) if isinstance(err, str) and err else "replace"
+
+    def isatty(self) -> bool:
+        fn = getattr(self.original_stderr, "isatty", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except (OSError, ValueError):
+                return False
+        return False
+
+    def fileno(self) -> int:
+        fn = getattr(self.original_stderr, "fileno", None)
+        if callable(fn):
+            return int(fn())
+        raise io.UnsupportedOperation("fileno")
+
+    def _emit_line(self, line: str) -> None:
+        if not _message_is_ml_noise(line):
+            if not getattr(self.original_stderr, "closed", False):
+                self.original_stderr.write(line)
+            for bucket in list(self._subscribers):
+                if len(bucket) < _MAX_CAPTURED_MESSAGES:
+                    bucket.append(line)
+
+    def write(self, text: str) -> int:
+        if not text:
+            return 0
+        with _runtime_lock:
+            self._buffer += text
+            while "\n" in self._buffer:
+                line, self._buffer = self._buffer.split("\n", 1)
+                self._emit_line(line + "\n")
+            if len(self._buffer) > _MAX_STDERR_LINE_BUFFER:
+                if "\r" in self._buffer:
+                    prefix, self._buffer = self._buffer.rsplit("\r", 1)
+                    for seg in prefix.split("\r"):
+                        if seg:
+                            self._emit_line(seg + "\r")
+                else:
                     pending = self._buffer
                     self._buffer = ""
                     self._emit_line(pending)
-                if not getattr(original_stderr, "closed", False):
-                    original_stderr.flush()
+        return len(text)
 
-            def close(self) -> None:
-                if not self.closed:
-                    self.flush()
-                    super().close()
+    def flush(self) -> None:
+        with _runtime_lock:
+            if self._buffer:
+                pending = self._buffer
+                self._buffer = ""
+                self._emit_line(pending)
+            if not getattr(self.original_stderr, "closed", False):
+                self.original_stderr.flush()
 
-        filtered_stderr = FilteredStderr()
-        install_runtime_ml_filters(verbosity=0)
-        if not any(isinstance(f, VerboseFilter) for f in root_logger.filters):
-            root_logger.addFilter(VerboseFilter())
-        sys.stderr = filtered_stderr
+    def close(self) -> None:
+        if not self.closed:
+            self.flush()
+            super().close()
+
+
+_active_suppress_depth = 0
+_active_filtered_stderr: _FilteredStderr | None = None
+_active_outer_token: _MLRuntimeSnapshot | None = None
+
+
+@contextlib.contextmanager
+def suppress_ml_warnings() -> Generator[list[str], None, None]:
+    """Context manager to suppress verbose warnings and info messages from ML backends."""
+    global _active_suppress_depth, _active_filtered_stderr, _active_outer_token
+    captured_messages: list[str] = []
+    with _runtime_lock:
+        if _active_suppress_depth == 0 or _active_filtered_stderr is None:
+            _active_outer_token = push_ml_warnings_context()
+            root_logger = logging.getLogger()
+            _active_filtered_stderr = _FilteredStderr(sys.stderr)
+            install_runtime_ml_filters(verbosity=0)
+            if not any(isinstance(f, VerboseFilter) for f in root_logger.filters):
+                root_logger.addFilter(VerboseFilter())
+            sys.stderr = _active_filtered_stderr
+        _active_suppress_depth += 1
+        active_stream = _active_filtered_stderr
+        active_stream._subscribers.append(captured_messages)
 
     try:
         yield captured_messages
     finally:
         with _runtime_lock:
-            filtered_stderr.flush()
-            if sys.stderr is filtered_stderr:
-                sys.stderr = original_stderr
-            pop_ml_warnings_context(token)
+            active_stream.flush()
+            if captured_messages in active_stream._subscribers:
+                active_stream._subscribers.remove(captured_messages)
+            _active_suppress_depth = max(0, _active_suppress_depth - 1)
+            if _active_suppress_depth == 0:
+                if sys.stderr is active_stream:
+                    sys.stderr = active_stream.original_stderr
+                outer_tok = _active_outer_token
+                _active_filtered_stderr = None
+                _active_outer_token = None
+                if outer_tok is not None:
+                    pop_ml_warnings_context(outer_tok)
 
 
 @contextlib.contextmanager

@@ -12,6 +12,8 @@ from famex.utils.hessian_ops import optional_int
 
 DEFAULT_CHARGE: int = 0
 DEFAULT_MULTIPLICITY: int = 1
+DEFAULT_STAMPED_CHARGE_KEY = "_famex_default_charge_val"
+DEFAULT_STAMPED_SPIN_KEY = "_famex_default_spin_val"
 
 
 def effective_uma_default_spin(task_name: str | None, default_spin: int) -> int:
@@ -77,6 +79,7 @@ def _read_charge_spin_sources(
     atoms: Atoms,
     *,
     include_comment: bool = True,
+    ignore_inferred_spin: bool = False,
 ) -> tuple[int | None, int | None, bool, bool]:
     """Values and presence flags from explicit attrs, ``atoms.info``, XYZ comment, then charges."""
     charge: int | None = None
@@ -84,28 +87,43 @@ def _read_charge_spin_sources(
     charge_present = False
     spin_present = False
 
+    info = getattr(atoms, "info", None)
+    spin_is_inferred = isinstance(info, dict) and info.get("spin_inferred") is True
+
     if hasattr(atoms, "charge") and getattr(atoms, "_charge_explicit", True):
         charge, charge_present = _apply_source(
             charge, charge_present, atoms.charge, prefer_existing=False
         )
-    if hasattr(atoms, "mult") and getattr(atoms, "_mult_explicit", True):
+    if (
+        hasattr(atoms, "mult")
+        and getattr(atoms, "_mult_explicit", True)
+        and not (ignore_inferred_spin and spin_is_inferred)
+    ):
         spin, spin_present = _apply_source(spin, spin_present, atoms.mult, prefer_existing=False)
 
-    info = getattr(atoms, "info", None)
     if isinstance(info, dict):
-        if "charge" in info:
+        stamped_charge = info.get(DEFAULT_STAMPED_CHARGE_KEY)
+        if "charge" in info and (
+            stamped_charge is None or optional_int(info.get("charge")) != stamped_charge
+        ):
             charge, charge_present = _apply_source(
                 charge, charge_present, info.get("charge"), prefer_existing=True
             )
-        if "spin" in info:
+        stamped_spin = info.get(DEFAULT_STAMPED_SPIN_KEY)
+        if (
+            "spin" in info
+            and not (ignore_inferred_spin and spin_is_inferred)
+            and (stamped_spin is None or optional_int(info.get("spin")) != stamped_spin)
+        ):
             spin, spin_present = _apply_source(
                 spin, spin_present, info.get("spin"), prefer_existing=True
             )
-        for alt_key in ("mult", "multiplicity"):
-            if not spin_present and alt_key in info:
-                spin, spin_present = _apply_source(
-                    spin, spin_present, info.get(alt_key), prefer_existing=True
-                )
+        if not (ignore_inferred_spin and spin_is_inferred):
+            for alt_key in ("mult", "multiplicity"):
+                if not spin_present and alt_key in info:
+                    spin, spin_present = _apply_source(
+                        spin, spin_present, info.get(alt_key), prefer_existing=True
+                    )
 
     if include_comment and isinstance(info, dict):
         comment = info.get("comment", "")
@@ -126,7 +144,7 @@ def _read_charge_spin_sources(
         except (TypeError, ValueError):
             total_initial_charge = 0.0
         if np.isfinite(total_initial_charge):
-            rounded_charge = int(round(total_initial_charge))
+            rounded_charge = round(total_initial_charge)
             if rounded_charge != 0:
                 charge = rounded_charge
                 charge_present = True
@@ -142,6 +160,7 @@ def extract_charge_spin_from_atoms(
     *,
     return_presence: Literal[False] = False,
     include_comment: bool = True,
+    ignore_inferred_spin: bool = False,
 ) -> tuple[int, int]: ...
 
 
@@ -153,6 +172,7 @@ def extract_charge_spin_from_atoms(
     *,
     return_presence: Literal[True],
     include_comment: bool = True,
+    ignore_inferred_spin: bool = False,
 ) -> tuple[int, int, bool, bool]: ...
 
 
@@ -163,11 +183,13 @@ def extract_charge_spin_from_atoms(
     *,
     return_presence: bool = False,
     include_comment: bool = True,
+    ignore_inferred_spin: bool = False,
 ) -> tuple[int, int] | tuple[int, int, bool, bool]:
     """Extract charge/spin. Precedence: explicit attrs → info → XYZ comment → initial_charges."""
     charge, spin, charge_present, spin_present = _read_charge_spin_sources(
         atoms,
         include_comment=include_comment,
+        ignore_inferred_spin=ignore_inferred_spin,
     )
     if charge is None:
         charge = default_charge
@@ -188,6 +210,7 @@ def resolve_charge_and_spin(
     allow_zero_spin: bool = False,
     coerce_zero_spin_to_one: bool = True,
     task_label: str | None = None,
+    ignore_inferred_spin: bool = False,
 ) -> tuple[int, int]:
     """Resolve ``(charge, spin)`` from explicit calculator settings, ``atoms``, and defaults."""
     if atoms is not None:
@@ -196,6 +219,7 @@ def resolve_charge_and_spin(
             default_charge=default_charge,
             default_spin=default_spin,
             return_presence=True,
+            ignore_inferred_spin=ignore_inferred_spin,
         )
         if not s_pres:
             atoms_spin = default_spin
@@ -254,3 +278,38 @@ def ensure_atoms_charge_spin(
         if parsed is None:
             raise ValueError(f"Invalid spin value in atoms.info: {info.get('spin')!r}")
         info["spin"] = parsed
+
+
+def sync_atoms_charge_spin(
+    atoms: Atoms,
+    charge: int,
+    spin: int,
+    *,
+    charge_present: bool,
+    spin_present: bool,
+    force_charge: bool = False,
+    force_spin: bool = False,
+    ignore_inferred_spin: bool = False,
+) -> None:
+    """Synchronize resolved ``(charge, spin)`` onto ``atoms.info`` and track default stamps."""
+    info = getattr(atoms, "info", None)
+    has_stamped_c = isinstance(info, dict) and DEFAULT_STAMPED_CHARGE_KEY in info
+    has_stamped_s = isinstance(info, dict) and DEFAULT_STAMPED_SPIN_KEY in info
+    has_inferred_s = (
+        ignore_inferred_spin and isinstance(info, dict) and info.get("spin_inferred") is True
+    )
+    ensure_atoms_charge_spin(
+        atoms,
+        charge,
+        spin,
+        overwrite_charge=force_charge or charge_present or has_stamped_c,
+        overwrite_spin=force_spin or spin_present or has_stamped_s or has_inferred_s,
+    )
+    if not charge_present and not force_charge:
+        atoms.info[DEFAULT_STAMPED_CHARGE_KEY] = int(charge)
+    else:
+        atoms.info.pop(DEFAULT_STAMPED_CHARGE_KEY, None)
+    if not spin_present and not force_spin:
+        atoms.info[DEFAULT_STAMPED_SPIN_KEY] = int(spin)
+    else:
+        atoms.info.pop(DEFAULT_STAMPED_SPIN_KEY, None)

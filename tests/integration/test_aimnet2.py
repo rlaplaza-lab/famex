@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,49 +12,29 @@ from ase.vibrations import VibrationsData
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.hessian import HessianCalculator
 from famex.analysis.utils import get_calculator_property, has_calculator_property
+from famex.core.exceptions import DownloadError
 from famex.optimizers.sella_utils import validate_calculator_supports_hessian
 from famex.potentials.aimnet2_potential import AIMNet2Potential
+from tests.helpers import requires_backend
 
 
-def _torch_available() -> bool:
+def _load_aimnet2_or_skip(**kwargs) -> AIMNet2Potential:
+    pot = AIMNet2Potential(**kwargs)
     try:
-        import torch  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
-def _aimnet2_model_available() -> bool:
-    """Check if torch and a locally cached AIMNet2 model exist without downloading."""
-    if not _torch_available():
-        return False
-    try:
-        from famex.backends.cache import get_model_cache
-        from famex.core.exceptions import FAMEXError
-        from famex.potentials.aimnet2_potential import MODEL_REGISTRY
-
-        default_cache_dir = Path.home() / ".famex" / "cache" / "models"
-        if not (default_cache_dir / "metadata.json").is_file():
-            return False
-        model_rel = MODEL_REGISTRY["aimnet2"]
-        if not model_rel.endswith(".jpt"):
-            model_rel = f"{model_rel}.jpt"
-        cache_key = f"aimnet2/{model_rel}"
-        model_url = f"https://github.com/zubatyuk/aimnet-model-zoo/raw/main/{model_rel}"
-        cached = get_model_cache().get_cached_model(cache_key, model_url)
-        return cached is not None and cached.is_file()
-    except (ImportError, RuntimeError, OSError, FAMEXError):
-        return False
+        pot.ensure_loaded()
+    except DownloadError as exc:
+        pytest.skip(f"AIMNet2 checkpoint download unavailable offline: {exc}")
+    return pot
 
 
 def _water_equilibrium() -> Atoms:
-    theta = np.radians(104.5)
+    half_theta = np.radians(104.5 / 2.0)
     r = 0.9572
     pos = np.array(
         [
             [0.0, 0.0, 0.0],
-            [0.0, r * np.sin(theta), r * np.cos(theta)],
-            [0.0, -r * np.sin(theta), r * np.cos(theta)],
+            [0.0, r * np.sin(half_theta), r * np.cos(half_theta)],
+            [0.0, -r * np.sin(half_theta), r * np.cos(half_theta)],
         ]
     )
     return Atoms("H2O", positions=pos)
@@ -63,15 +42,13 @@ def _water_equilibrium() -> Atoms:
 
 @pytest.mark.integration
 @pytest.mark.slow
-@pytest.mark.skipif(not _aimnet2_model_available(), reason="AIMNet2 model not cached locally")
+@requires_backend("aimnet2")
 class TestAIMNet2AnalyticalHessian:
-    """Integration tests for AIMNet2 analytical Hessian against cached checkpoint."""
+    """Integration tests for AIMNet2 analytical Hessian against live checkpoint."""
 
     @pytest.fixture
     def aimnet2_pot(self) -> AIMNet2Potential:
-        pot = AIMNet2Potential(device="cpu")
-        pot.ensure_loaded()
-        return pot
+        return _load_aimnet2_or_skip(device=None)
 
     @pytest.mark.parametrize(
         "atoms_factory",
@@ -122,7 +99,7 @@ class TestAIMNet2AnalyticalHessian:
         assert float(np.abs(freq.get_frequencies()).max()) > 3000.0
 
     def test_charge_mult_handling(self) -> None:
-        pot = AIMNet2Potential(device="cpu", charge=1, mult=2)
+        pot = _load_aimnet2_or_skip(device=None, charge=1, mult=2)
         atoms = Atoms("H2", positions=[[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]])
         h_mat = pot.get_hessian(atoms)
         assert h_mat.shape == (6, 6)
@@ -147,6 +124,16 @@ class TestAIMNet2PackageSmoke:
         assert math.isfinite(energy)
         assert forces.shape == (3, 3)
         assert np.all(np.isfinite(forces))
+
+    @pytest.mark.slow
+    def test_aimnet2_2025_analytical_hessian_matches_fd(self) -> None:
+        atoms = Atoms("H2", positions=[[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]])
+        pot = AIMNet2Potential(model_name="aimnet2-2025", device=None, charge=0, mult=1)
+        atoms.calc = pot
+        h_analytical = pot.get_hessian(atoms)
+        h_fd = HessianCalculator(atoms, pot, delta=0.002, verbose=0).calculate_numerical_hessian()
+        assert h_analytical.shape == (6, 6)
+        np.testing.assert_allclose(h_analytical, h_fd, atol=5e-2, rtol=1e-2)
 
     @pytest.mark.slow
     def test_aimnet2_nse_open_shell_h(self) -> None:

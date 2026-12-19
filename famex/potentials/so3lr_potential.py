@@ -98,8 +98,8 @@ class SO3LRPotential(BasePotential):
             **kwargs,
         )
 
-    def reset(self) -> None:
-        super().reset()
+    def _reset_backend_calculators(self) -> None:
+        super()._reset_backend_calculators()
         for extra_calc in (
             self._calc_periodic,
             self._hessian_calc,

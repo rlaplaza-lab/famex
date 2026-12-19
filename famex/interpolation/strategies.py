@@ -54,6 +54,7 @@ def _break_collinear_symmetry(
     targets: list[np.ndarray],
     *,
     compression_ratio: float = 0.85,
+    frozen_mask: np.ndarray | None = None,
 ) -> None:
     """Apply a coherent half-sine arc perturbation when linear interpolation compresses distances.
 
@@ -81,7 +82,10 @@ def _break_collinear_symmetry(
 
     rng = np.random.default_rng(1000)
     template = rng.normal(scale=0.025, size=path[0].shape)
-    template -= template.mean(axis=0, keepdims=True)
+    if frozen_mask is not None and np.any(frozen_mask):
+        template[frozen_mask] = 0.0
+    else:
+        template -= template.mean(axis=0, keepdims=True)
     for idx in range(1, npoints - 1):
         alpha = idx / (npoints - 1)
         path[idx] = path[idx] + math.sin(math.pi * alpha) * template
@@ -96,6 +100,8 @@ class InterpolationStrategy(ABC):
         start_coords: np.ndarray,
         end_coords: np.ndarray,
         npoints: int,
+        *,
+        frozen_mask: np.ndarray | None = None,
     ) -> list[np.ndarray]:
         """Interpolate between start and end coordinates.
 
@@ -124,8 +130,11 @@ class LinearInterpolation(InterpolationStrategy):
         start_coords: np.ndarray,
         end_coords: np.ndarray,
         npoints: int,
+        *,
+        frozen_mask: np.ndarray | None = None,
     ) -> list[np.ndarray]:
         """Perform linear interpolation between start and end coordinates."""
+        _ = frozen_mask
         _require_npoints(npoints, "Linear")
         start, end = _validate_endpoints(start_coords, end_coords)
         n_atoms, n_dims = start.shape
@@ -146,6 +155,8 @@ class GeodesicInterpolation(InterpolationStrategy):
         start_coords: np.ndarray,
         end_coords: np.ndarray,
         npoints: int,
+        *,
+        frozen_mask: np.ndarray | None = None,
     ) -> list[np.ndarray]:
         """Perform distance-weighted coordinate interpolation preserving covalent distances."""
         _require_npoints(npoints, "Geodesic")
@@ -165,7 +176,7 @@ class GeodesicInterpolation(InterpolationStrategy):
             for i in range(npoints)
         ]
         seeded_path = [np.asarray(c, dtype=float).copy() for c in path]
-        _break_collinear_symmetry(seeded_path, targets)
+        _break_collinear_symmetry(seeded_path, targets, frozen_mask=frozen_mask)
 
         for i in range(1, npoints - 1):
             step_frac = 1.0 / (npoints - i)
@@ -173,7 +184,11 @@ class GeodesicInterpolation(InterpolationStrategy):
             sym_delta: np.ndarray = seeded_path[i] - (
                 (1.0 - step_frac) * seeded_path[i - 1] + step_frac * end
             )
-            path[i] = self._refine_coordinates(continuation_seed + sym_delta, targets[i])
+            path[i] = self._refine_coordinates(
+                continuation_seed + sym_delta,
+                targets[i],
+                frozen_mask=frozen_mask,
+            )
 
         return path
 
@@ -186,11 +201,15 @@ class GeodesicInterpolation(InterpolationStrategy):
         coords: np.ndarray,
         target_dists: np.ndarray,
         max_iter: int = 35,
+        *,
+        frozen_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         """Refine coordinates to match target pairwise distances with short-range weighting."""
         coords = np.asarray(coords, dtype=float).copy()
         n_atoms = coords.shape[0]
         if n_atoms < 2:
+            return coords
+        if frozen_mask is not None and bool(np.all(frozen_mask)):
             return coords
         max_atom_step = 0.25
 
@@ -214,6 +233,8 @@ class GeodesicInterpolation(InterpolationStrategy):
             weighted_forces = ((weights * err)[..., np.newaxis] * direction).sum(axis=0)
             weight_norm = np.maximum(weights.sum(axis=0)[:, np.newaxis], 1e-8)
             step = 0.5 * (weighted_forces / weight_norm)
+            if frozen_mask is not None:
+                step[frozen_mask] = 0.0
             step_norms = np.linalg.norm(step, axis=1, keepdims=True)
             clip = np.minimum(1.0, max_atom_step / np.maximum(step_norms, 1e-12))
             delta = step * clip
@@ -278,6 +299,8 @@ class IDPPInterpolation(InterpolationStrategy):
         start_coords: np.ndarray,
         end_coords: np.ndarray,
         npoints: int,
+        *,
+        frozen_mask: np.ndarray | None = None,
     ) -> list[np.ndarray]:
         _require_npoints(npoints, "IDPP")
         start, end = _validate_endpoints(start_coords, end_coords)
@@ -289,35 +312,56 @@ class IDPPInterpolation(InterpolationStrategy):
         natoms = start.shape[0]
         if npoints == 2 or natoms < 2:
             return path
+        if frozen_mask is not None and bool(np.all(frozen_mask)):
+            return path
 
         d1 = cdist(start, start, metric="euclidean")
         d2 = cdist(end, end, metric="euclidean")
         d_step = (d2 - d1) / (npoints - 1)
         targets = [d1 + i * d_step for i in range(npoints)]
 
-        _break_collinear_symmetry(path, targets)
+        _break_collinear_symmetry(path, targets, frozen_mask=frozen_mask)
         for idx in range(1, npoints - 1):
             dmat = cdist(path[idx], path[idx], metric="euclidean")
             np.fill_diagonal(dmat, np.inf)
             if float(dmat.min()) < _MIN_IDPP_DIST:
                 rng = np.random.default_rng(1000 + idx)
-                path[idx] = path[idx] + rng.normal(scale=1e-3, size=path[idx].shape)
+                jitter = rng.normal(scale=1e-3, size=path[idx].shape)
+                if frozen_mask is not None:
+                    jitter[frozen_mask] = 0.0
+                path[idx] = path[idx] + jitter
 
-        self._relax_path(path, targets)
+        self._relax_path(path, targets, frozen_mask=frozen_mask)
         return path
 
-    def _relax_path(self, path: list[np.ndarray], targets: list[np.ndarray]) -> None:
+    def _relax_path(
+        self,
+        path: list[np.ndarray],
+        targets: list[np.ndarray],
+        *,
+        frozen_mask: np.ndarray | None = None,
+    ) -> None:
         npoints = len(path)
         natoms, ndim = path[0].shape
         fire = _FIREBandStepper(ndim=ndim)
         ncoords = natoms * ndim
         zero_forces = np.zeros((natoms, ndim), dtype=float)
 
+        def _project_idpp_tangent(_idx: int, tau: np.ndarray) -> np.ndarray:
+            if frozen_mask is None:
+                return tau
+            active = tau.reshape(natoms, ndim).copy()
+            active[frozen_mask] = 0.0
+            norm = float(np.linalg.norm(active))
+            return active.ravel() / norm if norm > 1e-10 else np.zeros_like(tau)
+
         def _interior_forces() -> list[np.ndarray]:
             energies: list[float] = [0.0]
             true_forces: list[np.ndarray] = [zero_forces]
             for idx in range(1, npoints - 1):
                 energy, forces = idpp_energy_and_forces(path[idx], targets[idx])
+                if frozen_mask is not None:
+                    forces[frozen_mask] = 0.0
                 energies.append(energy)
                 true_forces.append(forces)
             energies.append(0.0)
@@ -328,7 +372,11 @@ class IDPPInterpolation(InterpolationStrategy):
                 true_forces,
                 k=self.spring_constant,
                 climb=False,
+                tangent_projector=_project_idpp_tangent if frozen_mask is not None else None,
             )
+            if frozen_mask is not None:
+                for idx in range(1, npoints - 1):
+                    neb_forces[idx][frozen_mask] = 0.0
             return list(neb_forces[1:-1])
 
         def _interior_positions_flat() -> np.ndarray:

@@ -56,8 +56,9 @@ _MACE_OFF_SIZES = frozenset({"small", "medium", "large"})
 
 @contextlib.contextmanager
 def _preserve_torch_weights_only_env() -> Iterator[None]:
-    """Restore ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`` after MACE imports/loads."""
+    """Enable ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`` for MACE load and restore afterwards."""
     prev = os.environ.get(_WEIGHTS_ONLY_ENV)
+    os.environ.setdefault(_WEIGHTS_ONLY_ENV, "1")
     try:
         yield
     finally:

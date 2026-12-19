@@ -94,7 +94,12 @@ def autograd_hessian_rows_from_forces(forces: Any, positions: Any) -> list[Any]:
     return rows
 
 
-def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) -> np.ndarray:
+def build_translation_rotation_basis(
+    positions: np.ndarray,
+    masses: np.ndarray,
+    *,
+    include_rotations: bool = True,
+) -> np.ndarray:
     """Build an orthonormal Cartesian translation/rotation basis."""
     positions_arr = np.asarray(positions, dtype=np.float64)
     masses_arr = np.asarray(masses, dtype=np.float64)
@@ -122,7 +127,7 @@ def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) 
         if norm > _TR_BASIS_RANK_TOL:
             modes.append(mode / norm)
 
-    if n_atoms >= 2:
+    if include_rotations and n_atoms >= 2:
         r_sq = np.sum(rel * rel, axis=1)
         inertia = np.sum(eff_masses * r_sq) * np.eye(3, dtype=np.float64) - (
             (rel * eff_masses[:, None]).T @ rel
@@ -146,6 +151,23 @@ def build_translation_rotation_basis(positions: np.ndarray, masses: np.ndarray) 
     basis = np.column_stack(modes)
     q, r = np.linalg.qr(basis)
     return np.asarray(q[:, np.abs(np.diag(r)) > 1e-8], dtype=np.float64)
+
+
+def build_residual_tr_basis(
+    positions: np.ndarray,
+    masses: np.ndarray,
+    frozen_dofs: np.ndarray,
+) -> np.ndarray:
+    """Return orthonormal Cartesian rigid-rotation basis leaving ``frozen_dofs`` immobile."""
+    b_tr = build_translation_rotation_basis(positions, masses, include_rotations=True)
+    if b_tr.size == 0 or frozen_dofs.size == 0:
+        return np.zeros((3 * len(positions), 0), dtype=np.float64)
+    _u, s, vt = np.linalg.svd(b_tr[frozen_dofs, :], full_matrices=True)
+    rank = int(np.sum(s >= 1e-10))
+    if rank >= vt.shape[0]:
+        return np.zeros((b_tr.shape[0], 0), dtype=np.float64)
+    q_rot, r_rot = np.linalg.qr(b_tr @ vt[rank:, :].T)
+    return np.asarray(q_rot[:, np.abs(np.diag(r_rot)) > 1e-10], dtype=np.float64)
 
 
 def project_gradient(gradient: np.ndarray, basis: np.ndarray) -> np.ndarray:
@@ -277,7 +299,12 @@ def frequencies_from_hessian(
     if project_tr and len(set(indices)) == len(atoms):
         positions = atoms.get_positions()[indices]
         masses = atoms.get_masses()[indices]
-        basis = build_translation_rotation_basis(positions, masses)
+        include_rotations = not bool(np.any(atoms.pbc))
+        basis = build_translation_rotation_basis(
+            positions,
+            masses,
+            include_rotations=include_rotations,
+        )
         if basis.size > 0:
             if np.all(masses > 0.0):
                 sqrt_m = np.repeat(np.sqrt(masses), 3)

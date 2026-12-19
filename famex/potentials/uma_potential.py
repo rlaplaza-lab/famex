@@ -27,9 +27,9 @@ from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
     effective_uma_default_spin,
-    ensure_atoms_charge_spin,
     extract_charge_spin_from_atoms,
     resolve_charge_and_spin,
+    sync_atoms_charge_spin,
 )
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.base_potential import BasePotential
@@ -125,8 +125,8 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
 
         super().__init__(model_name=model_name, device=device, backend=BACKEND_UMA, **kwargs)
 
-    def reset(self) -> None:
-        super().reset()
+    def _reset_backend_calculators(self) -> None:
+        super()._reset_backend_calculators()
         self._results_hessian_symmetrized = None
         for extra_calc in (self._fairchem_calc, self._d3_only_calc):
             if extra_calc is not None and extra_calc is not self._calc:
@@ -187,14 +187,17 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             allow_zero_spin=(self.task_name != DEFAULT_UMA_TASK),
             coerce_zero_spin_to_one=False,
             task_label=self.task_name,
+            ignore_inferred_spin=(self.task_name != DEFAULT_UMA_TASK),
         )
 
     def _prepare_atoms_charge_spin(self, atoms: Atoms) -> tuple[int, int]:
-        _c, _s, _c_pres, s_pres = extract_charge_spin_from_atoms(
+        ignore_inferred = self.task_name != DEFAULT_UMA_TASK
+        _c, _s, c_pres, s_pres = extract_charge_spin_from_atoms(
             atoms,
             default_charge=self.default_charge,
             default_spin=self._effective_default_spin(),
             return_presence=True,
+            ignore_inferred_spin=ignore_inferred,
         )
         if (
             self.mult is None
@@ -212,16 +215,16 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             )
         charge, spin = self._resolve_charge_mult(atoms)
         self._reset_backend_if_electronic_state_changed(atoms, (charge, spin))
-        overwrite_charge = self.charge is not None
-        overwrite_spin = self.mult is not None
-        if overwrite_charge and overwrite_spin:
-            ensure_atoms_charge_spin(atoms, charge, spin, overwrite=True)
-        else:
-            self._set_atoms_charge_spin(atoms, charge, spin)
-            if overwrite_charge:
-                atoms.info["charge"] = charge
-            if overwrite_spin:
-                atoms.info["spin"] = spin
+        sync_atoms_charge_spin(
+            atoms,
+            charge,
+            spin,
+            charge_present=c_pres,
+            spin_present=s_pres,
+            force_charge=self.charge is not None,
+            force_spin=self.mult is not None,
+            ignore_inferred_spin=ignore_inferred,
+        )
         return charge, spin
 
     def _set_model_precision(self, precision: str = "float32") -> None:

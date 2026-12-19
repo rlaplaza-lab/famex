@@ -139,7 +139,7 @@ raises `NotImplementedError`.
 
 ```{eval-rst}
 .. automodule:: famex.io.reaction
-   :members: load_complex, concatenate_fragments, align_endpoints, split_reaction_smiles
+   :members: load_complex, load_reaction_endpoints, concatenate_fragments, align_endpoints, split_reaction_smiles
 ```
 
 ### Run Outputs
@@ -186,7 +186,10 @@ raises `NotImplementedError`.
 
 ```{eval-rst}
 .. automodule:: famex.analysis.hessian
-   :members: HessianCalculator, DEFAULT_FD_HESSIAN_DELTA
+   :members: HessianCalculator
+
+.. automodule:: famex.analysis.physics_constants
+   :members: DEFAULT_FD_HESSIAN_DELTA
 ```
 
 ```{eval-rst}

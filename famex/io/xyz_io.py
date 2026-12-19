@@ -33,10 +33,10 @@ _EXTXYZ_HEADER_RE = re.compile(r"(?:^|\s)Properties=", re.IGNORECASE)
 
 def _raise_xyz_write_error(filename: Path | str, error: Exception, *, data_error: bool) -> None:
     if data_error:
-        logger.debug("Failed to write XYZ file %s: data format error", filename, exc_info=True)
+        logger.debug("Failed to write XYZ file %s: data format error", filename, exc_info=error)
         detail = "This may indicate invalid or corrupted structure data."
     else:
-        logger.debug("Failed to write XYZ file %s: file system error", filename, exc_info=True)
+        logger.debug("Failed to write XYZ file %s: file system error", filename, exc_info=error)
         detail = (
             "This may be due to file system permissions, insufficient disk space, "
             "or an invalid file path."

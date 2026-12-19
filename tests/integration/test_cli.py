@@ -23,6 +23,7 @@ from tests.helpers import (
 CLI_RUNNER = CliRunner()
 
 
+@pytest.mark.integration
 class TestCLIMockBackend:
     def test_opt_local_runs_with_mock_backend(self, tmp_path, water_molecule):
         runner = CLI_RUNNER
@@ -465,9 +466,15 @@ class TestBackendMinimaIntegration:
     def test_h2_minima_across_backends(self, h2_molecule):
         def _run_minima(backend):
             atoms = h2_molecule.copy()
+            model_name = (
+                "b3lyp/def2-svp"
+                if backend == "pyscf" and not famex.deps.has("pyscf_dispersion")
+                else None
+            )
             explorer = famex.Explorer(
                 atoms=atoms,
                 backend=backend,
+                model_name=model_name,
                 target="minima",
                 strategy="local",
             )

@@ -858,6 +858,7 @@ def download_and_cache_model(
             model_url,
             max_bytes=max_bytes,
             context_label=context_label,
+            stream=True,
         )
         response.raise_for_status()
         status_code = getattr(response, "status_code", None)

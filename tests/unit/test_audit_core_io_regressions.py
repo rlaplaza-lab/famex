@@ -517,3 +517,328 @@ def test_split_reaction_smiles_valid_dative_and_invalid_cases() -> None:
 
     with pytest.raises(ValueError, match="exactly one '>>'"):
         split_reaction_smiles("A>B>>C")
+
+
+def test_base_potential_and_auxiliary_calculators_reset_on_electronic_state_change() -> None:
+    """Reset wrapped ASE _calc and SO3LR/UMA auxiliary calculators when (charge, mult) changes."""
+    from famex.potentials.so3lr_potential import SO3LRPotential
+    from famex.potentials.uma_potential import UMAPotential
+
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    pot = _DummyBasePotential()
+    e_neutral = pot.get_potential_energy(h2)
+    assert pot._calc is not None
+    assert pot._calc.reset_calls == 0
+
+    # Mutate electronic state in-place at identical geometry -> must reset wrapped _calc.
+    h2.info["charge"] = 1
+    h2.info["spin"] = 2
+    e_cation = pot.get_potential_energy(h2)
+    assert e_cation - e_neutral == pytest.approx(0.25)
+    assert pot._calc.reset_calls == 1
+
+    # Re-evaluating at identical geometry and same (1, 2) state must hit cache without extra reset.
+    assert pot.get_potential_energy(h2) == pytest.approx(e_cation)
+    assert pot._calc.reset_calls == 1
+
+    # Direct pot.calculate(...) path also resets wrapped _calc when charge/mult flips back.
+    h2.info["charge"] = 0
+    h2.info["spin"] = 1
+    pot.calculate(h2, properties=["energy"])
+    assert pot._calc.reset_calls == 2
+
+    # SO3LRPotential._reset_backend_calculators resets primary + periodic + Hessian sub-calculators.
+    so3lr = object.__new__(SO3LRPotential)
+    so3lr._calc = _ResettableBackendStub()
+    so3lr._calc_periodic = _ResettableBackendStub()
+    so3lr._hessian_calc = _ResettableBackendStub()
+    so3lr._hessian_calc_periodic = _ResettableBackendStub()
+    so3lr._reset_backend_calculators()
+    for sub in (
+        so3lr._calc,
+        so3lr._calc_periodic,
+        so3lr._hessian_calc,
+        so3lr._hessian_calc_periodic,
+    ):
+        assert sub.reset_calls == 1
+
+    # UMAPotential._reset_backend_calculators resets _calc, _fairchem_calc, and _d3_only_calc.
+    uma = object.__new__(UMAPotential)
+    uma._calc = _ResettableBackendStub()
+    uma._fairchem_calc = _ResettableBackendStub()
+    uma._d3_only_calc = _ResettableBackendStub()
+    uma._reset_backend_calculators()
+    for sub in (uma._calc, uma._fairchem_calc, uma._d3_only_calc):
+        assert sub.reset_calls == 1
+
+
+def test_explorer_default_charge_spin_updates_and_uma_non_omol_inferred_spin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Propagate Explorer.default_charge/spin updates and ignore inferred spin for UMA non-omol."""
+    from famex.core.explorer import Explorer
+
+    monkeypatch.setitem(calculator_registry._registry, "dummy_bp", _DummyBasePotential)
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    exp = Explorer(h2, backend="dummy_bp", device="cpu", symmetry=False, verbose=0)
+    managed_atoms = exp.atoms_list[0]
+
+    exp._create_and_attach_calculator(managed_atoms)
+    e0 = managed_atoms.get_potential_energy()
+    assert (managed_atoms.info["charge"], managed_atoms.info["spin"]) == (0, 1)
+
+    # Updating Explorer defaults after default stamping must take effect on subsequent attachment.
+    exp.default_charge = 1
+    exp.default_spin = 2
+    assert managed_atoms.calc is None
+    calc2 = exp._create_and_attach_calculator(managed_atoms)
+    e1 = managed_atoms.get_potential_energy()
+    assert (calc2.default_charge, calc2.default_spin) == (1, 2)
+    assert (managed_atoms.info["charge"], managed_atoms.info["spin"]) == (1, 2)
+    assert e1 - e0 == pytest.approx(0.25)
+
+    # SMILES/PubChem inferred spin (spin=1, spin_inferred=True) must yield to UMA non-omol spin=0.
+    smiles_like = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    smiles_like.info.update({"charge": 0, "spin": 1, "spin_inferred": True})
+    uma_omat_mgr = CalculatorManager(
+        backend="uma",
+        device="cpu",
+        default_charge=0,
+        default_spin=0,
+        task_name="omat",
+        verbose=0,
+    )
+    import famex.core.calculator_manager as cm_mod
+
+    monkeypatch.setattr(
+        cm_mod,
+        "create_calculator",
+        lambda **_kw: _DummyBasePotential(default_charge=0, default_spin=0),
+    )
+    uma_omat_mgr.create_and_attach_calculator(smiles_like)
+    assert smiles_like.info["charge"] == 0
+    assert smiles_like.info["spin"] == 0
+
+
+def test_streaming_http_enforces_max_bytes_without_buffering_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stream chunks in O(1) RAM without populating _content and abort on max_bytes overflow."""
+    import requests
+
+    from famex.core.exceptions import DownloadError
+    from famex.io import http as http_mod
+
+    monkeypatch.setattr(
+        http_mod,
+        "validate_https_public_url",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        http_mod,
+        "_validate_http_url",
+        lambda *_a, **_kw: None,
+    )
+
+    def _build_streaming_response(chunks: list[bytes]) -> tuple[requests.Response, list[bool]]:
+        closed = [False]
+        resp = requests.Response()
+        resp.status_code = 200
+        resp.headers["Content-Type"] = "application/octet-stream"
+
+        def _iter_content(chunk_size: int = 65536):
+            _ = chunk_size
+            yield from chunks
+
+        def _close() -> None:
+            closed[0] = True
+
+        resp.iter_content = _iter_content  # type: ignore[method-assign]
+        resp.close = _close  # type: ignore[method-assign]
+        return resp, closed
+
+    class _FakeSession:
+        def __init__(self, resp: requests.Response) -> None:
+            self.resp = resp
+            self.last_stream_arg: bool | None = None
+            self.session_closed = False
+
+        def get(self, _url: str, **kwargs: Any) -> requests.Response:
+            self.last_stream_arg = kwargs.get("stream")
+            return self.resp
+
+        def close(self) -> None:
+            self.session_closed = True
+
+    ok_resp, ok_closed = _build_streaming_response([b"abcd", b"efgh"])
+    ok_session = _FakeSession(ok_resp)
+    monkeypatch.setattr(http_mod, "create_session", lambda **_kw: ok_session)
+
+    streamed = http_mod.get_https_with_redirects(
+        "https://models.example.org/weights.pt",
+        max_bytes=16,
+        context_label="unit-test-weights",
+        stream=True,
+    )
+    assert ok_session.last_stream_arg is True
+    # Session must stay open until caller finishes consuming chunks and closes response.
+    assert ok_session.session_closed is False
+    assert streamed._content is False
+    collected = b"".join(streamed.iter_content(chunk_size=4))
+    assert collected == b"abcdefgh"
+    assert streamed._content is False
+    streamed.close()
+    assert ok_closed[0] is True
+    assert ok_session.session_closed is True
+
+    over_resp, over_closed = _build_streaming_response([b"12345", b"67890"])
+    over_session = _FakeSession(over_resp)
+    monkeypatch.setattr(http_mod, "create_session", lambda **_kw: over_session)
+    capped = http_mod.get_https_with_redirects(
+        "https://models.example.org/oversized.pt",
+        max_bytes=8,
+        context_label="unit-test-oversized",
+        stream=True,
+    )
+    it = capped.iter_content(chunk_size=4)
+    assert next(it) == b"12345"
+    with pytest.raises(DownloadError, match="exceeds maximum allowed size"):
+        next(it)
+    assert over_closed[0] is True
+
+
+def test_multithreaded_suppress_ml_warnings_and_nested_tblite_suppression() -> None:
+    """Keep sys.stderr valid across out-of-order threads and support nested tblite suppression."""
+    import io
+    import sys
+    import threading
+
+    from famex.potentials.tblite_potential import suppress_tblite_output
+    from famex.utils.ml_warnings import suppress_ml_warnings
+
+    real_stderr = io.StringIO()
+    saved_stderr = sys.stderr
+    t1_entered = threading.Event()
+    t2_entered = threading.Event()
+    t1_can_exit = threading.Event()
+    t2_can_exit = threading.Event()
+    errors: list[BaseException] = []
+
+    def _worker_one() -> None:
+        try:
+            with suppress_ml_warnings() as cap1:
+                assert sys.stderr.writable() is True
+                assert isinstance(sys.stderr.encoding, str)
+                with pytest.raises(io.UnsupportedOperation):
+                    sys.stderr.fileno()
+                t1_entered.set()
+                t2_entered.wait(timeout=5.0)
+                sys.stderr.write("NumExpr defaulting to 8 threads\n")
+                sys.stderr.write("legitimate warning from worker 1\n")
+                t1_can_exit.wait(timeout=5.0)
+            assert any("legitimate warning from worker 1" in msg for msg in cap1)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _worker_two() -> None:
+        try:
+            t1_entered.wait(timeout=5.0)
+            with suppress_ml_warnings() as cap2:
+                t2_entered.set()
+                # Thread 1 exits BEFORE Thread 2 (out-of-order exit!).
+                t1_can_exit.set()
+                t2_can_exit.wait(timeout=5.0)
+                sys.stderr.write("cuequivariance unavailable\n")
+                sys.stderr.write("legitimate warning from worker 2\n")
+            assert any("legitimate warning from worker 2" in msg for msg in cap2)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        sys.stderr = real_stderr
+        t1 = threading.Thread(target=_worker_one)
+        t2 = threading.Thread(target=_worker_two)
+        t1.start()
+        t2.start()
+        t2_entered.wait(timeout=5.0)
+        t1.join(timeout=5.0)
+        # While t2 is still active after t1 exited, sys.stderr must still be the active filter.
+        assert sys.stderr is not real_stderr
+        t2_can_exit.set()
+        t2.join(timeout=5.0)
+        assert not errors, f"Worker thread errors: {errors!r}"
+        assert sys.stderr is real_stderr
+        rendered = real_stderr.getvalue()
+        assert "NumExpr defaulting to" not in rendered
+        assert "cuequivariance" not in rendered
+        assert "legitimate warning from worker 1" in rendered
+        assert "legitimate warning from worker 2" in rendered
+    finally:
+        sys.stderr = saved_stderr
+
+    # Nested suppress_tblite_output() on the same thread must not deadlock or corrupt depth.
+    with suppress_tblite_output(), suppress_tblite_output():
+        pass
+
+
+def test_validate_output_path_rejects_symlinked_parent_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject writing output files through a symlinked immediate parent directory."""
+    from famex.utils.path_security import PathSecurityError, validate_output_path
+
+    work_dir = tmp_path / "work"
+    outside_dir = tmp_path / "outside"
+    work_dir.mkdir()
+    outside_dir.mkdir()
+    symlink_dir = work_dir / "linked_out"
+    symlink_dir.symlink_to(outside_dir, target_is_directory=True)
+
+    # Absolute path through symlinked parent directory.
+    with pytest.raises(PathSecurityError, match="symlinked directory"):
+        validate_output_path(symlink_dir / "result.xyz")
+
+    # Relative path inside work_dir through symlinked parent directory.
+    monkeypatch.chdir(work_dir)
+    with pytest.raises(PathSecurityError, match="symlinked directory"):
+        validate_output_path(Path("linked_out/result.xyz"))
+
+    safe_dir = work_dir / "real_subdir"
+    safe_dir.mkdir()
+    assert validate_output_path(Path("real_subdir/result.xyz")) == Path("real_subdir/result.xyz")
+
+
+def test_torchsim_falls_back_to_serial_when_system_extras_map_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fall back cleanly to serial_calculate_batch when older torch-sim lacks system_extras_map."""
+    from famex.potentials import torchsim_batch
+
+    class _LegacyTorchSimIO:
+        @staticmethod
+        def atoms_to_state(atoms_list: list[Atoms], device: Any = None, dtype: Any = None) -> Any:
+            _ = (atoms_list, device, dtype)
+            raise AssertionError("atoms_to_state must not be called without system_extras_map")
+
+    fake_ts = SimpleNamespace(io=_LegacyTorchSimIO())
+    monkeypatch.setattr(torchsim_batch, "try_import_torch_sim", lambda: fake_ts)
+    monkeypatch.setattr(torchsim_batch, "torch_sim_available", lambda: True)
+    monkeypatch.setattr(torchsim_batch, "packed_forward_fits", lambda *_a, **_kw: True)
+
+    pot = _DummyBasePotential()
+    fake_model = SimpleNamespace(device="cpu", dtype=None)
+    pot.get_torchsim_model = lambda: fake_model  # type: ignore[attr-defined]
+
+    neutral = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    cation = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    cation.info.update({"charge": 1, "spin": 2})
+
+    batch_out = torchsim_batch.calculate_batch_via_torchsim(
+        pot,
+        [neutral, cation],
+        properties=["energy", "forces"],
+    )
+    assert len(batch_out) == 2
+    assert batch_out[1]["energy"] - batch_out[0]["energy"] == pytest.approx(0.25)
+    assert pot.observed_charge_spin == [(0, 1), (1, 2)]

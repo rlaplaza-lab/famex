@@ -39,24 +39,27 @@ def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> None:
     assert json_path.exists(), f"missing frequency JSON: {json_path}"
     data = json.loads(json_path.read_text())
     assert "frequency_analysis" in data
-    freq = data["frequency_analysis"]
-    assert isinstance(freq, dict)
-    for key in ("frequencies", "zero_point_energy", "thermodynamic_properties"):
-        assert key in freq
-    frequencies = np.asarray(freq["frequencies"], dtype=float)
-    assert frequencies.size > 0
-    assert not np.any(np.isnan(frequencies))
-    assert not np.all(np.abs(frequencies) < 1e-6)
-    assert np.all(np.abs(frequencies) <= 10000)
-    zpe = float(freq["zero_point_energy"])
-    assert 0.0 <= zpe <= 100.0
-    thermo = freq["thermodynamic_properties"]
-    assert "temperature" in thermo
-    assert "entropy" in thermo
-    if expect_ts:
-        assert "is_ts" in freq
-        assert "ts_analysis" in freq
-        assert "n_imaginary_frequencies" in freq["ts_analysis"]
+    raw_freq = data["frequency_analysis"]
+    entries = raw_freq if isinstance(raw_freq, list) else [raw_freq]
+    assert len(entries) > 0
+    for freq in entries:
+        assert isinstance(freq, dict)
+        for key in ("frequencies", "zero_point_energy", "thermodynamic_properties"):
+            assert key in freq
+        frequencies = np.asarray(freq["frequencies"], dtype=float)
+        assert frequencies.size > 0
+        assert not np.any(np.isnan(frequencies))
+        assert not np.all(np.abs(frequencies) < 1e-6)
+        assert np.all(np.abs(frequencies) <= 10000)
+        zpe = float(freq["zero_point_energy"])
+        assert 0.0 <= zpe <= 100.0
+        thermo = freq["thermodynamic_properties"]
+        assert "temperature" in thermo
+        assert "entropy" in thermo
+        if expect_ts:
+            assert "is_ts" in freq
+            assert "ts_analysis" in freq
+            assert "n_imaginary_frequencies" in freq["ts_analysis"]
 
 
 @pytest.mark.parametrize(
@@ -119,7 +122,7 @@ def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> None:
                 "twoended.xyz",
             ],
             "twoended.xyz",
-            False,  # multi-structure minima writes a list of frequency dicts, not a single dict
+            True,
             False,
         ),
         (

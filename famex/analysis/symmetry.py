@@ -326,6 +326,42 @@ def _principal_axis_lab(atoms: Atoms, analysis: Any) -> NDArray[np.float64] | No
     return np.asarray(axis / norm, dtype=np.float64)
 
 
+def _linear_axis_lab(atoms: Atoms) -> NDArray[np.float64] | None:
+    """Return unit molecular axis in lab frame for linear molecules (``N >= 2``)."""
+    centered, _com = _centered_positions(atoms)
+    if len(centered) < 2:
+        return None
+    _u, s, vt = np.linalg.svd(centered, full_matrices=False)
+    if s.size == 0 or float(s[0]) < 1e-12:
+        return None
+    axis = np.asarray(vt[0], dtype=np.float64)
+    norm = float(np.linalg.norm(axis))
+    return np.asarray(axis / norm, dtype=np.float64) if norm >= 1e-12 else None
+
+
+def _convex_blend_preserves_point_group(
+    atoms_a: Atoms,
+    atoms_b: Atoms,
+    pg: str,
+    *,
+    primary: float,
+) -> bool:
+    """Return True if an asymmetric COM-centered blend preserves ``pg`` in the lab frame."""
+    if len(atoms_a) != len(atoms_b):
+        return False
+    numbers_a = _atomic_numbers(atoms_a)
+    if numbers_a != _atomic_numbers(atoms_b):
+        return False
+    centered_a, _com_a = _centered_positions(atoms_a)
+    centered_b, _com_b = _centered_positions(atoms_b)
+    blend = np.asarray(0.63 * centered_a + 0.37 * centered_b, dtype=np.float64)
+    try:
+        molsymm.symmetrize(numbers_a, blend, pg, primary=primary)
+    except (RuntimeError, ValueError, TypeError):
+        return False
+    return True
+
+
 def endpoints_share_point_group_axis(
     atoms_a: Atoms,
     atoms_b: Atoms,
@@ -334,7 +370,7 @@ def endpoints_share_point_group_axis(
     axis_tol: float = _AXIS_DOT_TOL,
     point_group: str | None = None,
 ) -> bool:
-    """Return True when endpoints share the same non-C1 PG and principal axis."""
+    """Return True when endpoints share the same non-C1 PG and symmetry orientation."""
     try:
         analysis_a = _analyze_validated(atoms_a, primary=primary)
         analysis_b = _analyze_validated(atoms_b, primary=primary)
@@ -350,8 +386,20 @@ def endpoints_share_point_group_axis(
         return False
 
     pg = str(analysis_a.point_group)
-    if pg == "C1" or pg != str(analysis_b.point_group):
+    if pg in {"C1", "Kh"} or pg != str(analysis_b.point_group):
         return False
+
+    if pg in {"Cinfv", "Dinfh"}:
+        lin_a = _linear_axis_lab(atoms_a)
+        lin_b = _linear_axis_lab(atoms_b)
+        if lin_a is None or lin_b is None:
+            return False
+        if abs(float(np.dot(lin_a, lin_b))) < (1.0 - axis_tol):
+            return False
+        return _convex_blend_preserves_point_group(atoms_a, atoms_b, pg, primary=primary)
+
+    if pg in {"Cs", "Ci"}:
+        return _convex_blend_preserves_point_group(atoms_a, atoms_b, pg, primary=primary)
 
     axis_a = _principal_axis_lab(atoms_a, analysis_a)
     axis_b = _principal_axis_lab(atoms_b, analysis_b)

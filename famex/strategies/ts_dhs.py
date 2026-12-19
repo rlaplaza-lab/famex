@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+from famex.constraints import linear_frozen_mask
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
@@ -79,6 +80,7 @@ def _distance_constrained_minimize_with_steps(
         return True, 0
 
     pivot_pos = pivot.positions.copy()
+    frozen_mask = linear_frozen_mask(atoms)
     step_scale = 0.1
     min_step_scale = 1e-6
     max_backtracks = 8
@@ -107,19 +109,23 @@ def _distance_constrained_minimize_with_steps(
                 step = step * (trust_radius / step_norm)
 
             atoms.set_positions(base_pos + step)
-            constrained_pos = atoms.positions.copy()
-            radial = constrained_pos - pivot_pos
-            radial_active = radial.copy()
-            apply_holonomic_force_constraints(atoms, radial_active)
-            radial_frozen = radial - radial_active
-            frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
-            active_norm = float(np.linalg.norm(radial_active))
-            if active_norm > 1e-12:
-                target_active_dist = float(np.sqrt(max(0.0, target_dist * target_dist - frozen_sq)))
+            for _proj_iter in range(8):
+                radial = atoms.positions - pivot_pos
+                radial_frozen = np.where(frozen_mask, radial, 0.0)
+                radial_free = np.where(frozen_mask, 0.0, radial)
+                frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
+                free_norm = float(np.linalg.norm(radial_free))
+                if free_norm <= 1e-12:
+                    break
+                target_free_dist = float(np.sqrt(max(0.0, target_dist * target_dist - frozen_sq)))
                 projected_pos = (
-                    pivot_pos + radial_frozen + radial_active * (target_active_dist / active_norm)
+                    pivot_pos + radial_frozen + radial_free * (target_free_dist / free_norm)
                 )
                 atoms.set_positions(projected_pos)
+                if abs(_euclidean_distance(atoms, pivot) - target_dist) <= 1e-10 * max(
+                    1.0, target_dist
+                ):
+                    break
 
             trial_forces = np.asarray(atoms.get_forces(), dtype=float)
             trial_energy = float(atoms.get_potential_energy())
@@ -216,10 +222,10 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             msg = f"dist_tol must be non-negative, got {dist_tol}"
             raise ValueError(msg)
 
-        left = atoms_list[0].copy()
-        right = atoms_list[1].copy()
-        if self.explorer is not None:
-            PathManager.attach_calculators(self.explorer, [left, right])
+        explorer_obj: Any = self.explorer
+        left, right = PathManager.prepare_constrained_endpoints(explorer_obj, atoms_list)
+        if explorer_obj is not None:
+            PathManager.attach_calculators(explorer_obj, [left, right])
             StrategyUtils.ensure_charge_spin_info(left)
             StrategyUtils.ensure_charge_spin_info(right)
 

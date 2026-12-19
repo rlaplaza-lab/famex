@@ -50,6 +50,10 @@ _SINGLE_FORWARD_BYTES_CACHE: OrderedDict[tuple[Any, ...], int] = OrderedDict()
 _TORCHSIM_SUPPORTED_PROPERTIES = frozenset({"energy", "forces"})
 
 
+class _TorchSimUnsupportedStateError(RuntimeError):
+    """Raised when the installed torch-sim build cannot pack requested electronic states."""
+
+
 def _single_forward_bytes_cache_key(model: Any, atoms: Atoms) -> tuple[Any, ...]:
     model_type = type(model)
     device = getattr(model, "device", None)
@@ -366,8 +370,8 @@ def atoms_to_sim_state(
             charge_key: "charge",
             spin_key: "spin",
         }
-    elif any(c != 0 or s != 1 for c, s in resolved_pairs):
-        raise RuntimeError(
+    elif any(c != default_charge or s not in {1, default_spin} for c, s in resolved_pairs):
+        raise _TorchSimUnsupportedStateError(
             "Installed torch-sim version does not support system_extras_map for "
             "non-default charge/spin; falling back to serial evaluation."
         )
@@ -404,6 +408,8 @@ def forward_energies_forces(
     atoms_list: list[Atoms],
     *,
     properties: Sequence[str] | None = None,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
 ) -> list[dict[str, Any]]:
     """Run one packed model forward and return per-system property dicts."""
     if not atoms_list:
@@ -414,6 +420,8 @@ def forward_energies_forces(
         atoms_list,
         device=getattr(model, "device", None),
         dtype=getattr(model, "dtype", None),
+        default_charge=default_charge,
+        default_spin=default_spin,
     )
     out = model(state)
     if not isinstance(out, dict):
@@ -599,8 +607,25 @@ def calculate_batch_via_torchsim(
     if not packed_forward_fits(model, atoms):
         return serial_calculate_batch(potential, atoms, props_seq)
 
+    eff_default_charge = int(getattr(potential, "default_charge", DEFAULT_CHARGE))
+    eff_default_spin_fn = getattr(potential, "_effective_default_spin", None)
+    eff_default_spin = (
+        int(eff_default_spin_fn())
+        if callable(eff_default_spin_fn)
+        else int(getattr(potential, "default_spin", DEFAULT_MULTIPLICITY))
+    )
+
     try:
-        results = forward_energies_forces(model, atoms, properties=props_seq)
+        results = forward_energies_forces(
+            model,
+            atoms,
+            properties=props_seq,
+            default_charge=eff_default_charge,
+            default_spin=eff_default_spin,
+        )
+    except _TorchSimUnsupportedStateError as exc:
+        logger.debug("%s", exc)
+        return serial_calculate_batch(potential, atoms, props_seq)
     except RuntimeError as exc:
         if not is_cuda_oom(exc):
             raise

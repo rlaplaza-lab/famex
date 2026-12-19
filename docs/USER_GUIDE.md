@@ -78,7 +78,7 @@ Bimolecular (and other multi-fragment) reactions can be given as:
 - A reaction SMILES with one `>>`, for example `C=C.C=C>>C1CCC1`
 - On `path` without `--product`, join several files for one endpoint with `::` (`r1.xyz::r2.xyz`)
 
-FAMEX assembles each side into one complex, finds an atom correspondence (OpenSMILES `[C:1]` maps when present, otherwise a search that maximizes conserved bonds and hydrogen-count agreement), and reorders the product to match. For SMILES-embedded or `::`-joined geometries, each intact covalent molecule is transformed strictly as one rigid body (never distorting covalent bond lengths): unimolecular (`1 -> 1`) rearrangements are globally Kabsch-aligned, while multi-molecule endpoints are oriented along reactive/backside vectors and backed off to pre-reactive van der Waals approach distances so substitution or bimolecular endpoints never collapse onto zero separation. Prepared single-complex geometry files are only reordered. Explicit maps are optional for typical bimolecular reactions such as Diels–Alder. When `--default-charge` / `--default-spin` (or `default_charge` / `default_spin` in `Explorer.from_reaction` and `load_complex`) are omitted, multi-fragment formal charges (`sum(q_i)`) and unpaired electrons (`1 + sum(s_i - 1)`) are summed automatically across fragments; passing an explicit value overrides them.
+FAMEX assembles each side into one complex and aligns endpoints. For SMILES-embedded or `::`-joined geometries, FAMEX finds an atom correspondence (OpenSMILES `[C:1]` maps when present, otherwise a search that maximizes conserved bonds and hydrogen-count agreement), reorders the product to match, and transforms each intact covalent molecule strictly as one rigid body (never distorting covalent bond lengths): unimolecular (`1 -> 1`) rearrangements are globally Kabsch-aligned, while multi-molecule endpoints are oriented along reactive/backside vectors and backed off to pre-reactive van der Waals approach distances so substitution or bimolecular endpoints never collapse onto zero separation. Prepared 3D single-complex geometry files with matching element sequences preserve their input atom indexing by default; pass `--remap-atoms` (`remap=True`) to opt in to graph-based atom reordering. Explicit maps are optional for typical bimolecular reactions such as Diels–Alder. When `--default-charge` / `--default-spin` (or `default_charge` / `default_spin` in `Explorer.from_reaction` and `load_complex`) are omitted, multi-fragment formal charges (`sum(q_i)`) and unpaired electrons (`1 + sum(s_i - 1)`) are summed automatically across fragments; passing an explicit value overrides them.
 
 ### Global Options
 
@@ -193,6 +193,9 @@ Optimize molecular structures to find energy minima.
 * - `--embedder`
   - `pysmiles`
   - SMILES 3D method: `pysmiles` or `rdkit`
+* - `--remap-atoms/--no-remap-atoms`
+  - `--no-remap-atoms`
+  - Opt in to graph-based atom reordering across pre-indexed 3D reaction endpoints (SMILES and multi-fragment endpoints remap automatically)
 * - `--output`
   - auto
   - Output optimized XYZ path. Replaces only the default file
@@ -276,6 +279,9 @@ Find and optimize transition state structures.
 * - `--embedder`
   - `pysmiles`
   - SMILES 3D method: `pysmiles` or `rdkit`
+* - `--remap-atoms/--no-remap-atoms`
+  - `--no-remap-atoms`
+  - Opt in to graph-based atom reordering across pre-indexed 3D reaction endpoints (SMILES and multi-fragment endpoints remap automatically)
 * - `--output`
   - auto
   - Output TS XYZ path. Replaces only the default file
@@ -406,6 +412,9 @@ Generate and optimize reaction pathways.
 * - `--embedder`
   - `pysmiles`
   - SMILES 3D method: `pysmiles` or `rdkit`
+* - `--remap-atoms/--no-remap-atoms`
+  - `--no-remap-atoms`
+  - Opt in to graph-based atom reordering across pre-indexed 3D reaction endpoints (SMILES and multi-fragment endpoints remap automatically)
 * - `--output`
   - auto
   - Output trajectory XYZ path. Replaces only the default file
@@ -818,7 +827,7 @@ Install commands below track `famex.backends.constants.format_install_command`
   - Materials and molecules (CLI default; task `omol`)
   - Conflicts with MACE; analytical Hessian; see [UMA task heads](#uma-task-heads-and-fine-tunes)
 * - `mace`
-  - `pip install mace-torch`
+  - `pip install mace-torch` or `pip install famex[mace]`
   - `mace-omol-0`
   - Molecules
   - Conflicts with UMA; analytical Hessian
@@ -829,8 +838,8 @@ Install commands below track `famex.backends.constants.format_install_command`
   - Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise
 * - `so3lr`
   - `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .`
-  - library default
   - `so3lr.So3lrCalculator`
+  - Organic and biomolecular systems
   - Analytical Hessian via JAX. `--model-name` and `--model-path` are not passed through
 * - `pet`
   - `pip install upet` or `pip install famex[pet]`
@@ -838,7 +847,7 @@ Install commands below track `famex.backends.constants.format_install_command`
   - PET-MAD potential
   - Analytical Hessian
 * - `tblite`
-  - `pip install tblite`
+  - `pip install tblite` or `pip install famex[tblite]`
   - `GFN2-xTB`
   - Semi-empirical xTB
   - CPU only. `--model-name` selects the xTB method; finite-difference Hessian

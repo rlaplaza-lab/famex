@@ -13,7 +13,7 @@ import re
 
 _REDACT_PATTERNS = (
     re.compile(r"KGAT_[A-Za-z0-9_-]+"),
-    re.compile(r"hf_[A-Za-z0-9]+"),
+    re.compile(r"hf_[A-Za-z0-9_-]+"),
     re.compile(
         r"(?i)(api[_-]?token|access[_-]?token|kaggle[_-]?key|hf[_-]?token|"
         r"hugging[_-]?face[_-]?hub[_-]?token)\s*[:=]\s*\S+"

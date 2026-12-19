@@ -19,7 +19,6 @@ from famex.core.exceptions import DependencyError
 
 
 def _import_uma_potential():
-    pytest.importorskip("torch")
     from famex.potentials.uma_potential import UMAPotential
 
     return UMAPotential
@@ -279,10 +278,19 @@ class TestUMAPotentialReloadAndBehavior:
             assert np.allclose(h1, hess)
             assert mock_h.call_count == 1
 
+            # Second call at identical geometry hits BasePotential Hessian cache.
             h2 = pot.get_hessian()
             assert load_count["n"] == 1
-            assert mock_h.call_count == 2
+            assert mock_h.call_count == 1
             assert np.allclose(h2, hess)
+
+            # Displacing geometry recomputes Hessian without a second reload.
+            assert pot.atoms is not None
+            pot.atoms.positions[0, 0] += 0.05
+            h3 = pot.get_hessian()
+            assert load_count["n"] == 1
+            assert mock_h.call_count == 2
+            assert np.allclose(h3, hess)
 
     def test_uma_potential_defaults_compiled_without_loading(self):
         UMAPotential = _import_uma_potential()

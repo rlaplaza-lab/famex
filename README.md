@@ -23,12 +23,12 @@ Install a machine learning backend separately. When `--model-name` is omitted, e
 |---------|--------------|--------------------|-------|
 | `aimnet2` | `pip install torch`; `famex[aimnet]` for `aimnet2-2025` / `nse` / `rxn` | `aimnet2` → `aimnet2_wb97m_0` | torch only for default; no `e3nn` conflict; analytical Hessian |
 | `uma` | `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian (plus D3 dispersion Hessian when `--dftd3-functional` is set); see [UMA tasks](https://famex.readthedocs.io/en/latest/USER_GUIDE.html#uma-task-heads-and-fine-tunes) |
-| `mace` | `pip install mace-torch` | `mace-omol-0` | Conflicts with UMA; analytical Hessian |
+| `mace` | `pip install mace-torch` or `pip install famex[mace]` | `mace-omol-0` | Conflicts with UMA; analytical Hessian |
 | `orb` | `pip install "orb-models>=0.7.0"` or `pip install famex[orb]` | `orb-v3-conservative-omol` | Also `orbmol-v2`; Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise |
 | `so3lr` | `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .` | `so3lr.So3lrCalculator` | Not on PyPI. Analytical Hessian via JAX. `--model-name` and `--model-path` are not passed through |
 | `pet` | `pip install upet` or `pip install famex[pet]` | `pet-mad-s` | PET-MAD potential; analytical Hessian |
 
-Optional classical quantum chemistry, CPU only: `tblite` (`pip install tblite`, default method `GFN2-xTB`, finite-difference Hessians) and `pyscf` (`pip install famex[pyscf]`, default `b3lyp-d3bj/def2-svp`, analytical Hessian). Both reject `--device cuda`.
+Optional classical quantum chemistry, CPU only: `tblite` (`pip install tblite` or `pip install famex[tblite]`, default method `GFN2-xTB`, finite-difference Hessians) and `pyscf` (`pip install famex[pyscf]`, default `b3lyp-d3bj/def2-svp`, analytical Hessian). Both reject `--device cuda`.
 
 SMILES and PubChem are optional structure inputs (not separate CLI modes). Install an embedder and pass SMILES or `pubchem:NAME` / `cid:` / a numeric CID to `minima`, `ts`, or `path`:
 

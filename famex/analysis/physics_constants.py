@@ -41,7 +41,7 @@ STANDARD_MOLAR_VOLUME_ML_PER_L = 1000.0
 STANDARD_SOLUTION_CONCENTRATION_M = 1.0
 # molsymm / MolecularSymmetryPolicy primary distance tolerance (Å)
 DEFAULT_SYMMETRY_TOLERANCE = 1e-3
-# Finite-difference Hessian, adaptive delta, and force-noise defaults
+#: Default finite-difference displacement step size for Cartesian Hessians (Å).
 DEFAULT_FD_HESSIAN_DELTA = 0.01
 ADAPTIVE_FD_DELTA_RANGE: tuple[float, float] = (0.001, 0.05)
 DEFAULT_TARGET_FORCE_NOISE = 1e-5

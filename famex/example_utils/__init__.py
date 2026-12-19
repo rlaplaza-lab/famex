@@ -31,7 +31,8 @@ from famex.backends.cache import get_unified_cache
 from famex.backends.registry import calculator_registry, create_calculator
 from famex.core.charge_spin import extract_charge_spin_from_atoms
 from famex.core.explorer import Explorer
-from famex.utils.device import get_optimal_device, print_device_info
+from famex.optimizers.constants import max_atomic_force
+from famex.utils.device import get_optimal_device, normalize_device, print_device_info
 from famex.utils.logging import get_famex_logger, setup_famex_logging
 from famex.utils.path_security import PathSecurityError, sanitize_filename
 
@@ -75,12 +76,19 @@ class FAMEXExampleInterface:
             type=str,
             help="Comma-separated list of backends to test (default: all available ML backends)",
         )
+
+        def _parse_device_arg(raw: str) -> str:
+            try:
+                resolved = normalize_device(raw)
+            except ValueError as exc:
+                raise argparse.ArgumentTypeError(str(exc)) from exc
+            return resolved or "cpu"
+
         parser.add_argument(
             "--device",
-            type=str,
+            type=_parse_device_arg,
             default=None,
-            choices=["cpu", "cuda"],
-            help="Device to use for calculations (default: auto-detect CUDA if available)",
+            help="Device to use for calculations: cpu, cuda, or cuda:<index> (default: auto-detect)",
         )
         parser.add_argument(
             "--verbose",
@@ -106,11 +114,16 @@ class FAMEXExampleInterface:
         requested_backends: list[str],
         verbose: int = 0,
     ) -> list[str]:
-        """Filter requested backends to only available ones."""
-        return filter_available_backends_global(
-            requested_backends,
-            verbose=bool(verbose >= 1),
-        )
+        """Filter requested backends (supporting ``backend:model`` specs) to available ones."""
+        available: list[str] = []
+        for raw_spec in requested_backends:
+            spec = raw_spec.strip()
+            if not spec:
+                continue
+            base_backend = spec.split(":", 1)[0].strip()
+            if filter_available_backends_global([base_backend], verbose=bool(verbose >= 1)):
+                available.append(spec)
+        return available
 
     def print_header(self, subtitle: str = "") -> None:
         """Log a standardized header."""
@@ -292,7 +305,7 @@ def _benchmark_record_single_point_timings(explorer: Explorer, results: dict[str
     force_start = time.perf_counter()
     forces = atoms.get_forces()
     results["timings"]["single_forces"] = time.perf_counter() - force_start
-    results["single_point_max_force"] = float(np.max(np.abs(forces)))
+    results["single_point_max_force"] = max_atomic_force(forces)
 
 
 def _benchmark_collect_optimization_metrics(
@@ -313,7 +326,7 @@ def _benchmark_collect_optimization_metrics(
         final_energy = float(optimized_atoms.get_potential_energy())
         if hasattr(optimized_atoms, "get_forces"):
             final_forces = np.asarray(optimized_atoms.get_forces())
-            max_force = float(np.max(np.abs(final_forces)))
+            max_force = max_atomic_force(final_forces)
         else:
             max_force = float("inf")
     else:
@@ -872,11 +885,11 @@ def select_backend_with_fallback(
     if requested_backends:
         filtered = interface.filter_available_backends(requested_backends, verbose=verbose)
         if required_backends:
-            filtered = [b for b in filtered if b in required_backends]
-            if not filtered:
-                return None, available_backends
+            req_set = {b.lower() for b in required_backends}
+            filtered = [b for b in filtered if b.split(":", 1)[0].strip().lower() in req_set]
         if filtered:
             return filtered[0], filtered
+        return None, []
 
     if preferred_backends:
         for backend in preferred_backends:

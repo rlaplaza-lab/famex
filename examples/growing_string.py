@@ -7,7 +7,8 @@ saddle with UMA. ``require_ts=True`` makes a missed saddle a hard failure.
 Equivalent CLI::
 
     famex ts --strategy growing_string example_files/zimmermann_002_reactant.xyz
-        --product example_files/zimmermann_002_product.xyz --freq --require-ts
+        --product example_files/zimmermann_002_product.xyz
+        --npoints 11 --distance-threshold 0.5 --freq --require-ts
 """
 
 import sys

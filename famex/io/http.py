@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -185,14 +186,7 @@ def _close_response(response: Any) -> None:
         close()
 
 
-def _enforce_max_bytes(
-    response: Any,
-    url: str,
-    max_bytes: int,
-    *,
-    deadline: float | None = None,
-) -> None:
-    display_url = redact_url_for_display(url)
+def _check_content_length(response: Any, display_url: str, max_bytes: int) -> None:
     headers = getattr(response, "headers", None)
     if isinstance(headers, Mapping):
         raw_length = headers.get("Content-Length") or headers.get("content-length")
@@ -207,54 +201,78 @@ def _enforce_max_bytes(
                     f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
                 )
 
-    iter_content = getattr(response, "iter_content", None)
-    is_real_response = isinstance(response, requests.Response)
-    if callable(iter_content):
-        buffer = bytearray()
-        try:
-            for chunk in iter_content(chunk_size=_STREAM_CHUNK_SIZE):
-                if deadline is not None and time.monotonic() > deadline:
-                    raise DownloadError(f"Timed out while streaming response from {display_url}")
-                if not chunk:
-                    continue
-                if len(buffer) + len(chunk) > max_bytes:
-                    raise DownloadError(
-                        f"Response from {display_url} exceeds maximum allowed size of "
-                        f"{max_bytes} bytes"
-                    )
-                buffer.extend(chunk)
-        except Exception:
-            _close_response(response)
-            raise
-        if is_real_response:
-            _close_response(response)
-        body = bytes(buffer)
-        buffer.clear()
-        if is_real_response:
-            response._content = body
-            response._content_consumed = True
-        else:
-            try:
-                response._content = body
-            except AttributeError:
-                pass
-        return
 
-    content = getattr(response, "content", None)
-    if isinstance(content, (bytes, bytearray)):
-        if len(content) > max_bytes:
+def _wrap_streaming_max_bytes(
+    response: Any,
+    url: str,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+) -> Callable[..., Iterator[Any]] | None:
+    """Enforce ``max_bytes`` and ``deadline`` chunk-by-chunk without buffering in RAM."""
+    display_url = redact_url_for_display(url)
+    _check_content_length(response, display_url, max_bytes)
+
+    raw_iter_content = getattr(response, "iter_content", None)
+    if not callable(raw_iter_content):
+        content = getattr(response, "content", None)
+        if isinstance(content, (bytes, bytearray)):
+            if len(content) > max_bytes:
+                _close_response(response)
+                raise DownloadError(
+                    f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
+                )
+            return None
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and len(text.encode("utf-8")) > max_bytes:
             _close_response(response)
             raise DownloadError(
                 f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
             )
-        return
+        return None
 
-    text = getattr(response, "text", None)
-    if isinstance(text, str) and len(text.encode("utf-8")) > max_bytes:
+    def _guarded_iter_content(chunk_size: int = _STREAM_CHUNK_SIZE, **kwargs: Any) -> Iterator[Any]:
+        total = 0
+        try:
+            for chunk in raw_iter_content(chunk_size=chunk_size, **kwargs):
+                if deadline is not None and time.monotonic() > deadline:
+                    raise DownloadError(f"Timed out while streaming response from {display_url}")
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise DownloadError(
+                        f"Response from {display_url} exceeds maximum allowed size of "
+                        f"{max_bytes} bytes"
+                    )
+                yield chunk
+        except Exception:
+            _close_response(response)
+            raise
+
+    with contextlib.suppress(AttributeError):
+        response.iter_content = _guarded_iter_content
+    return _guarded_iter_content
+
+
+def _enforce_max_bytes(
+    response: Any,
+    url: str,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+) -> None:
+    guarded = _wrap_streaming_max_bytes(response, url, max_bytes, deadline=deadline)
+    if guarded is None:
+        return
+    body = b"".join(guarded(chunk_size=_STREAM_CHUNK_SIZE))
+    if isinstance(response, requests.Response):
         _close_response(response)
-        raise DownloadError(
-            f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
-        )
+        response._content = body
+        response._content_consumed = True
+    else:
+        with contextlib.suppress(AttributeError):
+            response._content = body
 
 
 def create_session(*, user_agent: str = USER_AGENT) -> requests.Session:
@@ -274,6 +292,7 @@ def get_with_retries(
     retry_delays: Sequence[float] = RETRY_DELAYS_S,
     allow_redirects: bool = False,
     max_bytes: int | None = DEFAULT_MAX_BYTES,
+    stream: bool = False,
 ) -> requests.Response:
     """GET ``url`` with retries on transient status codes and transport errors."""
     _validate_http_url(url, forbid_private_host=True)
@@ -281,6 +300,7 @@ def get_with_retries(
         raise ValueError("max_bytes must be positive")
 
     owns_session = session is None
+    keep_session_open = False
     active = session if session is not None else create_session()
     retry_codes = frozenset(retry_status_codes)
     delays: tuple[float | None, ...] = (*retry_delays, None)
@@ -307,7 +327,7 @@ def get_with_retries(
                         current_url,
                         timeout=req_timeout,
                         allow_redirects=False,
-                        stream=max_bytes is not None,
+                        stream=bool(stream or max_bytes is not None),
                     )
                     if allow_redirects and response.status_code in _REDIRECT_STATUS_CODES:
                         location = response.headers.get("Location") or response.headers.get(
@@ -341,7 +361,25 @@ def get_with_retries(
                     raise DownloadError(f"Too many redirects while fetching {display_initial_url}")
 
                 if response.status_code not in retry_codes or delay is None:
-                    if max_bytes is not None:
+                    if stream:
+                        if max_bytes is not None:
+                            _wrap_streaming_max_bytes(
+                                response, current_url, max_bytes, deadline=deadline
+                            )
+                        if owns_session:
+                            orig_close = getattr(response, "close", None)
+
+                            def _close_stream_and_session(
+                                _orig_close: Any = orig_close,
+                            ) -> None:
+                                if callable(_orig_close):
+                                    _orig_close()
+                                active.close()
+
+                            with contextlib.suppress(AttributeError):
+                                response.close = _close_stream_and_session  # type: ignore[method-assign]
+                                keep_session_open = True
+                    elif max_bytes is not None:
                         _enforce_max_bytes(response, current_url, max_bytes, deadline=deadline)
                     return response
                 _close_response(response)
@@ -360,7 +398,7 @@ def get_with_retries(
                 else:
                     time.sleep(delay)
     finally:
-        if owns_session:
+        if owns_session and not keep_session_open:
             active.close()
 
     detail = f": {last_error}" if last_error is not None else ""
@@ -372,12 +410,19 @@ def get_https_with_redirects(
     *,
     max_bytes: int,
     context_label: str,
+    session: requests.Session | None = None,
+    stream: bool = False,
 ) -> requests.Response:
     """GET an HTTPS URL following up to ``_MAX_REDIRECTS`` validated HTTPS-only hops."""
     validate_https_public_url(url, context_label=context_label, is_redirect=False)
     current_url = url
     for _hop in range(_MAX_REDIRECTS + 1):
-        response = get_with_retries(current_url, max_bytes=max_bytes)
+        response = get_with_retries(
+            current_url,
+            session=session,
+            max_bytes=max_bytes,
+            stream=stream,
+        )
         status_code = getattr(response, "status_code", None)
         if isinstance(status_code, int) and status_code in _REDIRECT_STATUS_CODES:
             headers = getattr(response, "headers", None)

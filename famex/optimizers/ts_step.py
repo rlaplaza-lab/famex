@@ -8,6 +8,7 @@ Default trust radii are configured per optimizer mode in
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,10 @@ from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
 
 from famex.analysis.hessian import DEFAULT_FD_HESSIAN_DELTA
 from famex.analysis.symmetry import unwrap_symmetry_calculator
+from famex.potentials.torchsim_batch import (
+    check_calculator_batch_support,
+    evaluate_atoms_batch_properties,
+)
 from famex.utils.hessian_ops import (
     build_translation_rotation_basis,
     project_gradient,
@@ -126,23 +131,80 @@ def _restricted_subspace_lambda(
     g_ot: np.ndarray,
     alpha: float,
 ) -> float:
-    """Lowest eigenvalue of the scaled augmented Hessian.
+    """Lowest generalized eigenvalue of the scaled augmented Hessian in ``O(N)`` time.
 
-    ``alpha`` scales the geometry block. The minimization step is
-    ``-g / (ω − α λ)``.
+    ``alpha`` scales the geometry block. Transforming ``v = sqrt(alpha) * u`` turns
+    ``aug @ u = lambda * diag(alpha, ..., alpha, 1) @ u`` into the standard symmetric
+    arrowhead secular equation ``lambda - sum_i (g_i^2 / alpha) / (lambda - omega_i / alpha) = 0``.
     """
     n_ot = len(omega_ot)
     if n_ot == 0:
         return 0.0
 
-    aug = np.zeros((n_ot + 1, n_ot + 1), dtype=float)
-    aug[:n_ot, :n_ot] = np.diag(omega_ot)
-    aug[:n_ot, n_ot] = g_ot
-    aug[n_ot, :n_ot] = g_ot
-    metric = np.eye(n_ot + 1, dtype=float) * alpha
-    metric[n_ot, n_ot] = 1.0
-    eigvals = scipy_eigh(aug, metric, eigvals_only=True, subset_by_index=[0, 0])
-    return float(eigvals[0])
+    a = np.asarray(omega_ot, dtype=np.float64) / float(alpha)
+    b = np.asarray(g_ot, dtype=np.float64) / math.sqrt(float(alpha))
+    b_norm = float(np.linalg.norm(b))
+    a_min_all = min(0.0, float(np.min(a)))
+    if b_norm <= 1e-15:
+        return a_min_all
+
+    coupled = np.abs(b) > 1e-15 * max(1.0, b_norm)
+    if not bool(np.any(coupled)):
+        return a_min_all
+
+    a_c = a[coupled]
+    b2_c = b[coupled] ** 2
+    decoupled_min = float(np.min(a[~coupled])) if not bool(np.all(coupled)) else float("inf")
+
+    upper = min(0.0, float(np.min(a_c)))
+    b_c_norm = math.sqrt(float(np.sum(b2_c)))
+    scale = max(1.0, abs(upper), b_c_norm)
+    lo = upper - b_c_norm - 1e-3 * scale
+    # Double bracket width until F(lo) <= 0 (normally holds immediately).
+    for _ in range(16):
+        diff_lo = lo - a_c
+        f_lo = float(lo - np.sum(b2_c / diff_lo))
+        if f_lo <= 0.0:
+            break
+        step_out = max(scale, abs(upper - lo) * 2.0)
+        lo -= step_out
+
+    hi = upper
+    if upper == 0.0 and float(np.min(a_c)) > 0.0:
+        f_zero = float(-np.sum(b2_c / (-a_c)))
+        if f_zero <= 0.0:
+            return min(0.0, decoupled_min)
+        lam = -min(0.5 * b_c_norm, float(np.sum(b2_c / a_c)))
+    else:
+        min_mask = np.abs(a_c - upper) <= 1e-14 * scale
+        b_min = math.sqrt(float(np.sum(b2_c[min_mask])))
+        lam = upper - max(b_min, 1e-12 * scale)
+    lam = float(np.clip(lam, lo + 0.05 * (hi - lo), hi - 1e-15 * scale))
+
+    tol = 1e-14 * scale
+    for _ in range(64):
+        diff = lam - a_c
+        if bool(np.any(diff >= 0.0)):
+            lam = 0.5 * (lo + hi)
+            diff = lam - a_c
+            if bool(np.any(diff >= 0.0)):
+                break
+        inv_diff = 1.0 / diff
+        f_val = float(lam - np.sum(b2_c * inv_diff))
+        if abs(f_val) <= tol or (hi - lo) <= tol:
+            break
+        if f_val < 0.0:
+            lo = lam
+        else:
+            hi = lam
+        df_val = float(1.0 + np.sum(b2_c * (inv_diff * inv_diff)))
+        cand = lam - f_val / df_val
+        if lo < cand < hi:
+            lam = cand
+        else:
+            lam = 0.5 * (lo + hi)
+
+    return float(min(lam, decoupled_min))
 
 
 def _restricted_prfo_step_from_eigen(
@@ -219,6 +281,7 @@ def _alpha_for_trust_radius(
     tolerance = 0.05 * trust_radius
     best_alpha = 1.0
     best_step = unit_step
+    best_feasible: tuple[float, np.ndarray, float] | None = None
 
     for _ in range(max_iter):
         step = _restricted_prfo_step_from_eigen(
@@ -230,24 +293,33 @@ def _alpha_for_trust_radius(
             null_threshold=null_threshold,
             target_radius=trust_radius,
         )
+        step_norm = float(np.linalg.norm(step))
         best_alpha = current_alpha
         best_step = step
-        step_norm = float(np.linalg.norm(step))
+        if step_norm <= trust_radius + tolerance:
+            err = abs(step_norm - trust_radius)
+            if best_feasible is None or err < best_feasible[2]:
+                best_feasible = (current_alpha, step, err)
         if abs(step_norm - trust_radius) < tolerance:
-            break
+            return current_alpha, step
         if step_norm > trust_radius:
             alpha_min = current_alpha
             if alpha_max is None:
                 if current_alpha >= alpha_ceiling:
                     break
-                current_alpha = min(current_alpha * 2.0, alpha_ceiling)
-            else:
-                current_alpha = 0.5 * (current_alpha + alpha_max)
+                current_alpha = min(current_alpha * 8.0, alpha_ceiling)
+                continue
         else:
             alpha_max = current_alpha
-            current_alpha = 0.5 * (alpha_min + current_alpha)
+        current_alpha = (
+            math.sqrt(alpha_min * alpha_max)
+            if alpha_max / max(alpha_min, 1.0) > 4.0
+            else 0.5 * (alpha_min + alpha_max)
+        )
         if alpha_max is not None and alpha_min >= alpha_max - 1e-10 * max(1.0, alpha_max):
             break
+    if best_feasible is not None:
+        return best_feasible[0], best_feasible[1]
     return best_alpha, best_step
 
 
@@ -419,6 +491,9 @@ def _lowest_eigenpair_with_optional_dense(
             if np.any(free_cols):
                 eigenvalues = eigenvalues[free_cols]
                 eigenvectors = eigenvectors[:, free_cols]
+            else:
+                dense_h = _assemble_dense_hessian(hessp, n)
+                eigenvalues, eigenvectors = np.linalg.eigh(dense_h)
         if not np.any(np.abs(eigenvalues) > null_threshold):
             dense_h = _assemble_dense_hessian(hessp, n)
             eigenvalues, eigenvectors = np.linalg.eigh(dense_h)
@@ -609,12 +684,29 @@ def make_atoms_hessp(
             return np.zeros_like(projected)
         unit_vec = projected / v_norm
         step = delta * unit_vec
-        try:
-            forces_plus = _eval_unwrapped_forces(x_to_positions(x + step))
-            forces_minus = _eval_unwrapped_forces(x_to_positions(x - step))
-        finally:
-            atoms.set_positions(x_to_positions(x))
-        result = -(forces_plus - forces_minus) * (v_norm / (2.0 * delta))
-        return _project(result)
+        pos_plus = x_to_positions(x + step)
+        pos_minus = x_to_positions(x - step)
+        raw_calc = unwrap_symmetry_calculator(atoms.calc)
+        batched = None
+        if check_calculator_batch_support(raw_calc):
+            atoms_plus, atoms_minus = atoms.copy(), atoms.copy()
+            atoms_plus.set_positions(pos_plus)
+            atoms_minus.set_positions(pos_minus)
+            batched = evaluate_atoms_batch_properties(
+                [atoms_plus, atoms_minus],
+                raw_calc,
+                properties=("forces",),
+                supports_batch=True,
+            )
+        if batched is not None and len(batched) == 2:
+            forces_plus = np.asarray(batched[0]["forces"], dtype=float).ravel()
+            forces_minus = np.asarray(batched[1]["forces"], dtype=float).ravel()
+        else:
+            try:
+                forces_plus = _eval_unwrapped_forces(pos_plus)
+                forces_minus = _eval_unwrapped_forces(pos_minus)
+            finally:
+                atoms.set_positions(x_to_positions(x))
+        return _project(-(forces_plus - forces_minus) * (v_norm / (2.0 * delta)))
 
     return hessp

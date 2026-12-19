@@ -32,7 +32,7 @@ python bh28_benchmark.py --analyze
 - **PXBH**: Proton exchange barriers (H-abstraction reactions)
 - **BHPERI**: Pericyclic reactions (Diels-Alder, Cope rearrangement, etc.)
 - **CADBH**: Cyclization and addition barriers (bimolecular: small molecule + C2H4)
-- **CRBH**: Cyclic radical barriers
+- **CRBH**: Cycloreversion barrier heights
 - **BHDIV**: Diverse barrier heights (various reaction types)
 
 Each reaction has a reactant minimum (`*_min.xyz`), a transition state (`*_ts.xyz`), and a reference barrier in `reference_barrier_heights.json`.

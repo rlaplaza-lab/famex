@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from ase.constraints import FixAtoms, FixConstraint, FixInternals, Hookean
+from ase.constraints import FixAtoms, FixCartesian, FixConstraint, FixInternals, Hookean
 
 from famex.constraints.constants import (
     DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT,
@@ -766,3 +766,34 @@ def parse_constraint_string(constraint_str: str, reference_atoms: Atoms) -> FAME
 
     logger.debug("Parsed %d constraint specifications", len(constraint_specs))
     return constraint_manager
+
+
+def is_external_lab_tether(constraint: Any) -> bool:
+    """Return True if ``constraint`` tethers an atom to a fixed lab-frame point/plane."""
+    return isinstance(constraint, Hookean) and not isinstance(
+        getattr(constraint, "index2", None), (int, np.integer)
+    )
+
+
+def has_external_lab_tether(constraints: Sequence[Any]) -> bool:
+    """Return True if any constraint in ``constraints`` is an external lab-frame tether."""
+    return any(is_external_lab_tether(c) for c in constraints)
+
+
+def linear_frozen_mask(atoms: Atoms) -> np.ndarray:
+    """Return boolean ``(N, 3)`` mask of linear Cartesian frozen DOFs on ``atoms``."""
+    n_atoms = len(atoms)
+    mask = np.zeros((n_atoms, 3), dtype=bool)
+    if not atoms.constraints:
+        return mask
+    pos = np.asarray(atoms.get_positions(), dtype=float)
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            for idx in np.asarray(constraint.get_indices(), dtype=int).ravel():
+                if 0 <= int(idx) < n_atoms:
+                    mask[int(idx), :] = True
+        elif isinstance(constraint, FixCartesian):
+            probe = pos + 1e-3
+            constraint.adjust_positions(atoms, probe)
+            mask |= np.abs(probe - pos) < 1e-12
+    return mask

@@ -8,13 +8,18 @@ from typing import IO, Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms, FixCartesian, Hookean
+from ase.constraints import FixAtoms, FixCartesian
 from ase.optimize.optimize import Optimizer
 
 from famex.analysis import utils as _analysis_utils
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA
-from famex.constraints import SOFT_CONSTRAINT_TYPES
+from famex.constraints import (
+    SOFT_CONSTRAINT_TYPES,
+    has_external_lab_tether,
+    is_external_lab_tether,
+    linear_frozen_mask,
+)
 from famex.optimizers._exceptions import ConvergedError
 from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import (
@@ -48,6 +53,7 @@ from famex.optimizers.ts_step import (
 )
 from famex.utils.calculation_errors import CALCULATION_ERRORS
 from famex.utils.hessian_ops import (
+    build_residual_tr_basis,
     build_translation_rotation_basis,
     project_gradient,
     symmetrize_hessian,
@@ -105,29 +111,14 @@ def extract_linear_frozen_dofs(
     if not atoms.constraints:
         return np.empty(0, dtype=int), True
 
-    n_atoms = len(atoms)
     pos = np.asarray(atoms.get_positions(), dtype=float)
-    frozen: set[int] = set()
     preserves_tr = True
 
     for constraint in atoms.constraints:
-        if isinstance(constraint, FixAtoms):
+        if isinstance(constraint, (FixAtoms, FixCartesian)):
             preserves_tr = False
-            for idx in np.asarray(constraint.get_indices(), dtype=int).ravel():
-                if 0 <= int(idx) < n_atoms:
-                    base = 3 * int(idx)
-                    frozen.update((base, base + 1, base + 2))
-        elif isinstance(constraint, FixCartesian):
-            preserves_tr = False
-            probe = pos + 1e-3
-            constraint.adjust_positions(atoms, probe)
-            diff = np.abs((probe - pos).ravel())
-            for dof in np.flatnonzero(diff < 1e-12):
-                frozen.add(int(dof))
         elif isinstance(constraint, SOFT_CONSTRAINT_TYPES):
-            if isinstance(constraint, Hookean) and not isinstance(
-                getattr(constraint, "index2", None), (int, np.integer)
-            ):
+            if is_external_lab_tether(constraint):
                 preserves_tr = False
             continue
         else:
@@ -148,9 +139,10 @@ def extract_linear_frozen_dofs(
                 "'lbfgs', 'bfgs', 'fire', or harmonic restraints instead."
             )
 
-    if not frozen:
+    frozen = np.flatnonzero(linear_frozen_mask(atoms).ravel())
+    if frozen.size == 0:
         return np.empty(0, dtype=int), preserves_tr
-    return np.asarray(sorted(frozen), dtype=int), False
+    return np.asarray(frozen, dtype=int), False
 
 
 def _coerce_path_arg(path: Any) -> Any:
@@ -233,52 +225,51 @@ class ProjectedHessianOptimizerMixin:
         frozen_dofs, preserves_tr = extract_linear_frozen_dofs(
             self.atoms, optimizer_name=type(self).__name__
         )
+        is_periodic = bool(np.any(self.atoms.pbc))
         if frozen_dofs.size > 0:
             basis_frozen = np.zeros((n_coords, frozen_dofs.size), dtype=float)
             basis_frozen[frozen_dofs, np.arange(frozen_dofs.size)] = 1.0
-            has_external_tether = any(
-                isinstance(c, Hookean)
-                and not isinstance(getattr(c, "index2", None), (int, np.integer))
-                for c in self.atoms.constraints
-            )
-            if not has_external_tether and n_coords > frozen_dofs.size:
-                b_tr = build_translation_rotation_basis(
+            if (
+                not is_periodic
+                and not has_external_lab_tether(self.atoms.constraints)
+                and n_coords > frozen_dofs.size
+            ):
+                q_rot = build_residual_tr_basis(
                     self.atoms.get_positions(),
                     self.atoms.get_masses(),
+                    frozen_dofs,
                 )
-                if b_tr.size > 0:
-                    b_tr_frozen = b_tr[frozen_dofs, :]
-                    _u, s, vt = np.linalg.svd(b_tr_frozen, full_matrices=True)
-                    rank = int(np.sum(s >= 1e-10))
-                    if rank < vt.shape[0]:
-                        v_null = vt[rank:, :].T
-                        residual_tr = b_tr @ v_null
-                        q_rot, r_rot = np.linalg.qr(residual_tr)
-                        q_rot = q_rot[:, np.abs(np.diag(r_rot)) > 1e-10]
-                        if q_rot.size > 0 and self._is_rotational_symmetry_preserved(q_rot):
-                            combined = np.column_stack([basis_frozen, q_rot])
-                            q, r = np.linalg.qr(combined)
-                            return np.asarray(q[:, np.abs(np.diag(r)) > 1e-10], dtype=np.float64)
+                if q_rot.size > 0 and self._is_rotational_symmetry_preserved(q_rot):
+                    combined = np.column_stack([basis_frozen, q_rot])
+                    q, r = np.linalg.qr(combined)
+                    return np.asarray(q[:, np.abs(np.diag(r)) > 1e-10], dtype=np.float64)
             return basis_frozen
         if not preserves_tr:
             return np.zeros((n_coords, 0), dtype=float)
         return build_translation_rotation_basis(
             self.atoms.get_positions(),
             self.atoms.get_masses(),
+            include_rotations=not is_periodic,
         )
 
     def _is_rotational_symmetry_preserved(self, q_rot: np.ndarray) -> bool:
-        """Return True when candidate rigid rotations around fixed atoms have zero net torque."""
+        """Return True when candidate rigid rotations around fixed atoms preserve PES energy."""
         if getattr(self.atoms, "calc", None) is None:
             return True
+        raw_h = getattr(self, "_raw_hessian", None)
         forces_flat = self._constrained_forces().ravel()
         f_norm = float(np.linalg.norm(forces_flat))
         if f_norm > 1e-8:
             torque_norm = float(np.linalg.norm(q_rot.T @ forces_flat))
-            return torque_norm <= 1e-4 * max(f_norm, 1.0)
-        raw_h = getattr(self, "_raw_hessian", None)
+            if torque_norm > 1e-4 * max(f_norm, 1.0):
+                return False
         if isinstance(raw_h, np.ndarray) and raw_h.shape == (q_rot.shape[0], q_rot.shape[0]):
-            return float(np.linalg.norm(q_rot.T @ (raw_h @ q_rot))) <= 1e-3
+            if f_norm <= 1e-8 and float(np.linalg.norm(q_rot.T @ (raw_h @ q_rot))) > 1e-3:
+                return False
+            if f_norm > 1e-8 and float(np.linalg.norm(q_rot.T @ (raw_h @ q_rot))) > max(
+                0.25, 2.0 * f_norm
+            ):
+                return False
         return True
 
     def _get_ts_gradient(self, x: np.ndarray) -> np.ndarray:
@@ -292,6 +283,46 @@ class ProjectedHessianOptimizerMixin:
         atoms_copy.calc = self.atoms.calc
         self.freq_analysis.atoms = atoms_copy
         self.freq_analysis.calculator = self.atoms.calc
+
+    def _compute_full_raw_hessian(self) -> np.ndarray:
+        """Compute ``(3N, 3N)`` PES Hessian, restricting FD displacements to active atoms."""
+        self._sync_freq_analysis_atoms()
+        n_atoms = len(self.atoms)
+        full_dim = 3 * n_atoms
+        opt_label = str(getattr(self, "method", type(self).__name__))
+        frozen_dofs, _preserves_tr = extract_linear_frozen_dofs(
+            self.atoms, optimizer_name=opt_label
+        )
+        uses_fd = self.hessian_method in {"finite_differences", "batch"} or (
+            self.hessian_method in {"auto", "autoselect"}
+            and not _analysis_utils.has_calculator_property(self.atoms.calc, "hessian")
+            and not _analysis_utils.has_calculator_property(self.atoms.calc, "frequencies")
+        )
+        if frozen_dofs.size > 0 and uses_fd:
+            frozen_set = {int(d) for d in frozen_dofs}
+            free_atoms = [
+                atom_i
+                for atom_i in range(n_atoms)
+                if any((3 * atom_i + c) not in frozen_set for c in range(3))
+            ]
+            if len(free_atoms) == 0:
+                return np.zeros((full_dim, full_dim), dtype=np.float64)
+            if len(free_atoms) < n_atoms:
+                saved_indices = self.freq_analysis.indices
+                saved_nfree = self.freq_analysis.nfree
+                try:
+                    self.freq_analysis.indices = free_atoms
+                    self.freq_analysis.nfree = 0
+                    sub_h = self.freq_analysis.require_hessian(method=self.hessian_method)
+                finally:
+                    self.freq_analysis.indices = saved_indices
+                    self.freq_analysis.nfree = saved_nfree
+                full_h = np.zeros((full_dim, full_dim), dtype=np.float64)
+                active_dofs = [3 * atom_i + c for atom_i in free_atoms for c in range(3)]
+                full_h[np.ix_(active_dofs, active_dofs)] = sub_h
+                return full_h
+
+        return self.freq_analysis.require_hessian(method=self.hessian_method)
 
     def _refresh_projected_hessian(self, x: np.ndarray, *, log_reuse: bool) -> np.ndarray:
         steps_since_full = self.nsteps - self._last_full_hessian_step
@@ -307,8 +338,7 @@ class ProjectedHessianOptimizerMixin:
                 self.nsteps,
                 self.hessian_calls,
             )
-            self._sync_freq_analysis_atoms()
-            raw_hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
+            raw_hessian = self._compute_full_raw_hessian()
             soft_hessian = compute_soft_constraint_hessian(self.atoms)
             if soft_hessian is not None:
                 raw_hessian = raw_hessian + soft_hessian
@@ -354,8 +384,8 @@ class ProjectedHessianOptimizerMixin:
             hessian = cast(np.ndarray, self._ts_cache_hessian)
             eigendecomp = self._ts_cache_eigendecomp
         else:
-            grad = self._get_ts_gradient(pos)
             hessian = self._refresh_projected_hessian(pos, log_reuse=log_reuse)
+            grad = self._get_ts_gradient(pos)
             sym_h = symmetrize_hessian(hessian)
             eigendecomp = np.linalg.eigh(sym_h)
             self._ts_cache_step = self.nsteps
@@ -540,6 +570,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         self._last_callback_x: np.ndarray | None = None
         self._previous_fmax: float | None = None
         self.max_steps: int = 0
+        self._scipy_maxiter_reached: bool = False
         self._scipy_result: Any = None
         self.trust_radius = trust_radius
         self.max_trust_radius = max_trust_radius
@@ -596,6 +627,18 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
 
     def hessian_func(self, x: np.ndarray) -> np.ndarray:
         """Compute Hessian matrix with adaptive updates and BFGS approximation."""
+        if self._scipy_maxiter_reached and self.hessian is not None:
+            frozen_dofs, _preserves_tr = extract_linear_frozen_dofs(
+                self.atoms, optimizer_name=self.method
+            )
+            if frozen_dofs.size > 0:
+                effective = self.hessian.copy()
+                effective[frozen_dofs, :] = 0.0
+                effective[:, frozen_dofs] = 0.0
+                effective[frozen_dofs, frozen_dofs] = 1.0
+                return np.asarray(effective / self.alpha, dtype=np.float64)
+            return np.asarray(self.hessian / self.alpha, dtype=np.float64)
+
         current_positions = x.copy()
         steps_since_full = self.nsteps - self._last_full_hessian_step
 
@@ -640,8 +683,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
                 reason,
             )
 
-            self._sync_freq_analysis_atoms()
-            hessian = self.freq_analysis.require_hessian(method=self.hessian_method)
+            hessian = self._compute_full_raw_hessian()
             soft_hessian = compute_soft_constraint_hessian(self.atoms)
             if soft_hessian is not None:
                 hessian = hessian + soft_hessian
@@ -735,6 +777,8 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
 
         if self.converged(forces.ravel()):
             raise ConvergedError
+        if self.nsteps >= self.max_steps:
+            self._scipy_maxiter_reached = True
 
     def _compute_ts_step(self, x: np.ndarray) -> TSStepResult:
         if self._ts_step_mode == "dense":
@@ -835,6 +879,7 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
         self.fmax = float(fmax)  # type: ignore[assignment]
         self.max_steps = int(steps + self.nsteps)
         self._last_callback_x = None
+        self._scipy_maxiter_reached = False
 
         x0 = self._positions_to_x()
 
@@ -861,8 +906,12 @@ class HessianOptimizerBase(ProjectedHessianOptimizerMixin, Optimizer):
             options: dict[str, Any] = {"maxiter": steps, "disp": False}
             if self.method in ("trust-krylov", "trust-ncg", "trust-exact"):
                 options["gtol"] = 1e-8 / self.alpha
-                options["initial_trust_radius"] = self.trust_radius
-                options["max_trust_radius"] = self.max_trust_radius
+                eff_max_trust = float(self.max_trust_radius)
+                eff_init_trust = float(self.trust_radius)
+                if eff_init_trust >= eff_max_trust:
+                    eff_init_trust = 0.5 * eff_max_trust
+                options["initial_trust_radius"] = eff_init_trust
+                options["max_trust_radius"] = eff_max_trust
                 if self.method == "trust-krylov":
                     options["inexact"] = True
             elif self.method == "Newton-CG":

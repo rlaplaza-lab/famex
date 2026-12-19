@@ -5,21 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-19
+
+### Security
+
+- Reject symlinked immediate parent directories in `validate_output_path()` across both relative and absolute output paths.
+- Stream HTTPS model downloads in $O(1)$ memory via chunk-by-chunk byte-limit and deadline enforcement (`get_with_retries(..., stream=True)`, `get_https_with_redirects(..., stream=True)`), eliminating multi-hundred-MB full-response buffering in `download_and_cache_model()`.
+- Isolate `HF_TOKEN` strictly to the `uma` Kaggle GPU CI job, broaden Hugging Face token redaction (`hf_[A-Za-z0-9_-]+`), and enforce `.ci_bundle_stamp.json` / `FAMEX_KAGGLE_RUN_STAMP` verification against stale Kaggle dataset and kernel runs.
+
+### Added
+
+- Added PEP 561 `famex/py.typed` marker for downstream static type checking and optional pip extras `famex[mace]` (`mace-torch`) and `famex[tblite]` (`tblite`).
+- Added opt-in `--remap-atoms / --no-remap-atoms` (`remap: bool = False`) on `famex minima`, `famex ts`, `famex path`, `Explorer.from_reaction`, `load_reaction_endpoints`, and `align_endpoints` so pre-indexed 3D single-complex reaction endpoints preserve their input atom order by default.
+- Added `respect_constraints` and `include_soft_constraints` support to `FrequencyAnalysis`, including torque- and curvature-verified residual rigid-rotation projection under partial `FixAtoms`, zero-mode handling when all atoms are fixed, external lab-frame `Hookean` tether awareness, and periodic boundary condition (`pbc`) rotational-projection guards.
+- Expanded CI coverage with the `orb` GPU suite on Kaggle GPU CI, distribution `build` + `twine check` gating, and a Python 3.12 CPU `torch` + `tblite` job in PR CI.
 
 ### Changed
 
-- Centralized physical, finite-difference, noise-estimation, thermochemistry, solvation, and isotope constants (`famex/analysis/physics_constants.py`, aligning SI constants with `ase.units`), optimizer/path/mode defaults, aliases, and `max_atomic_force` (`famex/optimizers/constants.py`), FIRE band defaults (`famex/interpolation/band_fire.py`), backend and embedder defaults (`famex/backends/constants.py`), charge/spin defaults and resolution helpers (`famex/core/charge_spin.py`), managed-constraint marker attributes (`famex/constraints/constants.py`), byte-unit constants (`famex/utils/device.py`), numeric validators (`famex/utils/validation.py`), and narrowed `CALCULATION_ERRORS` (`famex/utils/calculation_errors.py`).
-- Unified `BasePotential` single-point energy/force evaluation, batch-aware `_hessian_via_finite_differences`, and `_compute_hessian_with_fd_fallback`, `TorchSimBatchMixin._prepare_batch_atoms`, `_get_calculator_generic` dispatch through `calculator_registry`, `MolecularSymmetry` calculator-unwrapping and point-group helpers, atomic temp-file writes (`famex/core/file_io.py`), SSRF-validated HTTPS redirects (`famex/io/http.py`), batched minima LBFGS helpers (`try_batched_minima_lbfgs`), and registry-derived CLI strategy and `--local-optimizer` choices.
-- Consolidated and reorganized the test suite: renamed non-test support modules (`tests/constants.py`, `tests/helpers.py`), merged overlapping unit and security test modules, dissolved grab-bag audit/fix test files into their owning domain suites, and hoisted all live-MLIP, PySCF DFT, and BH28 checkpoint tests out of `tests/unit/` into `tests/integration/` with `@pytest.mark.slow`.
+- `BasePotential` now subclasses ASE `Calculator` directly with `reset()`, `check_state()`, `calculation_required()`, and geometry / electronic-state Hessian caching; `CalculatorManager` reuses shared calculators across charge/spin states without pinning `calc.charge` or `calc.mult`.
+- Upgraded `setuptools>=77.0.3` (PEP 639 license metadata) and `sella>=2.6.0` (Python 3.13/3.14 compatibility) in `pyproject.toml`, and aligned canonical documentation links to Read the Docs (`https://famex.readthedocs.io/`).
+- Consolidated shared constants, validators, and internal helpers across `physics_constants`, `optimizers/constants`, `interpolation/band_fire`, `backends/constants`, `core/charge_spin`, `constraints`, `utils/hessian_ops`, `io/http`, `core/file_io`, and `strategies/helpers`.
+- **Performance improvements**:
+  - Replaced $O((3N)^3)$ dense generalized eigensolves inside RS-P-RFO's trust-radius loop with an $O(3N)$ 1D secular arrowhead solver and log-space safeguarded bracketing.
+  - Restricted finite-difference Hessian displacements in `HessianOptimizerBase` and `RFOTransitionState` to active free atoms under `FixAtoms`.
+  - Batched central-FD `make_atoms_hessp` `+δ`/`-δ` force evaluations on batch-capable calculators and reused valid band evaluations across non-reparametrizing Growing String macro-steps.
+  - Eliminated post-`maxiter` discarded full Hessian evaluations in SciPy trust-region runs, repeated `validate_hessian` eigendecompositions after the first warning, and redundant `atoms.copy()` calls on paired energy/force queries.
+- Reorganized and tightened the test suite: hoisted live-MLIP, PySCF DFT, and BH28 checkpoint suites into `tests/integration/`, un-skipped pure-mock UMA unit tests on CPU CI, enabled live TorchScript AIMNet2 analytical Hessian verification on fresh runners, and replaced tautological Hessian symmetry checks with numerical finite-difference agreement checks.
 
 ### Fixed
 
-- Fixed `UMAPotential` analytical Hessian asymmetry warning check using hardcoded `1e-3` instead of `HESSIAN_ASYMMETRY_WARN_THRESHOLD` (`1e-4`).
-- Fixed `HarmonicBondASEConstraint.copy()` and `HarmonicAngleASEConstraint.copy()` copying stale `_famex_manager_id` instead of `_famex_manager_token`.
-- Fixed double-counted ASE energy and force constraints on `calculate_batch` paths by returning raw potential energies/forces from batch calculators and applying ASE constraints once in `evaluate_atoms_batch_properties`.
-- Fixed `Geometry(..., charge=0, mult=1)` allowing `ase_atoms.info` metadata to override explicitly passed `charge=0` and `mult=1` arguments.
-- Aligned `PathManager.interpolate()` default arguments (`11`, `"geodesic"`) with `DEFAULT_PATH_NPOINTS` and `DEFAULT_PATH_INTERPOLATION`.
+- **Analysis & Thermochemistry**:
+  - Fixed linear-molecule T/R basis construction under small transverse noise (`_LINEARITY_MOMENT_THRESHOLD_AMU_ANG2`) and enabled reaction-path point-group symmetry detection for `Cs`, `Ci`, `Cinfv`, and `Dinfh` pathways.
+  - Restored automatic rotational symmetry-number detection for thermochemistry when `Explorer(..., symmetry=False)` is set, accepted `spin=0` (FairChem materials/catalysis convention) without raising `ValueError`, and aligned Grimme/Truhlar/RRHO ZPE and vibrational enthalpy reporting.
+- **Optimizers & Constraints**:
+  - Fixed `sella-analytical` omitting `HarmonicBondASEConstraint`, `HarmonicAngleASEConstraint`, and `Hookean` second derivatives from its analytical Hessian callback, and preserved manager tokens across `HarmonicBondASEConstraint.copy()` / `HarmonicAngleASEConstraint.copy()`.
+  - Fixed central-FD `make_atoms_hessp` odd-anharmonic cancellation, `compute_step_quality` small-denominator stability, `select_transition_mode` recovery on low mode overlap, matrix-free ARPACK fallback when only shifted $+1000\text{ eV/\AA}^2$ frozen modes converge, and SciPy trust-region `ValueError` when `max_trust_radius <= initial_trust_radius`.
+  - Fixed `ProfilerCalculatorWrapper.get_hessian()` over-counting cached Hessian reads.
+- **Strategies & Interpolation**:
+  - Fixed multi-structure strategies (`NEB`, `CI-NEB`, `ts:interpolate`, `minima:interpolate`, `path:interpolate`, `DHS`, `GrowingString`) anchoring reference-derived constraints on endpoint 0 across all images and keeping `FixAtoms` / `FixCartesian` coordinates strictly invariant during `geodesic` and `idpp` interpolation.
+  - Fixed holonomic tangent and force projection on curved `FixInternals` manifolds (including joint `FixAtoms` + `FixInternals` alternating projection) across `NEBOptimizer`, `GrowingString`, and `ts_dhs` sphere minimization, and restored `DEFAULT_GSM_DISTANCE_THRESHOLD = 0.05`.
+  - Fixed `LocalIRCStrategy` uphill kick step-halving, valley step-size recovery, downhill endpoint polish verification, and `validate_ts=False` constraint handling; prevented `run_frequency_cleanup` from injecting stale unperturbed `initial_hessian` matrices after mode kicks or overwriting converged stationary points with unconverged attempts.
+- **Potentials, Core, I/O & Benchmarks**:
+  - Fixed `BasePotential.calculate()` resetting wrapped ASE calculators (and `SO3LRPotential` / `UMAPotential` auxiliary sub-calculators) before updating `_results_charge_mult` when `(charge, spin)` changes at fixed geometry.
+  - Fixed `MACEPotential` repeated checkpoint loading under PyTorch `>=2.6` (`weights_only` environment restoration), `UMAPotential` Hessian asymmetry warning threshold (`1e-4`) and predictor sharing, lazy TorchSim batch probing, `calculate_batch_via_torchsim` serial fallback when `system_extras_map` is absent, and double-counted ASE constraints on `calculate_batch` paths.
+  - Fixed `Explorer` configuration setters (`default_charge`, `default_spin`, `backend`, `model_name`, `model_path`, `device`, `task_name`, `dftd3_functional`) taking effect after initial default calculator attachment, prevented SMILES/PubChem `spin_inferred=True` metadata from overriding UMA non-`omol` `default_spin=0`, and prioritized explicit `Geometry` / `atoms.info` charge and spin over stale XYZ comments.
+  - Fixed multi-threaded `suppress_ml_warnings()` restoration, `_FilteredStderr` `io.TextIOBase` delegation (`writable`, `encoding`, `fileno`) and bounded buffering, re-entrant `suppress_tblite_output()` locking, `cuda:<index>` device propagation, ASE `>=3.26` `FixInternals` remapping, Gaussian `-1` freeze flags and `saddle>=2` rejection, SMILES stereocenter reflection planes, UFF sulfoxide/carbanion typing, and benchmark `backend:model` filtering, Euclidean force norms, and total timing sums.
 
 ## [0.8.0] - 2026-12-11
 

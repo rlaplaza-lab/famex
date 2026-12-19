@@ -180,6 +180,10 @@ def validate_output_path(output_file: str | Path) -> Path:
     try:
         if output_path.is_symlink():
             raise PathSecurityError(f"Refusing to write output through symlink: {output_path}")
+        if output_path.parent.is_symlink():
+            raise PathSecurityError(
+                f"Refusing to write output through symlinked directory: {output_path.parent}"
+            )
         if not output_path.is_absolute():
             cwd_resolved = Path.cwd().resolve()
             parent_resolved = (cwd_resolved / output_path.parent).resolve()
@@ -189,11 +193,6 @@ def validate_output_path(output_file: str | Path) -> Path:
                 raise PathSecurityError(
                     f"Unsafe output path detected (escapes working directory): {output_path}"
                 ) from e
-        else:
-            # Reject symlinked ancestor components on explicit paths if any component is a symlink
-            # only when targeting a symlinked file; directory symlinks like macOS /var -> /private/var
-            # or system /tmp symlinks are valid, while output_path.is_symlink() above blocks file symlinks.
-            pass
     except PathSecurityError:
         raise
     except OSError as e:

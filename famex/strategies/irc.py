@@ -135,20 +135,33 @@ class LocalIRCStrategy(BaseStrategy):
             saved.info["energy"] = float(energy)
             return saved
 
+        ts_energy_ref = float(ts_atoms.get_potential_energy())
+        if not np.isfinite(ts_energy_ref):
+            raise RuntimeError("Calculator returned non-finite energy at IRC transition state")
+
         def displace_along_mode(sign: float) -> Atoms:
-            displaced = cast(Atoms, ts_atoms.copy())
             mode_3d = transition_mode.reshape((-1, 3))
-            masses = np.maximum(np.asarray(displaced.get_masses(), dtype=float), 1e-12)
+            masses = np.maximum(np.asarray(ts_atoms.get_masses(), dtype=float), 1e-12)
             sqrt_m = np.sqrt(masses[:, np.newaxis])
             q_vec = mode_3d * sqrt_m
             q_norm = float(np.linalg.norm(q_vec))
             if q_norm < 1e-12:
                 raise RuntimeError("IRC transition vector has zero mass-weighted norm")
             q_hat = q_vec / q_norm
-            cart_disp = sign * step_size * (q_hat / sqrt_m)
-            new_positions = displaced.get_positions() + cart_disp
-            displaced.set_positions(new_positions)
+            base_pos = ts_atoms.get_positions()
+            trial_step = step_size
+            displaced = cast(Atoms, ts_atoms.copy())
             self.explorer._create_and_attach_calculator(displaced)
+            for _attempt in range(5):
+                cart_disp = sign * trial_step * (q_hat / sqrt_m)
+                displaced.set_positions(base_pos + cart_disp)
+                trial_e = float(displaced.get_potential_energy())
+                if np.isfinite(trial_e) and trial_e <= ts_energy_ref + 1e-4:
+                    return displaced
+                trial_step *= 0.5
+            # If rectilinear displacement remains slightly uphill after 4 halvings,
+            # preserve the requested initial kick so flat/anharmonic saddles still advance.
+            displaced.set_positions(base_pos + sign * step_size * (q_hat / sqrt_m))
             return displaced
 
         def _mass_weighted_forces(current: Atoms, forces: np.ndarray) -> np.ndarray:
@@ -290,6 +303,7 @@ class LocalIRCStrategy(BaseStrategy):
                     cur_forces_map[label] = f_arr
                     prev_mw_map[label] = mw_new
                     prev_energy_map[label] = e_new
+                    eff_steps[label] = min(step_size, eff_steps[label] * 1.25)
                     accepted_steps_map[label] += 1
                     accepted_any = True
 
@@ -310,7 +324,10 @@ class LocalIRCStrategy(BaseStrategy):
                     polished_energy = float(polished_atoms.get_potential_energy())
                     paths[label].append(snapshot(polished_atoms, energy=polished_energy))
                     if not converged[label]:
-                        converged[label] = max_atomic_force(p_forces) < fmax
+                        converged[label] = (
+                            max_atomic_force(p_forces) < fmax
+                            and polished_energy <= prev_energy_map[label] + 1e-4
+                        )
 
             return paths, converged
 
@@ -358,8 +375,7 @@ class LocalIRCStrategy(BaseStrategy):
                         displace_along_mode(-1.0), steps
                     )
 
-        _ = ts_atoms.get_forces()
-        ts_snapshot = snapshot(ts_atoms)
+        ts_snapshot = snapshot(ts_atoms, energy=ts_energy_ref)
         if direction_key == "both":
             trajectory = [
                 *list(reversed(backward_path)),
@@ -461,7 +477,12 @@ class LocalIRCStrategy(BaseStrategy):
                 if getattr(self.explorer, "force_finite_diff_hessian", False)
                 else "auto"
             )
-            freq = FrequencyAnalysis(atoms=ts_atoms, calculator=ts_atoms.calc, verbose=0)
+            freq = FrequencyAnalysis(
+                atoms=ts_atoms,
+                calculator=ts_atoms.calc,
+                verbose=0,
+                respect_constraints=True,
+            )
             hessian_used = np.asarray(freq.require_hessian(method=hessian_method), dtype=np.float64)
             freq.diagonalize_hessian()
 

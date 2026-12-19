@@ -1,7 +1,7 @@
 name: Kaggle GPU tests
 
 # GPU CI via Kaggle. CPU CI in ci.yml stays unchanged.
-# Runs aimnet2, mace, pet, and uma suites in separate kernels (avoid e3nn conflicts).
+# Runs aimnet2, mace, orb, pet, and uma suites in separate kernels (avoid e3nn conflicts).
 # Kaggle allows at most 2 concurrent batch GPU sessions — matrix uses max-parallel: 2.
 #
 # mode=smoke (default): pytest -m "not slow" — cheap enough for weekly cron.
@@ -39,6 +39,9 @@ on:
     # Weekly smoke only (UTC Sunday). Full suite stays manual.
     - cron: "0 6 * * 0"
 
+permissions:
+  contents: read
+
 concurrency:
   group: kaggle-gpu-${{ github.workflow }}
   cancel-in-progress: true
@@ -52,6 +55,7 @@ jobs:
       ref: ${{ steps.cfg.outputs.ref }}
       mode: ${{ steps.cfg.outputs.mode }}
       marker: ${{ steps.cfg.outputs.marker }}
+      run_stamp: ${{ steps.stamp.outputs.run_stamp }}
     steps:
       - name: Resolve mode and ref
         id: cfg
@@ -82,13 +86,20 @@ jobs:
       - name: Configure Kaggle credentials
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: python .github/scripts/setup_kaggle_auth.py --emit-outputs
+        run: python .github/scripts/setup_kaggle_auth.py
 
       - name: Publish CI source bundle to Kaggle dataset
+        id: stamp
         env:
           GIT_REF: ${{ steps.cfg.outputs.ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           python -m pip install --upgrade kaggle
+          GIT_SHA="$(git rev-parse --short=12 HEAD)"
+          RUN_STAMP="${RUN_ID}-${RUN_ATTEMPT}-${GIT_SHA}"
+          echo "run_stamp=${RUN_STAMP}" >> "$GITHUB_OUTPUT"
+          RUN_STAMP="$RUN_STAMP" python -c 'import json, os, pathlib; pathlib.Path(".ci_bundle_stamp.json").write_text(json.dumps({"run_stamp": os.environ["RUN_STAMP"], "git_ref": os.environ["GIT_REF"]}) + "\n", encoding="utf-8")'
           tar -czf /tmp/famex-src.tar.gz \
             --exclude=.git \
             --exclude=./dist \
@@ -99,6 +110,7 @@ jobs:
             --exclude='**/kaggle.json' \
             --exclude='./.env' \
             .
+          rm -f .ci_bundle_stamp.json
           mkdir -p famex-dataset
           cp /tmp/famex-src.tar.gz famex-dataset/
           cat > famex-dataset/dataset-metadata.json <<'EOF'
@@ -111,17 +123,23 @@ jobs:
           if ! kaggle datasets status rlaplaza/famexcisrc >/dev/null 2>&1; then
             kaggle datasets create -p famex-dataset
           else
-            kaggle datasets version -p famex-dataset -m "CI bundle for ${GIT_REF}"
+            kaggle datasets version -p famex-dataset -m "CI bundle for ${GIT_REF} (${RUN_STAMP})"
           fi
           echo "Waiting for dataset version to finish processing..."
+          DATASET_READY="false"
           for attempt in $(seq 1 60); do
             status="$(kaggle datasets status rlaplaza/famexcisrc 2>&1 || true)"
             echo "[$attempt] $status"
             if echo "$status" | grep -Eqi 'complete|ready|done'; then
+              DATASET_READY="true"
               break
             fi
             sleep 5
           done
+          if [ "${DATASET_READY}" != "true" ]; then
+            echo "::error::Timed out waiting for Kaggle dataset rlaplaza/famexcisrc to become ready"
+            exit 1
+          fi
           kaggle datasets files rlaplaza/famexcisrc
 
   kaggle-gpu:
@@ -140,6 +158,8 @@ jobs:
             mlip_extra: aimnet2
           - suite: mace
             mlip_extra: mace
+          - suite: orb
+            mlip_extra: orb
           - suite: pet
             mlip_extra: pet
           - suite: uma
@@ -167,9 +187,10 @@ jobs:
         if: matrix.suite != 'uma' || steps.hf.outputs.skip != 'true'
         env:
           GIT_REF: ${{ needs.publish-source.outputs.ref }}
+          RUN_STAMP: ${{ needs.publish-source.outputs.run_stamp }}
           MLIP_EXTRA: ${{ matrix.mlip_extra }}
           PYTEST_MARKER: ${{ needs.publish-source.outputs.marker }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ matrix.suite == 'uma' && secrets.HF_TOKEN || '' }}
         run: |
           python - <<'PY'
           import json
@@ -177,18 +198,20 @@ jobs:
           from pathlib import Path
 
           template = Path(".github/scripts/kaggle_gpu_runner.template.py").read_text()
-          hf_token = os.environ.get("HF_TOKEN", "")
+          suite = os.environ["MLIP_EXTRA"]
+          hf_token = os.environ.get("HF_TOKEN", "") if suite == "uma" else ""
           rendered = (
               template.replace('"__GIT_REF__"', json.dumps(os.environ["GIT_REF"]))
+              .replace('"__RUN_STAMP__"', json.dumps(os.environ["RUN_STAMP"]))
               .replace('"__PYTEST_MARKER__"', json.dumps(os.environ["PYTEST_MARKER"]))
-              .replace('"__MLIP_EXTRA__"', json.dumps(os.environ["MLIP_EXTRA"]))
+              .replace('"__MLIP_EXTRA__"', json.dumps(suite))
               .replace('"__HF_TOKEN__"', json.dumps(hf_token))
           )
           out = Path(".github/scripts/kaggle_gpu_runner.py")
           compile(rendered, str(out), "exec")
           out.write_text(rendered)
           print(f"Wrote {out} ({len(rendered)} bytes)")
-          print(f"suite={os.environ['MLIP_EXTRA']} marker={os.environ['PYTEST_MARKER']!r}")
+          print(f"suite={suite} marker={os.environ['PYTEST_MARKER']!r}")
           print(f"hf_token_set={bool(hf_token)}")
           PY
 
@@ -196,7 +219,7 @@ jobs:
         if: matrix.suite != 'uma' || steps.hf.outputs.skip != 'true'
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: python .github/scripts/setup_kaggle_auth.py --emit-outputs
+        run: python .github/scripts/setup_kaggle_auth.py
 
       - name: Run tests on Kaggle GPU
         if: matrix.suite != 'uma' || steps.hf.outputs.skip != 'true'
@@ -209,16 +232,12 @@ jobs:
             TIMEOUT=3600
           fi
           python .github/scripts/kaggle_run_kernel.py \
+            --owner rlaplaza \
             --code-file .github/scripts/kaggle_gpu_runner.py \
             --slug-suffix "${{ matrix.suite }}" \
             --machine-shape NvidiaTeslaT4 \
             --fetch-seconds 15 \
-            --timeout-seconds "${TIMEOUT}"
-
-      - name: Dump Kaggle kernel log on failure
-        if: failure()
-        continue-on-error: true
-        run: |
-          python -m pip install --upgrade kaggle
-          python .github/scripts/setup_kaggle_auth.py --require-existing
-          python .github/scripts/dump_kaggle_kernel_log.py "famexgpuci-${{ matrix.suite }}" /tmp/kaggle-log
+            --timeout-seconds "${TIMEOUT}" \
+            --push-retries 25 \
+            --push-retry-seconds 120 \
+            --expected-stamp "${{ needs.publish-source.outputs.run_stamp }}"

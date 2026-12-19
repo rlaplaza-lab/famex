@@ -321,16 +321,17 @@ H  0.0  0.0  0.80
             read_geometry("nonexistent_file.xyz")
 
     def test_read_geometry_xyz_with_metadata(self, water_molecule, tmp_path):
-        atoms = water_molecule.copy()
-        atoms.info["comment"] = "charge=1 spin=2"
+        geom_in = Geometry(ase_atoms=water_molecule.copy(), charge=1, mult=2)
 
         test_file = tmp_path / "test.xyz"
-        atoms.write(str(test_file))
+        write_geometry(geom_in, str(test_file))
 
         geom = read_geometry(str(test_file))
-
-        # Metadata may or may not be parsed depending on implementation
         assert isinstance(geom, Geometry)
+        assert geom.charge == 1
+        assert geom.mult == 2
+        assert geom.info["charge"] == 1
+        assert geom.info["spin"] == 2
 
 
 class TestWriteGeometry:
@@ -483,6 +484,7 @@ H 1.0 0.0 0.0
         try:
             geom, job_type = read_gaussian_input(temp_path)
 
+            assert job_type == "minimize"
             assert geom.charge == 1
             assert geom.mult == 2
         finally:

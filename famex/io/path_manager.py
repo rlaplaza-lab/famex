@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from ase import Atoms
 
+from famex.constraints import linear_frozen_mask
+from famex.constraints.constants import MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR
 from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
+from famex.core.constraint_manager import _is_managed_constraint
 from famex.interpolation.strategies import get_interpolation_strategy
 from famex.io.geometry import Geometry
 from famex.optimizers.constants import DEFAULT_PATH_INTERPOLATION, DEFAULT_PATH_NPOINTS
@@ -25,6 +29,31 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 logger = get_famex_logger(__name__)
+
+
+def _linear_frozen_mask_for_segment(start: Atoms, end: Atoms) -> np.ndarray | None:
+    """Return boolean ``(N, 3)`` mask of linear frozen DOFs shared by ``start`` and ``end``."""
+    if not start.constraints:
+        return None
+    mask = linear_frozen_mask(start)
+    mask &= np.abs(np.asarray(end.get_positions()) - np.asarray(start.get_positions())) <= 1e-5
+    return mask if bool(np.any(mask)) else None
+
+
+def _clone_constraint_preserving_tags(constraint: Any) -> Any:
+    copy_fn = getattr(constraint, "copy", None)
+    cloned = copy_fn() if callable(copy_fn) else copy.deepcopy(constraint)
+    for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
+        if hasattr(constraint, attr):
+            with contextlib.suppress(AttributeError):
+                setattr(cloned, attr, getattr(constraint, attr))
+    return cloned
+
+
+def _copy_managed_constraints(managed: Sequence[Any], target: Atoms) -> None:
+    user_only = [c for c in target.constraints if not _is_managed_constraint(c)]
+    target.set_constraint(user_only + [_clone_constraint_preserving_tags(c) for c in managed])
+
 
 DEFAULT_DEDUP_RMSD_THRESHOLD: float = 0.1
 DEFAULT_DEDUP_ENERGY_THRESHOLD: float = 1e-3
@@ -147,9 +176,15 @@ class PathManager:
     ) -> list[Geometry]:
         start_coords = start.coords3d
         end_coords = end.coords3d
+        frozen_mask = _linear_frozen_mask_for_segment(start, end)
 
         interpolator = get_interpolation_strategy(method)
-        path_coords = interpolator.interpolate(start_coords, end_coords, npoints)
+        path_coords = interpolator.interpolate(
+            start_coords,
+            end_coords,
+            npoints,
+            frozen_mask=frozen_mask,
+        )
 
         path_geometries = []
         symbols = list(start.get_chemical_symbols())
@@ -158,10 +193,13 @@ class PathManager:
         charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
             start, return_presence=True
         )
-        for coords in path_coords:
+        for frame_idx, coords in enumerate(path_coords):
+            frame_coords = np.asarray(coords, dtype=float).copy()
+            if frozen_mask is not None and 0 < frame_idx < len(path_coords) - 1:
+                frame_coords[frozen_mask] = start_coords[frozen_mask]
             geom = Geometry(
                 atoms=symbols,
-                positions=coords,
+                positions=frame_coords,
                 charge=charge if charge_present else None,
                 mult=spin if spin_present else None,
                 cell=cell,
@@ -176,7 +214,9 @@ class PathManager:
                     overwrite_spin=spin_present,
                 )
             if start.constraints:
-                geom.set_constraint([copy.deepcopy(c) for c in start.constraints])
+                geom.set_constraint(
+                    [_clone_constraint_preserving_tags(c) for c in start.constraints]
+                )
 
             if self.calculator is not None:
                 geom.calc = self.calculator
@@ -384,6 +424,35 @@ class PathManager:
         return filtered_structures, removed_indices, warning_messages
 
     @staticmethod
+    def prepare_constrained_endpoints(
+        explorer: Any,
+        structures: Sequence[Atoms],
+    ) -> list[Atoms]:
+        """Anchor Explorer-managed constraints on endpoint 0 and clone across all endpoints.
+
+        Ensures reference-derived constraints (``harmonic_bond``, ``harmonic_angle``,
+        ``harmonic_position``, value-less ``fixinternals_*``) share one consistent
+        reference Hamiltonian across all path/bracket images and that ``FixAtoms``
+        masks are present on ``start`` before ``PathManager.interpolate``.
+        """
+        prepared = [a.copy() for a in structures]
+        for src, dst in zip(structures, prepared, strict=True):
+            if src.calc is not None:
+                dst.calc = src.calc
+        if explorer is None or not prepared:
+            return prepared
+        apply_constraints_fn = getattr(explorer, "_apply_constraints", None)
+        if not callable(apply_constraints_fn):
+            return prepared
+
+        apply_constraints_fn(prepared[0])
+        managed_first = [c for c in prepared[0].constraints if _is_managed_constraint(c)]
+        if managed_first:
+            for other in prepared[1:]:
+                _copy_managed_constraints(managed_first, other)
+        return prepared
+
+    @staticmethod
     def attach_calculators(
         explorer: Any,
         structures: Sequence[Atoms] | Atoms,
@@ -404,9 +473,16 @@ class PathManager:
             )
             ensure_atoms_charge_spin(struct, resolved_c, resolved_s, overwrite=False)
 
-        for struct in struct_list:
+        first_managed: list[Any] = []
+        for idx, struct in enumerate(struct_list):
             explorer._create_and_attach_calculator(struct, needs_hessian=needs_hessian)
-            explorer._apply_constraints(struct)
+            if idx == 0:
+                explorer._apply_constraints(struct)
+                first_managed = [c for c in struct.constraints if _is_managed_constraint(c)]
+            elif first_managed and not any(_is_managed_constraint(c) for c in struct.constraints):
+                _copy_managed_constraints(first_managed, struct)
+            else:
+                explorer._apply_constraints(struct)
 
         return struct_list[0].calc
 

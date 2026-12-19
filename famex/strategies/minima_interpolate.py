@@ -77,8 +77,9 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         """
         self.validate_inputs(atoms_list)
 
-        # Use PathManager to interpolate initial path
-        path_mgr = PathManager(atoms_list)
+        # Use PathManager to interpolate initial path with consistent endpoint constraints
+        prepared_endpoints = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
+        path_mgr = PathManager(prepared_endpoints)
         initial_path = path_mgr.interpolate(npoints=npoints, method=method)
 
         local_minima_strategy = LocalMinimaStrategy(explorer=self.explorer, profiler=self.profiler)

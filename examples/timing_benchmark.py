@@ -6,12 +6,12 @@ import time
 import warnings
 from typing import Any
 
-import numpy as np
 from ase import Atoms
 
 from famex.backends.registry import calculator_registry
 from famex.core.explorer import Explorer
 from famex.example_utils import FAMEXExampleInterface, create_standard_epilog
+from famex.optimizers.constants import max_atomic_force
 from famex.utils.device import get_optimal_device, print_device_info
 
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -103,7 +103,7 @@ def benchmark_backend(
         force_start = time.perf_counter()
 
         forces = explorer.atoms_list[0].get_forces()
-        max_force = float(np.max(np.abs(forces)))
+        max_force = max_atomic_force(forces)
 
         force_time = time.perf_counter() - force_start
         results["timings"]["single_forces"] = force_time
@@ -131,7 +131,7 @@ def benchmark_backend(
             avg_time_per_step = None
 
         forces = optimized_atoms.get_forces()
-        max_force = float(np.max(np.abs(forces)))
+        max_force = max_atomic_force(forces)
 
         opt_results = {
             "converged": converged,
@@ -174,8 +174,11 @@ def benchmark_backend(
             "method_used": freq_results["method_used"],
         }
 
-        total_time = sum(v for v in results["timings"].values() if v is not None)
-        results["timings"]["total"] = total_time
+        results["timings"]["total"] = sum(
+            v
+            for k, v in results["timings"].items()
+            if v is not None and k not in {"avg_time_per_step", "total"}
+        )
 
     except Exception as e:
         results["error"] = str(e)

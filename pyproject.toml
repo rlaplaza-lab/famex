@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "famex"
-version = "0.8.0"
+version = "0.9.0"
 description = "Fast mechanistic explorer using machine learning potentials"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,7 +30,7 @@ dependencies = [
     "scipy>=1.11.0",
     "click>=8.0.0",
     "requests>=2.25.0",
-    "sella>=2.0.0",
+    "sella>=2.6.0",
     "libmolsymm>=2.0.0",
 ]
 
@@ -39,11 +39,13 @@ dependencies = [
 uma = ["fairchem-core>=2.25.0"]
 # Official aimnet package for AIMNet2-2025 / NSE / rxn checkpoints.
 aimnet = ["aimnet[ase]"]
+mace = ["mace-torch"]
 pet = ["upet"]
 smiles = ["pysmiles>=1.1.0"]
 rdkit = ["rdkit>=2023.9.1"]
 # orb-models 0.7.0 adds OrbMol-v2 and requires Python 3.12+.
 orb = ["orb-models>=0.7.0; python_version>='3.12'"]
+tblite = ["tblite"]
 pyscf = ["pyscf>=2.4.0", "pyscf-dispersion"]
 docs = [
     "sphinx>=7.0",
@@ -55,7 +57,7 @@ dev = [
     "pytest-cov>=4.0.0",
     "ruff~=0.14.5",
     "mypy>=1.0.0",
-    "scipy-stubs>=1.14.0",
+    "scipy-stubs>=1.14.0; python_version>='3.12'",
     "types-requests>=2.25.0",
     "types-tqdm>=4.66.0",
     "types-psutil>=5.9.0",
@@ -75,7 +77,8 @@ Issues = "https://github.com/rlaplaza-lab/famex/issues"
 include = ["famex*"]
 
 [tool.setuptools.package-data]
-famex = ["py.typed", "*.yml", "*.yaml", "*.json", "embed/*.json"]
+famex = ["py.typed", "*.json", "embed/*.json"]
+"famex.embed" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

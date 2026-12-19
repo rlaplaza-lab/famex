@@ -248,7 +248,7 @@ def test_symmetry_reduced_fd_uses_unique_displacements(water_c2v: Atoms) -> None
     assert n_unique < 3 * len(water_c2v)
     assert n_unique * 2 < 6 * len(water_c2v)
 
-    plus_atoms, minus_atoms = unique_displaced_atoms(water_c2v, displacement_set)
+    plus_atoms, _minus_atoms = unique_displaced_atoms(water_c2v, displacement_set)
     assert len(plus_atoms) == n_unique
 
     # Serial symmetry-reduced path via HessianCalculator
@@ -278,10 +278,9 @@ def test_symmetry_reduced_fd_uses_unique_displacements(water_c2v: Atoms) -> None
 
 def test_uma_dftd3_disables_batch_flag() -> None:
     """UMA with DFT-D3 must not advertise TorchSim batch evaluation."""
-    pytest.importorskip("fairchem")
     from famex.potentials.uma_potential import UMAPotential
 
-    pot = UMAPotential(dftd3_functional="pbe")
+    pot = UMAPotential(dftd3_functional="pbe", device="cpu")
     assert pot.supports_batch_evaluation is False
     assert pot.get_torchsim_model() is None
 

@@ -20,7 +20,11 @@ from famex.optimizers.constants import (
     DEFAULT_PATH_INTERPOLATION,
     DEFAULT_PATH_NPOINTS,
 )
-from famex.strategies.helpers import neb_method_name, preflight_band_path, profiler_section
+from famex.strategies.helpers import (
+    interpolate_and_preflight,
+    neb_method_name,
+    profiler_section,
+)
 from famex.strategies.kwargs_policy import (
     NEB_FILTER_KEYS,
     NEB_OPTIMIZER_KEYS,
@@ -99,11 +103,13 @@ class MultiStructureNEBStrategy(BaseStrategy):
             climb = self.metadata.name == "path:cineb"
 
         method_name = neb_method_name(climb=climb)
-
-        path_mgr = PathManager(atoms_list)
-        path = path_mgr.interpolate(npoints=npoints, method=method)
-
-        preflight_band_path(path, self.explorer, method_name=method_name)
+        path = interpolate_and_preflight(
+            atoms_list,
+            self.explorer,
+            npoints=npoints,
+            method=method,
+            method_name=method_name,
+        )
 
         neb_extra = take_allowed_kwargs(
             kwargs,

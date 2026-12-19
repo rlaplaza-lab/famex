@@ -686,4 +686,9 @@ class TestGlobalCacheFunctions:
                 max_bytes=12345,
             )
 
-        mock_get.assert_called_once_with("https://example.com/limit.jpt", max_bytes=12345)
+        mock_get.assert_called_once_with(
+            "https://example.com/limit.jpt",
+            session=None,
+            max_bytes=12345,
+            stream=True,
+        )
