@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-20
+
+### Fixed
+
+- Re-release `0.9.0` as `0.9.1` for PyPI publishing after the `0.9.0` distribution filenames were previously deleted on PyPI.
+
 ## [0.9.0] - 2026-12-19
 
 ### Security
