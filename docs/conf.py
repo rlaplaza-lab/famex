@@ -7,7 +7,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(".."))
 
-from famex import __version__  # noqa: E402
+from famex import __version__
 
 project = "FAMEX"
 copyright = "2026, FAMEX Development Team"
@@ -39,6 +39,7 @@ add_module_names = False
 toc_object_entries_show_parents = "hide"
 autodoc_mock_imports = [
     "fairchem",
+    "jax",
     "mace",
     "so3lr",
     "orb_models",
@@ -56,7 +57,6 @@ autodoc_mock_imports = [
     "metatomic_torchsim",
     "torch_sim",
     "psutil",
-    "tqdm",
 ]
 napoleon_numpy_docstring = True
 napoleon_google_docstring = False

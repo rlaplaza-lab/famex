@@ -1,46 +1,82 @@
+"""Unit tests for CalculatorRegistry and create_calculator."""
+
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from famex.backends.constants import BACKEND_MOCK, BACKEND_PET, BACKEND_PYSCF, BACKEND_UMA
+from famex.backends import registry as reg
+from famex.backends.cache import clear_all_caches
+from famex.backends.constants import (
+    ALL_BACKENDS,
+    BACKEND_MOCK,
+    BACKEND_PACKAGE_NAMES,
+    BACKEND_PET,
+    BACKEND_PYSCF,
+    BACKEND_REQUIREMENTS,
+    BACKEND_TBLITE,
+    BACKEND_UMA,
+    DEFAULT_ORB_MODEL,
+)
+from famex.backends.model_names import canonicalize_model_name, normalize_backend_cache_kwargs
 from famex.backends.registry import BACKEND_CLASSES, CalculatorRegistry, create_calculator
-from famex.utils.validation import BackendError
+from famex.core.calculator_manager import CalculatorManager
+from famex.core.exceptions import BackendError
+from famex.potentials.mock_potential import MockCalculator
+from famex.utils.device import resolve_backend_device
 
 
 @pytest.fixture
-def registry():
+def registry() -> CalculatorRegistry:
     return CalculatorRegistry()
 
 
 class TestCalculatorRegistry:
-    def test_registry_initialization(self, registry):
-        assert len(registry._registry) == 0
-        assert len(BACKEND_CLASSES) > 0
+    def test_metadata_consistency_and_registration(self, registry: CalculatorRegistry) -> None:
+        all_set = set(ALL_BACKENDS)
+        assert set(BACKEND_REQUIREMENTS) == all_set
+        assert set(BACKEND_PACKAGE_NAMES) == all_set - {BACKEND_MOCK}
+        assert set(BACKEND_CLASSES) == all_set
+        assert BACKEND_CLASSES[BACKEND_PET] == ("famex.potentials.pet_potential", "PETPotential")
 
-    def test_backend_classes_include_mock(self):
-        assert isinstance(BACKEND_CLASSES, dict)
-        assert len(BACKEND_CLASSES) > 0
-        assert BACKEND_MOCK in BACKEND_CLASSES
+        assert not registry.is_registered("custom_x")
+        assert "custom_x" not in registry
+        registry.register("Custom_X", lambda **_kw: MagicMock())
+        assert registry.is_registered("custom_x") and "CUSTOM_X" in registry
+        assert registry.create_calculator("CUSTOM_X") is not None
 
-    def test_register_custom_backend(self, registry):
-        def custom_factory(**kwargs):
-            return MagicMock()
-
-        registry.register("Custom_Backend", custom_factory)
-        assert "custom_backend" in registry._registry
-
-        calc = registry.create_calculator("CUSTOM_BACKEND")
-        assert calc is not None
-
-    def test_load_backend_normalizes_case(self, registry):
+    def test_lazy_loading_errors_and_case_normalization(
+        self, caplog: pytest.LogCaptureFixture, registry: CalculatorRegistry
+    ) -> None:
         registry._load_backend("MOCK")
-        assert BACKEND_MOCK in registry._registry
+        first = registry._registry[BACKEND_MOCK]
+        registry._load_backend(BACKEND_MOCK)
+        assert registry._registry[BACKEND_MOCK] is first
 
-    def test_create_calculator_passes_lowercased_backend_to_device_resolver(self, registry):
+        registry._load_backend("nonexistent_backend")
+        assert "nonexistent_backend" not in registry._registry
+
         with pytest.raises(ValueError, match="Backend 'tblite' does not support CUDA"):
             registry.create_calculator("TBLITE", device="cuda")
+
+        with pytest.raises(BackendError, match="not available"):
+            registry.create_calculator("nonexistent_backend")
+
+        with patch.dict(BACKEND_CLASSES, {"broken_backend": ("nonexistent.mod", "MissingCls")}):
+            with pytest.raises(BackendError, match="load failed"):
+                registry.create_calculator("broken_backend")
+            assert "broken_backend" not in registry.registered_backends()
+
+        with patch.dict(
+            BACKEND_CLASSES,
+            {"test_attr_fail": ("famex.backends.registry", "nonexistent_attribute")},
+        ):
+            with caplog.at_level(logging.ERROR, logger="famex.backends.registry"):
+                registry._load_backend("test_attr_fail")
+            assert "test_attr_fail" not in registry._registry
+            assert "Failed to load backend" in caplog.text
 
     @pytest.mark.parametrize(
         "params",
@@ -57,271 +93,85 @@ class TestCalculatorRegistry:
         ],
         ids=["with_params", "with_none", "all_params"],
     )
-    def test_create_calculator_with_params(self, params, registry):
+    def test_create_mock_with_params(
+        self, params: dict[str, object], registry: CalculatorRegistry
+    ) -> None:
         calc = registry.create_calculator(BACKEND_MOCK, **params)
-        assert calc is not None
-
-    def test_create_calculator_mock(self, registry):
-        calc = registry.create_calculator(BACKEND_MOCK)
-        assert calc is not None
-        # Verify it's an instance (not the class itself)
-        assert not isinstance(calc, type)
-
-    def test_create_calculator_unavailable_backend(self, registry):
-        with pytest.raises(BackendError, match="not available"):
-            registry.create_calculator("nonexistent_backend")
-
-    def test_is_backend_available_mock(self, registry):
-        assert registry.is_backend_available(BACKEND_MOCK) is True
-
-    @patch("famex.backends.registry.is_backend_available")
-    def test_is_backend_available_delegation(self, mock_available, registry):
-        mock_available.return_value = True
-
-        result = registry.is_backend_available("test_backend")
-        assert result is True
-        mock_available.assert_called_once_with("test_backend")
-
-
-class TestRegistryLazyLoading:
-    def test_pet_backend_registered(self):
-        assert BACKEND_PET in BACKEND_CLASSES
-        module_name, class_name = BACKEND_CLASSES[BACKEND_PET]
-        assert module_name == "famex.potentials.pet_potential"
-        assert class_name == "PETPotential"
-
-    def test_load_backend_lazy(self, registry):
-        assert BACKEND_MOCK in BACKEND_CLASSES
-
-        registry._load_backend(BACKEND_MOCK)
-        assert BACKEND_MOCK in registry._registry
-
-    def test_load_backend_already_loaded(self, registry):
-        registry._load_backend(BACKEND_MOCK)
-        first_func = registry._registry.get(BACKEND_MOCK)
-
-        registry._load_backend(BACKEND_MOCK)
-        second_func = registry._registry.get(BACKEND_MOCK)
-
-        assert first_func == second_func
-
-    def test_load_nonexistent_backend(self, registry):
-        registry._load_backend("nonexistent_backend")
-        assert "nonexistent_backend" not in registry._registry
-
-    def test_load_with_import_error(self, registry):
-        with patch.dict(BACKEND_CLASSES, {"test_fail": ("nonexistent.module.path", "Missing")}):
-            registry._load_backend("test_fail")
-            assert "test_fail" not in registry._registry
-
-    def test_load_with_attribute_error(self, famex_caplog, registry):
-        with patch.dict(
-            BACKEND_CLASSES,
-            {"test_attr_fail": ("famex.backends.registry", "nonexistent_attribute")},
-        ):
-            with famex_caplog.at_level("ERROR", logger="famex.backends.registry"):
-                registry._load_backend("test_attr_fail")
-
-            assert "test_attr_fail" not in registry._registry
-            assert any(
-                "Failed to load backend" in record.message for record in famex_caplog.records
-            )
-
-    @patch("famex.backends.registry.importlib.import_module")
-    def test_load_backend_import_error(self, mock_import, registry):
-        mock_import.side_effect = ImportError("Module not found")
-
-        with patch.dict(BACKEND_CLASSES, {"test_backend": ("fake.module", "FakeClass")}):
-            registry._load_backend("test_backend")
-            assert "test_backend" not in registry._registry
+        assert isinstance(calc, MockCalculator)
+        for attr in ("charge", "mult", "device", "model_name"):
+            if params.get(attr) is not None:
+                assert getattr(calc, attr) == params[attr]
 
 
 class TestCreateCalculatorFunction:
     @pytest.mark.parametrize(
         ("use_cache", "charge", "mult", "verbose"),
-        [
-            (False, 0, 1, 0),
-            (True, 0, 1, 0),
-            (False, 1, 2, 0),
-            (False, 0, 1, 1),
-        ],
+        [(False, 0, 1, 0), (True, 0, 1, 0), (False, 1, 2, 0), (False, 0, 1, 1)],
         ids=["no_cache", "with_cache", "with_charge_mult", "verbose"],
     )
-    def test_create_calculator_variations(self, use_cache, charge, mult, verbose):
+    def test_variations_and_cache_reuse(
+        self, use_cache: bool, charge: int, mult: int, verbose: int
+    ) -> None:
         calc = create_calculator(
-            backend=BACKEND_MOCK,
-            model_name=None,
-            model_path=None,
-            device=None,
-            default_charge=0,
-            default_spin=1,
-            charge=charge,
-            mult=mult,
-            use_cache=use_cache,
-            verbose=verbose,
+            BACKEND_MOCK, charge=charge, mult=mult, use_cache=use_cache, verbose=verbose
         )
-        assert calc is not None
-
-    def test_create_calculator_unavailable_backend(self):
-        with pytest.raises(BackendError, match="not available"):
-            create_calculator(
-                backend="nonexistent_backend_xyz123",
-                model_name=None,
-                model_path=None,
-                device=None,
-                default_charge=0,
-                default_spin=1,
+        assert isinstance(calc, MockCalculator)
+        assert (calc.charge, calc.mult) == (charge, mult)
+        if use_cache:
+            again = create_calculator(
+                BACKEND_MOCK, charge=charge, mult=mult, use_cache=True, verbose=verbose
             )
+            assert again is calc
 
-    def test_create_calculator_cache_behavior(self):
-        calc1 = create_calculator(
-            backend=BACKEND_MOCK,
-            model_name=None,
-            model_path=None,
-            device=None,
-            default_charge=0,
-            default_spin=1,
-            use_cache=True,
-        )
-
-        calc2 = create_calculator(
-            backend=BACKEND_MOCK,
-            model_name=None,
-            model_path=None,
-            device=None,
-            default_charge=0,
-            default_spin=1,
-            use_cache=True,
-        )
-
-        assert calc1 is not None
-        assert calc2 is calc1
-
-    def test_create_calculator_uses_cached_when_available(self):
-        mock_cached_calc = MagicMock()
-
+    def test_cache_lookup_error_propagation_and_resolved_device(self) -> None:
+        mock_cached = MagicMock()
         with (
-            patch("famex.backends.cache.get_cached_calculator", return_value=mock_cached_calc),
+            patch(
+                "famex.backends.cache.get_or_create_cached_calculator",
+                return_value=mock_cached,
+            ) as mock_goc,
             patch("famex.backends.registry.calculator_registry.create_calculator") as mock_create,
         ):
-            calc = create_calculator(
-                backend=BACKEND_MOCK,
-                model_name=None,
-                model_path=None,
-                device=None,
-                default_charge=0,
-                default_spin=1,
-                use_cache=True,
-            )
-
-            assert calc == mock_cached_calc
+            assert create_calculator(BACKEND_MOCK, use_cache=True) is mock_cached
+            mock_goc.assert_called_once()
             mock_create.assert_not_called()
 
-    def test_create_calculator_cache_key_uses_resolved_device(self):
-        from famex.backends.cache import clear_all_caches
-        from famex.utils.device import resolve_backend_device
+        with (
+            patch(
+                "famex.backends.cache.get_or_create_cached_calculator",
+                side_effect=ImportError("cache unavailable"),
+            ),
+            pytest.raises(ImportError, match="cache unavailable"),
+        ):
+            create_calculator(BACKEND_MOCK, use_cache=True)
 
         clear_all_caches()
         resolved = resolve_backend_device(BACKEND_MOCK, None)
-        factory_calls = {"n": 0}
-        real_create = create_calculator.__globals__["calculator_registry"].create_calculator
+        calls = {"n": 0}
+        real_create = reg.calculator_registry.create_calculator
 
-        def counting_create(*args, **kwargs):
-            factory_calls["n"] += 1
+        def _counting(*args, **kwargs):
+            calls["n"] += 1
             return real_create(*args, **kwargs)
 
         with patch(
             "famex.backends.registry.calculator_registry.create_calculator",
-            side_effect=counting_create,
+            side_effect=_counting,
         ):
-            calc1 = create_calculator(
-                backend=BACKEND_MOCK,
-                model_name=None,
-                model_path=None,
-                device=None,
-                default_charge=0,
-                default_spin=1,
-                use_cache=True,
-                verbose=1,
-            )
-            calc2 = create_calculator(
-                backend=BACKEND_MOCK,
-                model_name=None,
-                model_path=None,
-                device=resolved,
-                default_charge=0,
-                default_spin=1,
-                use_cache=True,
-                verbose=1,
-            )
-
-        assert factory_calls["n"] == 1
-        assert calc1 is calc2
+            c1 = create_calculator(BACKEND_MOCK, device=None, use_cache=True)
+            c2 = create_calculator(BACKEND_MOCK, device=resolved, use_cache=True)
+        assert calls["n"] == 1 and c1 is c2
         clear_all_caches()
 
-    def test_create_calculator_propagates_cache_errors(self):
-        with patch("famex.backends.registry.calculator_registry.create_calculator") as mock_create:
-            mock_create.return_value = MagicMock()
+    def test_backend_error_model_path_guard_and_case_insensitive_dispatch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with (
+            patch("famex.backends.registry.get_available_backends", return_value=["uma", "mace"]),
+            pytest.raises(BackendError, match="uma.*mace"),
+        ):
+            create_calculator("nonexistent_backend")
 
-            with (
-                patch(
-                    "famex.backends.cache.get_cached_calculator",
-                    side_effect=ImportError("cache unavailable"),
-                ),
-                pytest.raises(ImportError, match="cache unavailable"),
-            ):
-                create_calculator(
-                    backend=BACKEND_MOCK,
-                    model_name=None,
-                    model_path=None,
-                    device=None,
-                    default_charge=0,
-                    default_spin=1,
-                    use_cache=True,
-                )
-
-            with (
-                patch("famex.backends.cache.get_cached_calculator", return_value=None),
-                patch(
-                    "famex.backends.cache.cache_calculator",
-                    side_effect=ImportError("cache write failed"),
-                ),
-                pytest.raises(ImportError, match="cache write failed"),
-            ):
-                create_calculator(
-                    backend=BACKEND_MOCK,
-                    model_name=None,
-                    model_path=None,
-                    device=None,
-                    default_charge=0,
-                    default_spin=1,
-                    use_cache=True,
-                )
-
-    def test_create_calculator_backend_error_includes_available(self):
-        with pytest.raises(BackendError) as exc_info:
-            create_calculator(
-                backend="nonexistent_backend",
-                model_name=None,
-                model_path=None,
-                device=None,
-                default_charge=0,
-                default_spin=1,
-            )
-
-        error_msg = str(exc_info.value)
-        assert "not available" in error_msg.lower() or "available" in error_msg.lower()
-
-    def test_registry_is_registered_and_contains(self, registry):
-        assert not registry.is_registered("custom_x")
-        assert "custom_x" not in registry
-        registry.register("Custom_X", lambda **_kw: MagicMock())
-        assert registry.is_registered("custom_x")
-        assert registry.is_registered("CUSTOM_X")
-        assert "custom_x" in registry
-        assert "CUSTOM_X" in registry
-
-    def test_create_calculator_warns_for_unsupported_model_path_and_allows_pet_aimnet2(self):
         with (
             patch(
                 "famex.backends.registry.calculator_registry.create_calculator",
@@ -329,15 +179,7 @@ class TestCreateCalculatorFunction:
             ) as mock_create,
             patch("famex.backends.registry.logger") as mock_logger,
         ):
-            create_calculator(
-                backend=BACKEND_UMA,
-                model_name=None,
-                model_path="local.pt",
-                device="cpu",
-                default_charge=0,
-                default_spin=1,
-                use_cache=False,
-            )
+            create_calculator(BACKEND_UMA, model_path="local.pt", device="cpu", use_cache=False)
         mock_logger.warning.assert_called_once()
         assert mock_create.call_args.kwargs["model_path"] is None
 
@@ -349,93 +191,76 @@ class TestCreateCalculatorFunction:
                 ) as mock_create,
                 patch("famex.backends.registry.logger") as mock_logger,
             ):
-                create_calculator(
-                    backend=allowed,
-                    model_name=None,
-                    model_path="local.ckpt",
-                    device="cpu",
-                    default_charge=0,
-                    default_spin=1,
-                    use_cache=False,
-                )
+                create_calculator(allowed, model_path="local.ckpt", device="cpu", use_cache=False)
             mock_logger.warning.assert_not_called()
             assert mock_create.call_args.kwargs["model_path"] == "local.ckpt"
 
-    def test_pyscf_cache_key_includes_verbose(self):
+        assert (
+            CalculatorManager(backend="orb", model_name=None).get_effective_model_name()
+            == DEFAULT_ORB_MODEL
+        )
+        seen: list[str] = []
+        fake_reg = MagicMock()
+        fake_reg.create_calculator.side_effect = lambda backend, **_kw: (
+            seen.append(backend) or MockCalculator()
+        )
+        monkeypatch.setattr(reg, "calculator_registry", fake_reg)
+        assert isinstance(create_calculator("UMA", device="cpu", use_cache=False), MockCalculator)
+        assert seen == ["uma"]
+
+    def test_cache_key_normalization_for_pyscf_tblite_and_paths(self) -> None:
+        clear_all_caches()
         created: list[MagicMock] = []
-
-        def _make(**_kwargs):
-            calc = MagicMock()
-            created.append(calc)
-            return calc
-
         with patch(
             "famex.backends.registry.calculator_registry.create_calculator",
-            side_effect=_make,
+            side_effect=lambda **_kw: created.append(MagicMock()) or created[-1],
         ):
-            c0 = create_calculator(
-                backend=BACKEND_PYSCF,
-                model_name=None,
-                model_path=None,
-                device="cpu",
-                default_charge=0,
-                default_spin=1,
-                use_cache=True,
-                verbose=0,
+            # PySCF maps verbose < 3 -> 0 and verbose >= 3 -> 4
+            c0 = create_calculator(BACKEND_PYSCF, device="cpu", verbose=0, use_cache=True)
+            c1 = create_calculator(BACKEND_PYSCF, device="cpu", verbose=1, use_cache=True)
+            c3 = create_calculator(BACKEND_PYSCF, device="cpu", verbose=3, use_cache=True)
+            assert c0 is c1 and c0 is not c3
+
+            # TBLite normalizes initial_guess/guess and strips None extra kwargs
+            t1 = create_calculator(BACKEND_TBLITE, device="cpu", use_cache=True)
+            t2 = create_calculator(
+                BACKEND_TBLITE, device="cpu", initial_guess="sad", accuracy=None, use_cache=True
             )
-            c3 = create_calculator(
-                backend=BACKEND_PYSCF,
-                model_name=None,
-                model_path=None,
-                device="cpu",
-                default_charge=0,
-                default_spin=1,
-                use_cache=True,
-                verbose=3,
+            t3 = create_calculator(BACKEND_TBLITE, device="cpu", guess="sad", use_cache=True)
+            assert t1 is t2 is t3
+
+            # model_path is normalized via os.path.normpath
+            p1 = create_calculator(
+                BACKEND_PET, model_path="./dir/../model.ckpt", device="cpu", use_cache=True
             )
-            c0_again = create_calculator(
-                backend=BACKEND_PYSCF,
-                model_name=None,
-                model_path=None,
-                device="cpu",
-                default_charge=0,
-                default_spin=1,
-                use_cache=True,
-                verbose=0,
+            p2 = create_calculator(
+                BACKEND_PET, model_path="model.ckpt", device="cpu", use_cache=True
             )
+            assert p1 is p2
+        clear_all_caches()
 
-        assert c0 is not c3
-        assert c0_again is c0
-        assert len(created) == 2
 
-    def test_orb_default_model_and_case_insensitive_create_calculator(self, monkeypatch):
-        from famex.backends import registry as reg
-        from famex.backends.constants import DEFAULT_ORB_MODEL
-        from famex.core.calculator_manager import CalculatorManager
-        from famex.potentials.mock_potential import MockCalculator
+def test_canonicalize_model_name_and_cache_kwargs() -> None:
+    import famex.backends as backends_pkg
 
-        assert CalculatorManager(backend="orb", model_name=None).get_effective_model_name() == (
-            DEFAULT_ORB_MODEL
-        )
+    assert "create_calculator" in dir(backends_pkg)
+    assert backends_pkg.create_calculator is create_calculator
+    with pytest.raises(AttributeError):
+        _ = backends_pkg.nonexistent_backend_export
 
-        calls: list[str] = []
+    assert canonicalize_model_name("orb", "omol") == "orb-v3-conservative-omol"
+    assert canonicalize_model_name("mace", "mace-mp-0") == "mace-mp-medium"
+    assert canonicalize_model_name("pet", "pet-mad-s") == "pet-mad-s@latest"
+    assert canonicalize_model_name("aimnet2", "aimnet2_wb97m") == "aimnet2"
+    assert canonicalize_model_name("pyscf", "B3LYP-D3BJ/Def2-SVP") == "b3lyp-d3bj/def2-svp"
 
-        class _FakeRegistry:
-            def create_calculator(self, backend: str, **kwargs):
-                calls.append(backend)
-                return MockCalculator()
-
-        monkeypatch.setattr(reg, "calculator_registry", _FakeRegistry())
-        monkeypatch.setattr(reg.cache, "get_cached_calculator", lambda **kwargs: None)
-        monkeypatch.setattr(reg.cache, "cache_calculator", lambda **kwargs: None)
-        calc = reg.create_calculator(
-            backend="UMA",
-            model_name=None,
-            model_path=None,
-            device="cpu",
-            default_charge=0,
-            default_spin=1,
-            use_cache=False,
-        )
-        assert isinstance(calc, MockCalculator)
-        assert calls == ["uma"]
+    name, path, kw = normalize_backend_cache_kwargs(
+        BACKEND_TBLITE,
+        None,
+        model_path=None,
+        default_spin=1,
+        verbose=1,
+        factory_kwargs={"accuracy": None, "solvation": "alpb"},
+    )
+    assert name == "GFN2-xTB" and path is None
+    assert "accuracy" not in kw and kw["solvation"] == "alpb" and kw["initial_guess"] == "sad"

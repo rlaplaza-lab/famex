@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from famex.core.exceptions import (
     BackendError,
+    ConfigurationError,
     DependencyError,
     DownloadError,
     FAMEXError,
     StrategyError,
     StrategyNotFoundError,
+    TSValidationError,
 )
+
+if TYPE_CHECKING:
+    from famex.core.explorer import Explorer
 
 __all__ = [
     "BackendError",
+    "ConfigurationError",
     "DependencyError",
     "DownloadError",
     "Explorer",
     "FAMEXError",
     "StrategyError",
     "StrategyNotFoundError",
+    "TSValidationError",
 ]
 
 

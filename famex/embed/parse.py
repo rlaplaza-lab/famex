@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 
 from ase.data import atomic_numbers
 
 from famex.backends.constants import format_install_command
-from famex.core.charge_spin import multiplicity_from_electron_count
 from famex.core.exceptions import DependencyError
-from famex.utils.hessian_ops import bond_key
+from famex.utils.validation import bond_key
 
 MAX_SMILES_ATOMS = 1000
+MAX_SMILES_CHARS_PER_ATOM = 16
+
+
+def validate_smiles_text(smiles: str, max_atoms: int = MAX_SMILES_ATOMS) -> str:
+    """Strip and validate raw SMILES text length before parsing."""
+    text = smiles.strip()
+    if not text:
+        raise ValueError("SMILES string is empty")
+    if len(text) > max_atoms * MAX_SMILES_CHARS_PER_ATOM:
+        raise ValueError(f"SMILES length {len(text)} exceeds limit for max_atoms={max_atoms}")
+    return text
 
 
 @dataclass(frozen=True)
@@ -55,9 +65,9 @@ class MolGraph:
     chiral: list[ChiralCenter]
     ez: list[EZBond]
     total_charge: int
-    multiplicity: int
     implicit_h: list[int]
     atom_maps: list[int]
+    isotopes: list[int] = field(default_factory=list)
 
     @property
     def n_atoms(self) -> int:
@@ -70,41 +80,38 @@ class MolGraph:
     @cached_property
     def neighbor_lists(self) -> tuple[tuple[int, ...], ...]:
         """Sorted neighbor indices for each atom. Zero-order contacts are absent."""
-        neigh: list[list[int]] = [[] for _ in range(self.n_atoms)]
-        for i, j, _order in self.bonds:
-            neigh[i].append(j)
-            neigh[j].append(i)
-        return tuple(tuple(sorted(nbs)) for nbs in neigh)
+        from famex.io.reaction_mapping import adjacency_lists
+
+        return tuple(
+            tuple(sorted(nbs))
+            for nbs in adjacency_lists(self.n_atoms, ((i, j) for i, j, _ in self.bonds))
+        )
+
+    @cached_property
+    def _angle_indices(self) -> tuple[tuple[int, int, int], ...]:
+        return tuple(
+            (atom_i, center, atom_k)
+            for center, nbs in enumerate(self.neighbor_lists)
+            for left, atom_i in enumerate(nbs)
+            for atom_k in nbs[left + 1 :]
+        )
 
     def angle_indices(self) -> list[tuple[int, int, int]]:
         """Return (i, j, k) angles with ``j`` as the central atom."""
-        angles: list[tuple[int, int, int]] = []
-        for center, nbs in enumerate(self.neighbor_lists):
-            for left, atom_i in enumerate(nbs):
-                for atom_k in nbs[left + 1 :]:
-                    angles.append((atom_i, center, atom_k))
-        return angles
+        return list(self._angle_indices)
+
+    @cached_property
+    def _connected_components(self) -> tuple[tuple[int, ...], ...]:
+        from famex.io.reaction_mapping import connected_components
+
+        return tuple(
+            tuple(comp)
+            for comp in connected_components(self.n_atoms, ((i, j) for i, j, _ in self.bonds))
+        )
 
     def connected_components(self) -> list[list[int]]:
         """Atom indices of each bonded component, lowest index first."""
-        neigh = self.neighbor_lists
-        seen = [False] * self.n_atoms
-        components: list[list[int]] = []
-        for start in range(self.n_atoms):
-            if seen[start]:
-                continue
-            seen[start] = True
-            stack = [start]
-            component: list[int] = []
-            while stack:
-                node = stack.pop()
-                component.append(node)
-                for nb in neigh[node]:
-                    if not seen[nb]:
-                        seen[nb] = True
-                        stack.append(nb)
-            components.append(sorted(component))
-        return components
+        return [list(comp) for comp in self._connected_components]
 
 
 _PYSMILES_LOG_CONFIGURED = False
@@ -163,11 +170,6 @@ def _chiral_neighbors(value: Any) -> tuple[int, int, int, int] | None:
         return None
 
 
-def _guess_multiplicity(numbers: list[int], implicit_h: list[int], charge: int) -> int:
-    n_electrons = int(sum(numbers) + sum(implicit_h) - charge)
-    return multiplicity_from_electron_count(n_electrons)
-
-
 def parse_smiles(
     smiles: str,
     *,
@@ -198,11 +200,7 @@ def parse_smiles(
         If ``smiles`` is empty, exceeds ``max_atoms``, contains a wildcard, or
         is not valid SMILES.
     """
-    text = smiles.strip()
-    if not text:
-        raise ValueError("SMILES string is empty")
-    if len(text) > max_atoms * 16:
-        raise ValueError(f"SMILES length {len(text)} exceeds limit for max_atoms={max_atoms}")
+    text = validate_smiles_text(smiles, max_atoms=max_atoms)
 
     mol = _load_mol(text, explicit_hydrogen=add_h)
     raw_ids = sorted(int(node) for node in mol.nodes)
@@ -220,6 +218,7 @@ def parse_smiles(
     aromatic: list[bool] = []
     implicit_h: list[int] = []
     atom_maps: list[int] = []
+    isotopes: list[int] = []
 
     for old in raw_ids:
         data = mol.nodes[old]
@@ -236,6 +235,12 @@ def parse_smiles(
         charges.append(int(data.get("charge") or 0))
         aromatic.append(bool(data.get("aromatic", False)))
         implicit_h.append(int(data.get("hcount") or 0))
+        raw_iso = data.get("isotope") or 0
+        try:
+            iso_val = int(raw_iso)
+            isotopes.append(max(0, iso_val))
+        except (TypeError, ValueError):
+            isotopes.append(0)
         raw_map = data.get("class") or 0
         try:
             atom_maps.append(int(raw_map))
@@ -256,47 +261,85 @@ def parse_smiles(
 
     chiral: list[ChiralCenter] = []
     for old in raw_ids:
-        neighs = _chiral_neighbors(mol.nodes[old].get("rs_isomer"))
-        if neighs is None:
+        raw_chiral = mol.nodes[old].get("rs_isomer")
+        if raw_chiral is None or raw_chiral == ():
             continue
         center = id_map[old]
+        neighs = _chiral_neighbors(raw_chiral)
+        if neighs is None:
+            raise ValueError(
+                f"Unsupported or unparseable chiral stereochemistry {raw_chiral!r} on atom "
+                f"{center} ({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
+            )
         try:
             mapped = tuple(id_map[n] for n in neighs)
-        except KeyError:
-            continue
+        except KeyError as exc:
+            raise ValueError(
+                f"Unmapped chiral neighbor {exc} on atom {center} ({elements[center]}) in "
+                f"SMILES {text!r}; try embedder='rdkit'"
+            ) from exc
         allow_implicit_h_center = not add_h and implicit_h[center] == 1
         if len(set(mapped)) != 4 or (center in mapped and not allow_implicit_h_center):
-            continue
+            raise ValueError(
+                f"Unsupported non-tetrahedral chiral specification on atom {center} "
+                f"({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
+            )
         chiral.append(
             ChiralCenter(center=center, neighbors=(mapped[0], mapped[1], mapped[2], mapped[3]))
         )
     chiral.sort(key=lambda spec: spec.center)
 
     ez: list[EZBond] = []
-    seen_ez: set[tuple[int, int, int, int, str]] = set()
+    seen_ez: dict[tuple[int, int, int, int], str] = {}
     for old in raw_ids:
         raw = mol.nodes[old].get("ez_isomer")
-        if not raw:
+        if raw is None or raw in ([], ()):
             continue
         records = [raw] if isinstance(raw, tuple) else list(raw)
         for record in records:
             if not isinstance(record, tuple) or len(record) < 5:
-                continue
+                raise ValueError(
+                    f"Unparseable E/Z stereochemistry record {record!r} in SMILES {text!r}; "
+                    "try embedder='rdkit'"
+                )
             kind = str(record[4])
             if kind not in {"cis", "trans"}:
-                continue
+                raise ValueError(
+                    f"Unsupported E/Z stereochemistry kind {kind!r} in SMILES {text!r}; "
+                    "try embedder='rdkit'"
+                )
             try:
                 lig_a = id_map[int(record[0])]
                 anchor_a = id_map[int(record[1])]
                 anchor_b = id_map[int(record[2])]
                 lig_b = id_map[int(record[3])]
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Unparseable E/Z stereochemistry indices {record!r} in SMILES {text!r}; "
+                    "try embedder='rdkit'"
+                ) from exc
+            if len({lig_a, anchor_a, anchor_b, lig_b}) != 4:
+                raise ValueError(
+                    f"Degenerate E/Z stereochemistry quartet {record!r} in SMILES {text!r}; "
+                    "try embedder='rdkit'"
+                )
+            for u_idx, v_idx in ((lig_a, anchor_a), (anchor_a, anchor_b), (anchor_b, lig_b)):
+                if bond_key(u_idx, v_idx) not in bond_orders:
+                    raise ValueError(
+                        f"E/Z stereochemistry references missing bond ({u_idx}, {v_idx}) in "
+                        f"SMILES {text!r}; try embedder='rdkit'"
+                    )
+            quartet = (lig_a, anchor_a, anchor_b, lig_b)
+            reverse_quartet = (lig_b, anchor_b, anchor_a, lig_a)
+            existing = seen_ez.get(quartet) or seen_ez.get(reverse_quartet)
+            if existing is not None:
+                if existing != kind:
+                    raise ValueError(
+                        f"Contradictory E/Z stereochemistry ({existing!r} vs {kind!r}) on "
+                        f"quartet {quartet} in SMILES {text!r}"
+                    )
                 continue
-            key = (lig_a, anchor_a, anchor_b, lig_b, kind)
-            reverse = (lig_b, anchor_b, anchor_a, lig_a, kind)
-            if key in seen_ez or reverse in seen_ez:
-                continue
-            seen_ez.add(key)
+            seen_ez[quartet] = kind
             ez.append(
                 EZBond(
                     ligand_a=lig_a,
@@ -320,7 +363,7 @@ def parse_smiles(
         chiral=chiral,
         ez=ez,
         total_charge=total_charge,
-        multiplicity=_guess_multiplicity(numbers, implicit_h, total_charge),
         implicit_h=implicit_h,
         atom_maps=atom_maps,
+        isotopes=isotopes,
     )

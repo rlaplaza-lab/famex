@@ -3,45 +3,54 @@
 from __future__ import annotations
 
 import importlib
+import threading
 from typing import TYPE_CHECKING, Any
 
 from famex.backends import cache
-from famex.backends.availability import get_available_backends, is_backend_available
+from famex.backends.availability import _clear_reason_cache, get_available_backends
 from famex.backends.constants import (
-    BACKEND_AIMNET2,
-    BACKEND_MACE,
-    BACKEND_MOCK,
+    BACKEND_CLASSES,
     BACKEND_ORB,
-    BACKEND_PET,
-    BACKEND_PYSCF,
     BACKEND_SO3LR,
-    BACKEND_TBLITE,
     BACKEND_UMA,
-    DEFAULT_TBLITE_MODEL,
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    MODEL_PATH_BACKENDS,
 )
-from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
+from famex.backends.model_names import normalize_backend_cache_kwargs
 from famex.core.exceptions import BackendError
 from famex.utils.device import resolve_backend_device
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import clean_optional_str
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 logger = get_famex_logger(__name__)
 
-BACKEND_CLASSES: dict[str, tuple[str, str]] = {
-    BACKEND_UMA: ("famex.potentials.uma_potential", "UMAPotential"),
-    BACKEND_SO3LR: ("famex.potentials.so3lr_potential", "SO3LRPotential"),
-    BACKEND_AIMNET2: ("famex.potentials.aimnet2_potential", "AIMNet2Potential"),
-    BACKEND_MACE: ("famex.potentials.mace_potential", "MACEPotential"),
-    BACKEND_ORB: ("famex.potentials.orb_potential", "OrbPotential"),
-    BACKEND_TBLITE: ("famex.potentials.tblite_potential", "TBLitePotential"),
-    BACKEND_PET: ("famex.potentials.pet_potential", "PETPotential"),
-    BACKEND_PYSCF: ("famex.potentials.pyscf_potential", "PySCFPotential"),
-    BACKEND_MOCK: ("famex.potentials.mock_potential", "MockCalculator"),
-}
 
-_MODEL_PATH_BACKENDS: frozenset[str] = frozenset({BACKEND_AIMNET2, BACKEND_PET})
+def _norm_backend(name: str) -> str:
+    return name.strip().lower()
+
+
+def unavailable_backend_error(
+    backend: str,
+    *,
+    load_err: BaseException | None = None,
+    context: str = "calculator creation",
+) -> BackendError:
+    """Build a ``BackendError`` listing alternative available non-mock backends."""
+    backend_key = _norm_backend(backend)
+    available = [
+        b for b in get_available_backends(include_mock=False) if _norm_backend(b) != backend_key
+    ]
+    if load_err is not None:
+        return BackendError(
+            backend,
+            available,
+            f"{context} (load failed: {type(load_err).__name__}: {load_err})",
+        )
+    return BackendError(backend, available, context)
 
 
 def _warn_if_model_path_unsupported(
@@ -52,13 +61,13 @@ def _warn_if_model_path_unsupported(
     """Return True when ``model_path`` applies to ``backend_key``; warn otherwise."""
     if model_path is None:
         return False
-    if backend_key in _MODEL_PATH_BACKENDS or backend_key not in BACKEND_CLASSES:
+    if backend_key in MODEL_PATH_BACKENDS or backend_key not in BACKEND_CLASSES:
         return True
     logger.warning(
         "Ignoring model_path=%r for backend=%r (only supported by: %s)",
         model_path,
         backend,
-        ", ".join(sorted(_MODEL_PATH_BACKENDS)),
+        ", ".join(sorted(MODEL_PATH_BACKENDS)),
     )
     return False
 
@@ -68,55 +77,65 @@ class CalculatorRegistry:
 
     def __init__(self) -> None:
         self._registry: dict[str, Callable[..., Any]] = {}
+        self._load_errors: dict[str, BaseException] = {}
+        self._lock = threading.RLock()
+
+    def get_load_error(self, backend_name: str) -> BaseException | None:
+        with self._lock:
+            return self._load_errors.get(_norm_backend(backend_name))
+
+    def clear_load_errors(self) -> None:
+        with self._lock:
+            self._load_errors.clear()
 
     def _load_backend(self, backend_name: str) -> None:
-        backend_key = backend_name.lower()
-        if backend_key in self._registry or backend_key not in BACKEND_CLASSES:
-            return
+        backend_key = _norm_backend(backend_name)
+        with self._lock:
+            if backend_key in self._registry or backend_key not in BACKEND_CLASSES:
+                return
+            module_name, class_name = BACKEND_CLASSES[backend_key]
 
-        module_name, class_name = BACKEND_CLASSES[backend_key]
         try:
             logger.debug("Loading backend '%s' from %s.%s", backend_key, module_name, class_name)
             module = importlib.import_module(module_name)
             calculator_cls = getattr(module, class_name)
             if not callable(calculator_cls):
                 raise TypeError(f"Expected callable, got {type(calculator_cls)}")
-            self._registry[backend_key] = calculator_cls
-            logger.debug("Successfully loaded backend '%s'", backend_key)
-        except ImportError as exc:
-            logger.debug("Backend '%s' not available (ImportError): %s", backend_key, exc)
-        except AttributeError as exc:
-            logger.error(
-                "Failed to load backend '%s': class '%s' not found in module '%s'. Error: %s",
-                backend_key,
-                class_name,
-                module_name,
-                exc,
-            )
-        except (RuntimeError, ValueError, TypeError) as exc:
-            logger.exception(
-                "Failed to load backend '%s' from module '%s': %s",
-                backend_key,
-                module_name,
-                exc,
-            )
+            with self._lock:
+                if backend_key not in self._registry:
+                    self._registry[backend_key] = calculator_cls
+                self._load_errors.pop(backend_key, None)
+        except (ImportError, AttributeError, RuntimeError, ValueError, TypeError) as exc:
+            with self._lock:
+                if backend_key not in self._registry:
+                    self._load_errors[backend_key] = exc
+            _clear_reason_cache()
+            if isinstance(exc, ImportError):
+                logger.debug("Backend '%s' not available (ImportError): %s", backend_key, exc)
+            else:
+                logger.error(
+                    "Failed to load backend '%s' from %s.%s: %s",
+                    backend_key,
+                    module_name,
+                    class_name,
+                    exc,
+                )
 
     def register(self, backend_name: str, factory_func: Callable[..., Any]) -> None:
-        """Register a calculator factory under a backend name.
-
-        Parameters
-        ----------
-        backend_name : str
-            Name used to look up the backend.
-        factory_func : callable
-            Callable that returns a calculator.
-
-        """
-        self._registry[backend_name.lower()] = factory_func
+        """Register a calculator factory under a backend name."""
+        key = _norm_backend(backend_name)
+        with self._lock:
+            self._registry[key] = factory_func
+            self._load_errors.pop(key, None)
+        _clear_reason_cache()
 
     def is_registered(self, name: str) -> bool:
-        """Return True if a calculator factory is registered for ``name``."""
-        return name.lower() in self._registry
+        with self._lock:
+            return _norm_backend(name) in self._registry
+
+    def registered_backends(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._registry))
 
     def __contains__(self, name: str) -> bool:
         return self.is_registered(name)
@@ -127,78 +146,39 @@ class CalculatorRegistry:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
+        *,
+        _prevalidated: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Create a calculator for a registered backend.
-
-        Parameters
-        ----------
-        backend : str
-            Backend name.
-        model_name : str, optional
-            Model to load; for ``tblite`` this is the xTB method.
-        model_path : str, optional
-            Path to a local model file.
-        device : str, optional
-            ``"cpu"`` or ``"cuda"``; ``None`` picks CUDA when available.
-        **kwargs
-            Passed to the backend's calculator.
-
-        Returns
-        -------
-        Any
-            An ASE-compatible calculator.
-
-        Raises
-        ------
-        famex.core.exceptions.BackendError
-            If the backend is not available.
-
-        """
-        backend_key = backend.lower()
+        """Create a calculator for a registered backend."""
+        backend_key = _norm_backend(backend)
         self._load_backend(backend_key)
-        if backend_key not in self._registry:
-            available = get_available_backends(include_mock=False)
-            raise BackendError(backend, available, "calculator creation")
+        with self._lock:
+            calculator_cls = self._registry.get(backend_key)
+            load_err = self._load_errors.get(backend_key) if calculator_cls is None else None
+        if calculator_cls is None:
+            err = unavailable_backend_error(backend, load_err=load_err)
+            if load_err is not None:
+                raise err from load_err
+            raise err
 
-        calculator_cls = self._registry[backend_key]
         factory_kwargs = kwargs.copy()
+        clean_model = clean_optional_str(model_name)
+        if clean_model is not None:
+            factory_kwargs["model_name"] = clean_model
 
-        if backend_key == BACKEND_TBLITE:
-            factory_kwargs["method"] = (
-                model_name or factory_kwargs.get("method") or DEFAULT_TBLITE_MODEL
-            )
-        elif model_name is not None:
-            factory_kwargs["model_name"] = model_name
-
-        if _warn_if_model_path_unsupported(backend, backend_key, model_path):
-            factory_kwargs["model_path"] = model_path
-        # Always resolve: MLIP → CUDA if available; tblite → CPU (error if CUDA).
-        factory_kwargs["device"] = resolve_backend_device(backend_key, device)
-
-        if backend_key == BACKEND_MOCK:
-            factory_kwargs.setdefault("backend", "generic")
+        if _prevalidated:
+            if model_path is not None:
+                factory_kwargs["model_path"] = model_path
+            factory_kwargs["device"] = device
+        else:
+            if _warn_if_model_path_unsupported(backend, backend_key, model_path):
+                factory_kwargs["model_path"] = model_path
+            factory_kwargs["device"] = resolve_backend_device(backend_key, device)
 
         return calculator_cls(**factory_kwargs)
 
-    def is_backend_available(self, backend: str) -> bool:
-        """Return whether a backend can be used in this environment.
 
-        Parameters
-        ----------
-        backend : str
-            Backend name.
-
-        Returns
-        -------
-        bool
-            ``True`` if its dependencies are installed.
-
-        """
-        return is_backend_available(backend)
-
-
-#: Shared :class:`CalculatorRegistry` used by FAMEX to create calculators.
 calculator_registry = CalculatorRegistry()
 
 
@@ -218,44 +198,7 @@ def create_calculator(
     dftd3_functional: str | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Create an ASE calculator for a backend, reusing a cached one when possible.
-
-    Parameters
-    ----------
-    backend : str
-        Backend name (``uma``, ``aimnet2``, ``mace``, ``orb``, ``so3lr``, ``pet``,
-        ``tblite``, ``pyscf``, ``mock``).
-    model_name : str or None
-        Model to load; ``None`` uses the backend default.
-    model_path : str or None
-        Path to a local model file, if the backend uses one.
-    device : str or None
-        ``"cpu"`` or ``"cuda"``; ``None`` picks CUDA when available.
-    default_charge : int
-        Charge used when a structure has none.
-    default_spin : int
-        Spin multiplicity used when a structure has none.
-    charge : int, optional
-        Charge that overrides ``default_charge``.
-    mult : int, optional
-        Spin multiplicity that overrides ``default_spin``.
-    use_cache : bool, default True
-        Reuse a calculator created earlier with the same settings.
-    verbose : int, default 1
-        Verbosity level.
-    needs_hessian : bool, default False
-        UMA only: prepare the model for analytical Hessians.
-    task_name : str, optional
-        UMA only: task head (``omol``, ``omat``, ...).
-    dftd3_functional : str, optional
-        UMA only: add DFT-D3(BJ) for this functional (``r2scan`` or ``pbe``).
-
-    Returns
-    -------
-    Any
-        An ASE-compatible calculator.
-
-    """
+    """Create an ASE calculator for a backend, reusing a cached one when possible."""
     factory_kwargs: dict[str, Any] = {
         **kwargs,
         "default_charge": default_charge,
@@ -266,59 +209,58 @@ def create_calculator(
     if mult is not None:
         factory_kwargs["mult"] = mult
 
-    backend_lower = backend.lower()
-    if backend_lower in {BACKEND_UMA, BACKEND_ORB}:
-        factory_kwargs["needs_hessian"] = needs_hessian
+    backend_lower = _norm_backend(backend)
     if backend_lower == BACKEND_UMA:
+        factory_kwargs["needs_hessian"] = needs_hessian
         if task_name is not None:
             factory_kwargs["task_name"] = task_name
         if dftd3_functional is not None:
             factory_kwargs["dftd3_functional"] = dftd3_functional
-    elif task_name is not None or dftd3_functional is not None:
-        logger.warning(
-            "Ignoring UMA-only options task_name=%r dftd3_functional=%r for backend=%r",
-            task_name,
-            dftd3_functional,
-            backend,
-        )
+    else:
+        if backend_lower == BACKEND_ORB and bool(factory_kwargs.get("compile_model", False)):
+            factory_kwargs["needs_hessian"] = needs_hessian
+        if task_name is not None or dftd3_functional is not None:
+            logger.warning(
+                "Ignoring UMA-only options task_name=%r dftd3_functional=%r for backend=%r",
+                task_name,
+                dftd3_functional,
+                backend,
+            )
 
     effective_model_path = (
         model_path if _warn_if_model_path_unsupported(backend, backend_lower, model_path) else None
     )
-
     resolved_device = resolve_backend_device(backend_lower, device)
-    cache_kwargs = dict(factory_kwargs)
-    if backend_lower == BACKEND_PYSCF:
-        cache_kwargs["verbose"] = verbose
 
-    if use_cache and backend_lower != BACKEND_SO3LR:
-        cached_calc = cache.get_cached_calculator(
+    def _build_calculator() -> Any:
+        return calculator_registry.create_calculator(
             backend=backend_lower,
             model_name=model_name,
             model_path=effective_model_path,
             device=resolved_device,
-            **cache_kwargs,
+            verbose=verbose,
+            _prevalidated=True,
+            **factory_kwargs,
         )
-        if cached_calc is not None:
-            return cached_calc
-
-    calculator = calculator_registry.create_calculator(
-        backend=backend_lower,
-        model_name=model_name,
-        model_path=effective_model_path,
-        device=resolved_device,
-        verbose=verbose,
-        **factory_kwargs,
-    )
 
     if use_cache and backend_lower != BACKEND_SO3LR:
-        cache.cache_calculator(
-            calculator=calculator,
-            backend=backend_lower,
-            model_name=model_name,
+        cache_model_name, cache_model_path, cache_kwargs = normalize_backend_cache_kwargs(
+            backend_lower,
+            model_name,
             model_path=effective_model_path,
+            default_spin=default_spin,
+            verbose=verbose,
+            factory_kwargs=factory_kwargs,
+        )
+        return cache.get_or_create_cached_calculator(
+            _build_calculator,
+            backend=backend_lower,
+            model_name=cache_model_name,
+            model_path=cache_model_path,
             device=resolved_device,
             **cache_kwargs,
         )
+    from famex.core.charge_spin import resolve_spin_alias_kwargs
 
-    return calculator
+    resolve_spin_alias_kwargs(factory_kwargs)
+    return _build_calculator()

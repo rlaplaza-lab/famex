@@ -13,9 +13,9 @@ from famex.interpolation.strategies import (
 )
 
 __all__ = [
-    "InterpolationStrategy",
-    "LinearInterpolation",
     "GeodesicInterpolation",
     "IDPPInterpolation",
+    "InterpolationStrategy",
+    "LinearInterpolation",
     "get_interpolation_strategy",
 ]

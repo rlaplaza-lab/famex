@@ -8,7 +8,8 @@ Examples and benchmarks for FAMEX.
 
 Python scripts for the same workflows as the CLI. Each file docstring
 shows the equivalent command. A script exits with status 1 unless the
-run converged with finite energies and, where requested, usable frequencies.
+run succeeded (converged, or descended from the TS for IRC) with finite
+energies and, where requested, usable frequencies.
 
 | Example | Description |
 |---------|-------------|
@@ -28,11 +29,11 @@ run converged with finite energies and, where requested, usable frequencies.
 | `minima_optimizer_benchmark.py` | Minima optimizer comparison (lbfgs, bfgs, fire, trust-krylov) |
 | `ts_optimizer_benchmark.py` | TS optimizer comparison: local TS (example, BH28 subset/full), hessian/trust sweeps, two-ended strategies |
 | `hessian_benchmark.py` | Hessian method comparison (finite-difference schemes and backend methods; `--mode fd`, `backend`, or `both`) |
-| `bh28_benchmark/` | Barrier-height accuracy on 28 reactions |
-| `zimmermann93_benchmark/` | Growing-string two-ended TS search; long-running — use `--quick` for testing |
-| `maiti30_benchmark/` | Metal-catalyzed growing-string TS search (30 reactions) |
+| `bh28_benchmark/` | Barrier-height accuracy (`bh28_benchmark.py`, `bh28_static.py`) and BH28 reactant minima-optimizer suite (`bh28_minima_optimizer_benchmark.py`, `run_bh28_minima_optimizer_parallel.py`) |
+| `zimmermann93_benchmark/` | Growing-string and `ts:interpolate` two-ended TS search (`zimmermann93_benchmark.py`, `run_zimmermann93_parallel.py`, `run_zimmermann93_interpolate_parallel.py`); `--quick` is supported by `zimmermann93_benchmark.py` and `run_zimmermann93_interpolate_parallel.py` |
+| `maiti30_benchmark/` | Metal-catalyzed growing-string TS search on 30 reactions (`maiti30_benchmark.py`, `run_maiti30_parallel.py`, `fetch_maiti30_dataset.py`) |
 
-`examples/zimmermann93_benchmark/run_zimmermann93_parallel.py` and `examples/maiti30_benchmark/run_maiti30_parallel.py` are started from the repo root and write under `benchmark_runs/`. The single-process scripts default to `benchmark_results/` in the working directory.
+The parallel runners (`examples/zimmermann93_benchmark/run_zimmermann93_parallel.py`, `examples/zimmermann93_benchmark/run_zimmermann93_interpolate_parallel.py`, `examples/maiti30_benchmark/run_maiti30_parallel.py`, `examples/bh28_benchmark/run_bh28_minima_optimizer_parallel.py`) and `examples/bh28_benchmark/bh28_minima_optimizer_benchmark.py` are started from the repo root and write under `benchmark_runs/`. The three dataset benchmark scripts (`bh28_benchmark.py`, `zimmermann93_benchmark.py`, `maiti30_benchmark.py`) default to `benchmark_results/` in the working directory, while the four top-level scripts (`timing_benchmark.py`, `minima_optimizer_benchmark.py`, `ts_optimizer_benchmark.py`, `hessian_benchmark.py`) write `<name>_results.json` in the current working directory.
 
 ## Usage
 
@@ -71,7 +72,7 @@ python maiti30_benchmark/maiti30_benchmark.py --quick
 
 ## Supporting Files
 
-- `famex/example_utils/`: Shared CLI helpers used by benchmark scripts (installed with the package)
+- All individual workflow and benchmark scripts in `examples/` are standalone single-file scripts requiring only `famex` and `ase` (the four `run_*_parallel.py` wrappers invoke their sibling scripts across named conda environments).
 - `example_files/`: Sample molecular structures (XYZ format)
 - `benchmark_results/`: Generated result JSON files (created when benchmarks run)
 

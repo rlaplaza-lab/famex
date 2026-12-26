@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -18,8 +19,8 @@ import famex
 from famex.analysis import ThermodynamicProperties
 from famex.analysis.physics_constants import filter_positive_frequencies, ideal_gas_concentration
 from famex.analysis.quasiharmonic import harmonic_zero_point_energy_ev
-from famex.backends.availability import is_backend_available
 from famex.cli import main
+from tests.helpers import requires_backend
 
 EXAMPLE_FILES = Path(__file__).resolve().parents[2] / "examples" / "example_files"
 REACTANT = EXAMPLE_FILES / "A_C_A_B_A_C_reactant.xyz"
@@ -31,11 +32,11 @@ GSM_PRODUCT = EXAMPLE_FILES / "zimmermann_002_product.xyz"
 pytestmark = [
     pytest.mark.slow,
     pytest.mark.integration,
-    pytest.mark.skipif(not is_backend_available("uma"), reason="UMA backend not available"),
+    requires_backend("uma"),
 ]
 
 
-def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> None:
+def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> dict[str, Any]:
     assert json_path.exists(), f"missing frequency JSON: {json_path}"
     data = json.loads(json_path.read_text())
     assert "frequency_analysis" in data
@@ -57,329 +58,197 @@ def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> None:
         assert "temperature" in thermo
         assert "entropy" in thermo
         if expect_ts:
-            assert "is_ts" in freq
+            assert freq.get("is_ts") is True
             assert "ts_analysis" in freq
-            assert "n_imaginary_frequencies" in freq["ts_analysis"]
+            assert freq["ts_analysis"]["n_imaginary_frequencies"] == 1
+    return data
+
+
+def _cli_case(
+    target: str,
+    strategy: str,
+    inputs: list[Path],
+    output_name: str,
+    *extra: str,
+    expect_freq: bool = False,
+    expect_ts: bool = False,
+) -> tuple[list[str], str, bool, bool]:
+    args = [target, "--strategy", strategy, *(str(p) for p in inputs), "--backend", "uma", *extra]
+    if expect_freq and "--freq" not in args:
+        args.append("--freq")
+    args.extend(["--output", output_name])
+    return (args, output_name, expect_freq, expect_ts)
 
 
 @pytest.mark.parametrize(
     ("args", "output_name", "expect_freq", "expect_ts"),
     [
-        (
-            [
-                "minima",
-                "--strategy",
-                "local",
-                str(REACTANT),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--freq",
-                "--output",
-                "opt.xyz",
-            ],
-            "opt.xyz",
-            True,
-            False,
-        ),
-        (
-            [
-                "ts",
-                "--strategy",
-                "local",
-                str(TS),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--freq",
-                "--output",
-                "tsopt.xyz",
-            ],
+        _cli_case("minima", "local", [REACTANT], "opt.xyz", "--steps", "200", expect_freq=True),
+        _cli_case(
+            "ts",
+            "local",
+            [TS],
             "tsopt.xyz",
-            True,
-            True,
+            "--steps",
+            "200",
+            "--require-ts",
+            expect_freq=True,
+            expect_ts=True,
         ),
-        (
-            [
-                "minima",
-                "--strategy",
-                "interpolate",
-                str(REACTANT),
-                "--product",
-                str(PRODUCT),
-                "--backend",
-                "uma",
-                "--steps",
-                "100",
-                "--npoints",
-                "3",
-                "--interp",
-                "geodesic",
-                "--freq",
-                "--output",
-                "twoended.xyz",
-            ],
+        _cli_case(
+            "minima",
+            "interpolate",
+            [REACTANT],
             "twoended.xyz",
-            True,
-            False,
+            "--product",
+            str(PRODUCT),
+            "--steps",
+            "100",
+            "--npoints",
+            "3",
+            "--interp",
+            "geodesic",
+            expect_freq=True,
         ),
-        (
-            [
-                "ts",
-                "--strategy",
-                "local",
-                str(TS),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--freq",
-                "--require-ts",
-                "--output",
-                "ts_require.xyz",
-            ],
-            "ts_require.xyz",
-            True,
-            True,
-        ),
-        (
-            [
-                "ts",
-                "--strategy",
-                "growing_string",
-                str(GSM_REACTANT),
-                "--product",
-                str(GSM_PRODUCT),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--npoints",
-                "11",
-                "--step-size",
-                "0.1",
-                "--distance-threshold",
-                "0.5",
-                "--freq",
-                "--require-ts",
-                "--output",
-                "ts_gsm.xyz",
-            ],
+        _cli_case(
+            "ts",
+            "growing_string",
+            [GSM_REACTANT],
             "ts_gsm.xyz",
-            True,
-            True,
+            "--product",
+            str(GSM_PRODUCT),
+            "--steps",
+            "200",
+            "--npoints",
+            "11",
+            "--step-size",
+            "0.1",
+            "--distance-threshold",
+            "0.5",
+            "--require-ts",
+            expect_freq=True,
+            expect_ts=True,
         ),
-        (
-            [
-                "path",
-                "--strategy",
-                "interpolate",
-                str(REACTANT),
-                str(PRODUCT),
-                "--backend",
-                "uma",
-                "--npoints",
-                "5",
-                "--interp",
-                "geodesic",
-                "--output",
-                "interp.xyz",
-            ],
+        _cli_case(
+            "path",
+            "interpolate",
+            [REACTANT, PRODUCT],
             "interp.xyz",
-            False,
-            False,
+            "--npoints",
+            "5",
+            "--interp",
+            "geodesic",
         ),
-        (
-            [
-                "path",
-                "--strategy",
-                "neb",
-                str(REACTANT),
-                str(PRODUCT),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--npoints",
-                "5",
-                "--spring-constant",
-                "0.5",
-                "--output",
-                "neb.xyz",
-            ],
+        _cli_case(
+            "path",
+            "neb",
+            [REACTANT, PRODUCT],
             "neb.xyz",
-            False,
-            False,
+            "--steps",
+            "200",
+            "--npoints",
+            "5",
+            "--spring-constant",
+            "0.5",
         ),
-        (
-            [
-                "path",
-                "--strategy",
-                "cineb",
-                str(REACTANT),
-                str(PRODUCT),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--npoints",
-                "5",
-                "--spring-constant",
-                "0.5",
-                "--output",
-                "cineb.xyz",
-            ],
+        _cli_case(
+            "path",
+            "cineb",
+            [REACTANT, PRODUCT],
             "cineb.xyz",
-            False,
-            False,
+            "--steps",
+            "200",
+            "--npoints",
+            "5",
+            "--spring-constant",
+            "0.5",
+            "--allow-unconverged",
         ),
-        (
-            [
-                "path",
-                "--strategy",
-                "irc",
-                str(TS),
-                "--backend",
-                "uma",
-                "--steps",
-                "50",
-                "--step-size",
-                "0.1",
-                "--direction",
-                "both",
-                "--output",
-                "irc.xyz",
-            ],
+        _cli_case(
+            "path",
+            "irc",
+            [TS],
             "irc.xyz",
-            False,
-            False,
+            "--steps",
+            "50",
+            "--step-size",
+            "0.1",
+            "--direction",
+            "both",
+            "--allow-unconverged",
         ),
-        (
-            [
-                "ts",
-                "--strategy",
-                "local",
-                str(TS),
-                "--backend",
-                "uma",
-                "--local-optimizer",
-                "rfo",
-                "--steps",
-                "200",
-                "--freq",
-                "--output",
-                "ts_rfo.xyz",
-            ],
+        _cli_case(
+            "ts",
+            "local",
+            [TS],
             "ts_rfo.xyz",
-            True,
-            True,
+            "--local-optimizer",
+            "rfo",
+            "--steps",
+            "200",
+            expect_freq=True,
+            expect_ts=True,
         ),
-        (
-            [
-                "minima",
-                "--strategy",
-                "local",
-                str(REACTANT),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--force-finite-diff-hessian",
-                "--freq",
-                "--output",
-                "opt_fd.xyz",
-            ],
+        _cli_case(
+            "minima",
+            "local",
+            [REACTANT],
             "opt_fd.xyz",
-            True,
-            False,
+            "--steps",
+            "200",
+            "--force-finite-diff-hessian",
+            expect_freq=True,
         ),
-        (
-            [
-                "ts",
-                "--strategy",
-                "local",
-                str(TS),
-                "--backend",
-                "uma",
-                "--steps",
-                "100",
-                "--force-finite-diff-hessian",
-                "--freq",
-                "--output",
-                "ts_fd.xyz",
-            ],
+        _cli_case(
+            "ts",
+            "local",
+            [TS],
             "ts_fd.xyz",
-            True,
-            True,
+            "--steps",
+            "100",
+            "--force-finite-diff-hessian",
+            expect_freq=True,
+            expect_ts=True,
         ),
-        (
-            [
-                "minima",
-                "--strategy",
-                "local",
-                str(REACTANT),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--temperature",
-                "500.0",
-                "--freq",
-                "--output",
-                "opt_t500.xyz",
-            ],
+        _cli_case(
+            "minima",
+            "local",
+            [REACTANT],
             "opt_t500.xyz",
-            True,
-            False,
+            "--steps",
+            "200",
+            "--temperature",
+            "500.0",
+            expect_freq=True,
         ),
-        (
-            [
-                "ts",
-                "--strategy",
-                "local",
-                str(TS),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--constraints",
-                "fix 0",
-                "--freq",
-                "--output",
-                "ts_fix.xyz",
-            ],
+        _cli_case(
+            "ts",
+            "local",
+            [TS],
             "ts_fix.xyz",
-            True,
-            True,
+            "--steps",
+            "200",
+            "--constraints",
+            "fix 0",
+            expect_freq=True,
+            expect_ts=True,
         ),
-        (
-            [
-                "minima",
-                "--strategy",
-                "local",
-                str(REACTANT),
-                "--backend",
-                "uma",
-                "--steps",
-                "200",
-                "--constraints",
-                "fix 0",
-                "--freq",
-                "--output",
-                "opt_fix.xyz",
-            ],
+        _cli_case(
+            "minima",
+            "local",
+            [REACTANT],
             "opt_fix.xyz",
-            True,
-            False,
+            "--steps",
+            "200",
+            "--constraints",
+            "fix 0",
+            expect_freq=True,
         ),
     ],
     ids=[
         "minima_local_freq",
         "ts_local_freq",
         "minima_interpolate_freq",
-        "ts_local_require_ts",
         "ts_growing_string_freq",
         "path_interpolate",
         "path_neb",
@@ -407,50 +276,21 @@ def test_cli_example_scenarios(
     assert result.exit_code == 0, result.output
     out = tmp_path / output_name
     assert out.exists(), f"missing output {out}"
+    if output_name == "irc.xyz":
+        assert len(read(out, index=":")) > 1
+    elif "--npoints" in args:
+        expected_n = int(args[args.index("--npoints") + 1])
+        assert len(read(out, index=":")) == expected_n
+    if "--constraints" in args:
+        ref = read(REACTANT if args[3] == str(REACTANT) else TS)
+        np.testing.assert_allclose(read(out).positions[0], ref.positions[0], atol=1e-6)
     if expect_freq:
-        _assert_frequency_json(out.with_suffix(".json"), expect_ts=expect_ts)
-
-
-def test_irc_api_writes_trajectory(tmp_path: Path) -> None:
-    ts = read(TS)
-    explorer = famex.Explorer(atoms=ts, backend="uma", target="path", strategy="irc")
-    result = explorer.run(steps=50, step_size=0.1, fmax=0.05, direction="both")
-    trajectory = result["trajectory"]
-    assert len(trajectory) > 1
-    out = tmp_path / "irc.xyz"
-    explorer.save_trajectory(trajectory, str(out))
-    assert out.exists()
-    frames = read(out, index=":")
-    assert len(frames) == len(trajectory)
-
-
-def test_growing_string_api_finds_ts(tmp_path: Path) -> None:
-    reactant = read(GSM_REACTANT)
-    product = read(GSM_PRODUCT)
-    explorer = famex.Explorer(
-        atoms=[reactant, product],
-        backend="uma",
-        target="ts",
-        strategy="growing_string",
-    )
-    result = explorer.run(
-        npoints=11,
-        fmax=0.05,
-        steps=200,
-        step_size=0.1,
-        distance_threshold=0.5,
-        calculate_frequencies=True,
-        require_ts=True,
-    )
-    assert "optimized_atoms" in result
-    assert len(result["optimized_atoms"]) == len(reactant)
-    freq = result.get("frequency_analysis") or {}
-    assert freq.get("is_ts") is True
-    n_imag = (freq.get("ts_analysis") or {}).get("n_imaginary_frequencies")
-    assert n_imag == 1
-    out = tmp_path / "gsm_ts.xyz"
-    explorer.save_structure(result["optimized_atoms"], str(out))
-    assert out.exists()
+        data = _assert_frequency_json(out.with_suffix(".json"), expect_ts=expect_ts)
+        if "--temperature" in args:
+            expected_t = float(args[args.index("--temperature") + 1])
+            assert data["frequency_analysis"]["thermodynamic_properties"][
+                "temperature"
+            ] == pytest.approx(expected_t)
 
 
 def test_thermochemistry_from_uma_frequencies() -> None:

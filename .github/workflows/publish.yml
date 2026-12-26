@@ -46,7 +46,7 @@ jobs:
         run: mypy famex/
 
       - name: Run tests
-        run: pytest tests/ -v --cov=famex --cov-report=term-missing --cov-fail-under=70
+        run: pytest tests/ -v --cov=famex --cov-report=term-missing --cov-fail-under=85
 
       - name: Build and check package
         run: |

@@ -2,42 +2,35 @@
 
 from __future__ import annotations
 
+import contextlib
+import weakref
 from typing import Any
 
 from ase import Atoms
 
 from famex.backends.constants import (
-    BACKEND_AIMNET2,
-    BACKEND_MACE,
-    BACKEND_MOCK,
-    BACKEND_ORB,
-    BACKEND_PET,
-    BACKEND_PYSCF,
-    BACKEND_SO3LR,
-    BACKEND_TBLITE,
     BACKEND_UMA,
-    DEFAULT_AIMNET2_MODEL,
-    DEFAULT_MACE_MODEL,
-    DEFAULT_ORB_MODEL,
-    DEFAULT_PET_MODEL,
-    DEFAULT_PYSCF_MODEL,
-    DEFAULT_SO3LR_MODEL,
-    DEFAULT_TBLITE_MODEL,
-    DEFAULT_UMA_MODEL,
+    DEFAULT_MODELS,
     DEFAULT_UMA_TASK,
+    MODEL_PATH_BACKENDS,
 )
-from famex.backends.registry import calculator_registry, create_calculator
+from famex.backends.registry import (
+    calculator_registry,
+    create_calculator,
+    unavailable_backend_error,
+)
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
-    check_electron_spin_parity,
     effective_uma_default_spin,
-    extract_charge_spin_from_atoms,
+    normalize_uma_task_name,
+    resolve_charge_and_spin,
     sync_atoms_charge_spin,
 )
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.utils.device import resolve_backend_device
 from famex.utils.logging import get_famex_logger, is_in_quiet_context, print_model_info
+from famex.utils.validation import clean_optional_str
 
 logger = get_famex_logger(__name__)
 
@@ -58,10 +51,10 @@ class CalculatorManager:
         dftd3_functional: str | None = None,
         molecular_symmetry: Any = None,
     ) -> None:
-        self.backend = backend
+        self.backend = backend.strip() if isinstance(backend, str) else backend
         self.model_name = model_name
         self.model_path = model_path
-        self.device = resolve_backend_device(backend, device)
+        self.device = resolve_backend_device(self.backend, device)
         self.default_charge = default_charge
         self.default_spin = default_spin
         self.verbose = verbose
@@ -70,98 +63,87 @@ class CalculatorManager:
         self.molecular_symmetry = molecular_symmetry
         self._model_info_printed = False
         self._warned_about_defaults = False
-        self._warned_parity = False
-        self._created_calculators: list[Any] = []
+        self._created_calculators: weakref.WeakSet[Any] = weakref.WeakSet()
 
     def reset_structure_warnings(self) -> None:
-        """Reset per-structure default/parity warning flags when a new structure is loaded."""
+        """Reset per-structure default warning flags when a new structure is loaded."""
         self._warned_about_defaults = False
-        self._warned_parity = False
+
+    def is_managed_calculator(self, calc: Any) -> bool:
+        """Return True if ``calc`` (or any unwrapped inner calculator) was created here."""
+        if calc is None or not self._created_calculators:
+            return False
+        from famex.analysis.symmetry import iter_unwrapped_calculators
+
+        return any(inner in self._created_calculators for inner in iter_unwrapped_calculators(calc))
+
+    @property
+    def _backend_key(self) -> str:
+        return self.backend.strip().lower()
 
     def _effective_default_spin(self) -> int:
-        if self.backend.lower() == BACKEND_UMA and self.task_name is not None:
+        if self._backend_key == BACKEND_UMA:
             return effective_uma_default_spin(self.task_name, self.default_spin)
         return self.default_spin
 
-    def get_effective_model_name(self) -> str:
-        if self.model_name is not None:
-            return self.model_name
-
-        backend_lower = self.backend.lower()
-        if backend_lower == BACKEND_UMA:
-            return DEFAULT_UMA_MODEL
-        if backend_lower == BACKEND_AIMNET2:
-            return self.model_path or DEFAULT_AIMNET2_MODEL
-        if backend_lower == BACKEND_MACE:
-            return DEFAULT_MACE_MODEL
-        if backend_lower == BACKEND_ORB:
-            return DEFAULT_ORB_MODEL
-        if backend_lower == BACKEND_SO3LR:
-            return DEFAULT_SO3LR_MODEL
-        if backend_lower == BACKEND_PET:
-            return self.model_path or DEFAULT_PET_MODEL
-        if backend_lower == BACKEND_MOCK:
-            return "mock-model"
-        if backend_lower == BACKEND_TBLITE:
-            return DEFAULT_TBLITE_MODEL
-        if backend_lower == BACKEND_PYSCF:
-            return DEFAULT_PYSCF_MODEL
-        if calculator_registry.is_registered(self.backend):
-            return self.backend
-        raise ValueError(f"Unknown backend: {self.backend!r}")
-
     def _is_non_omol_uma(self) -> bool:
         return (
-            self.backend.lower() == BACKEND_UMA
-            and self.task_name is not None
-            and self.task_name.strip().lower() != DEFAULT_UMA_TASK
+            self._backend_key == BACKEND_UMA
+            and normalize_uma_task_name(self.task_name) != DEFAULT_UMA_TASK
         )
+
+    def validate_electronic_state(self, atoms: Atoms) -> tuple[int, int, bool, bool]:
+        """Resolve and validate ``(charge, spin, charge_present, spin_present)`` for ``atoms``."""
+        return resolve_charge_and_spin(
+            atoms,
+            default_charge=self.default_charge,
+            default_spin=self._effective_default_spin(),
+            allow_zero_spin=self._is_non_omol_uma(),
+            return_presence=True,
+        )
+
+    def get_effective_model_name(self) -> str:
+        cleaned = clean_optional_str(self.model_name)
+        if cleaned is not None:
+            return cleaned
+        backend_lower = self._backend_key
+        if backend_lower in DEFAULT_MODELS:
+            if backend_lower in MODEL_PATH_BACKENDS and self.model_path:
+                return self.model_path
+            return DEFAULT_MODELS[backend_lower]
+        if calculator_registry.is_registered(self.backend):
+            return self.backend
+        raise unavailable_backend_error(self.backend)
 
     def create_and_attach_calculator(
         self,
         atoms: Atoms,
         *,
         needs_hessian: bool = False,
+        molecular_symmetry: Any = None,
+        use_manager_symmetry: bool = True,
     ) -> Any:
-        effective_default_spin = self._effective_default_spin()
-        ignore_inferred_spin = self._is_non_omol_uma()
-        charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
-            atoms,
-            self.default_charge,
-            effective_default_spin,
-            return_presence=True,
-            ignore_inferred_spin=ignore_inferred_spin,
-        )
+        charge, spin, charge_present, spin_present = self.validate_electronic_state(atoms)
+        non_omol_uma = self._is_non_omol_uma()
 
         if (not charge_present or not spin_present) and not self._warned_about_defaults:
-            missing_parts = []
-            if not charge_present:
-                missing_parts.append(f"charge={charge}")
-            if not spin_present:
-                missing_parts.append(f"spin={spin}")
-            missing_msg = ", ".join(missing_parts)
-
-            if charge != 0 or spin != effective_default_spin:
-                logger.warning(
-                    "Charge and/or spin not specified in atoms. Using defaults: %s",
-                    missing_msg,
+            missing = [
+                part
+                for cond, part in (
+                    (not charge_present, f"charge={charge}"),
+                    (not spin_present, f"spin={spin}"),
                 )
-            else:
-                logger.debug(
-                    "Charge and/or spin not specified in atoms. Using defaults: %s",
-                    missing_msg,
-                )
-            self._warned_about_defaults = True
-
-        if len(atoms) > 0 and spin >= 1 and not self._warned_parity:
-            parity_warning = check_electron_spin_parity(
-                atoms,
-                charge,
-                spin,
+                if cond
+            ]
+            expected_default_spin = 0 if non_omol_uma else DEFAULT_MULTIPLICITY
+            non_standard_default = (not charge_present and charge != DEFAULT_CHARGE) or (
+                not spin_present and spin != expected_default_spin
             )
-            if parity_warning is not None:
-                logger.warning("%s", parity_warning)
-                self._warned_parity = True
+            log_fn = logger.warning if non_standard_default else logger.debug
+            log_fn(
+                "Charge and/or spin not specified in atoms. Using defaults: %s", ", ".join(missing)
+            )
+            self._warned_about_defaults = True
 
         sync_atoms_charge_spin(
             atoms,
@@ -169,7 +151,6 @@ class CalculatorManager:
             spin,
             charge_present=charge_present,
             spin_present=spin_present,
-            ignore_inferred_spin=ignore_inferred_spin,
         )
 
         effective_model_name = self.get_effective_model_name()
@@ -179,7 +160,7 @@ class CalculatorManager:
             model_path=self.model_path,
             device=self.device,
             default_charge=self.default_charge,
-            default_spin=effective_default_spin,
+            default_spin=self._effective_default_spin(),
             charge=None,
             mult=None,
             verbose=self.verbose,
@@ -188,7 +169,7 @@ class CalculatorManager:
             dftd3_functional=self.dftd3_functional,
         )
 
-        if not self._model_info_printed and not is_in_quiet_context():
+        if self.verbose > 0 and not self._model_info_printed and not is_in_quiet_context():
             print_model_info(
                 self.backend,
                 effective_model_name,
@@ -198,12 +179,11 @@ class CalculatorManager:
             )
             self._model_info_printed = True
 
-        if not any(existing is calc for existing in self._created_calculators):
-            self._created_calculators.append(calc)
-            if len(self._created_calculators) > 8:
-                del self._created_calculators[:-8]
+        with contextlib.suppress(TypeError):
+            self._created_calculators.add(calc)
 
-        if self.molecular_symmetry is not None and self.molecular_symmetry.should_project:
-            calc = SymmetryCalculatorWrapper(calc, self.molecular_symmetry)
+        sym = self.molecular_symmetry if use_manager_symmetry else molecular_symmetry
+        if sym is not None and sym.should_project:
+            calc = SymmetryCalculatorWrapper(calc, sym)
         atoms.calc = calc
         return calc

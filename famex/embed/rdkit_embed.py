@@ -1,8 +1,4 @@
-"""RDKit ETKDGv3 embedding.
-
-RDKit is an optional extra. This module imports it only when
-``embedder='rdkit'`` is selected.
-"""
+"""RDKit ETKDGv3 embedding (optional extra imported on demand)."""
 
 from __future__ import annotations
 
@@ -13,23 +9,18 @@ import numpy as np
 
 from famex.backends.constants import format_install_command
 from famex.core.exceptions import DependencyError
-from famex.embed.parse import MAX_SMILES_ATOMS, _guess_multiplicity
-from famex.embed.typing import fragment_vdw_gap
-from famex.io.geometry import Geometry
-from famex.utils.hessian_ops import bond_key
+from famex.embed.dgeom import pack_fragments_along_x
+from famex.embed.parse import MAX_SMILES_ATOMS, validate_smiles_text
+from famex.io.geometry import Geometry, serialize_bonds
 
 ToGeometry = Callable[..., Geometry]
 _RDKIT_MAX_SEED = 2**31 - 1
 
 
 def _import_rdkit() -> tuple[Any, Any, Any]:
-    """Import RDKit on demand.
-
-    The embed package must stay importable when only ``famex[smiles]`` is
-    installed, so RDKit is not a module-level import.
-    """
+    """Import RDKit on demand so the core install stays free of RDKit."""
     try:
-        from rdkit import Chem, RDLogger
+        from rdkit import Chem, rdBase
         from rdkit.Chem import AllChem
     except ImportError as exc:
         raise DependencyError(
@@ -37,78 +28,42 @@ def _import_rdkit() -> tuple[Any, Any, Any]:
             "embedder='rdkit'",
             format_install_command("rdkit"),
         ) from exc
-    return Chem, AllChem, RDLogger
-
-
-def _charge_and_multiplicity(mol: Any) -> tuple[int, int]:
-    numbers = [int(atom.GetAtomicNum()) for atom in mol.GetAtoms()]
-    implicit_h = [int(atom.GetTotalNumHs(includeNeighbors=False)) for atom in mol.GetAtoms()]
-    charge = int(sum(atom.GetFormalCharge() for atom in mol.GetAtoms()))
-    return charge, _guess_multiplicity(numbers, implicit_h, charge)
-
-
-def _conformer_coordinates(mol: Any, conf_id: int) -> np.ndarray:
-    conf = mol.GetConformer(int(conf_id))
-    return np.array(
-        [
-            [conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]
-            for i in range(mol.GetNumAtoms())
-        ],
-        dtype=float,
-    )
-
-
-def _fragment_vdw_gap(mol: Any, frag_a: tuple[int, ...], frag_b: tuple[int, ...]) -> float:
-    nums_a = [int(mol.GetAtomWithIdx(int(idx)).GetAtomicNum()) for idx in frag_a]
-    nums_b = [int(mol.GetAtomWithIdx(int(idx)).GetAtomicNum()) for idx in frag_b]
-    return fragment_vdw_gap(nums_a, nums_b)
+    return Chem, AllChem, rdBase
 
 
 def _pack_rdkit_fragments(coords: np.ndarray, mol: Any, chem: Any) -> np.ndarray:
     frags = [tuple(int(i) for i in frag) for frag in chem.GetMolFrags(mol)]
     if len(frags) <= 1:
         return coords
-    packed = np.array(coords, dtype=float, copy=True)
-    cursor = 0.0
-    for frag_i, indices in enumerate(frags):
-        idx_arr = np.asarray(indices, dtype=int)
-        local = packed[idx_arr] - packed[idx_arr].mean(axis=0)
-        rad = float(np.linalg.norm(local, axis=1).max()) if len(indices) else 0.0
-        local[:, 0] += cursor + rad
-        packed[idx_arr] = local
-        gap = _fragment_vdw_gap(mol, indices, frags[frag_i + 1]) if frag_i + 1 < len(frags) else 0.0
-        cursor += 2.0 * rad + gap
-    packed -= packed.mean(axis=0)
-    return packed
+    atomic_nums = [int(atom.GetAtomicNum()) for atom in mol.GetAtoms()]
+    pieces = [(indices, coords[np.asarray(indices, dtype=int)]) for indices in frags]
+    return pack_fragments_along_x(mol.GetNumAtoms(), atomic_nums, pieces)
 
 
 def _prepare_rdkit_mol(
     smiles: str,
     *,
     add_h: bool,
+    chem: Any = None,
+    rd_base: Any = None,
     max_atoms: int = MAX_SMILES_ATOMS,
 ) -> Any:
-    chem, _allchem, rdlogger = _import_rdkit()
-    rdlogger.DisableLog("rdApp.*")
-    text = smiles.strip()
-    if not text:
-        raise ValueError("SMILES string is empty")
-    if len(text) > max_atoms * 16:
-        raise ValueError(f"SMILES length {len(text)} exceeds limit for max_atoms={max_atoms}")
+    if chem is None or rd_base is None:
+        chem, _allchem, rd_base = _import_rdkit()
+    text = validate_smiles_text(smiles, max_atoms=max_atoms)
 
-    parser_params = chem.SmilesParserParams()
-    parser_params.removeHs = False
-    mol = chem.MolFromSmiles(text, parser_params)
-    if mol is None:
-        raise ValueError(f"Invalid SMILES {text!r}")
-    if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
-        raise ValueError(f"SMILES {text!r} contains a wildcard atom; every atom needs an element")
-    if add_h:
-        mol = chem.AddHs(mol)
-    else:
-        remove_params = chem.RemoveHsParameters()
-        remove_params.removeMapped = False
-        mol = chem.RemoveHs(mol, remove_params)
+    with rd_base.BlockLogs():
+        parser_params = chem.SmilesParserParams()
+        parser_params.removeHs = False
+        mol = chem.MolFromSmiles(text, parser_params)
+        if mol is None:
+            raise ValueError(f"Invalid SMILES {text!r}")
+        if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
+            raise ValueError(
+                f"SMILES {text!r} contains a wildcard atom; every atom needs an element"
+            )
+        if add_h:
+            mol = chem.AddHs(mol)
     if mol.GetNumAtoms() > max_atoms:
         raise ValueError(
             f"SMILES {text[:40]!r} expands to {mol.GetNumAtoms()} atoms, "
@@ -124,25 +79,18 @@ def embed_with_rdkit(
     seed: int,
     add_h: bool,
     to_geometry: ToGeometry,
-    mol: Any | None = None,
+    spin: int | None = None,
 ) -> list[Geometry]:
-    """Embed ``n_conf`` conformers with RDKit ETKDGv3.
-
-    ``to_geometry`` is the shared constructor from :mod:`famex.embed.api`.
-    It is passed in so this module can stay free of a circular import.
-    """
-    chem, allchem, _rdlogger = _import_rdkit()
-    active_mol = mol if mol is not None else _prepare_rdkit_mol(smiles, add_h=add_h)
-    if active_mol.GetNumAtoms() > MAX_SMILES_ATOMS:
-        raise ValueError(
-            f"Molecule has {active_mol.GetNumAtoms()} atoms, exceeding max_atoms={MAX_SMILES_ATOMS}"
-        )
-
+    """Embed ``n_conf`` conformers with RDKit ETKDGv3."""
+    chem, allchem, rd_base = _import_rdkit()
+    active_mol = _prepare_rdkit_mol(smiles, add_h=add_h, chem=chem, rd_base=rd_base)
     params = allchem.ETKDGv3()
-    params.randomSeed = int(seed % _RDKIT_MAX_SEED)
+    seed_span = max(1, _RDKIT_MAX_SEED - max(int(n_conf), 1))
+    params.randomSeed = int(seed % seed_span)
     params.numThreads = 1
     params.enableSequentialRandomSeeds = True
-    conf_ids = list(allchem.EmbedMultipleConfs(active_mol, numConfs=int(n_conf), params=params))
+    with rd_base.BlockLogs():
+        conf_ids = list(allchem.EmbedMultipleConfs(active_mol, numConfs=int(n_conf), params=params))
     text = smiles.strip()
     if not conf_ids:
         raise RuntimeError(
@@ -154,17 +102,17 @@ def embed_with_rdkit(
             f"RDKit ETKDGv3 produced {len(conf_ids)} conformer(s) for {text!r}; requested {n_conf}"
         )
 
-    charge, multiplicity = _charge_and_multiplicity(active_mol)
+    charge = int(sum(atom.GetFormalCharge() for atom in active_mol.GetAtoms()))
     elements = [atom.GetSymbol() for atom in active_mol.GetAtoms()]
     maps = [int(atom.GetAtomMapNum()) for atom in active_mol.GetAtoms()]
-    bonds = [
-        list(bond_key(int(bond.GetBeginAtomIdx()), int(bond.GetEndAtomIdx())))
-        for bond in active_mol.GetBonds()
-    ]
-    bonds.sort()
+    isotopes = [int(atom.GetIsotope()) for atom in active_mol.GetAtoms()]
+    bonds = serialize_bonds(
+        (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) for bond in active_mol.GetBonds()
+    )
+
     geometries: list[Geometry] = []
     for conf_id in conf_ids:
-        coords = _conformer_coordinates(active_mol, conf_id)
+        coords = np.asarray(active_mol.GetConformer(int(conf_id)).GetPositions(), dtype=float)
         if not np.isfinite(coords).all():
             raise RuntimeError(f"RDKit ETKDGv3 produced non-finite coordinates for SMILES {text!r}")
         coords = _pack_rdkit_fragments(coords, active_mol, chem)
@@ -172,11 +120,12 @@ def embed_with_rdkit(
             to_geometry(
                 text,
                 charge,
-                multiplicity,
                 elements,
                 coords,
-                maps,
+                atom_maps=maps,
+                spin=spin,
                 bonds=bonds,
+                isotopes=isotopes,
             )
         )
     return geometries

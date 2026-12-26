@@ -31,7 +31,7 @@ dependencies = [
     "click>=8.0.0",
     "requests>=2.25.0",
     "sella>=2.6.0",
-    "libmolsymm>=2.0.0",
+    "libmolsymm>=3.3.0",
 ]
 
 [project.optional-dependencies]
@@ -44,7 +44,7 @@ pet = ["upet"]
 smiles = ["pysmiles>=1.1.0"]
 rdkit = ["rdkit>=2023.9.1"]
 # orb-models 0.7.0 adds OrbMol-v2 and requires Python 3.12+.
-orb = ["orb-models>=0.7.0; python_version>='3.12'"]
+orb = ["orb-models>=0.7.0"]
 tblite = ["tblite"]
 pyscf = ["pyscf>=2.4.0", "pyscf-dispersion"]
 docs = [
@@ -59,7 +59,6 @@ dev = [
     "mypy>=1.0.0",
     "scipy-stubs>=1.14.0; python_version>='3.12'",
     "types-requests>=2.25.0",
-    "types-tqdm>=4.66.0",
     "types-psutil>=5.9.0",
     "pysmiles>=1.1.0",
 ]
@@ -77,7 +76,7 @@ Issues = "https://github.com/rlaplaza-lab/famex/issues"
 include = ["famex*"]
 
 [tool.setuptools.package-data]
-famex = ["py.typed", "*.json", "embed/*.json"]
+famex = ["py.typed"]
 "famex.embed" = ["*.json"]
 
 [tool.pytest.ini_options]
@@ -85,7 +84,7 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
-addopts = "-v --tb=short"
+addopts = "-v --tb=short --strict-markers"
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "integration: marks tests as integration tests",
@@ -101,7 +100,6 @@ omit = [
     "*/dist/*",
     "*/.*egg-info/*",
     "*/examples/*",
-    "*/example_utils/*",
 ]
 branch = true
 
@@ -121,7 +119,7 @@ precision = 2
 show_missing = true
 skip_covered = false
 skip_empty = false
-fail_under = 70
+fail_under = 85
 
 [tool.ruff]
 line-length = 100
@@ -138,34 +136,67 @@ exclude = [
 
 [tool.ruff.lint]
 select = [
-    "E",  # pycodestyle errors
-    "W",  # pycodestyle warnings
-    "F",  # pyflakes
-    "I",  # isort
-    "N",  # pep8-naming
-    "UP", # pyupgrade
-    "B",  # flake8-bugbear
-    "C4", # flake8-comprehensions
-    "PIE", # flake8-pie
-    "SIM", # flake8-simplify
-    "D",  # pydocstyle
+    "E",       # pycodestyle errors
+    "W",       # pycodestyle warnings
+    "F",       # pyflakes
+    "I",       # isort
+    "N",       # pep8-naming
+    "UP",      # pyupgrade
+    "B",       # flake8-bugbear
+    "C4",      # flake8-comprehensions
+    "PIE",     # flake8-pie
+    "SIM",     # flake8-simplify
+    "D",       # pydocstyle
+    "FA",      # flake8-future-annotations
+    "G004",    # logging-f-string
+    "ISC003",  # explicit-string-concatenation
+    "LOG",     # flake8-logging
+    "PGH004",  # blanket-noqa
+    "T10",     # flake8-debugger
+    "S101",    # assert in production code (allowed in tests/examples)
+    "ERA001",  # commented-out-code
+    "PERF401", # manual-list-comprehension
+    "PERF403", # manual-dict-comprehension
+    "PLE",     # pylint errors
+    "PLR1711", # useless-return
+    "PLR1714", # repeated-equality-comparison
+    "PLR1730", # if-stmt-min-max
+    "PLR5501", # collapsible-else-if
+    "PLW2901", # redefined-loop-name
+    "RET505",  # superfluous-else-return
+    "FURB105", # print-empty-string
+    "FURB110", # if-exp-instead-of-or-operator
+    "FURB136", # if-expr-min-max
+    "FURB168", # isinstance-type-none
+    "FURB171", # single-item-membership-test
+    "RUF005",  # collection-literal-concatenation
+    "RUF013",  # implicit-optional
+    "RUF015",  # unnecessary-iterable-allocation-for-first-element
+    "RUF019",  # unnecessary-key-check
+    "RUF022",  # unsorted-dunder-all
+    "RUF034",  # useless-if-else
+    "RUF059",  # unused-unpacked-variable
+    "RUF100",  # unused-noqa
 ]
 ignore = [
-    "E501",  # line too long (handled by ruff format)
-    "E203",  # whitespace before ':' (formatter compatibility)
-    "B904",  # raise without from (allow for now)
-    "N806",  # variable names like kT, OptClass are intentional (physics/CS conventions)
-    "SIM102",  # nested ifs are sometimes clearer than combined conditions
-    "SIM105",  # contextlib.suppress is not always clearer than try-except-pass
-    "SIM108",  # ternary operators are not always clearer than if-else blocks
-    "D100",  # Missing docstring in public module
-    "D101",  # Missing docstring in public class
-    "D102",  # Missing docstring in public method
-    "D103",  # Missing docstring in public function
-    "D104",  # Missing docstring in public package
-    "D105",  # Missing docstring in magic method
-    "D107",  # Missing docstring in __init__
+    "E501",   # line too long (handled by ruff format)
+    "E203",   # whitespace before ':' (formatter compatibility)
+    "N806",   # variable names like kT, OptClass are intentional (physics/CS conventions)
+    "SIM102", # nested ifs are sometimes clearer than combined conditions
+    "SIM105", # contextlib.suppress is not always clearer than try-except-pass
+    "SIM108", # ternary operators are not always clearer than if-else blocks
+    "D100",   # Missing docstring in public module
+    "D101",   # Missing docstring in public class
+    "D102",   # Missing docstring in public method
+    "D103",   # Missing docstring in public function
+    "D104",   # Missing docstring in public package
+    "D105",   # Missing docstring in magic method
+    "D107",   # Missing docstring in __init__
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+"examples/*" = ["S101"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "numpy"  # Standardize on NumPy-style docstrings
@@ -217,7 +248,6 @@ module = [
     "metatomic_torchsim",
     "torch_sim",
     "torch_sim.*",
-    "tqdm.*",
     "torch.*",
     "scipy.*",
     "psutil.*",

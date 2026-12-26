@@ -1,41 +1,58 @@
-"""Shared HTTP download helpers for FAMEX."""
+"""Shared HTTPS fetch helpers with SSRF protection and DNS public-IP pinning."""
 
 from __future__ import annotations
 
 import contextlib
+import datetime
+import email.utils
 import ipaddress
+import socket
+import sys
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.util import connection as urllib3_connection
+from urllib3.util.timeout import _DEFAULT_TIMEOUT as _URLLIB3_DEFAULT_TIMEOUT
 
 from famex.core.exceptions import DownloadError
 from famex.utils.device import BYTES_PER_MB
+from famex.utils.validation import require_non_negative_float, require_positive_float
 
 USER_AGENT = "famex (https://github.com/rlaplaza-lab/famex)"
-DEFAULT_TIMEOUT_S = 60.0
-DEFAULT_MAX_BYTES = 512 * BYTES_PER_MB
-DEFAULT_MAX_TOTAL_SECONDS = 1800.0
+DEFAULT_TIMEOUT_S = 30.0
+DEFAULT_MAX_BYTES = 16 * BYTES_PER_MB
+DEFAULT_MAX_TOTAL_SECONDS = 120.0
+RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 4.0)
+TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
 _STREAM_CHUNK_SIZE = 65536
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
-RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 4.0)
-TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
-_ALLOWED_SCHEMES = frozenset({"http", "https"})
+_MIN_REQUEST_TIMEOUT_S = 0.001
+_RETRY_AFTER_CAP_S = 60.0
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
-def redact_url_for_display(url: str) -> str:
+def redact_url_for_display(url: object) -> str:
     """Strip credentials, query parameters, and fragments before logging/storing."""
+    if not isinstance(url, str):
+        return "<invalid-url>"
     try:
         parsed = urlparse(url)
+        port = parsed.port
     except ValueError:
         return "<invalid-url>"
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    netloc = f"{host}:{port}" if port else host
     return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
 
 
@@ -57,44 +74,19 @@ def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
 def _decode_numeric_ipv4(hostname: str) -> tuple[ipaddress.IPv4Address | None, bool]:
     """Detect shorthand, octal, hex, or integer IPv4 literals accepted by OS resolvers."""
     parts = hostname.split(".")
-    if not (1 <= len(parts) <= 4):
-        return None, False
-    for part in parts:
-        if not part:
-            return None, False
-        if part.startswith(("0x", "0X")):
-            if len(part) < 3 or not all(ch in "0123456789abcdefABCDEF" for ch in part[2:]):
-                return None, False
-        elif not part.isdigit():
-            return None, False
-
-    vals: list[int] = []
-    for part in parts:
-        try:
-            if part.startswith(("0x", "0X")):
-                vals.append(int(part, 16))
-            elif len(part) > 1 and part.startswith("0"):
-                vals.append(int(part, 8))
-            else:
-                vals.append(int(part, 10))
-        except ValueError:
-            return None, True
-
-    addr: int | None = None
-    if len(vals) == 1 and 0 <= vals[0] <= 0xFFFFFFFF:
-        addr = vals[0]
-    elif len(vals) == 2 and 0 <= vals[0] <= 0xFF and 0 <= vals[1] <= 0xFFFFFF:
-        addr = (vals[0] << 24) | vals[1]
-    elif (
-        len(vals) == 3 and 0 <= vals[0] <= 0xFF and 0 <= vals[1] <= 0xFF and 0 <= vals[2] <= 0xFFFF
+    if not (1 <= len(parts) <= 4) or not all(
+        part
+        and (
+            part.isdigit()
+            or (part.startswith(("0x", "0X")) and len(part) > 2 and set(part[2:]) <= _HEX_DIGITS)
+        )
+        for part in parts
     ):
-        addr = (vals[0] << 24) | (vals[1] << 16) | vals[2]
-    elif len(vals) == 4 and all(0 <= v <= 0xFF for v in vals):
-        addr = (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
-
-    if addr is None:
+        return None, False
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(hostname)), True
+    except OSError:
         return None, True
-    return ipaddress.IPv4Address(addr), True
 
 
 def _classify_non_public_host(raw_hostname: str) -> tuple[str, str | None]:
@@ -110,69 +102,159 @@ def _classify_non_public_host(raw_hostname: str) -> tuple[str, str | None]:
     except ValueError:
         ip_obj = None
     if ip_obj is not None:
-        if _is_non_public_ip(ip_obj):
-            return hostname, "non-public IP"
-        return hostname, None
+        return hostname, ("non-public IP" if _is_non_public_ip(ip_obj) else None)
     if ":" not in hostname:
         decoded_v4, is_numeric_v4 = _decode_numeric_ipv4(hostname)
         if is_numeric_v4:
             if decoded_v4 is None:
                 return hostname, "invalid IP literal"
-            if _is_non_public_ip(decoded_v4):
-                return hostname, "non-public IP"
-            return hostname, "non-canonical IP literal"
+            return hostname, (
+                "non-public IP" if _is_non_public_ip(decoded_v4) else "non-canonical IP literal"
+            )
     return hostname, None
 
 
-def _validate_http_url(
-    url: str,
-    *,
-    forbid_private_redirect: bool = False,
-    forbid_private_host: bool = False,
-) -> None:
-    if not isinstance(url, str) or not url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
-        raise ValueError(
-            f"Unsupported URL {url!r}; only http and https URLs with a host are allowed"
-        )
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in _ALLOWED_SCHEMES or not parsed.hostname:
-        raise ValueError(
-            f"Unsupported URL {url!r}; only http and https URLs with a host are allowed"
-        )
-    if forbid_private_redirect or forbid_private_host:
-        hostname, issue = _classify_non_public_host(parsed.hostname)
-        if issue is not None:
-            action = "redirect to" if forbid_private_redirect else "request to"
-            raise DownloadError(f"Refusing {action} {issue} {hostname!r}")
+def _resolve_public_addrinfos(
+    hostname: str,
+    port: int | None = None,
+) -> list[Any]:
+    """Resolve ``hostname`` once and verify every returned IP address is public."""
+    _, host_issue = _classify_non_public_host(hostname)
+    if host_issue is not None:
+        raise DownloadError(f"Refusing request to {host_issue} {hostname!r}")
+
+    family = urllib3_connection.allowed_gai_family()
+    infos = socket.getaddrinfo(hostname, port, family, socket.SOCK_STREAM)
+    validated: list[Any] = []
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_non_public_ip(ip_obj):
+            raise DownloadError(f"Refusing request to host {hostname!r} resolving to non-public IP")
+        validated.append(info)
+    return validated
+
+
+def _connect_pinned_public_socket(conn: Any) -> socket.socket:
+    """Open a TCP socket using a single DNS resolution with public-IP pinning (no TOCTOU)."""
+    dns_host = getattr(conn, "_dns_host", conn.host)
+    try:
+        infos = _resolve_public_addrinfos(dns_host, conn.port)
+    except DownloadError:
+        raise
+    except socket.gaierror as exc:
+        raise NameResolutionError(conn.host, conn, exc) from exc
+
+    last_err: OSError | None = None
+    last_timeout_err: TimeoutError | None = None
+    global_default_timeout = socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
+    for af, socktype, proto, _canonname, sockaddr in infos:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            urllib3_connection._set_socket_options(sock, conn.socket_options)
+            if (
+                conn.timeout is not global_default_timeout
+                and conn.timeout is not _URLLIB3_DEFAULT_TIMEOUT
+            ):
+                sock.settimeout(conn.timeout)
+            if conn.source_address:
+                sock.bind(conn.source_address)
+            sock.connect(sockaddr)
+            sys.audit("http.client.connect", conn, conn.host, conn.port)
+            return sock
+        except TimeoutError as exc:
+            last_timeout_err = last_err = exc
+        except OSError as exc:
+            last_err = exc
+        if sock is not None:
+            sock.close()
+
+    if last_timeout_err is not None and last_err is last_timeout_err:
+        raise ConnectTimeoutError(
+            conn, f"Connection to {conn.host} timed out. (connect timeout={conn.timeout})"
+        ) from last_timeout_err
+    if last_err is not None:
+        raise NewConnectionError(
+            conn, f"Failed to establish a new connection: {last_err}"
+        ) from last_err
+    raise NewConnectionError(conn, f"No valid public addresses resolved for {conn.host}")
+
+
+class _PublicIPHTTPSConnection(HTTPSConnection):
+    def _new_conn(self) -> socket.socket:
+        return _connect_pinned_public_socket(self)
+
+
+class _PublicIPHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _PublicIPHTTPSConnection
+
+
+class _PinnedPublicHTTPSAdapter(HTTPAdapter):
+    """Requests HTTPAdapter enforcing connection-time public-IP DNS pinning for HTTPS."""
+
+    _POOLS = {"https": _PublicIPHTTPSConnectionPool}
+
+    def init_poolmanager(
+        self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any
+    ) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = dict(self._POOLS)
+
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        manager.pool_classes_by_scheme = dict(self._POOLS)
+        return manager
+
+
+def _parse_retry_after_seconds(raw: str) -> float | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        delay = float(stripped)
+        return delay if delay > 0.0 else None
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(stripped)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    delta = (dt - datetime.datetime.now(datetime.UTC)).total_seconds()
+    return delta if delta > 0.0 else None
 
 
 def validate_https_public_url(
     url: str,
     *,
-    context_label: str,
+    context_label: str = "resource",
     is_redirect: bool = False,
 ) -> None:
-    """Validate that ``url`` is an HTTPS URL without credentials or private/loopback hosts."""
+    """Validate that ``url`` is an HTTPS URL without credentials or non-public hosts."""
     kind = "redirect" if is_redirect else "URL"
+    if not isinstance(url, str) or not url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise DownloadError(f"Malformed {kind} while downloading {context_label}")
     try:
         parsed = urlparse(url)
+        _ = parsed.port
     except ValueError as exc:
         raise DownloadError(f"Malformed {kind} while downloading {context_label}") from exc
 
+    display = redact_url_for_display(url)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
-        if is_redirect:
-            raise DownloadError(
-                f"Refusing non-HTTPS redirect while downloading {context_label}: "
-                f"{redact_url_for_display(url)}"
-            )
-        raise DownloadError(
-            f"Refusing to download {context_label} from non-HTTPS URL: "
-            f"{redact_url_for_display(url)}"
+        action = (
+            f"non-HTTPS redirect while downloading {context_label}"
+            if is_redirect
+            else f"to download {context_label} from non-HTTPS URL"
         )
-
+        raise DownloadError(f"Refusing {action}: {display}")
     if parsed.username is not None or parsed.password is not None:
         raise DownloadError(f"Refusing {kind} with embedded credentials for {context_label}")
-
     hostname, issue = _classify_non_public_host(parsed.hostname)
     if issue is not None:
         raise DownloadError(
@@ -186,101 +268,71 @@ def _close_response(response: Any) -> None:
         close()
 
 
-def _check_content_length(response: Any, display_url: str, max_bytes: int) -> None:
-    headers = getattr(response, "headers", None)
-    if isinstance(headers, Mapping):
-        raw_length = headers.get("Content-Length") or headers.get("content-length")
-        if isinstance(raw_length, (int, str)):
-            try:
-                content_length = int(raw_length)
-            except ValueError:
-                content_length = None
-            if content_length is not None and content_length > max_bytes:
-                _close_response(response)
-                raise DownloadError(
-                    f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
-                )
-
-
-def _wrap_streaming_max_bytes(
-    response: Any,
-    url: str,
-    max_bytes: int,
-    *,
-    deadline: float | None = None,
-) -> Callable[..., Iterator[Any]] | None:
-    """Enforce ``max_bytes`` and ``deadline`` chunk-by-chunk without buffering in RAM."""
-    display_url = redact_url_for_display(url)
-    _check_content_length(response, display_url, max_bytes)
-
-    raw_iter_content = getattr(response, "iter_content", None)
-    if not callable(raw_iter_content):
-        content = getattr(response, "content", None)
-        if isinstance(content, (bytes, bytearray)):
-            if len(content) > max_bytes:
-                _close_response(response)
-                raise DownloadError(
-                    f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
-                )
-            return None
-        text = getattr(response, "text", None)
-        if isinstance(text, str) and len(text.encode("utf-8")) > max_bytes:
-            _close_response(response)
-            raise DownloadError(
-                f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
-            )
-        return None
-
-    def _guarded_iter_content(chunk_size: int = _STREAM_CHUNK_SIZE, **kwargs: Any) -> Iterator[Any]:
-        total = 0
-        try:
-            for chunk in raw_iter_content(chunk_size=chunk_size, **kwargs):
-                if deadline is not None and time.monotonic() > deadline:
-                    raise DownloadError(f"Timed out while streaming response from {display_url}")
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > max_bytes:
-                    raise DownloadError(
-                        f"Response from {display_url} exceeds maximum allowed size of "
-                        f"{max_bytes} bytes"
-                    )
-                yield chunk
-        except Exception:
-            _close_response(response)
-            raise
-
-    with contextlib.suppress(AttributeError):
-        response.iter_content = _guarded_iter_content
-    return _guarded_iter_content
-
-
 def _enforce_max_bytes(
     response: Any,
     url: str,
-    max_bytes: int,
+    max_bytes: int | None,
     *,
     deadline: float | None = None,
 ) -> None:
-    guarded = _wrap_streaming_max_bytes(response, url, max_bytes, deadline=deadline)
-    if guarded is None:
-        return
-    body = b"".join(guarded(chunk_size=_STREAM_CHUNK_SIZE))
-    is_real_response = isinstance(response, requests.Response)
-    if is_real_response:
+    """Read ``response`` incrementally, enforcing optional ``max_bytes`` and ``deadline``."""
+    display_url = redact_url_for_display(url)
+    too_large_msg = (
+        f"Response from {display_url} exceeds maximum allowed size of {max_bytes} bytes"
+        if max_bytes is not None
+        else ""
+    )
+
+    if max_bytes is not None:
+        headers = getattr(response, "headers", None)
+        raw_length = headers.get("Content-Length") if headers is not None else None
+        if isinstance(raw_length, (int, str)):
+            with contextlib.suppress(ValueError):
+                if int(raw_length) > max_bytes:
+                    _close_response(response)
+                    raise DownloadError(too_large_msg)
+
+    parts: list[bytes] = []
+    total = 0
+    try:
+        for chunk in response.iter_content(chunk_size=_STREAM_CHUNK_SIZE):
+            if deadline is not None and time.monotonic() > deadline:
+                raise DownloadError(f"Timed out while streaming response from {display_url}")
+            if not chunk:
+                continue
+            chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+            total += len(chunk_bytes)
+            if max_bytes is not None and total > max_bytes:
+                raise DownloadError(too_large_msg)
+            parts.append(chunk_bytes)
+    finally:
         _close_response(response)
-        response._content = body
-        response._content_consumed = True
+
+    body = b"".join(parts)
+    if isinstance(response, requests.Response):
+        resp_any: Any = response
+        resp_any._content = body
+        resp_any._content_consumed = True
     else:
         with contextlib.suppress(AttributeError):
             response._content = body
 
 
 def create_session(*, user_agent: str = USER_AGENT) -> requests.Session:
-    """Return a ``requests.Session`` with the FAMEX User-Agent."""
+    """Return a ``requests.Session`` with the FAMEX User-Agent and HTTPS public-IP pinning."""
     session = requests.Session()
+    session.mount("https://", _PinnedPublicHTTPSAdapter())
     session.headers["User-Agent"] = user_agent
     return session
+
+
+def _remaining_or_timeout(deadline: float | None, timeout_msg: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DownloadError(timeout_msg)
+    return remaining
 
 
 def get_with_retries(
@@ -293,151 +345,102 @@ def get_with_retries(
     retry_delays: Sequence[float] = RETRY_DELAYS_S,
     allow_redirects: bool = False,
     max_bytes: int | None = DEFAULT_MAX_BYTES,
-    stream: bool = False,
+    context_label: str | None = None,
 ) -> requests.Response:
-    """GET ``url`` with retries on transient status codes and transport errors."""
-    _validate_http_url(url, forbid_private_host=True)
+    """HTTPS GET ``url`` with SSRF checks, redirect validation, and transient retries."""
+    label = context_label or "resource"
+    validate_https_public_url(url, context_label=label, is_redirect=False)
     if max_bytes is not None and max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
+    timeout = require_positive_float("timeout", timeout)
+    max_total_seconds = require_non_negative_float("max_total_seconds", max_total_seconds)
 
     owns_session = session is None
-    keep_session_open = False
     active = session if session is not None else create_session()
     retry_codes = frozenset(retry_status_codes)
     delays: tuple[float | None, ...] = (*retry_delays, None)
     last_error: requests.RequestException | None = None
-    initial_scheme = urlparse(url).scheme.lower()
     display_initial_url = redact_url_for_display(url)
-    deadline = time.monotonic() + max(timeout, max_total_seconds) if max_total_seconds > 0 else None
+    timeout_msg = (
+        f"Timed out while downloading {context_label}"
+        if context_label is not None
+        else f"Timed out while fetching {display_initial_url}"
+    )
+    deadline = time.monotonic() + max_total_seconds if max_total_seconds > 0 else None
 
     try:
         for delay in delays:
-            if deadline is not None and time.monotonic() > deadline:
-                raise DownloadError(f"Timed out while fetching {display_initial_url}")
+            _remaining_or_timeout(deadline, timeout_msg)
+            effective_delay = delay
             try:
                 current_url = url
+                initial_netloc = urlparse(url).netloc.lower()
                 for _hop in range((_MAX_REDIRECTS if allow_redirects else 0) + 1):
-                    if deadline is not None and time.monotonic() > deadline:
-                        raise DownloadError(f"Timed out while fetching {display_initial_url}")
+                    remaining = _remaining_or_timeout(deadline, timeout_msg)
                     req_timeout = (
-                        min(timeout, max(0.001, deadline - time.monotonic()))
-                        if deadline is not None
+                        min(timeout, max(_MIN_REQUEST_TIMEOUT_S, remaining))
+                        if remaining is not None
                         else timeout
                     )
-                    response = active.get(
-                        current_url,
-                        timeout=req_timeout,
-                        allow_redirects=False,
-                        stream=bool(stream or max_bytes is not None),
-                    )
+                    get_kwargs: dict[str, Any] = {
+                        "timeout": req_timeout,
+                        "allow_redirects": False,
+                        "stream": bool(
+                            allow_redirects or max_bytes is not None or deadline is not None
+                        ),
+                    }
+                    if urlparse(current_url).netloc.lower() != initial_netloc:
+                        get_kwargs["headers"] = {"Authorization": None}
+                    response = active.get(current_url, **get_kwargs)
                     if allow_redirects and response.status_code in _REDIRECT_STATUS_CODES:
-                        location = response.headers.get("Location") or response.headers.get(
-                            "location"
-                        )
+                        headers = getattr(response, "headers", None)
+                        location = headers.get("Location") if headers is not None else None
                         _close_response(response)
                         if not isinstance(location, str) or not location:
                             raise DownloadError(
-                                "Redirect without Location header from "
-                                f"{redact_url_for_display(current_url)}"
+                                f"Redirect without Location header while downloading {label}"
                             )
-                        next_url = urljoin(current_url, location)
-                        try:
-                            _validate_http_url(next_url, forbid_private_redirect=True)
-                        except ValueError as exc:
-                            raise DownloadError(
-                                f"Invalid redirect target {redact_url_for_display(next_url)!r}"
-                            ) from exc
-                        if (
-                            initial_scheme == "https"
-                            and urlparse(next_url).scheme.lower() != "https"
-                        ):
-                            raise DownloadError(
-                                "Refusing HTTPS-to-HTTP redirect to "
-                                f"{redact_url_for_display(next_url)!r}"
-                            )
-                        current_url = next_url
+                        current_url = urljoin(current_url, location)
+                        validate_https_public_url(
+                            current_url, context_label=label, is_redirect=True
+                        )
                         continue
                     break
                 else:
-                    raise DownloadError(f"Too many redirects while fetching {display_initial_url}")
+                    raise DownloadError(f"Too many redirects while downloading {label}")
 
-                if response.status_code not in retry_codes or delay is None:
-                    if stream:
-                        if max_bytes is not None:
-                            _wrap_streaming_max_bytes(
-                                response, current_url, max_bytes, deadline=deadline
-                            )
-                        if owns_session:
-                            orig_close = getattr(response, "close", None)
-
-                            def _close_stream_and_session(
-                                _orig_close: Any = orig_close,
-                            ) -> None:
-                                if callable(_orig_close):
-                                    _orig_close()
-                                active.close()
-
-                            with contextlib.suppress(AttributeError):
-                                response.close = _close_stream_and_session  # type: ignore[method-assign]
-                                keep_session_open = True
-                    elif max_bytes is not None:
+                last_error = None
+                if response.status_code not in retry_codes:
+                    if max_bytes is not None or (
+                        get_kwargs["stream"] and isinstance(response, requests.Response)
+                    ):
                         _enforce_max_bytes(response, current_url, max_bytes, deadline=deadline)
                     return response
+
+                last_status = int(response.status_code)
+                if delay is not None:
+                    headers = getattr(response, "headers", None)
+                    retry_after_raw = headers.get("Retry-After") if headers is not None else None
+                    if isinstance(retry_after_raw, str):
+                        retry_after_s = _parse_retry_after_seconds(retry_after_raw)
+                        if retry_after_s is not None:
+                            effective_delay = max(delay, min(retry_after_s, _RETRY_AFTER_CAP_S))
                 _close_response(response)
+                if delay is None:
+                    raise DownloadError(
+                        f"Failed to GET {display_initial_url}: HTTP {last_status} after retries"
+                    )
             except requests.RequestException as exc:
                 last_error = exc
                 if delay is None:
                     break
-            if delay is not None:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise DownloadError(
-                            f"Timed out while fetching {display_initial_url}"
-                        ) from last_error
-                    time.sleep(min(delay, remaining))
-                else:
-                    time.sleep(delay)
+            if effective_delay is not None:
+                rem = _remaining_or_timeout(deadline, timeout_msg)
+                if rem is not None and rem <= effective_delay:
+                    raise DownloadError(timeout_msg) from last_error
+                time.sleep(effective_delay)
     finally:
-        if owns_session and not keep_session_open:
+        if owns_session:
             active.close()
 
-    detail = f": {last_error}" if last_error is not None else ""
-    raise DownloadError(f"Failed to GET {display_initial_url}{detail}") from last_error
-
-
-def get_https_with_redirects(
-    url: str,
-    *,
-    max_bytes: int,
-    context_label: str,
-    session: requests.Session | None = None,
-    stream: bool = False,
-) -> requests.Response:
-    """GET an HTTPS URL following up to ``_MAX_REDIRECTS`` validated HTTPS-only hops."""
-    validate_https_public_url(url, context_label=context_label, is_redirect=False)
-    current_url = url
-    for _hop in range(_MAX_REDIRECTS + 1):
-        response = get_with_retries(
-            current_url,
-            session=session,
-            max_bytes=max_bytes,
-            stream=stream,
-        )
-        status_code = getattr(response, "status_code", None)
-        if isinstance(status_code, int) and status_code in _REDIRECT_STATUS_CODES:
-            headers = getattr(response, "headers", None)
-            location = None
-            if headers is not None and hasattr(headers, "get"):
-                location = headers.get("Location") or headers.get("location")
-            _close_response(response)
-            if not isinstance(location, str) or not location:
-                raise DownloadError(
-                    f"Redirect without Location header while downloading {context_label}"
-                )
-            next_url = urljoin(current_url, location)
-            validate_https_public_url(next_url, context_label=context_label, is_redirect=True)
-            current_url = next_url
-            continue
-        return response
-    raise DownloadError(f"Too many redirects while downloading {context_label}")
+    raise DownloadError(f"Failed to GET {display_initial_url}: {last_error}") from last_error

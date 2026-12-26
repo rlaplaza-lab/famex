@@ -1,9 +1,4 @@
-"""Symmetry handling for thermochemistry and force/Hessian projection.
-
-When neither a symmetry number nor a point group is supplied, libmolsymm
-(``molsymm``) detects σ from the geometry. With libmolsymm 2.0+, the same
-detection drives optional force and Hessian symmetrization.
-"""
+"""Symmetry handling for thermochemistry, force/Hessian projection, and symmetry-reduced FD."""
 
 from __future__ import annotations
 
@@ -18,312 +13,252 @@ from ase import Atoms
 from numpy.typing import NDArray
 
 from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
-from famex.utils.hessian_ops import symmetrize_hessian
-from famex.utils.kabsch import kabsch_transform
+from famex.analysis.utils import (
+    atom_indices_to_dofs,
+    evaluate_batch_forces,
+    unconstrained_atoms_copy,
+)
+from famex.utils.hessian_ops import center_of_mass, max_hessian_asymmetry, symmetrize_hessian
+from famex.utils.kabsch import proper_rotation_about_origin
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import (
+    require_non_periodic,
+    require_positive_float,
+    require_positive_int,
+)
 
 __all__ = [
     "MolecularSymmetry",
     "MolecularSymmetryPolicy",
     "SymmetryHandler",
+    "build_symmetry_displacement_set",
     "detect_symmetry_from_atoms",
     "endpoints_share_point_group_axis",
-    "expected_point_group_order",
     "finalize_assembled_hessian",
     "get_point_group_symmetry_number",
     "is_path_workflow",
     "iter_unwrapped_calculators",
     "molecular_symmetry_from_calculator",
-    "project_assembled_hessian",
     "resolve_point_group_and_symmetry_number",
-    "tighten_analysis_if_order_mismatch",
+    "try_symmetry_reduced_fd_hessian",
+    "unique_displaced_atoms",
     "unwrap_symmetry_calculator",
 ]
 
 logger = get_famex_logger(__name__)
 
-# Standard tabulated point groups (kept for backward compatibility; arbitrary axial
-# orders C_n, C_{nv}, C_{nh}, D_n, D_{nh}, D_{nd}, S_{2m} are also parsed analytically).
-POINT_GROUP_SYMMETRY_NUMBERS = {
-    "C1": 1,
-    "Cs": 1,
-    "Ci": 1,
-    "C2": 2,
-    "C3": 3,
-    "C4": 4,
-    "C5": 5,
-    "C6": 6,
-    "C7": 7,
-    "C8": 8,
-    "D2": 4,
-    "D3": 6,
-    "D4": 8,
-    "D5": 10,
-    "D6": 12,
-    "D7": 14,
-    "D8": 16,
-    "C2v": 2,
-    "C3v": 3,
-    "C4v": 4,
-    "C5v": 5,
-    "C6v": 6,
-    "C7v": 7,
-    "C8v": 8,
-    "C2h": 2,
-    "C3h": 3,
-    "C4h": 4,
-    "C5h": 5,
-    "C6h": 6,
-    "C7h": 7,
-    "C8h": 8,
-    "D2h": 4,
-    "D3h": 6,
-    "D4h": 8,
-    "D5h": 10,
-    "D6h": 12,
-    "D7h": 14,
-    "D8h": 16,
-    "D2d": 4,
-    "D3d": 6,
-    "D4d": 8,
-    "D5d": 10,
-    "D6d": 12,
-    "D7d": 14,
-    "D8d": 16,
-    "S4": 2,
-    "S6": 3,
-    "S8": 4,
-    "T": 12,
-    "Th": 12,
-    "Td": 12,
-    "O": 24,
-    "Oh": 24,
-    "Cinfv": 1,
-    "Dinfh": 2,
-    "I": 60,
-    "Ih": 60,
-    "Kh": 1,
+_AXIAL_PG_RE = re.compile(r"^([CDS])(\d+)([vhd]?)$")
+_AXIS_DOT_TOL = 1e-2  # ~8.1 deg angular pre-filter before exact operation verification
+_ZERO_NORM_TOL = 1e-12
+_ORDER_MISMATCH_TIGHTEN_FACTOR = 0.25  # Tolerance tightening factor when molsymm order disagrees
+_PATH_STRATEGIES = frozenset({"neb", "cineb", "growing_string", "gsm", "dhs", "irc", "interpolate"})
+_FIXED_POINT_GROUPS: dict[str, tuple[int, int | None]] = {
+    "C1": (1, 1),
+    "Cs": (1, 2),
+    "Ci": (1, 2),
+    "T": (12, 12),
+    "Td": (12, 24),
+    "Th": (12, 24),
+    "O": (24, 24),
+    "Oh": (24, 48),
+    "I": (60, 60),
+    "Ih": (60, 120),
+    "Cinfv": (1, None),
+    "Dinfh": (2, None),
+    "Kh": (1, None),
 }
 
-_AXIAL_PG_RE = re.compile(r"^([CDS])(\d+)([vhd]?)$")
-_AXIS_DOT_TOL = 1e-2
-_NO_PRINCIPAL_AXIS = frozenset({"C1", "Cs", "Ci", "Cinfv", "Dinfh", "Kh"})
-_PATH_STRATEGIES = frozenset({"neb", "cineb", "growing_string", "gsm", "dhs", "irc", "interpolate"})
+
+_POINT_GROUP_ALIASES: dict[str, str] = {"C1v": "Cs", "C1h": "Cs", "S2": "Ci"}
+_MAX_IUPAC_ATOMIC_NUMBER = 118
+
+
+def _normalize_point_group_symbol(point_group: str) -> str:
+    """Normalize whitespace, infinity glyph, Schoenflies casing, and aliases (e.g. 'c1v' -> 'Cs')."""
+    cleaned = point_group.strip().replace("∞", "inf")
+    normalized = cleaned[0].upper() + cleaned[1:].lower() if cleaned else cleaned
+    return _POINT_GROUP_ALIASES.get(normalized, normalized)
 
 
 def _parse_schoenflies(point_group: str) -> tuple[int, int | None] | None:
     """Return ``(symmetry_number, group_order)`` for a Schoenflies symbol, or ``None``."""
-    pg = point_group.strip()
-    fixed: dict[str, tuple[int, int | None]] = {
-        "C1": (1, 1),
-        "Cs": (1, 2),
-        "Ci": (1, 2),
-        "T": (12, 12),
-        "Td": (12, 24),
-        "Th": (12, 24),
-        "O": (24, 24),
-        "Oh": (24, 48),
-        "I": (60, 60),
-        "Ih": (60, 120),
-        "Cinfv": (1, None),
-        "Dinfh": (2, None),
-        "Kh": (1, None),
-    }
-    if pg in fixed:
-        return fixed[pg]
+    pg = _normalize_point_group_symbol(point_group)
+    if pg in _FIXED_POINT_GROUPS:
+        return _FIXED_POINT_GROUPS[pg]
 
     match = _AXIAL_PG_RE.match(pg)
     if match is None:
         return None
     family, order_str, suffix = match.groups()
     n = int(order_str)
-    if family == "C":
-        if n < 1:
-            return None
+    if family == "C" and n >= 2:
         if suffix == "":
             return (n, n)
-        if n >= 2 and suffix in {"v", "h"}:
+        if suffix in {"v", "h"}:
             return (n, 2 * n)
-        return None
-    if family == "D":
-        if n < 2:
-            return None
+    elif family == "D" and n >= 2:
         if suffix == "":
             return (2 * n, 2 * n)
         if suffix in {"h", "d"}:
             return (2 * n, 4 * n)
-        return None
-    if family == "S":
-        if suffix == "" and n >= 4 and n % 2 == 0:
-            return (n // 2, n)
-        return None
+    elif family == "S" and suffix == "" and n >= 4 and n % 2 == 0:
+        return (n // 2, n)
     return None
 
 
-def expected_point_group_order(point_group: str) -> int | None:
+def _expected_point_group_order(point_group: str) -> int | None:
     """Return exact finite group order ``|G|`` for ``point_group``, or ``None`` if continuous/unknown."""
     parsed = _parse_schoenflies(point_group)
     return parsed[1] if parsed is not None else None
 
 
 def _warn_assumption(message: str, exc: BaseException | None = None) -> None:
-    if exc is not None:
-        message = f"{message} ({exc})"
-    logger.warning("%s", message)
+    logger.warning("%s", f"{message} ({exc})" if exc is not None else message)
 
 
 def get_point_group_symmetry_number(point_group: str) -> int:
     """Get rotational symmetry number σ for any valid Schoenflies point group."""
-    cleaned = point_group.strip()
+    cleaned = _normalize_point_group_symbol(point_group)
     parsed = _parse_schoenflies(cleaned)
     if parsed is not None:
         return parsed[0]
-    msg = (
+    raise ValueError(
         f"Unknown point group: {cleaned}. "
-        f"Known point groups: {list(POINT_GROUP_SYMMETRY_NUMBERS.keys())}"
+        "Expected a Schoenflies symbol (e.g., C1, Cs, Ci, Cnv, Cnh, Dn, Dnh, Dnd, S2m, Td, Oh, Ih, Cinfv, Dinfh)."
     )
-    raise ValueError(msg)
 
 
 def _atomic_numbers(atoms: Atoms) -> list[int]:
     return [int(z) for z in atoms.get_atomic_numbers()]
 
 
-def _positions(atoms: Atoms) -> NDArray[np.float64]:
-    return np.asarray(atoms.get_positions(), dtype=np.float64)
+_ISOTOPE_MASS_BUCKET_SCALE = 4.0  # 0.25 amu isotope mass resolution
+_SYMMETRY_CONSTRAINTS_ATOL = 1e-6  # Å tolerance for symmetry invariance of constraints
 
 
 def _centered_positions(atoms: Atoms) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Return ``(com_centered_positions, com)`` for origin-invariant molsymm calls."""
-    pos = _positions(atoms)
+    pos = np.asarray(atoms.get_positions(), dtype=np.float64)
     if len(pos) == 0:
         return pos, np.zeros(3, dtype=np.float64)
+    com, _ = center_of_mass(pos, np.asarray(atoms.get_masses(), dtype=np.float64))
+    return np.asarray(pos - com, dtype=np.float64), com
+
+
+def _has_consistent_order(analysis: Any) -> bool:
+    exp_order = _expected_point_group_order(str(analysis.point_group))
+    return exp_order is None or int(analysis.order) == exp_order
+
+
+def _isotope_species_numbers(atoms: Atoms) -> list[int]:
+    """Return element numbers, distinguishing isotopes when same-Z atoms differ in mass."""
+    numbers = _atomic_numbers(atoms)
+    if len(numbers) <= 1:
+        return numbers
     masses = np.asarray(atoms.get_masses(), dtype=np.float64)
-    total_mass = float(np.sum(masses))
-    if np.isfinite(total_mass) and total_mass > 0.0:
-        com = np.sum(pos * masses[:, None], axis=0) / total_mass
-    else:
-        com = pos.mean(axis=0)
-    return np.asarray(pos - com, dtype=np.float64), np.asarray(com, dtype=np.float64)
+    buckets = [
+        round(float(m) * _ISOTOPE_MASS_BUCKET_SCALE) if (np.isfinite(m) and m > 0.0) else -1
+        for m in masses
+    ]
+    seen_by_z: dict[int, int] = {}
+    if not any(
+        bucket >= 0 and abs(bucket - seen_by_z.setdefault(z, bucket)) >= 1
+        for z, bucket in zip(numbers, buckets, strict=True)
+    ):
+        return numbers
 
-
-def tighten_analysis_if_order_mismatch(
-    analysis: Any,
-    numbers: list[int],
-    centered: NDArray[np.float64],
-    *,
-    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
-    target_subgroup: str | None = None,
-) -> tuple[Any, bool]:
-    """Retry ``molsymm.analyze`` with tighter primary tolerance when group order mismatches."""
-    pg = str(analysis.point_group)
-    exp_order = expected_point_group_order(pg)
-    if exp_order is None or int(analysis.order) == exp_order:
-        return analysis, True
-    tighter = min(primary * 0.25, DEFAULT_SYMMETRY_TOLERANCE)
-    if tighter < primary:
-        analysis_tight = molsymm.analyze(numbers, centered, primary=tighter)
-        if (
-            target_subgroup
-            and target_subgroup != "C1"
-            and str(analysis_tight.point_group) != target_subgroup
-        ):
-            analysis_tight.select_subgroup(target_subgroup)
-        pg_tight = str(analysis_tight.point_group)
-        exp_tight = expected_point_group_order(pg_tight)
-        if exp_tight is None or int(analysis_tight.order) == exp_tight:
-            return analysis_tight, True
-        return analysis_tight, False
-    return analysis, False
+    used_z = set(numbers)
+    next_tag = _MAX_IUPAC_ATOMIC_NUMBER
+    isotope_tags: dict[tuple[int, int], int] = {}
+    result: list[int] = []
+    for z, bucket in zip(numbers, buckets, strict=True):
+        key = (z, bucket)
+        if key not in isotope_tags:
+            if z not in isotope_tags.values():
+                isotope_tags[key] = z
+            else:
+                while next_tag in used_z and next_tag > 1:
+                    next_tag -= 1
+                if next_tag in used_z:
+                    next_tag = max(used_z, default=_MAX_IUPAC_ATOMIC_NUMBER) + 1
+                isotope_tags[key] = next_tag
+                used_z.add(next_tag)
+        result.append(isotope_tags[key])
+    return result
 
 
 def _analyze_validated(
     atoms: Atoms,
     *,
     primary: float = DEFAULT_SYMMETRY_TOLERANCE,
-) -> Any | None:
+    distinguish_isotopes: bool = False,
+    target_subgroup: str | None = None,
+) -> tuple[Any, NDArray[np.float64]] | None:
     """Run ``molsymm.analyze`` on COM-centered coordinates and verify finite group order."""
-    numbers = _atomic_numbers(atoms)
-    centered, _com = _centered_positions(atoms)
-    analysis = molsymm.analyze(numbers, centered, primary=primary)
-    refined, valid = tighten_analysis_if_order_mismatch(
-        analysis, numbers, centered, primary=primary
+    numbers = _isotope_species_numbers(atoms) if distinguish_isotopes else _atomic_numbers(atoms)
+    centered, com = _centered_positions(atoms)
+    normalized_target = (
+        _normalize_point_group_symbol(target_subgroup) if target_subgroup is not None else None
     )
+
+    def _run_analysis(tol: float) -> Any:
+        result = molsymm.analyze(numbers, centered, primary=tol)
+        if (
+            normalized_target
+            and normalized_target != "C1"
+            and str(result.point_group) != normalized_target
+        ):
+            result.select_subgroup(normalized_target)
+        return result
+
+    refined = _run_analysis(primary)
+    valid = _has_consistent_order(refined)
+    if not valid:
+        tighter = min(primary * _ORDER_MISMATCH_TIGHTEN_FACTOR, DEFAULT_SYMMETRY_TOLERANCE)
+        if tighter < primary:
+            try:
+                refined = _run_analysis(tighter)
+                valid = _has_consistent_order(refined)
+            except (RuntimeError, ValueError):
+                valid = False
     if not valid:
         pg = str(refined.point_group)
-        exp_order = expected_point_group_order(pg)
         logger.debug(
             "molsymm reported point group %s with inconsistent order %d (expected %s); "
             "treating detection as invalid",
             pg,
             int(refined.order),
-            exp_order,
+            _expected_point_group_order(pg),
         )
         return None
-    return refined
+    return refined, com
 
 
 def detect_symmetry_from_atoms(
     atoms: Atoms,
     *,
     primary: float = DEFAULT_SYMMETRY_TOLERANCE,
+    distinguish_isotopes: bool = True,
 ) -> tuple[int, str]:
-    """Return ``(symmetry_number, point_group)`` via molsymm.
-
-    A failed or inconsistent detection returns ``(1, "C1")``.
-    """
+    """Return ``(symmetry_number, point_group)`` via molsymm, or ``(1, "C1")`` on failure."""
+    require_non_periodic(atoms, "detect_symmetry_from_atoms")
+    primary = require_positive_float("primary", primary)
     if len(atoms) == 0:
         return 1, "C1"
     try:
-        analysis = _analyze_validated(atoms, primary=primary)
-        if analysis is None:
+        validated = _analyze_validated(
+            atoms,
+            primary=primary,
+            distinguish_isotopes=distinguish_isotopes,
+        )
+        if validated is None:
             return 1, "C1"
-        point_group = str(analysis.point_group)
+        analysis, _com = validated
         symmetry_number = int(analysis.symmetry_number)
-        if symmetry_number <= 0:
-            return 1, "C1"
-        return symmetry_number, point_group
-    except (RuntimeError, ValueError, TypeError) as exc:
+        return (symmetry_number, str(analysis.point_group)) if symmetry_number > 0 else (1, "C1")
+    except (RuntimeError, ValueError) as exc:
         _warn_assumption("molsymm symmetry detection failed; assuming C1 symmetry", exc)
         return 1, "C1"
-
-
-def _symmetry_number_via_molsymm(
-    atoms: Atoms,
-    point_group: str,
-    *,
-    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
-) -> int | None:
-    """Query molsymm for the rotational symmetry number of ``point_group``."""
-    try:
-        centered, _com = _centered_positions(atoms)
-        analysis = molsymm.analyze(_atomic_numbers(atoms), centered, primary=primary)
-        if str(analysis.point_group) != point_group:
-            analysis.select_subgroup(point_group)
-        sigma = int(analysis.symmetry_number)
-        return sigma if sigma > 0 else None
-    except (RuntimeError, ValueError, TypeError):
-        return None
-
-
-def _principal_axis_lab(atoms: Atoms, analysis: Any) -> NDArray[np.float64] | None:
-    """Lab-frame Cotton principal axis (+z in analysis frame)."""
-    if str(analysis.point_group) in _NO_PRINCIPAL_AXIS:
-        return None
-
-    centered = _positions(atoms)
-    centered = centered - centered.mean(axis=0)
-    frame = np.asarray(analysis.frame_xyz, dtype=np.float64)
-    frame_centered = frame - frame.mean(axis=0)
-    if frame_centered.shape != centered.shape:
-        return None
-
-    rotation, _translation, _rmsd = kabsch_transform(centered, frame_centered)
-    axis = rotation.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    norm = float(np.linalg.norm(axis))
-    if norm < 1e-12:
-        return None
-    return np.asarray(axis / norm, dtype=np.float64)
 
 
 def _linear_axis_lab(atoms: Atoms) -> NDArray[np.float64] | None:
@@ -332,34 +267,20 @@ def _linear_axis_lab(atoms: Atoms) -> NDArray[np.float64] | None:
     if len(centered) < 2:
         return None
     _u, s, vt = np.linalg.svd(centered, full_matrices=False)
-    if s.size == 0 or float(s[0]) < 1e-12:
+    if s.size == 0 or float(s[0]) < _ZERO_NORM_TOL:
         return None
-    axis = np.asarray(vt[0], dtype=np.float64)
-    norm = float(np.linalg.norm(axis))
-    return np.asarray(axis / norm, dtype=np.float64) if norm >= 1e-12 else None
+    return np.asarray(vt[0], dtype=np.float64)
 
 
-def _convex_blend_preserves_point_group(
-    atoms_a: Atoms,
-    atoms_b: Atoms,
-    pg: str,
-    *,
-    primary: float,
-) -> bool:
-    """Return True if an asymmetric COM-centered blend preserves ``pg`` in the lab frame."""
-    if len(atoms_a) != len(atoms_b):
-        return False
-    numbers_a = _atomic_numbers(atoms_a)
-    if numbers_a != _atomic_numbers(atoms_b):
-        return False
-    centered_a, _com_a = _centered_positions(atoms_a)
-    centered_b, _com_b = _centered_positions(atoms_b)
-    blend = np.asarray(0.63 * centered_a + 0.37 * centered_b, dtype=np.float64)
-    try:
-        molsymm.symmetrize(numbers_a, blend, pg, primary=primary)
-    except (RuntimeError, ValueError, TypeError):
-        return False
-    return True
+def _symmetry_origin_coords(
+    atoms: Atoms, analysis: Any
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return ``(coords_in_symmetry_origin, R_lab_to_cotton)`` for ``analysis``."""
+    centered, _ = _centered_positions(atoms)
+    frame = np.asarray(analysis.frame_xyz, dtype=np.float64)
+    rot = proper_rotation_about_origin(centered - centered.mean(axis=0), frame - frame.mean(axis=0))
+    origin = np.mean(centered - frame @ rot, axis=0)
+    return np.asarray(centered - origin, dtype=np.float64), rot
 
 
 def endpoints_share_point_group_axis(
@@ -370,42 +291,48 @@ def endpoints_share_point_group_axis(
     axis_tol: float = _AXIS_DOT_TOL,
     point_group: str | None = None,
 ) -> bool:
-    """Return True when endpoints share the same non-C1 PG and symmetry orientation."""
-    try:
-        analysis_a = _analyze_validated(atoms_a, primary=primary)
-        analysis_b = _analyze_validated(atoms_b, primary=primary)
-        if analysis_a is None or analysis_b is None:
-            return False
-        if point_group is not None:
-            target_pg = point_group.strip()
-            if str(analysis_a.point_group) != target_pg:
-                analysis_a.select_subgroup(target_pg)
-            if str(analysis_b.point_group) != target_pg:
-                analysis_b.select_subgroup(target_pg)
-    except (RuntimeError, ValueError, TypeError):
+    """Return True when endpoints share the same non-C1 PG, lab orientation, and atom orbits."""
+    numbers_a = _atomic_numbers(atoms_a)
+    if len(atoms_a) != len(atoms_b) or numbers_a != _atomic_numbers(atoms_b):
         return False
+    try:
+        res_a = _analyze_validated(atoms_a, primary=primary, target_subgroup=point_group)
+        res_b = _analyze_validated(atoms_b, primary=primary, target_subgroup=point_group)
+    except (RuntimeError, ValueError):
+        return False
+    if res_a is None or res_b is None:
+        return False
+    analysis_a, analysis_b = res_a[0], res_b[0]
 
     pg = str(analysis_a.point_group)
     if pg in {"C1", "Kh"} or pg != str(analysis_b.point_group):
         return False
 
     if pg in {"Cinfv", "Dinfh"}:
-        lin_a = _linear_axis_lab(atoms_a)
-        lin_b = _linear_axis_lab(atoms_b)
-        if lin_a is None or lin_b is None:
+        axis_a = _linear_axis_lab(atoms_a)
+        axis_b = _linear_axis_lab(atoms_b)
+        if (
+            axis_a is None
+            or axis_b is None
+            or abs(float(np.dot(axis_a, axis_b))) < (1.0 - axis_tol)
+        ):
             return False
-        if abs(float(np.dot(lin_a, lin_b))) < (1.0 - axis_tol):
+
+    coords_a, rot_a = _symmetry_origin_coords(atoms_a, analysis_a)
+    coords_b, _ = _symmetry_origin_coords(atoms_b, analysis_b)
+    op_tol = 2.0 * float(primary)
+    atom_idx = np.arange(len(numbers_a))
+    for op in analysis_a.operations:
+        op_lab = rot_a.T @ np.asarray(op, dtype=np.float64) @ rot_a
+        dists_a = np.linalg.norm((coords_a @ op_lab.T)[:, None, :] - coords_a[None, :, :], axis=2)
+        perm = np.argmin(dists_a, axis=1)
+        if float(np.max(dists_a[atom_idx, perm])) > op_tol:
             return False
-        return _convex_blend_preserves_point_group(atoms_a, atoms_b, pg, primary=primary)
-
-    if pg in {"Cs", "Ci"}:
-        return _convex_blend_preserves_point_group(atoms_a, atoms_b, pg, primary=primary)
-
-    axis_a = _principal_axis_lab(atoms_a, analysis_a)
-    axis_b = _principal_axis_lab(atoms_b, analysis_b)
-    if axis_a is None or axis_b is None:
-        return False
-    return abs(float(np.dot(axis_a, axis_b))) >= (1.0 - axis_tol)
+        if any(numbers_a[i] != numbers_a[int(perm[i])] for i in range(len(numbers_a))):
+            return False
+        if float(np.max(np.linalg.norm(coords_b @ op_lab.T - coords_b[perm], axis=1))) > op_tol:
+            return False
+    return True
 
 
 @dataclass
@@ -418,7 +345,7 @@ class MolecularSymmetryPolicy:
 
 
 class MolecularSymmetry:
-    """Resolve a point group and project forces / Hessians with libmolsymm 2.0."""
+    """Resolve a point group and project forces / Hessians with libmolsymm."""
 
     def __init__(
         self,
@@ -433,57 +360,46 @@ class MolecularSymmetry:
         self.symmetry_number = 1
         self._projection_warned = False
 
-        if not self.policy.enabled:
-            return
-
         structures = atoms_list or []
-        if not structures:
+        for structure in structures:
+            require_non_periodic(structure, "MolecularSymmetry")
+        if not self.policy.enabled or not structures:
             return
+        require_positive_float("primary", self.policy.primary)
 
         symmetrized_positions: list[NDArray[np.float64]] | None = None
         user_pg = self.policy.point_group
         if user_pg is not None:
-            user_pg = user_pg.strip()
+            user_pg = _normalize_point_group_symbol(user_pg)
             if not user_pg:
                 raise ValueError("A point group must be supplied to project the geometry.")
+            if user_pg == "C1":
+                return
+            self.symmetry_number = get_point_group_symmetry_number(user_pg)
+            self.resolved_point_group = user_pg
             symmetrized_positions = [
                 self._compute_symmetrized_positions(atoms, user_pg) for atoms in structures
             ]
-            candidate_first = structures[0].copy()
-            candidate_first.set_constraint()
-            candidate_first.positions = symmetrized_positions[0]
-            self.symmetry_number, self.resolved_point_group = (
-                resolve_point_group_and_symmetry_number(
-                    user_pg,
-                    atoms=candidate_first,
-                    primary=self.policy.primary,
-                    warn_on_fallback=True,
-                )
-            )
         else:
+            # Born-Oppenheimer PES symmetry depends on nuclear charges, not isotopes.
             self.symmetry_number, self.resolved_point_group = detect_symmetry_from_atoms(
-                structures[0], primary=self.policy.primary
+                structures[0],
+                primary=self.policy.primary,
+                distinguish_isotopes=False,
             )
 
         if is_path and len(structures) >= 2:
             if symmetrized_positions is not None:
-                cand_a = structures[0].copy()
-                cand_a.set_constraint()
-                cand_a.positions = symmetrized_positions[0]
-                cand_b = structures[-1].copy()
-                cand_b.set_constraint()
-                cand_b.positions = symmetrized_positions[-1]
+                cand_a = _atoms_from_displacement_geometry(structures[0], symmetrized_positions[0])
+                cand_b = _atoms_from_displacement_geometry(
+                    structures[-1], symmetrized_positions[-1]
+                )
                 shared_axis = endpoints_share_point_group_axis(
-                    cand_a,
-                    cand_b,
-                    primary=self.policy.primary,
-                    point_group=user_pg,
+                    cand_a, cand_b, primary=self.policy.primary, point_group=user_pg
                 )
             else:
                 shared_axis = endpoints_share_point_group_axis(
-                    structures[0],
-                    structures[-1],
-                    primary=self.policy.primary,
+                    structures[0], structures[-1], primary=self.policy.primary
                 )
             if not shared_axis:
                 logger.info(
@@ -491,14 +407,30 @@ class MolecularSymmetry:
                     "point group and principal axis (resolved=%s)",
                     self.resolved_point_group,
                 )
+                self.resolved_point_group = "C1"
+                self.symmetry_number = 1
                 return
 
         if self.resolved_point_group == "C1":
             return
 
         if symmetrized_positions is not None:
+            saved_positions = [atoms.get_positions().copy() for atoms in structures]
             for atoms, positions in zip(structures, symmetrized_positions, strict=True):
                 atoms.set_positions(positions)
+                if not np.allclose(
+                    atoms.get_positions(), positions, atol=_SYMMETRY_CONSTRAINTS_ATOL, rtol=0.0
+                ):
+                    for target_atoms, orig_pos in zip(structures, saved_positions, strict=True):
+                        target_atoms.positions = orig_pos
+                    logger.warning(
+                        "Constraints prevented projecting structure onto point group '%s'; "
+                        "disabling point-group projection.",
+                        self.resolved_point_group,
+                    )
+                    self.resolved_point_group = "C1"
+                    self.symmetry_number = 1
+                    return
 
         self.active = True
         logger.info(
@@ -515,12 +447,7 @@ class MolecularSymmetry:
         primary = self.policy.primary
         centered, com = _centered_positions(atoms)
         try:
-            out = molsymm.symmetrize(
-                _atomic_numbers(atoms),
-                centered,
-                pg,
-                primary=primary,
-            )
+            out = molsymm.symmetrize(_atomic_numbers(atoms), centered, pg, primary=primary)
         except RuntimeError as exc:
             raise ValueError(
                 f"Geometry is not compatible with point group '{pg}' "
@@ -536,8 +463,7 @@ class MolecularSymmetry:
         out = self._symmetrize(atoms, forces=forces_arr, hessian=None)
         if out is None or out.forces is None:
             return forces_arr
-        projected = np.asarray(out.forces, dtype=np.float64)
-        return projected.reshape(-1, 3) if projected.ndim == 1 else projected
+        return np.asarray(out.forces, dtype=np.float64).reshape(-1, 3)
 
     def project_hessian(self, atoms: Atoms, hessian: NDArray[np.floating]) -> NDArray[np.float64]:
         """Project a Cartesian Hessian onto the resolved point group."""
@@ -567,7 +493,7 @@ class MolecularSymmetry:
                 primary=self.policy.primary,
             )
         except RuntimeError as exc:
-            if self.policy.point_group and str(self.policy.point_group).strip():
+            if self.policy.point_group:
                 raise RuntimeError(
                     f"Point-group projection with explicit '{self.resolved_point_group}' "
                     f"failed: {exc}"
@@ -585,29 +511,21 @@ class MolecularSymmetry:
 
 def is_path_workflow(*, target: str | None, strategy: str | None) -> bool:
     """Return True for multi-image path strategies / targets."""
-    if (target or "").strip().lower() == "path":
-        return True
-    return (strategy or "").strip().lower() in _PATH_STRATEGIES
+    return (target or "").strip().lower() == "path" or (
+        strategy or ""
+    ).strip().lower() in _PATH_STRATEGIES
 
 
 def resolve_point_group_and_symmetry_number(
     point_group: str,
     *,
-    atoms: Atoms | None = None,
-    primary: float = DEFAULT_SYMMETRY_TOLERANCE,
     warn_on_fallback: bool = True,
 ) -> tuple[int, str]:
-    """Resolve ``(symmetry_number, point_group)``, falling back to ``molsymm`` then ``C1``."""
+    """Resolve ``(symmetry_number, point_group)``, falling back to ``C1`` for unknown symbols."""
+    normalized = _normalize_point_group_symbol(point_group)
     try:
-        return get_point_group_symmetry_number(point_group), point_group
+        return get_point_group_symmetry_number(normalized), normalized
     except ValueError as exc:
-        fallback_sigma = (
-            _symmetry_number_via_molsymm(atoms, point_group, primary=primary)
-            if atoms is not None
-            else None
-        )
-        if fallback_sigma is not None:
-            return fallback_sigma, point_group
         if warn_on_fallback:
             _warn_assumption(
                 f"Could not determine symmetry number from point group "
@@ -624,14 +542,19 @@ def iter_unwrapped_calculators(calculator: Any | None) -> Iterator[Any]:
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         yield current
-        own_dict = vars(current) if hasattr(current, "__dict__") else {}
-        current = own_dict.get("calculator", getattr(current, "calculator", None))
+        own_dict = getattr(current, "__dict__", {})
+        if "calculator" in own_dict:
+            current = own_dict["calculator"]
+        elif isinstance(getattr(type(current), "calculator", None), property):
+            current = getattr(current, "calculator", None)
+        else:
+            break
 
 
 def molecular_symmetry_from_calculator(calculator: Any | None) -> MolecularSymmetry | None:
     """Return a ``MolecularSymmetry`` attached directly to ``calculator`` or nested wrappers."""
     for current in iter_unwrapped_calculators(calculator):
-        own_dict = vars(current) if hasattr(current, "__dict__") else {}
+        own_dict = getattr(current, "__dict__", {})
         symmetry = own_dict.get("molecular_symmetry")
         if symmetry is None and "calculator" not in own_dict:
             symmetry = getattr(current, "molecular_symmetry", None)
@@ -641,18 +564,13 @@ def molecular_symmetry_from_calculator(calculator: Any | None) -> MolecularSymme
 
 
 def unwrap_symmetry_calculator(calculator: Any) -> Any:
-    """Return ``calculator`` with ``SymmetryCalculatorWrapper`` layers stripped.
-
-    Outer non-symmetry wrappers (such as ``ProfilerCalculatorWrapper``) are
-    preserved around the unwrapped calculator so force-evaluation accounting
-    remains accurate during displaced finite-difference evaluations.
-    """
+    """Return ``calculator`` with ``SymmetryCalculatorWrapper`` layers stripped."""
 
     def _unwrap(current: Any, seen: set[int]) -> Any:
         if current is None or id(current) in seen:
             return current
         seen.add(id(current))
-        own_dict = vars(current) if hasattr(current, "__dict__") else {}
+        own_dict = getattr(current, "__dict__", {})
         if not own_dict:
             return current
         symmetry = own_dict.get("molecular_symmetry")
@@ -672,15 +590,15 @@ def unwrap_symmetry_calculator(calculator: Any) -> Any:
     return _unwrap(calculator, set())
 
 
-def project_assembled_hessian(
+def finalize_assembled_hessian(
     atoms: Atoms,
     hessian: NDArray[np.floating],
     calculator: Any | None = None,
     molecular_symmetry: MolecularSymmetry | None = None,
     indices: Sequence[int] | None = None,
 ) -> NDArray[np.float64]:
-    """Project an assembled Hessian when an active MolecularSymmetry is available."""
-    hessian_arr = np.asarray(hessian, dtype=np.float64)
+    """Symmetrize then project an assembled Hessian when MolecularSymmetry is active."""
+    hessian_arr = symmetrize_hessian(hessian)
     symmetry = molecular_symmetry or molecular_symmetry_from_calculator(calculator)
     if symmetry is None or not symmetry.should_project:
         return hessian_arr
@@ -694,33 +612,13 @@ def project_assembled_hessian(
         if len(idx_list) != n_atoms or set(idx_list) != set(range(n_atoms)):
             return hessian_arr
         if idx_list != list(range(n_atoms)):
-            pos_of_atom = [0] * n_atoms
-            for pos, atom_idx in enumerate(idx_list):
-                pos_of_atom[atom_idx] = pos
-            to_canonical = [3 * pos_of_atom[a] + c for a in range(n_atoms) for c in range(3)]
-            from_canonical = [3 * a + c for a in idx_list for c in range(3)]
+            to_canonical = atom_indices_to_dofs(np.argsort(idx_list).tolist())
+            from_canonical = atom_indices_to_dofs(idx_list)
             canonical = hessian_arr[np.ix_(to_canonical, to_canonical)]
             projected = symmetry.project_hessian(atoms, canonical)
             return np.asarray(projected[np.ix_(from_canonical, from_canonical)], dtype=np.float64)
 
     return symmetry.project_hessian(atoms, hessian_arr)
-
-
-def finalize_assembled_hessian(
-    atoms: Atoms,
-    hessian: NDArray[np.floating],
-    calculator: Any | None = None,
-    molecular_symmetry: MolecularSymmetry | None = None,
-    indices: Sequence[int] | None = None,
-) -> NDArray[np.float64]:
-    """Symmetrize then project an assembled Hessian."""
-    return project_assembled_hessian(
-        atoms,
-        symmetrize_hessian(hessian),
-        calculator=calculator,
-        molecular_symmetry=molecular_symmetry,
-        indices=indices,
-    )
 
 
 class SymmetryHandler:
@@ -732,38 +630,33 @@ class SymmetryHandler:
         point_group: str | None = None,
         atoms: Atoms | None = None,
         warn_on_assumptions: bool = True,
+        symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
     ) -> None:
         """Resolve σ: explicit number, then point group, then molsymm, then C1."""
-        self.warn_on_assumptions = warn_on_assumptions
+        symmetry_tolerance = require_positive_float("symmetry_tolerance", symmetry_tolerance)
         self._symmetry_number = 1
         self._point_group = "C1"
 
         if symmetry_number is not None:
-            if (
-                isinstance(symmetry_number, bool)
-                or not isinstance(symmetry_number, (int, np.integer))
-                or int(symmetry_number) <= 0
-            ):
-                raise ValueError(
-                    f"symmetry_number must be a positive integer, got {symmetry_number!r}"
-                )
-            self._symmetry_number = int(symmetry_number)
-            if point_group is not None:
-                self._point_group = point_group.strip()
+            self._symmetry_number = require_positive_int("symmetry_number", symmetry_number)
+            cleaned_pg = (
+                _normalize_point_group_symbol(point_group) if point_group is not None else ""
+            )
+            if cleaned_pg:
+                self._point_group = cleaned_pg
             elif atoms is not None and len(atoms) > 0:
-                _det_sigma, det_pg = detect_symmetry_from_atoms(atoms)
-                self._point_group = det_pg
+                _, self._point_group = detect_symmetry_from_atoms(atoms, primary=symmetry_tolerance)
             else:
                 self._point_group = "C1" if self._symmetry_number == 1 else "custom"
         elif point_group is not None:
-            cleaned_pg = point_group.strip()
             self._symmetry_number, self._point_group = resolve_point_group_and_symmetry_number(
-                cleaned_pg,
-                atoms=atoms,
+                point_group,
                 warn_on_fallback=warn_on_assumptions,
             )
         elif atoms is not None:
-            self._symmetry_number, self._point_group = detect_symmetry_from_atoms(atoms)
+            self._symmetry_number, self._point_group = detect_symmetry_from_atoms(
+                atoms, primary=symmetry_tolerance
+            )
         elif warn_on_assumptions:
             _warn_assumption(
                 "No symmetry number, point group, or atoms provided. "
@@ -783,3 +676,170 @@ class SymmetryHandler:
             f"SymmetryHandler(symmetry_number={self.symmetry_number}, "
             f"point_group='{self.point_group}')"
         )
+
+
+# ---------------------------------------------------------------------------
+# Symmetry-reduced finite-difference Hessians via libmolsymm DisplacementSet
+# ---------------------------------------------------------------------------
+
+
+class _LabFrameDisplacementSet:
+    """Wrap a COM-centered ``molsymm.DisplacementSet`` to return lab-frame coordinates."""
+
+    def __init__(self, inner: Any, com_offset: NDArray[np.float64]) -> None:
+        self._inner = inner
+        self._offset = np.asarray(com_offset, dtype=np.float64).reshape(1, 3)
+
+    @property
+    def n(self) -> int:
+        return int(self._inner.n)
+
+    def _shift(self, geoms: Sequence[Any]) -> list[NDArray[np.float64]]:
+        return [np.asarray(geom, dtype=np.float64).reshape(-1, 3) + self._offset for geom in geoms]
+
+    @property
+    def plus(self) -> list[NDArray[np.float64]]:
+        return self._shift(self._inner.plus)
+
+    @property
+    def minus(self) -> list[NDArray[np.float64]]:
+        return self._shift(self._inner.minus)
+
+    def hessian_from_gradients(
+        self,
+        g_plus: Sequence[NDArray[np.float64]],
+        g_minus: Sequence[NDArray[np.float64]],
+    ) -> Any:
+        return self._inner.hessian_from_gradients(g_plus, g_minus)
+
+
+def _atoms_from_displacement_geometry(
+    reference: Atoms,
+    geometry: NDArray[np.floating],
+    *,
+    calc: Any | None = None,
+) -> Atoms:
+    """Copy ``reference`` and set positions from a DisplacementSet geometry."""
+    return unconstrained_atoms_copy(reference, positions=geometry, calc=calc)
+
+
+def unique_displaced_atoms(
+    atoms: Atoms,
+    displacement_set: Any,
+    *,
+    calculator: Any | None = None,
+) -> tuple[list[Atoms], list[Atoms]]:
+    """Build ASE Atoms for each plus/minus unique displacement geometry."""
+    calc_source = calculator if calculator is not None else atoms.calc
+    raw_calc = unwrap_symmetry_calculator(calc_source) if calc_source is not None else None
+    return (
+        [
+            _atoms_from_displacement_geometry(atoms, geom, calc=raw_calc)
+            for geom in displacement_set.plus
+        ],
+        [
+            _atoms_from_displacement_geometry(atoms, geom, calc=raw_calc)
+            for geom in displacement_set.minus
+        ],
+    )
+
+
+def build_symmetry_displacement_set(
+    atoms: Atoms,
+    *,
+    delta: float,
+    molecular_symmetry: MolecularSymmetry | None = None,
+    calculator: Any | None = None,
+    indices: list[int] | None = None,
+) -> Any | None:
+    """Return a libmolsymm ``DisplacementSet`` when symmetry-reduced FD applies."""
+    require_non_periodic(atoms, "build_symmetry_displacement_set")
+    step = require_positive_float("delta", delta)
+    symmetry = molecular_symmetry or molecular_symmetry_from_calculator(calculator)
+    if symmetry is None or not symmetry.should_project:
+        return None
+    if indices is not None and list(indices) != list(range(len(atoms))):
+        return None
+
+    primary = float(symmetry.policy.primary)
+    try:
+        validated = _analyze_validated(
+            atoms,
+            primary=primary,
+            distinguish_isotopes=False,
+            target_subgroup=symmetry.resolved_point_group,
+        )
+        if validated is None:
+            return None
+        analysis, com = validated
+        if str(analysis.point_group) == "C1" or int(analysis.order) <= 1:
+            return None
+        displacement_set = analysis.displacements(step=step)
+        return (
+            _LabFrameDisplacementSet(displacement_set, com) if int(displacement_set.n) > 0 else None
+        )
+    except (RuntimeError, ValueError) as exc:
+        logger.debug("libmolsymm DisplacementSet unavailable: %s", exc)
+        return None
+
+
+def _evaluate_symmetry_reduced_hessian_with_asymmetry(
+    atoms: Atoms,
+    displacement_set: Any,
+    *,
+    calculator: Any,
+    batch: bool = False,
+    molecular_symmetry: MolecularSymmetry | None = None,
+) -> tuple[NDArray[np.float64], float | None]:
+    """Evaluate unique ± displacements and return ``(hessian, raw_asymmetry)``."""
+    raw_calculator = unwrap_symmetry_calculator(calculator)
+    plus_atoms, minus_atoms = unique_displaced_atoms(
+        atoms, displacement_set, calculator=None if batch else raw_calculator
+    )
+    n_unique = len(plus_atoms)
+
+    if batch:
+        forces_all = evaluate_batch_forces(plus_atoms + minus_atoms, raw_calculator)
+    else:
+        forces_all = []
+        for displaced in (*plus_atoms, *minus_atoms):
+            forces = np.asarray(displaced.get_forces(), dtype=np.float64)
+            if not np.all(np.isfinite(forces)):
+                raise RuntimeError("Calculator returned non-finite forces at symmetry displacement")
+            forces_all.append(forces)
+    forces_plus, forces_minus = forces_all[:n_unique], forces_all[n_unique:]
+
+    g_plus = [-f.reshape(-1) for f in forces_plus]
+    g_minus = [-f.reshape(-1) for f in forces_minus]
+    raw_hessian = np.asarray(
+        displacement_set.hessian_from_gradients(g_plus, g_minus), dtype=np.float64
+    )
+    raw_asymmetry = max_hessian_asymmetry(raw_hessian)
+    hessian = finalize_assembled_hessian(
+        atoms,
+        raw_hessian,
+        calculator=calculator,
+        molecular_symmetry=molecular_symmetry,
+    )
+    return hessian, raw_asymmetry
+
+
+def try_symmetry_reduced_fd_hessian(
+    atoms: Atoms,
+    *,
+    delta: float,
+    calculator: Any,
+    indices: list[int] | None = None,
+    batch: bool = False,
+    label: str = "Symmetry-reduced FD Hessian",
+) -> tuple[NDArray[np.float64], float | None] | None:
+    """Build and evaluate a symmetry-reduced FD Hessian if applicable; else ``None``."""
+    displacement_set = build_symmetry_displacement_set(
+        atoms, delta=delta, calculator=calculator, indices=indices
+    )
+    if displacement_set is None:
+        return None
+    logger.info("%s: %d unique ± displacements", label, int(displacement_set.n))
+    return _evaluate_symmetry_reduced_hessian_with_asymmetry(
+        atoms, displacement_set, calculator=calculator, batch=batch
+    )

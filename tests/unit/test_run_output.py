@@ -164,60 +164,34 @@ def test_path_default_falls_back_to_optimized_when_trajectory_is_none() -> None:
     assert select_default_frames(result, "path") == [atoms]
 
 
-def test_write_vibrational_modes_security_validation_and_single_constraint_apply(
-    tmp_path: Path,
-) -> None:
-    import numpy as np
+def test_write_run_outputs_with_custom_output_and_special_char_input_dir(tmp_path: Path) -> None:
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    custom_out = tmp_path / "safe_out" / "result.xyz"
+    res = write_run_outputs(
+        {"optimized_atoms": atoms, "optimization_trajectory": [atoms, atoms.copy()]},
+        "/tmp/dir$special/../weird/water",
+        target="minima",
+        strategy="local",
+        output=custom_out,
+        history=True,
+    )
+    assert custom_out.exists()
+    hist_path = custom_out.parent / "water.minima_trajectory.xyz"
+    assert hist_path.exists()
+    assert res.written_paths == [str(custom_out), str(hist_path)]
+
+
+def test_run_output_blocks_traversal_in_public_name_helpers() -> None:
     import pytest
 
-    from famex.io.modes import write_vibrational_modes
+    from famex.utils.path_security import PathSecurityError
 
-    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
-    valid_modes = np.array([[1.0], [0.0], [0.0], [0.0], [0.0], [0.0]])
-    valid_result = {"frequencies": [500.0], "normal_modes": valid_modes}
+    with pytest.raises(PathSecurityError):
+        default_output_name("../../etc/passwd", "minima", "local")
+    with pytest.raises(PathSecurityError):
+        history_output_name("../../etc/passwd", "minima", "local", "opt")
 
-    for bad_prefix in ("../evil_", "sub/dir_", "sub\\dir_", "bad\x00_"):
-        with pytest.raises(ValueError, match="Unsafe filename_prefix"):
-            write_vibrational_modes(
-                atoms, valid_result, tmp_path, filename_prefix=bad_prefix, nframes=3
-            )
+    from famex.io.run_output import _normalize_stem
 
-    for bad_amp in (float("nan"), float("inf"), -0.1, 0.0):
-        with pytest.raises(ValueError, match="amplitude"):
-            write_vibrational_modes(atoms, valid_result, tmp_path, amplitude=bad_amp, nframes=3)
-
-    bad_mode_vec = valid_modes.copy()
-    bad_mode_vec[0, 0] = np.nan
-    with pytest.raises(ValueError, match="non-finite"):
-        write_vibrational_modes(
-            atoms,
-            {"frequencies": [500.0], "normal_modes": bad_mode_vec},
-            tmp_path,
-            nframes=3,
-        )
-
-    with pytest.raises(ValueError, match="does not match"):
-        write_vibrational_modes(
-            atoms,
-            {"frequencies": [500.0], "normal_modes": np.zeros((0, 1)), "indices": []},
-            tmp_path,
-            nframes=3,
-        )
-
-    from ase.constraints import FixAtoms
-
-    calls = 0
-
-    class _CountingFixAtoms(FixAtoms):
-        def adjust_positions(self, atoms: Atoms, new: np.ndarray) -> None:
-            nonlocal calls
-            calls += 1
-            super().adjust_positions(atoms, new)
-
-        def copy(self) -> _CountingFixAtoms:
-            return self
-
-    constrained = atoms.copy()
-    constrained.set_constraint(_CountingFixAtoms(indices=[0]))
-    write_vibrational_modes(constrained, valid_result, tmp_path / "once", nframes=4)
-    assert calls == 4
+    with pytest.raises(ValueError, match="Invalid output stem"):
+        _normalize_stem("foo/.")

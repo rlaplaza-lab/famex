@@ -9,31 +9,27 @@ import pytest
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 from ase.calculators.emt import EMT
+from ase.constraints import FixAtoms, FixInternals
 
 from famex.core.explorer import Explorer
+from famex.strategies.interpolate import MultiStructureTSGuessStrategy
+from famex.strategies.neb import MultiStructureTSCINEBStrategy
 from famex.strategies.neb_optimizer import NEBOptimizer
-from famex.strategies.ts_cineb import MultiStructureTSCINEBStrategy
 from famex.strategies.ts_dhs import (
     MultiStructureTSDHSStrategy,
+    _distance_constrained_minimize_with_steps,
     _euclidean_distance,
-    distance_constrained_minimize,
 )
-from famex.strategies.ts_interpolate import MultiStructureTSGuessStrategy
+from famex.utils.profiler import PerformanceProfiler
 from tests.constants import DEFAULT_STEPS, VERY_LOOSE_FMAX
+from tests.helpers import CHDoubleWellCalculator, ConstantForceCalculator, QuadraticCalculator
 
 
-class TestMultiStructureTSGuessStrategy:
-    """Tests for MultiStructureTSGuessStrategy (ts:interpolate)."""
-
-    def test_strategy_metadata(self):
+class TestMultiStructureTSGuessAndCINEB:
+    def test_ts_interpolate_metadata_and_validation(self, reactant_product_pair, water_molecule):
         assert MultiStructureTSGuessStrategy.metadata.name == "ts:interpolate"
-        assert MultiStructureTSGuessStrategy.metadata.target == "ts"
-        assert MultiStructureTSGuessStrategy.metadata.strategy == "interpolate"
         assert MultiStructureTSGuessStrategy.metadata.requires_multiple_structures is True
 
-    def test_mock_backend_rejected_and_input_validation(
-        self, reactant_product_pair, water_molecule
-    ):
         reactant, product = reactant_product_pair
         explorer = Explorer(
             [reactant, product], backend="mock", target="ts", strategy="interpolate"
@@ -41,35 +37,15 @@ class TestMultiStructureTSGuessStrategy:
         strategy = MultiStructureTSGuessStrategy(explorer)
         with pytest.raises(ValueError, match="not suitable for transition state optimization"):
             strategy.run([reactant, product], npoints=5, fmax=VERY_LOOSE_FMAX, steps=DEFAULT_STEPS)
-
-        single = water_molecule.copy()
         with pytest.raises(ValueError, match="requires multiple structures"):
-            strategy.run([single])
-
+            strategy.run([water_molecule.copy()])
         with pytest.raises(RuntimeError, match="Failed to evaluate energy"):
             MultiStructureTSGuessStrategy(None).run(
                 [reactant, product], npoints=5, fmax=VERY_LOOSE_FMAX, steps=DEFAULT_STEPS
             )
 
-
-class TestMultiStructureTSCINEBStrategy:
-    """Tests for MultiStructureTSCINEBStrategy (ts:cineb)."""
-
-    def test_metadata_validation_and_explain_run(self, reactant_product_pair):
+    def test_ts_cineb_metadata_validation_and_history_routing(self, reactant_product_pair):
         assert MultiStructureTSCINEBStrategy.metadata.name == "ts:cineb"
-        assert MultiStructureTSCINEBStrategy.metadata.requires_multiple_structures is True
-
-        reactant, product = reactant_product_pair
-        explorer = Explorer([reactant, product], backend="mock", target="ts", strategy="cineb")
-        assert explorer.explain_run()["strategy_key"] == "ts:cineb"
-
-        strategy = MultiStructureTSCINEBStrategy(explorer)
-        with pytest.raises(ValueError, match="not suitable for transition state optimization"):
-            strategy.run([reactant, product], npoints=5, fmax=VERY_LOOSE_FMAX, steps=DEFAULT_STEPS)
-        with pytest.raises(ValueError, match="at least 3 images"):
-            strategy.run([reactant, product], npoints=2, fmax=VERY_LOOSE_FMAX, steps=DEFAULT_STEPS)
-
-    def test_run_happy_path_and_record_history_routing(self, reactant_product_pair):
         reactant, product = reactant_product_pair
         explorer = Explorer(
             [reactant, product],
@@ -78,7 +54,14 @@ class TestMultiStructureTSCINEBStrategy:
             strategy="cineb",
             local_optimizer="rfo",
         )
+        assert explorer.explain_run()["strategy_key"] == "ts:cineb"
+
         strategy = MultiStructureTSCINEBStrategy(explorer)
+        with pytest.raises(ValueError, match="not suitable for transition state optimization"):
+            strategy.run([reactant, product], npoints=5, fmax=VERY_LOOSE_FMAX, steps=DEFAULT_STEPS)
+        with pytest.raises(ValueError, match="at least 3 images"):
+            strategy.run([reactant, product], npoints=2, fmax=VERY_LOOSE_FMAX, steps=DEFAULT_STEPS)
+
         neb_record_flags: list[bool] = []
         ts_record_flags: list[bool] = []
         real_init = NEBOptimizer.__init__
@@ -87,11 +70,11 @@ class TestMultiStructureTSCINEBStrategy:
             neb_record_flags.append(bool(kwargs.get("record_history", False)))
             real_init(self, *args, **kwargs)
 
-        def _fake_neb_optimize(self: NEBOptimizer) -> tuple[list[Atoms], bool]:
+        def _fake_opt(self: NEBOptimizer) -> tuple[list[Atoms], bool]:
             self.climbing_image = len(self.images) // 2
             return self.images, True
 
-        def _fake_ts_run(self, atoms_list, **kwargs):
+        def _fake_ts_run(_self, atoms_list, **kwargs):
             ts_record_flags.append(bool(kwargs.get("record_history", False)))
             return {
                 "optimized_atoms": atoms_list[0].copy(),
@@ -101,75 +84,60 @@ class TestMultiStructureTSCINEBStrategy:
             }
 
         with (
+            patch("famex.strategies.helpers._validate_ts_optimization_setup"),
             patch.object(NEBOptimizer, "__init__", _spy_init),
-            patch.object(NEBOptimizer, "optimize", _fake_neb_optimize),
-            patch("famex.strategies.ts.LocalTSStrategy.run", _fake_ts_run),
+            patch.object(NEBOptimizer, "optimize", _fake_opt),
+            patch("famex.strategies.local.LocalTSStrategy.run", _fake_ts_run),
         ):
             result = strategy.run(
-                [reactant, product],
-                npoints=5,
-                fmax=VERY_LOOSE_FMAX,
-                steps=5,
-                record_history=True,
+                [reactant, product], npoints=5, fmax=VERY_LOOSE_FMAX, steps=5, record_history=True
             )
 
-        assert result.get("climb") is True
-        assert result.get("ts_guess_index") is not None
-        assert neb_record_flags == [False]
-        assert ts_record_flags == [True]
+        assert result.get("climb") is True and result.get("ts_guess_index") is not None
+        assert neb_record_flags == [False] and ts_record_flags == [True]
         assert "search_path" in result and "optimization_trajectory" in result
 
 
 class TestMultiStructureTSDHSStrategy:
-    """Tests for MultiStructureTSDHSStrategy (ts:dhs)."""
-
-    def test_metadata_and_requires_two_structures(self, water_molecule):
+    def test_metadata_validation_and_charge_spin_order(
+        self, water_molecule, monkeypatch: pytest.MonkeyPatch
+    ):
         assert MultiStructureTSDHSStrategy.metadata.name == "ts:dhs"
         assert "dhs" in MultiStructureTSDHSStrategy.metadata.aliases
 
         explorer = Explorer(
-            [water_molecule, water_molecule.copy()],
-            backend="mock",
-            target="ts",
-            strategy="dhs",
+            [water_molecule, water_molecule.copy()], backend="mock", target="ts", strategy="dhs"
         )
         with pytest.raises(ValueError, match="multiple structures"):
             MultiStructureTSDHSStrategy(explorer).run([water_molecule], steps=2)
 
-    def test_dhs_attaches_before_ensure_charge_spin(self, monkeypatch: pytest.MonkeyPatch) -> None:
         left = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
-        right = left.copy()
-        right.positions[1, 0] = 1.2
-        calls: list[str] = []
+        right = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
+        seen_states: list[tuple[int, int]] = []
 
         class _Explorer:
-            default_charge = 2
-            default_spin = 3
+            default_charge, default_spin = 2, 3
 
-        monkeypatch.setattr(
-            "famex.strategies.ts_dhs.PathManager.attach_calculators",
-            staticmethod(lambda explorer, structures: calls.append("attach")),
-        )
-        monkeypatch.setattr(
-            "famex.strategies.ts_dhs.StrategyUtils.ensure_charge_spin_info",
-            staticmethod(lambda atoms, charge=0, spin=1: calls.append("ensure")),
-        )
+            def _create_and_attach_calculator(self, atoms: Atoms, **_kw) -> None:
+                seen_states.append((int(atoms.info["charge"]), int(atoms.info["spin"])))
+
+            def apply_constraints(self, _atoms: Atoms) -> None:
+                pass
+
         monkeypatch.setattr(
             "famex.strategies.ts_dhs._euclidean_distance",
             lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("stop-after-setup")),
         )
-
         with pytest.raises(RuntimeError, match="stop-after-setup"):
             MultiStructureTSDHSStrategy(_Explorer()).run([left, right], steps=1)
-        assert calls == ["attach", "ensure", "ensure"]
+        assert seen_states == [(2, 3), (2, 3)]
 
-    def test_distance_decreases_and_stiff_valley_converges(self):
+    def test_distance_decreases_and_stiff_valley_converges_without_duplicate_evals(self):
         left = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
         right = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
         left.calc = EMT()
         right.calc = EMT()
         dist0 = _euclidean_distance(left, right)
-
         moving, pivot = (
             (left, right)
             if left.get_potential_energy() <= right.get_potential_energy()
@@ -177,70 +145,242 @@ class TestMultiStructureTSDHSStrategy:
         )
         direction = pivot.positions - moving.positions
         moving.positions = moving.positions + 0.2 * direction / np.linalg.norm(direction)
-        distance_constrained_minimize(moving, pivot, fmax=0.5, max_steps=10, trust_radius=0.1)
-        assert _euclidean_distance(left, right) < dist0
+        e_before = float(moving.get_potential_energy())
+        ok, _steps, e_after, _forces = _distance_constrained_minimize_with_steps(
+            moving, pivot, fmax=0.5, max_steps=10, trust_radius=0.1
+        )
+        assert ok is True
+        assert _euclidean_distance(left, right) == pytest.approx(dist0 - 0.2, abs=1e-6)
+        assert e_after <= e_before + 1e-12
 
-        class _StiffValleyCalc(Calculator):
+        class _SteepValleyCalc(Calculator):
             implemented_properties = ["energy", "forces"]
 
-            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
-                super().calculate(atoms, properties, system_changes)
-                assert atoms is not None
-                y = atoms.positions[0, 1]
-                forces = np.zeros_like(atoms.positions)
-                forces[0, 1] = -200.0 * y
-                self.results = {"energy": 0.5 * 200.0 * float(y**2), "forces": forces}
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_positions: list[np.ndarray] = []
 
-        p_atom = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-        m_atom = Atoms("H", positions=[[1.0, 0.3, 0.0]])
-        m_atom.calc = _StiffValleyCalc()
-        assert distance_constrained_minimize(
-            m_atom, p_atom, fmax=0.05, max_steps=40, trust_radius=0.1
+            def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+                super().calculate(atoms, list(properties), system_changes)
+                assert self.atoms is not None
+                pos = self.atoms.get_positions().copy()
+                self.seen_positions.append(pos)
+                y = pos[0, 1]
+                self.results = {
+                    "energy": 0.5 * 1e4 * y * y,
+                    "forces": np.array([[0.0, -1e4 * y, 0.0], [0.0, 0.0, 0.0]]),
+                }
+
+        p_atom = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        m_atom = Atoms("H2", positions=[[1.0, 0.02, 0.0], [0.0, 0.0, 1.0]])
+        calc = _SteepValleyCalc()
+        m_atom.calc = calc
+        ok, micro_steps, energy, _ = _distance_constrained_minimize_with_steps(
+            m_atom, p_atom, fmax=0.1, max_steps=10, trust_radius=0.1
         )
-        assert abs(float(m_atom.positions[0, 1])) < 1e-3
+        assert ok is True and micro_steps >= 1 and energy < 1e-4
+        assert len({tuple(np.round(p.ravel(), 10)) for p in calc.seen_positions}) == len(
+            calc.seen_positions
+        )
 
-    def test_dhs_run_step_validation_and_cleanup_forwarding(self, water_molecule):
+    def test_rejects_unprojected_off_sphere_trial_steps(self):
+        """Regression (Bug 1.5): off-sphere trial steps after projection failure must not be accepted."""
+
+        class _OffSphereConstraint:
+            def adjust_positions(self, atoms, newpositions):
+                # Force atom 1 away from target sphere so sphere projection cannot converge
+                newpositions[1, 0] = 5.0
+
+            def adjust_forces(self, atoms, forces):
+                pass
+
+        pivot = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        moving = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        moving.calc = ConstantForceCalculator([[0.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
+        moving.set_constraint(_OffSphereConstraint())
+
+        ok, micro_steps, _e, _f = _distance_constrained_minimize_with_steps(
+            moving, pivot, fmax=0.05, max_steps=3, trust_radius=0.1
+        )
+        assert ok is False and micro_steps == 0
+
+    def test_dhs_step_validation_default_opt_and_cleanup_forwarding(self, water_molecule):
         reactant = water_molecule.copy()
         product = water_molecule.copy()
-        pos = product.get_positions()
-        pos[:, 0] += 2.0
-        product.set_positions(pos)
+        product.positions[:, 0] += 2.0
 
-        explorer = Explorer([reactant, product], backend="mock", target="ts", strategy="dhs")
-        strategy = MultiStructureTSDHSStrategy(explorer)
-
-        with pytest.raises(ValueError, match="step sizes must be positive"):
+        strategy = MultiStructureTSDHSStrategy(
+            Explorer([reactant, product], backend="mock", target="ts", strategy="dhs")
+        )
+        with pytest.raises(ValueError, match="must be positive and finite"):
             strategy.run([reactant, product], large_step=0.0)
-        with pytest.raises(ValueError, match="step sizes must be positive"):
+        with pytest.raises(ValueError, match="must be positive and finite"):
             strategy.run([reactant, product], small_step=-0.1)
 
         captured_ts_kwargs: dict = {}
 
         def _fake_ts_run(_self, atoms_list, **kwargs):
             captured_ts_kwargs.update(kwargs)
-            return {
-                "optimized_atoms": atoms_list[0].copy(),
-                "converged": True,
-                "steps_taken": 2,
-            }
-
-        def _attach(_explorer, images):
-            for img in images:
-                img.calc = EMT()
+            return {"optimized_atoms": atoms_list[0].copy(), "converged": True, "steps_taken": 2}
 
         with (
-            patch("famex.strategies.ts_dhs.LocalTSStrategy.run", _fake_ts_run),
-            patch("famex.strategies.ts_dhs.PathManager.attach_calculators", side_effect=_attach),
+            patch("famex.strategies.helpers._validate_ts_optimization_setup"),
+            patch("famex.strategies.local.LocalTSStrategy.run", _fake_ts_run),
+            patch(
+                "famex.strategies.ts_dhs.PathManager.attach_calculators",
+                side_effect=lambda _e, imgs: [setattr(img, "calc", EMT()) for img in imgs],
+            ),
         ):
             result = strategy.run(
                 [reactant, product],
                 fmax=0.05,
                 steps=0,
                 dist_tol=0.1,
+                local_optimizer_name="default",
                 cleanup_frequencies=True,
             )
 
         assert isinstance(result["optimized_atoms"], Atoms)
-        assert result["dhs_converged"] is False
-        assert result["converged"] is True
+        assert result["dhs_converged"] is False and result["converged"] is True
         assert captured_ts_kwargs["cleanup_frequencies"] is True
+        assert captured_ts_kwargs["local_optimizer_name"] == "rfo"
+
+    def test_dhs_preserves_sphere_with_fixatoms_and_fixinternals(self):
+        pivot = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        moving = Atoms("OHH", positions=[[0.3, 0.0, 0.0], [1.0, 0.6, 0.0], [0.0, -0.4, 0.3]])
+        frozen_pos, init_free = moving.positions[0].copy(), moving.positions[1:].copy()
+        moving.set_constraint(FixAtoms(indices=[0]))
+        moving.calc = QuadraticCalculator(k=2.0)
+
+        target_dist = _euclidean_distance(moving, pivot)
+        ok, _, _, _ = _distance_constrained_minimize_with_steps(
+            moving, pivot, fmax=1e-3, max_steps=80, trust_radius=0.1
+        )
+        assert ok is True and not np.allclose(moving.positions[1:], init_free)
+        np.testing.assert_allclose(moving.positions[0], frozen_pos, atol=1e-14)
+        assert _euclidean_distance(moving, pivot) == pytest.approx(target_dist, rel=1e-10)
+
+        r_bond = 1.0
+        pivot_fi = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [r_bond, 0.0, 0.0], [0.0, 0.0, 1.2]])
+        moving_fi = Atoms(
+            "OHH", positions=[[0.0, 0.0, 0.0], [0.0, r_bond, 0.0], [0.0, 0.0, 1.2 + 0.1 * np.pi]]
+        )
+        moving_fi.set_constraint([FixAtoms(indices=[0]), FixInternals(bonds=[[r_bond, [0, 1]]])])
+        moving_fi.calc = QuadraticCalculator(k=2.0)
+        target_sphere = _euclidean_distance(moving_fi, pivot_fi)
+        ok_fi, _, _, _ = _distance_constrained_minimize_with_steps(
+            moving_fi, pivot_fi, fmax=1e-3, max_steps=60, trust_radius=0.08
+        )
+        assert ok_fi is True
+        assert float(moving_fi.get_distance(0, 1)) == pytest.approx(r_bond, abs=1e-6)
+        assert _euclidean_distance(moving_fi, pivot_fi) == pytest.approx(target_sphere, rel=1e-6)
+
+    def test_dhs_full_macro_bracket_and_edge_cases(self, monkeypatch: pytest.MonkeyPatch):
+        left = Atoms("CH", positions=[[0.0, 0.0, 0.0], [1.05, 0.0, 0.0]])
+        right = Atoms("CH", positions=[[0.0, 0.0, 0.0], [1.95, 0.0, 0.0]])
+        calc = CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0)
+        exp = Explorer(
+            [left, right], backend="mock", device="cpu", target="ts", strategy="dhs", symmetry=False
+        )
+        exp.backend = "uma"
+        monkeypatch.setattr(
+            exp,
+            "_create_and_attach_calculator",
+            lambda atoms, **_kw: setattr(atoms, "calc", calc) or calc,
+        )
+        strat = MultiStructureTSDHSStrategy(
+            explorer=exp, profiler=PerformanceProfiler(device="cpu")
+        )
+        result = strat.run(
+            [left, right],
+            fmax=1e-3,
+            steps=30,
+            dist_tol=0.15,
+            large_step=0.15,
+            small_step=0.05,
+            switch_thresh=0.4,
+            constrain_steps=10,
+            ts_refinement_steps=30,
+            record_history=True,
+            validate_ts=True,
+        )
+        assert result["dhs_converged"] is True and result["dhs_distance"] <= 0.15
+        assert result["converged"] is True and result["steps_taken"] > 0
+        assert float(result["optimized_atoms"].get_distance(0, 1)) == pytest.approx(1.5, abs=1e-3)
+        assert len(result["search_path"]) >= 4 and "performance" in result
+
+        # Edge cases: >2 structures, zero target distance, NaN initial/macro energy, all-frozen
+        a1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        a2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.50, 0.0, 0.0]])
+        with pytest.raises(ValueError, match="exactly 2 structures"):
+            strat.run([a1, a2, a2.copy()])
+
+        same = a1.copy()
+        same.calc = QuadraticCalculator(k=1.0)
+        assert _distance_constrained_minimize_with_steps(same, a1.copy())[:2] == (True, 0)
+
+        class _NaNInitCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+                super().calculate(atoms, list(properties), system_changes)
+                assert self.atoms is not None
+                self.results = {"energy": float("nan"), "forces": np.zeros((len(self.atoms), 3))}
+
+        nan_calc = _NaNInitCalc()
+        monkeypatch.setattr(
+            exp,
+            "_create_and_attach_calculator",
+            lambda atoms, **_kw: setattr(atoms, "calc", nan_calc) or nan_calc,
+        )
+        with pytest.raises(RuntimeError, match="non-finite energies"):
+            strat.run([a1, a2], steps=2, ts_refinement_steps=0)
+
+        class _NaNOnStepCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+                super().calculate(atoms, list(properties), system_changes)
+                self.calls += 1
+                assert self.atoms is not None
+                if self.calls <= 2:
+                    self.results = {
+                        "energy": -1.0 + 0.1 * self.calls,
+                        "forces": np.zeros((len(self.atoms), 3)),
+                    }
+                else:
+                    self.results = {
+                        "energy": float("nan"),
+                        "forces": np.full((len(self.atoms), 3), float("nan")),
+                    }
+
+        flaky = _NaNOnStepCalc()
+        monkeypatch.setattr(
+            exp,
+            "_create_and_attach_calculator",
+            lambda atoms, **_kw: setattr(atoms, "calc", flaky) or flaky,
+        )
+        assert (
+            strat.run([a1, a2], steps=3, ts_refinement_steps=0, local_optimizer_name="rfo")[
+                "dhs_converged"
+            ]
+            is False
+        )
+
+        a1_f, a2_f = a1.copy(), a2.copy()
+        a1_f.set_constraint(FixAtoms(indices=[0, 1]))
+        a2_f.set_constraint(FixAtoms(indices=[0, 1]))
+        qcalc = QuadraticCalculator(k=1.0)
+        monkeypatch.setattr(
+            exp,
+            "_create_and_attach_calculator",
+            lambda atoms, **_kw: setattr(atoms, "calc", qcalc) or qcalc,
+        )
+        assert (
+            strat.run([a1_f, a2_f], steps=3, dist_tol=0.05, ts_refinement_steps=0)["dhs_converged"]
+            is False
+        )

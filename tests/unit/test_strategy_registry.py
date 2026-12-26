@@ -40,14 +40,19 @@ def strategy_registry() -> StrategyRegistry:
 
 
 class TestStrategyRegistry:
-    def test_registry_initialization_and_register(self, strategy_registry: StrategyRegistry):
-        assert len(strategy_registry._strategies) == 0
+    def test_registry_init_bool_contains_and_register(self, strategy_registry: StrategyRegistry):
+        assert bool(strategy_registry) is False
+        assert "test:strategy" not in strategy_registry
+        assert 123 not in strategy_registry
 
         strat = _make_strategy(aliases=["test", "alias1", "alias2"])
         strategy_registry.register(strat)
 
+        assert bool(strategy_registry) is True
         for key in ("test:strategy", "test", "alias1", "alias2"):
+            assert key in strategy_registry
             assert strategy_registry.get(key) is strat
+        assert "unknown" not in strategy_registry
 
     def test_register_strategy_missing_metadata(self, strategy_registry: StrategyRegistry):
         class BadStrategy:
@@ -65,13 +70,13 @@ class TestStrategyRegistry:
 
         with pytest.raises(StrategyError, match="already registered"):
             strategy_registry.register(s2)
-        assert "test:strategy2" not in strategy_registry._strategies
+        assert "test:strategy2" not in strategy_registry
 
         s_dup = _make_strategy(name="test:strategy1", aliases=["a2"])
         with pytest.raises(StrategyError, match="already registered"):
             strategy_registry.register(s_dup)
         assert strategy_registry.get("test:strategy1") is s1
-        assert "a2" not in strategy_registry._strategies
+        assert "a2" not in strategy_registry
 
     def test_register_alias_equal_to_canonical_name(self, strategy_registry: StrategyRegistry):
         strat = _make_strategy(name="test:self", aliases=["test:self", "other"])
@@ -79,9 +84,13 @@ class TestStrategyRegistry:
         assert strategy_registry.get("test:self") is strat
         assert strategy_registry.get("other") is strat
 
-    def test_get_strategy_not_found(self, strategy_registry: StrategyRegistry):
-        with pytest.raises(StrategyNotFoundError, match="No strategy found"):
+    def test_get_strategy_not_found_reports_canonical_only(
+        self, strategy_registry: StrategyRegistry
+    ):
+        strategy_registry.register(_make_strategy(name="test:one", aliases=["a1", "a2"]))
+        with pytest.raises(StrategyNotFoundError, match="No strategy found") as exc:
             strategy_registry.get("nonexistent")
+        assert exc.value.available_strategies == ["test:one"]
 
     def test_list_strategies_returns_canonical_entries_without_alias_duplicates(
         self, strategy_registry: StrategyRegistry

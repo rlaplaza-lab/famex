@@ -2,230 +2,57 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.calculator import Calculator, all_changes
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
 
-from famex.analysis.finite_differences import (
-    CentralDifferenceScheme,
-    FivePointCentralDifferenceScheme,
-    ForwardDifferenceScheme,
-    SevenPointCentralDifferenceScheme,
-)
 from famex.analysis.frequency import FrequencyAnalysis
-from famex.analysis.hessian import HessianCalculator
-from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
+from famex.analysis.hessian import (
+    EnergyBasedHessianCalculator,
+    HessianCalculator,
+)
 from famex.analysis.symmetry import finalize_assembled_hessian
 from famex.potentials.mock_potential import MockCalculator
 from famex.utils.hessian_ops import symmetrize_hessian
 from tests.constants import (
     DEFAULT_DELTA,
-    HARMONIC_TOL,
     HESSIAN_SYMMETRY_TOL,
-    LOOSE_DELTA,
     TIGHT_TOL,
 )
 from tests.helpers import (
     BatchEMTCalculator,
-    HarmonicCalculator,
     NoisyCalculator,
     QuadraticCalculator,
 )
 
-EXTRA_TIGHT_TOL = (1e-8, 1e-8)
-RICHARDSON_ERROR_TOL = 1e-10
-ADAPTIVE_HESSIAN_TOL = (0.01, 0.1)
-
-
-class TestFiniteDifferenceSchemes:
-    def test_central_and_forward_compute_derivative(self) -> None:
-        forces_plus = np.array([1.0, 2.0, 3.0])
-        forces_minus = np.array([0.5, 1.5, 2.5])
-
-        central = CentralDifferenceScheme().compute_derivative(
-            forces_plus, forces_minus, None, DEFAULT_DELTA
-        )
-        np.testing.assert_allclose(central, np.array([-25.0, -25.0, -25.0]))
-
-        forward = ForwardDifferenceScheme().compute_derivative(
-            forces_plus, None, forces_minus, DEFAULT_DELTA
-        )
-        np.testing.assert_allclose(forward, np.array([-50.0, -50.0, -50.0]))
-
-    def test_central_and_forward_reject_missing_required_forces(self) -> None:
-        forces_plus = np.array([1.0, 2.0, 3.0])
-        with pytest.raises(ValueError, match="Central difference requires forces_minus"):
-            CentralDifferenceScheme().compute_derivative(forces_plus, None, None, DEFAULT_DELTA)
-        with pytest.raises(ValueError, match="Forward difference requires forces_ref"):
-            ForwardDifferenceScheme().compute_derivative(forces_plus, None, None, DEFAULT_DELTA)
-
-    def test_five_and_seven_point_success(self) -> None:
-        f_p1 = np.array([1.0, 2.0, 3.0])
-        f_m1 = np.array([0.5, 1.5, 2.5])
-        f_p2 = np.array([1.5, 2.5, 3.5])
-        f_m2 = np.array([0.0, 1.0, 2.0])
-        f_p3 = np.array([2.0, 3.0, 4.0])
-        f_m3 = np.array([-0.5, 0.5, 1.5])
-
-        res5 = FivePointCentralDifferenceScheme().compute_derivative(
-            f_p1, f_m1, None, DEFAULT_DELTA, forces_plus2=f_p2, forces_minus2=f_m2
-        )
-        assert res5.shape == f_p1.shape
-
-        res7 = SevenPointCentralDifferenceScheme().compute_derivative(
-            f_p1,
-            f_m1,
-            None,
-            DEFAULT_DELTA,
-            forces_plus2=f_p2,
-            forces_minus2=f_m2,
-            forces_plus3=f_p3,
-            forces_minus3=f_m3,
-        )
-        assert res7.shape == f_p1.shape
-
-    @pytest.mark.parametrize(
-        ("forces_minus", "extra_kwargs", "match"),
-        [
-            (None, {}, "5-point central difference requires forces_minus"),
-            (
-                np.array([0.5, 1.5, 2.5]),
-                {"forces_minus2": np.array([0.0, 1.0, 2.0])},
-                "5-point central difference requires forces_plus2 and forces_minus2",
-            ),
-            (
-                np.array([0.5, 1.5, 2.5]),
-                {"forces_plus2": np.array([1.5, 2.5, 3.5])},
-                "5-point central difference requires forces_plus2 and forces_minus2",
-            ),
-            (
-                np.array([0.5, 1.5, 2.5]),
-                {},
-                "5-point central difference requires forces_plus2 and forces_minus2",
-            ),
-        ],
-    )
-    def test_five_point_missing_forces(self, forces_minus, extra_kwargs, match) -> None:
-        f_p1 = np.array([1.0, 2.0, 3.0])
-        with pytest.raises(ValueError, match=match):
-            FivePointCentralDifferenceScheme().compute_derivative(
-                f_p1, forces_minus, None, DEFAULT_DELTA, **extra_kwargs
-            )
-
-    @pytest.mark.parametrize(
-        ("forces_minus", "drop_key", "match"),
-        [
-            (None, None, "7-point central difference requires forces_minus"),
-            (np.array([0.5, 1.5, 2.5]), "forces_plus2", "7-point central difference requires"),
-            (np.array([0.5, 1.5, 2.5]), "forces_minus2", "7-point central difference requires"),
-            (np.array([0.5, 1.5, 2.5]), "forces_plus3", "7-point central difference requires"),
-            (np.array([0.5, 1.5, 2.5]), "forces_minus3", "7-point central difference requires"),
-            (np.array([0.5, 1.5, 2.5]), "all", "7-point central difference requires"),
-        ],
-    )
-    def test_seven_point_missing_forces(self, forces_minus, drop_key, match) -> None:
-        f_p1 = np.array([1.0, 2.0, 3.0])
-        full = {
-            "forces_plus2": np.array([1.5, 2.5, 3.5]),
-            "forces_minus2": np.array([0.0, 1.0, 2.0]),
-            "forces_plus3": np.array([2.0, 3.0, 4.0]),
-            "forces_minus3": np.array([-0.5, 0.5, 1.5]),
-        }
-        if drop_key == "all":
-            full = {}
-        elif drop_key is not None:
-            full.pop(drop_key)
-
-        with pytest.raises(ValueError, match=match):
-            SevenPointCentralDifferenceScheme().compute_derivative(
-                f_p1, forces_minus, None, DEFAULT_DELTA, **full
-            )
+ADAPTIVE_HESSIAN_TOL = (1e-6, 1e-6)
 
 
 class TestNumericalHessianAndRichardson:
-    def test_5point_and_7point_harmonic_accuracy(self, harmonic_atoms, water_molecule) -> None:
-        calc = HarmonicCalculator(k=1.0)
-        hessian_5point = HessianCalculator(
-            harmonic_atoms, calc, delta=DEFAULT_DELTA, method="5point", verbose=0
+    @pytest.mark.parametrize("method", ["forward", "central", "5point", "7point"])
+    def test_fd_methods_harmonic_accuracy_and_symmetry(self, water_molecule, method: str) -> None:
+        calc = QuadraticCalculator(k=1.0)
+        hessian = HessianCalculator(
+            water_molecule, calc, delta=DEFAULT_DELTA, method=method, verbose=0
         ).calculate_numerical_hessian()
+        assert hessian.shape == (9, 9)
+        assert float(np.max(np.abs(hessian - hessian.T))) < HESSIAN_SYMMETRY_TOL
         np.testing.assert_allclose(
-            hessian_5point,
-            calc.get_hessian(harmonic_atoms),
-            rtol=HARMONIC_TOL[0],
-            atol=HARMONIC_TOL[1],
+            hessian, calc.get_hessian(water_molecule), rtol=TIGHT_TOL[0], atol=TIGHT_TOL[1]
         )
 
-        hessian_7point = HessianCalculator(
-            water_molecule, calc, method="7point", verbose=0
-        ).calculate_numerical_hessian()
-        assert hessian_7point.shape == (9, 9)
-        assert float(np.max(np.abs(hessian_7point - hessian_7point.T))) < HESSIAN_SYMMETRY_TOL
-
-    def test_method_shapes_and_invalid_method(self, water_molecule) -> None:
-        calc = HarmonicCalculator(k=1.0)
-        shapes = {
-            HessianCalculator(water_molecule, calc, method=m, verbose=0)
-            .calculate_numerical_hessian()
-            .shape
-            for m in ("forward", "central", "5point")
-        }
-        assert shapes == {(9, 9)}
-
+    def test_invalid_method_and_forward_richardson_raise(self) -> None:
+        calc = QuadraticCalculator(k=1.0)
+        h = Atoms("H", positions=[[0, 0, 0]])
         with pytest.raises(ValueError, match="Unknown finite difference method"):
-            HessianCalculator(Atoms("H", positions=[[0, 0, 0]]), calc, method="invalid", verbose=0)
-
-    def test_richardson_order_detection_and_harmonic_accuracy(self, harmonic_atoms) -> None:
-        calc = HarmonicCalculator(k=1.0)
-        hc_3 = HessianCalculator(harmonic_atoms, calc, method="central", richardson=True, verbose=0)
-        hc_5 = HessianCalculator(harmonic_atoms, calc, method="5point", richardson=True, verbose=0)
-        assert hc_3._richardson_order == 2
-        assert hc_5._richardson_order == 4
-
+            HessianCalculator(h, calc, method="invalid", verbose=0)
         with pytest.raises(ValueError, match="Richardson extrapolation currently supported only"):
-            HessianCalculator(
-                Atoms("H", positions=[[0, 0, 0]]),
-                calc,
-                method="forward",
-                richardson=True,
-                verbose=0,
-            )
-
-        hessian_analytical = calc.get_hessian(harmonic_atoms)
-        hessian_5point_rich = HessianCalculator(
-            harmonic_atoms,
-            calc,
-            delta=DEFAULT_DELTA,
-            method="5point",
-            richardson=True,
-            delta2=0.005,
-            verbose=0,
-        ).calculate_numerical_hessian()
-        assert (
-            float(np.max(np.abs(hessian_5point_rich - hessian_analytical))) < RICHARDSON_ERROR_TOL
-        )
-
-        hessian_rich = HessianCalculator(
-            harmonic_atoms,
-            calc,
-            delta=LOOSE_DELTA,
-            method="central",
-            richardson=True,
-            delta2=DEFAULT_DELTA,
-            verbose=0,
-        ).calculate_numerical_hessian()
-        hessian_no_rich = HessianCalculator(
-            harmonic_atoms, calc, delta=DEFAULT_DELTA, method="central", verbose=0
-        ).calculate_numerical_hessian()
-        np.testing.assert_allclose(
-            hessian_rich, hessian_analytical, rtol=EXTRA_TIGHT_TOL[0], atol=EXTRA_TIGHT_TOL[1]
-        )
-        error_rich = float(np.max(np.abs(hessian_rich - hessian_analytical)))
-        error_no_rich = float(np.max(np.abs(hessian_no_rich - hessian_analytical)))
-        assert error_rich < error_no_rich or np.isclose(
-            error_rich, error_no_rich, rtol=TIGHT_TOL[0]
-        )
+            HessianCalculator(h, calc, method="forward", richardson=True, verbose=0)
 
     def test_anharmonic_quartic_sextic_stencil_and_richardson_order(self) -> None:
         """Away from x=0 on anharmonic E(x), 5-point/7-point/Richardson beat 2-point central."""
@@ -276,9 +103,9 @@ class TestNumericalHessianAndRichardson:
         h_exact = calc.exact_hessian(atoms)
         delta = 0.05
 
-        hc_central = HessianCalculator(atoms, calc, delta=delta, method="central", verbose=0)
-        h_central_raw = hc_central._calculate_hessian_fixed()
-        h_central = 0.5 * (h_central_raw + h_central_raw.T)
+        h_central = HessianCalculator(
+            atoms, calc, delta=delta, method="central", verbose=0
+        ).calculate_numerical_hessian()
 
         h_5point = HessianCalculator(
             atoms, calc, delta=delta, method="5point", verbose=0
@@ -343,29 +170,27 @@ class TestMockCalculatorCopyAndParallelFD:
         assert displaced is not calc and isinstance(displaced, MockCalculator)
         assert displaced.k_angle == calc.k_angle
 
-    def test_n_workers_skips_ase_central_shortcut(self, water_molecule, monkeypatch) -> None:
-        from famex.analysis import hessian as hessian_mod
-
+    def test_n_workers_parallel_central_hessian(self, water_molecule) -> None:
         calc = MockCalculator()
         atoms = water_molecule.copy()
         atoms.calc = calc
-        called = {"ase": False}
-
-        def _fake_ase(**_kwargs):
-            called["ase"] = True
-            return np.eye(3 * len(atoms))
-
-        monkeypatch.setattr(hessian_mod, "hessian_via_ase", _fake_ase)
-        hessian = HessianCalculator(
+        h_par = HessianCalculator(
             atoms, calc, delta=0.01, method="central", n_workers=2, verbose=0
         ).calculate_numerical_hessian()
-        assert not called["ase"]
-        assert hessian.shape == (9, 9)
+        h_ser = HessianCalculator(
+            water_molecule.copy(),
+            MockCalculator(),
+            delta=0.01,
+            method="central",
+            n_workers=1,
+            verbose=0,
+        ).calculate_numerical_hessian()
+        np.testing.assert_allclose(h_par, h_ser, atol=1e-10, rtol=1e-10)
 
 
 class TestAdaptiveAndNoisyHessians:
     def test_adaptive_delta_vs_fixed_and_small_range(self, harmonic_atoms) -> None:
-        calc = HarmonicCalculator()
+        calc = QuadraticCalculator()
         harmonic_atoms.calc = calc
         h_fixed = HessianCalculator(
             harmonic_atoms, calc, delta=DEFAULT_DELTA, adaptive_delta=False, verbose=0
@@ -395,9 +220,12 @@ class TestAdaptiveAndNoisyHessians:
             verbose=0,
         ).calculate_numerical_hessian()
         assert h_small_range.shape == (6, 6)
+        np.testing.assert_allclose(h_small_range, np.eye(6), atol=1e-6)
 
-    @pytest.mark.parametrize("noise_level", [1e-6, 0.01])
-    def test_adaptive_and_energy_fd_on_noisy_systems(self, noise_level: float) -> None:
+    @pytest.mark.parametrize(("noise_level", "adapt_atol"), [(1e-6, 1e-3), (0.01, 2.0)])
+    def test_adaptive_and_energy_fd_on_noisy_systems(
+        self, noise_level: float, adapt_atol: float
+    ) -> None:
         noisy_atoms = Atoms(
             symbols="HHH",
             positions=[[0.5, 0.0, 0.0], [-0.5, 0.0, 0.0], [0.0, 0.5, 0.0]],
@@ -413,13 +241,32 @@ class TestAdaptiveAndNoisyHessians:
             adaptive_delta=True,
             max_iterations=2,
             verbose=0,
-        ).calculate_numerical_hessian()
-        assert h_adapt.shape == (9, 9)
+        ).calculate_numerical_hessian(allow_batch=False)
+        assert h_adapt.shape == (9, 9) and np.all(np.isfinite(h_adapt))
+        np.testing.assert_allclose(h_adapt, h_adapt.T, atol=HESSIAN_SYMMETRY_TOL)
+        np.testing.assert_allclose(h_adapt, np.eye(9), atol=adapt_atol)
 
         h_energy = EnergyBasedHessianCalculator(
             noisy_atoms, calc, delta=DEFAULT_DELTA, verbose=0
         ).calculate_energy_hessian()
-        assert h_energy.shape == (9, 9)
+        assert h_energy.shape == (9, 9) and np.all(np.isfinite(h_energy))
+        np.testing.assert_allclose(h_energy, np.eye(9), atol=1e-5)
+
+    def test_adaptive_delta_forwards_allow_batch_false(self) -> None:
+        h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        seen_allow_batch: list[bool] = []
+
+        def _spy(self_hc, *, allow_batch: bool = True):
+            seen_allow_batch.append(allow_batch)
+            return np.eye(6)
+
+        with patch.object(HessianCalculator, "calculate_numerical_hessian", _spy):
+            from famex.analysis.noise_estimation import search_optimal_delta
+
+            search_optimal_delta(
+                h2, QuadraticCalculator(k=1.0), max_iterations=1, allow_batch=False
+            )
+        assert seen_allow_batch and all(flag is False for flag in seen_allow_batch)
 
 
 class TestEnergyBasedAndConstrainedFDHessians:
@@ -436,7 +283,7 @@ class TestEnergyBasedAndConstrainedFDHessians:
     def test_energy_vs_force_consistency_and_off_diagonal_couplings(
         self, harmonic_atoms, water_c2v: Atoms
     ) -> None:
-        calc = HarmonicCalculator()
+        calc = QuadraticCalculator()
         harmonic_atoms.calc = calc
         h_e = EnergyBasedHessianCalculator(
             harmonic_atoms, calc, delta=DEFAULT_DELTA, verbose=0
@@ -533,3 +380,95 @@ class TestEnergyBasedAndConstrainedFDHessians:
         ).calculate_hessian(method="batch")
         assert h_batch_free is not None and h_batch_fixed is not None
         np.testing.assert_allclose(h_batch_fixed, h_batch_free, atol=1e-10, rtol=1e-10)
+
+
+def test_batch_hessian_does_not_transpose_asymmetric_columns() -> None:
+    """Verify calculate_batch_hessian fills columns, not rows."""
+    jacobian = np.array(
+        [
+            [2.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+            [0.1, 3.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 5.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 6.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 7.0],
+        ]
+    )
+
+    class _AsymBatchCalc(Calculator):
+        implemented_properties = ["energy", "forces"]
+        supports_batch_evaluation = True
+
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            x = self.atoms.get_positions().ravel()
+            self.results = {"energy": 0.0, "forces": -(jacobian @ x).reshape(-1, 3)}
+
+        def calculate_batch(self, atoms_list, properties=("forces",)):
+            return [
+                {"forces": -(jacobian @ a.get_positions().ravel()).reshape(-1, 3)}
+                for a in atoms_list
+            ]
+
+    atoms = Atoms("H2", positions=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    calc = _AsymBatchCalc()
+    atoms.calc = calc
+    hc = HessianCalculator(atoms, calc, delta=1e-3, verbose=0)
+    with patch(
+        "famex.analysis.hessian.finalize_assembled_hessian",
+        side_effect=lambda _atoms, raw, *_args, **_kw: raw,
+    ):
+        h = hc.calculate_batch_hessian()
+    np.testing.assert_allclose(h, jacobian, atol=1e-9)
+
+
+def test_force_fd_retry_deterministic_failure_and_adaptive_richardson(harmonic_atoms) -> None:
+    """Cover lazy exports, adaptive Richardson, serial fallback, and force retry/error paths."""
+    import famex.analysis as analysis_pkg
+
+    assert analysis_pkg.HessianCalculator is HessianCalculator
+    assert "HessianCalculator" in dir(analysis_pkg)
+    with pytest.raises(AttributeError):
+        _ = analysis_pkg.NonExistentExport
+
+    calc = QuadraticCalculator(k=2.0)
+    for kwargs in (
+        {"adaptive_delta": True, "richardson": True, "max_iterations": 2},
+        {"n_workers": 2},
+    ):
+        h = HessianCalculator(
+            harmonic_atoms, calc, delta=DEFAULT_DELTA, verbose=0, **kwargs
+        ).calculate_numerical_hessian()
+        np.testing.assert_allclose(h, 2.0 * np.eye(6), atol=1e-8)
+
+    class _StubForceCalc:
+        def __init__(self, handler) -> None:
+            self._handler = handler
+            self.calls = 0
+
+        def get_forces(self, atoms=None):
+            self.calls += 1
+            return self._handler(self.calls, atoms)
+
+        def get_potential_energy(self, atoms=None, force_consistent=False):
+            return 0.0
+
+    flaky = _StubForceCalc(
+        lambda c, a: (
+            (_ for _ in ()).throw(RuntimeError("transient")) if c == 1 else -a.get_positions()
+        )
+    )
+    h_retry = HessianCalculator(
+        harmonic_atoms, flaky, delta=DEFAULT_DELTA, verbose=0
+    ).calculate_numerical_hessian()
+    np.testing.assert_allclose(h_retry, np.eye(6), atol=1e-8)
+
+    for handler, match in (
+        (lambda _c, _a: (_ for _ in ()).throw(RuntimeError("boom")), "after 3 attempts"),
+        (lambda _c, _a: (_ for _ in ()).throw(ValueError("bad geometry")), "bad geometry"),
+        (lambda _c, _a: np.full((2, 3), np.nan), "invalid forces"),
+    ):
+        with pytest.raises(RuntimeError, match=match):
+            HessianCalculator(
+                harmonic_atoms, _StubForceCalc(handler), delta=DEFAULT_DELTA, verbose=0
+            ).calculate_numerical_hessian()

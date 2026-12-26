@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-26
+
+### Security
+
+- **Path & checkpoint hardening**: blocked `..` traversal in absolute paths (`validate_safe_path()`), rejected `"."`/`".."` and intermediate symlinks in `validate_output_path()`, blocked traversal/symlinked local checkpoints in `PETPotential` and `is_pet_checkpoint_spec()`, enforced filename-token validation on generated output/history names, prevented primary/history collisions, and added upfront `validate_run_output_paths()` CLI preflight checks covering primary, companion `.json` (`results_json_path()`), history (`forward`/`reverse`/`trajectory`/`path`), and `--write-modes` outputs.
+- **HTTP download hardening (`famex.io.http`)**: rejected embedded URL credentials, guarded out-of-range ports, eliminated TOCTOU DNS rebinding via connection-time public-IP socket pinning, shared one session and overall deadline across redirects (including unbounded streamed responses), added RFC 9110 HTTP-date `Retry-After` parsing, closed streaming sessions on early exit, and always raised `DownloadError` on exhausted retryable HTTP statuses.
+
+### Added
+
+- New public exceptions `ConfigurationError` and `TSValidationError`, plus eager CUDA device validation across PyTorch and JAX/SO3LR backends (`get_optimal_device()` / `resolve_backend_device()`).
+- Opt-out `--allow-unconverged` CLI flag (CLI commands now exit with code `1` on non-convergence after writing outputs).
+- `validate_conditioning` (`FrequencyAnalysis`) and `check_conditioning` (`validate_hessian()`) flags to skip redundant $O((3N)^3)$ conditioning eigendecompositions during optimizer Hessian refreshes.
+- Shared public APIs: `Explorer.get_effective_optimizer()`, `Explorer.apply_constraints()`, `search_optimal_delta()`, `RICHARDSON_ORDERS`, `LINEARITY_MOMENT_THRESHOLD_AMU_ANG2`, `DEFAULT_HESSIAN_SYMMETRY_TOLERANCE`, `atomic_write_json()`, `to_json_safe()`, `optional_finite_float()`, and `LocalOptimizationConfig`.
+
+### Changed
+
+- **Molecular-only scope (no PBC or stress)**: enforced `require_non_periodic()` across `Explorer`, `Geometry`, `BasePotential`, `FrequencyAnalysis`, `ThermodynamicProperties`, `torchsim_batch`, `constraints`, `xyz_io`, and `reaction.perceive_bonds()`, removing all periodic boundary condition and stress-tensor paths (`get_stress()`, `mic`, periodic neighbor lists, `celldisp`).
+- **Strict non-inferring charge and spin semantics**: SMILES embedding (`pysmiles`/`rdkit`), PubChem SDF loading (including `M  RAD`), ASE `initial_charges`, and multi-fragment assembly no longer infer spin multiplicity or non-formal charges; systems default strictly to neutral singlets (`charge=0`, `spin=1`) and raise `ValueError` on parity mismatches, explicit `spin=0` on molecular backends, or ambiguous multi-fragment open-shell spins without explicit `spin=` / `--default-spin` (non-`omol` UMA tasks retain FairChem `spin=0`).
+- **AIMNet2 runtime**: standardized `AIMNet2Potential` exclusively on the official `aimnet[ase]` package (`pip install famex[aimnet]`).
+- **Caching & backend registries**: replaced dual weak/strong `CalculatorCache` with a thread-safe LRU cache (`max_size=3`, `FAMEX_CALCULATOR_CACHE_SIZE`, SHA-256 keys, single-flight `get_or_create()`, `evict_cached_calculator(..., release_cuda=False)` default); added `RLock` synchronization and generation guards to `BackendAvailabilityChecker` and `CalculatorRegistry`; centralized backend model canonicalization in `famex.backends.model_names`.
+- **Hessian symmetry thresholds**: kept `validate_hessian()` default `tolerance_symmetry` at `1e-6` (`DEFAULT_HESSIAN_SYMMETRY_TOLERANCE`) and tightened `HESSIAN_ASYMMETRY_WARN_THRESHOLD` from `1e-4` to `1e-5` across `FrequencyAnalysis` and `UMAPotential`.
+- **Startup & runtime performance**:
+  - Eliminated eager `numpy`, `scipy`, `ase`, and `matplotlib` imports on `famex.cli` startup (`~2.0 s → ~0.12 s`) and skipped eager `torch`/CUDA probing in `PerformanceProfiler(device="cpu")`.
+  - Reduced RS-P-RFO $\alpha$-bisection in `famex.optimizers.ts_step` from up to 25 $O(N^2)$ matvecs to $O(N)$ eigenbasis norms + one final projection, with closed-form 2×2 solves.
+  - Co-recorded energy/forces in AIMNet2, Orb, and PET analytical Hessian paths; vectorized `calculate_batch_hessian()` and `fixed_atom_indices()`; switched `embed.bounds._smooth()` to C-compiled `floyd_warshall`; added Richardson FD displacement caching; and eliminated redundant allocations, QR passes, deep copies, and double JSON traversals across hot paths.
+- **CLI, logging, packaging & CI**: installed ML warning filters at CLI startup rather than on `import famex` (without monkey-patching `warnings.showwarning`), narrowed top-level CLI error handling (re-raising internal bugs at `-vv`), routed warnings/errors to `stderr` in `setup_famex_logging()`, raised `libmolsymm>=3.3.0`, froze `ALL_BACKENDS`/`ML_BACKENDS` as tuples, aligned `torch-sim-atomistic` install specs and `MANIFEST.in` JSON globbing, aligned CI/publish coverage gates to 85%, and enabled `--strict-markers` and stricter Ruff lint rules.
+- **Codebase & test consolidation (~11,500 net LOC reduction)**: centralized shared lifecycle, delegation, warning, and Hessian-fallback logic on `BasePotential`, folded `rfo_optimizer.py`/`scipy_optimizers.py`/`ts_driver.py` into `hessian_optimizer_base.py` (preserving all `famex.optimizers` exports), added `TYPE_CHECKING` stubs to lazy-export packages, made `examples/` benchmarks standalone, pruned dead code and trivial single-caller wrappers across `famex/` via `vulture`/AST audit, and consolidated/hardened unit and integration tests.
+
+### Removed
+
+- Legacy AIMNet2 TorchScript runtime, on-disk `ModelCache` / `UnifiedCache`, and the `famex cache` CLI command group (in-memory `CalculatorCache` remains).
+- Legacy dependency compatibility shims (`mace_compat.py`, pre-0.7.0 `orb-models`, pre-2.3 `sdp_kernel`, pre-v2 fairchem subaliases, `tqdm` shim, and legacy optional-dependency entries for required `sella`).
+- Redundant factory, alias, and non-core APIs: the 8 `get_*_calculator()` wrappers (use `create_calculator()` or `<Backend>Potential`), `embed_smiles_pair()` (use `smiles_pair_to_atoms()`), `FAMEXConstraintManager` and constraint descriptor classes, `famex.example_utils`, duplicate `atom_maps` key, `get_https_with_redirects()`, `print_device_info()`, `sanitize_filename()`, `ATMOS`, `MOMENT_OF_INERTIA_FLOOR_KG_M2`, and superseded strategy hooks (`prepare_frequency_kwargs`, `validation_hook`, `prepare_cleanup_optimizer_kwargs`).
+
+### Fixed
+
+- **Core, Constraints & Utilities**:
+  - Fixed `ConstraintManager` partial-signature short-circuiting, multi-structure token merging, and failure rollback (including `Explorer.constraints.setter`); ordered additive restraints before holonomic constraints; normalized negative `FixAtoms` indices; rejected duplicate constraint options; and hardened `linear_frozen_mask()`, `apply_holonomic_force_constraints()`, and two-atom `Hookean` tether detection.
+  - Fixed charge/spin override stamping, `validate_atoms_info_charge_spin()` ignoring FAMEX-stamped default `spin` when user-set `mult`/`multiplicity` overrides it, spurious default-fallback warnings in `CalculatorManager`, `reconcile_electronic_states()` validation/alias conflicts, and `sync_atoms_charge_spin()` `Geometry` mutation.
+  - Fixed `Explorer` profiler preservation across setters, `is_managed_calculator()` and `_ensure_calculator_for_hessian()` unwrapping through `ProfilerCalculatorWrapper`, `calculate_frequencies(atoms=...)` validation and single symmetry wrapping, `explain_run()` optimizer checks, `load_structure()` stale `initial_hessian` resets, and whitespace-padded backend/task/model normalization.
+  - Fixed gzipped XYZ writing in `write_atoms_safely()`, CUDA device/OOM/memory helpers, `PerformanceProfiler` GPU fallback, `kabsch_transform()` / `align_rigid_with_roll()` / `principal_moments_and_axes()` edge cases, `to_json_safe()` on 0-D/complex NumPy arrays, nested `suppress_ml_warnings()` / `setup_famex_logging()` stream safety, and strict numeric validation.
+- **Backends, Potentials & TorchSim**:
+  - Fixed `BasePotential` `charges`/`dipole` recursion, eager `charge` validation, failure-state and cross-geometry cache poisoning, separate `_backend_charge_mult` vs `_results_charge_mult` tracking, CUDA OOM traceback release outside `except` blocks before FD fallback, `allow_cache=False` mutation, and `FAMEXError` propagation.
+  - Fixed `UMAPotential` non-`omol` batch/serial spin consistency and `_atoms_for_fairchem()` validation, `fairchem-core>=2.27` `InferenceSettings`, precision-fallback `_torchsim_model` reset, Hessian symmetrization/reload rollback; fixed `PETPotential` VRAM duplication and checkpoint validation; fixed `OrbPotential` double loads, non-`orb-v2` D3/direct checks, and pre-uncompiled cache eviction; fixed `AIMNet2Potential` pre-load validation and `callable(get_hessian)`; fixed `PySCFPotential` Hessian caching reuse, `SO3LRPotential` reload cleanup, `MockCalculator` validation, and `TBLitePotential` FD-suppression ordering.
+  - Fixed `torchsim_batch` probe error handling and `ConfigurationError`/`FAMEXError` propagation, empty-batch early returns, `int64` `system_idx`, non-mutating charge/spin forwarding, `max_steps <= 0` guards, `get_torchsim_model()` unwrapping, and CUDA OOM recovery outside `except` blocks.
+  - Fixed `BackendAvailabilityChecker` stale caches on `sys.path`/`sys.meta_path` changes, `CalculatorRegistry.register()` cache preservation, `CalculatorCache` generation races and backend-key lowercasing, cache-key normalization across backends, and Python 3.13+ PEP 420 namespace lookups.
+- **Analysis & Thermochemistry**:
+  - Fixed `endpoints_share_point_group_axis()` false positives on rotated endpoints, `MolecularSymmetry` `C1v`/`C1h`/`S2` canonicalization and `"C1"` short-circuiting.
+  - Fixed `HessianCalculator` `allow_batch=False` under `adaptive_delta`, fixed-delta Richardson `last_estimated_noise`, parallel future cancellation on `BaseException`, `estimate_optimal_delta()` return value, batch Hessian transpose, and `search_optimal_delta()` upfront validation.
+  - Fixed `FrequencyAnalysis` rescuing strongest imaginary modes first in `select_vibrational_indices()`, near-linear DOF conservation (`nfree == 5`) in `get_thermodynamic_properties()`, `direct_frequencies` normalization, `get_normal_modes()` finiteness checks, partial-`nfree` TR projection, and upfront parameter validation.
+  - Fixed `validate_hessian()` non-finite handling and residual-rotation `null_basis`, upfront shape validation and SVD rank filtering in `hessian_ops`, `StatisticalThermodynamics` monoatomic and `include_rotation=False` linear classification, zero-mass rotational temperature guards, and quasi-harmonic edge cases (`+inf`, `freq_cutoff == 0.0`).
+- **Optimizers, Strategies & Interpolation**:
+  - Fixed CI-NEB/NEB tangent projection under `FixAtoms`/`FixCartesian`, symmetric-path batch evaluation in `BatchBandEvaluator`/`PathManager`, profiler call counting across NEB/batch/GSM/DHS, Growing String convergence/relaxed perpendicular thresholds/`fmax > 0.05` growth deadlock/endpoint `optimizer_kwargs` isolation, and upfront forbidden-backend validation.
+  - Fixed matrix-free TS (`trust-krylov`/`trust-ncg`) convex hard-case escape, ARPACK retry/free-DOF capping, free-subspace dense fallback, RS-P-RFO high-$\alpha$/extreme-gradient secular solver stability, and TS-loop identical-rejection early exit.
+  - Fixed `SymmetryCalculatorWrapper` electronic-state cache invalidation and `calculate_batch()` sync, `ProfilerCalculatorWrapper` failed-probe counting, `VerboseOptimizerWrapper` Sella force logging, `HessianOptimizerBase` trust-mode/trial-Hessian isolation/`steps=0` handling, and DHS holonomic projection fallback.
+  - Fixed `frequency_cleanup` default `"sella"` selection under `FixInternals`/`FixBondLengths` and post-perturbation symmetry unwrapping, `LocalIRCStrategy` symmetry unwrapping/`imag_threshold` forwarding/stale `initial_hessian` resets, NEB/FIRE stepper validation, and IDPP overlap jitter.
+- **I/O, Embedding & CLI**:
+  - Fixed negative-start XYZ slice comment assignment, stale `_mult_explicit` on extxyz `spin=0` overrides, quoted comment tokenization, strict metadata validation, `_forces` round-trip preservation, V2000 SDF 4-digit atom counts, Gaussian route matching, `Geometry.reorder_atoms()` key cleanup, and `write_vibrational_modes()` `NaN` guards.
+  - Fixed `famex path --strategy irc` skipping redundant multi-frame alignment, `load_path_structures(last_only=True)` on multi-arg calls, `ts --step-size` help default, 0-D/2D frequency array handling, `_filter_strategy_run_kwargs()` DHS alias clobbering, `np.bool_(False)` convergence checks, `ENOTDIR`/`EINVAL` path handling, and `PathManager.interpolate()` validation.
+
 ## [0.9.1] - 2026-12-20
 
 ### Fixed

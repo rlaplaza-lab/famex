@@ -2,86 +2,104 @@
 
 from __future__ import annotations
 
+import pickle
+
 import pytest
 
 from famex.core.exceptions import (
     BackendError,
+    ConfigurationError,
     DependencyError,
+    DownloadError,
     FAMEXError,
     StrategyError,
     StrategyNotFoundError,
-)
-from famex.utils.validation import (
-    BackendError as ReexportedBackendError,
-)
-from famex.utils.validation import (
-    DependencyError as ReexportedDependencyError,
-)
-from famex.utils.validation import (
-    FAMEXError as ReexportedFAMEXError,
+    TSValidationError,
 )
 
 
 class TestFAMEXErrorFamily:
-    def test_famex_error_suggestion(self):
-        error = FAMEXError("boom", "fix it")
-        assert "boom" in str(error)
-        assert "fix it" in str(error)
+    def test_famex_error_basic_and_suggestion(self):
+        basic = FAMEXError("Test error")
+        assert str(basic) == "Test error"
+        assert basic.message == "Test error" and basic.suggestion is None
 
-    def test_backend_error_is_import_error(self):
-        error = BackendError("mock", ["aimnet2"], "test")
-        assert isinstance(error, FAMEXError)
-        assert isinstance(error, ImportError)
+        error = FAMEXError("Test error", "Try this instead")
+        assert str(error) == "Test error\n\n💡 Suggestion: Try this instead"
+        assert error.message == "Test error" and error.suggestion == "Try this instead"
+
+    def test_backend_error_attributes_and_import_error(self):
+        available = ["uma", "aimnet2", "mace"]
+        error = BackendError("so3lr", available, "optimization")
+        assert isinstance(error, FAMEXError) and isinstance(error, ImportError)
+        assert error.backend == "so3lr" and error.available_backends == available
+        assert error.operation == "optimization" and error.suggestion is not None
+        assert "Available backends" in error.suggestion and "uma" in str(error)
         with pytest.raises(ImportError):
             raise error
 
-    def test_dependency_error_is_import_error(self):
-        error = DependencyError("torch", "calc", "pip install torch")
-        assert isinstance(error, FAMEXError)
-        assert isinstance(error, ImportError)
+        empty = BackendError("so3lr", [], "optimization")
+        assert "No backends are currently available" in str(empty)
+        assert "famex[aimnet]" in str(empty)
 
-    def test_reexported_from_validation(self):
-        assert ReexportedFAMEXError is FAMEXError
-        assert ReexportedBackendError is BackendError
-        assert ReexportedDependencyError is DependencyError
+    def test_dependency_error_attributes_and_require(self):
+        from famex.backends.dependencies import DependencyManager
+
+        error = DependencyError("torch", "calculations", "pip install torch")
+        assert isinstance(error, FAMEXError) and isinstance(error, ImportError)
+        assert error.dependency == "torch" and error.purpose == "calculations"
+        assert error.install_command == "pip install torch"
+        assert error.suggestion == "Install with: pip install torch"
+
+        with pytest.raises(DependencyError, match="definitely_missing_package_xyz_123") as exc:
+            DependencyManager().require(
+                "definitely_missing_package_xyz_123", purpose="unit testing"
+            )
+        assert isinstance(exc.value, ImportError)
+
+    def test_download_and_configuration_errors(self):
+        dl_err = DownloadError("HTTP 503", "Retry later")
+        assert isinstance(dl_err, FAMEXError)
+        assert "HTTP 503" in str(dl_err) and "Retry later" in str(dl_err)
+
+        cfg_err = ConfigurationError("Bad option", "Use --cpu")
+        assert issubclass(ConfigurationError, ValueError)
+        assert isinstance(cfg_err, FAMEXError) and isinstance(cfg_err, ValueError)
+        assert "Bad option" in str(cfg_err) and "Use --cpu" in str(cfg_err)
 
 
-class TestStrategyError:
-    """Tests for StrategyError base class."""
+class TestStrategyErrors:
+    def test_strategy_error_and_not_found(self):
+        base = StrategyError("Test error")
+        assert isinstance(base, FAMEXError) and str(base) == "Test error"
 
-    def test_strategy_error_is_exception(self):
-        """Test that StrategyError is an Exception."""
-        error = StrategyError("Test error")
-        assert isinstance(error, FAMEXError)
-        assert isinstance(error, Exception)
-        assert str(error) == "Test error"
+        for available in (None, []):
+            err = StrategyNotFoundError("nonexistent:strategy", available_strategies=available)
+            assert isinstance(err, StrategyError)
+            assert err.strategy_name == "nonexistent:strategy"
+            assert err.available_strategies == []
+            assert "nonexistent:strategy" in str(err)
+
+        avail = ["minima:local", "ts:local", "path:neb"]
+        with_avail = StrategyNotFoundError("nonexistent:strategy", available_strategies=avail)
+        assert with_avail.available_strategies == avail
+        for name in avail:
+            assert name in str(with_avail)
 
 
-class TestStrategyNotFoundError:
-    """Tests for StrategyNotFoundError."""
+def test_ts_validation_error_and_exception_pickling() -> None:
+    ts_err = TSValidationError("Expected 1 imaginary frequency, got 0")
+    assert isinstance(ts_err, StrategyError) and isinstance(ts_err, RuntimeError)
 
-    def test_strategy_not_found_error_basic(self):
-        """Test StrategyNotFoundError with just strategy name."""
-        error = StrategyNotFoundError("nonexistent:strategy")
-        assert isinstance(error, StrategyError)
-        assert error.strategy_name == "nonexistent:strategy"
-        assert error.available_strategies == []
-        assert "nonexistent:strategy" in str(error)
-
-    def test_strategy_not_found_error_with_available(self):
-        """Test StrategyNotFoundError with available strategies."""
-        available = ["minima:local", "ts:local", "path:neb"]
-        error = StrategyNotFoundError("nonexistent:strategy", available_strategies=available)
-        assert error.strategy_name == "nonexistent:strategy"
-        assert error.available_strategies == available
-        assert "nonexistent:strategy" in str(error)
-        assert "minima:local" in str(error)
-        assert "ts:local" in str(error)
-        assert "path:neb" in str(error)
-
-    def test_strategy_not_found_error_with_none_available(self):
-        """Test StrategyNotFoundError with None available strategies."""
-        error = StrategyNotFoundError("nonexistent:strategy", available_strategies=None)
-        assert error.strategy_name == "nonexistent:strategy"
-        assert error.available_strategies == []
-        assert "nonexistent:strategy" in str(error)
+    for exc in (
+        FAMEXError("msg", "hint"),
+        BackendError("uma", ["mock"], "minima"),
+        DependencyError("torch", "ML", "pip install torch"),
+        DownloadError("timeout", "check network"),
+        ConfigurationError("invalid device", "use cpu"),
+        StrategyNotFoundError("bad:strat", ["minima:local"]),
+        ts_err,
+    ):
+        restored = pickle.loads(pickle.dumps(exc))
+        assert type(restored) is type(exc)
+        assert str(restored) == str(exc)

@@ -6,38 +6,77 @@ This is a coordinate cleanup, not a replacement for a UMA or PET minimization.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import shortest_path
 
-from famex.embed.bounds import expand_ez_lookup
+from famex.embed.bounds import expand_ez_lookup, is_planar_pi_bond, torsion_quartets
 from famex.embed.parse import MolGraph
 from famex.embed.typing import (
+    CN_ANGLE_TARGETS,
+    DOUBLE_ORDER_THRESHOLD,
+    PYRAMIDAL_ELEMENTS,
     AtomParams,
     angle_force_constant,
     bond_force_constant,
-    bond_length,
+    resolve_ideal_bonds,
 )
+from famex.embed.typing import NORM_EPS as _NORM_EPS
+from famex.utils.logging import get_famex_logger
+from famex.utils.validation import bond_key
+
+logger = get_famex_logger(__name__)
+
+_LJ_DIST_FLOOR = 1e-6
+_LJ_WALL_FRAC = 0.7
+_LJ_WALL_K = 200.0
+_LJ_14_SCALE = 0.5
+_TORSION_NORM_SQ_FLOOR = 1e-14
+_PLANAR_V2_DOUBLE = 40.0
+_PLANAR_V2_AROMATIC = 24.0
+_EZ_V1_BARRIER = 20.0
+_IMPROPER_K_OOP = 25.0
+_IMPROPER_THETA_RANGE = (115.0, 125.0)
+_CHIRAL_K = 60.0
+_CHIRAL_VMIN_EXPLICIT = 0.15
+_CHIRAL_VMIN_IMPLICIT_H = 0.08
+_LBFGS_MAXITER = 300
+_LBFGS_MAXFUN = 600
+_LBFGS_FTOL = 1e-8
+_LBFGS_GTOL = 1e-4
+_ENERGY_IMPROVE_TOL = 1e-6
 
 
-def _topo_distance(neigh: Sequence[Sequence[int]], start: int, *, max_depth: int = 4) -> list[int]:
-    dist = [-1] * len(neigh)
-    dist[start] = 0
-    queue = [start]
-    cursor = 0
-    while cursor < len(queue):
-        node = queue[cursor]
-        cursor += 1
-        d = dist[node]
-        if d >= max_depth:
-            continue
-        next_d = d + 1
-        for nb in neigh[node]:
-            if dist[nb] < 0:
-                dist[nb] = next_d
-                queue.append(nb)
-    return dist
+def signed_tetrahedral_volume(
+    coords: np.ndarray,
+    idx_a: int | np.ndarray,
+    idx_b: int | np.ndarray,
+    idx_c: int | np.ndarray,
+    idx_d: int | np.ndarray,
+) -> float | np.ndarray:
+    """Return ``0.25 * (r_a - r_d) · ((r_b - r_d) × (r_c - r_d))`` for scalar or array indices."""
+    v1 = coords[idx_a] - coords[idx_d]
+    v2 = coords[idx_b] - coords[idx_d]
+    v3 = coords[idx_c] - coords[idx_d]
+    cross = np.cross(v2, v3)
+    if v1.ndim == 1:
+        return 0.25 * float(np.dot(v1, cross))
+    return np.asarray(0.25 * np.einsum("ij,ij->i", v1, cross), dtype=float)
+
+
+def _topo_distance_matrix(n: int, bonds: Sequence[tuple[int, int, float]]) -> np.ndarray:
+    if n == 0 or not bonds:
+        mat = np.full((n, n), -1, dtype=int)
+        np.fill_diagonal(mat, 0)
+        return mat
+    rows = [i for i, j, _ in bonds] + [j for i, j, _ in bonds]
+    cols = [j for i, j, _ in bonds] + [i for i, j, _ in bonds]
+    adj = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n))
+    dists = shortest_path(adj, directed=False, unweighted=True)
+    return np.where(np.isfinite(dists), dists, -1).astype(int)
 
 
 def _nonbonded_energy(
@@ -48,15 +87,17 @@ def _nonbonded_energy(
     pair_x: np.ndarray,
     pair_d: np.ndarray,
     pair_w: np.ndarray,
+    *,
+    repulsive_only: np.ndarray | None = None,
 ) -> float:
     """Lennard-Jones energy and forces, with a smooth wall inside ``0.7 * x``."""
     if pair_i.size == 0:
         return 0.0
     vec = coords[pair_j] - coords[pair_i]
     dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
-    tiny = dist < 1e-6
-    dist_use = np.maximum(dist, 1e-6)
-    r_floor = 0.7 * pair_x
+    tiny = dist < _LJ_DIST_FLOOR
+    dist_use = np.maximum(dist, _LJ_DIST_FLOOR)
+    r_floor = _LJ_WALL_FRAC * pair_x
     rv = np.maximum(dist_use, r_floor)
     sr6 = (pair_x / rv) ** 6
     sr12 = sr6 * sr6
@@ -64,13 +105,15 @@ def _nonbonded_energy(
     deriv_at = 12.0 * pair_d * (sr6 - sr12) / rv
     inside = dist_use < r_floor
     delta = dist_use - r_floor
-    k_wall = 200.0
     energy = np.where(
-        inside,
-        energy_at + deriv_at * delta + 0.5 * k_wall * delta * delta,
-        energy_at,
+        inside, energy_at + deriv_at * delta + 0.5 * _LJ_WALL_K * delta * delta, energy_at
     )
-    deriv = np.where(inside, deriv_at + k_wall * delta, deriv_at)
+    deriv = np.where(inside, deriv_at + _LJ_WALL_K * delta, deriv_at)
+    if repulsive_only is not None and np.any(repulsive_only):
+        outside_wca = repulsive_only & (dist_use >= pair_x)
+        inside_wca = repulsive_only & ~outside_wca
+        energy = np.where(outside_wca, 0.0, np.where(inside_wca, energy + pair_d, energy))
+        deriv = np.where(outside_wca, 0.0, deriv)
     energy *= pair_w
     deriv *= pair_w
     hat = np.zeros_like(vec)
@@ -94,47 +137,35 @@ def _torsion_energy(
     tor_v1: np.ndarray,
     tor_v1_sign: np.ndarray,
 ) -> float:
-    """Vectorized 2-fold planar pi barrier + 1-fold E/Z restraint with Blondel-Karplus gradients.
-
-    ``E(phi) = 0.5 * V2 * (1 - cos(2*phi)) + 0.5 * V1 * (1 + sign * cos(phi))``
-    where ``sign = -1`` selects ``cis`` (``phi = 0``) and ``sign = +1`` selects ``trans`` (``phi = pi``).
-    """
+    """Vectorized 2-fold planar pi barrier + 1-fold E/Z restraint with Blondel-Karplus gradients."""
     if tor_i.size == 0:
         return 0.0
     b0 = coords[tor_j] - coords[tor_i]
     b1 = coords[tor_k] - coords[tor_j]
     b2 = coords[tor_l] - coords[tor_k]
-
     n1 = np.cross(b0, b1)
     n2 = np.cross(b1, b2)
     n1_sq = np.einsum("ij,ij->i", n1, n1)
     n2_sq = np.einsum("ij,ij->i", n2, n2)
     b1_sq = np.einsum("ij,ij->i", b1, b1)
-    valid = (n1_sq > 1e-14) & (n2_sq > 1e-14) & (b1_sq > 1e-14)
+    valid = (
+        (n1_sq > _TORSION_NORM_SQ_FLOOR)
+        & (n2_sq > _TORSION_NORM_SQ_FLOOR)
+        & (b1_sq > _TORSION_NORM_SQ_FLOOR)
+    )
     if not np.any(valid):
         return 0.0
 
-    idx_i = tor_i[valid]
-    idx_j = tor_j[valid]
-    idx_k = tor_k[valid]
-    idx_l = tor_l[valid]
-    b0_v = b0[valid]
-    b1_v = b1[valid]
-    b2_v = b2[valid]
-    n1_v = n1[valid]
-    n2_v = n2[valid]
-    n1_sq_v = n1_sq[valid]
-    n2_sq_v = n2_sq[valid]
-    b1_sq_v = b1_sq[valid]
+    idx_i, idx_j, idx_k, idx_l = tor_i[valid], tor_j[valid], tor_k[valid], tor_l[valid]
+    b0_v, b1_v, b2_v = b0[valid], b1[valid], b2[valid]
+    n1_v, n2_v = n1[valid], n2[valid]
+    n1_sq_v, n2_sq_v, b1_sq_v = n1_sq[valid], n2_sq[valid], b1_sq[valid]
     b1_norm_v = np.sqrt(b1_sq_v)
-    v2_v = tor_v2[valid]
-    v1_v = tor_v1[valid]
-    s1_v = tor_v1_sign[valid]
+    v2_v, v1_v, s1_v = tor_v2[valid], tor_v1[valid], tor_v1_sign[valid]
 
     n1_hat = n1_v / np.sqrt(n1_sq_v)[:, None]
     n2_hat = n2_v / np.sqrt(n2_sq_v)[:, None]
-    b1_hat = b1_v / b1_norm_v[:, None]
-    m1 = np.cross(n1_hat, b1_hat)
+    m1 = np.cross(n1_hat, b1_v / b1_norm_v[:, None])
     cos_phi = np.clip(np.einsum("ij,ij->i", n1_hat, n2_hat), -1.0, 1.0)
     sin_phi = np.clip(np.einsum("ij,ij->i", m1, n2_hat), -1.0, 1.0)
     cos_2phi = cos_phi * cos_phi - sin_phi * sin_phi
@@ -165,7 +196,7 @@ def _improper_planar_energy(
     imp_a: np.ndarray,
     imp_b: np.ndarray,
     imp_d: np.ndarray,
-    k_oop: float = 25.0,
+    k_oop: float = _IMPROPER_K_OOP,
 ) -> float:
     """Singularity-free polynomial out-of-plane restraint ``0.5 * k_oop * ((u . (v x w)))^2``."""
     if imp_c.size == 0:
@@ -173,21 +204,15 @@ def _improper_planar_energy(
     u = coords[imp_a] - coords[imp_c]
     v = coords[imp_b] - coords[imp_c]
     w = coords[imp_d] - coords[imp_c]
-    vw = np.cross(v, w)
-    wu = np.cross(w, u)
-    uv = np.cross(u, v)
+    vw, wu, uv = np.cross(v, w), np.cross(w, u), np.cross(u, v)
     vol = np.einsum("ij,ij->i", u, vw)
-    energy = 0.5 * k_oop * float(np.sum(vol * vol))
     scale = (k_oop * vol)[:, None]
-    ga = scale * vw
-    gb = scale * wu
-    gd = scale * uv
-    gc = -(ga + gb + gd)
+    ga, gb, gd = scale * vw, scale * wu, scale * uv
     np.add.at(grad, imp_a, ga)
     np.add.at(grad, imp_b, gb)
     np.add.at(grad, imp_d, gd)
-    np.add.at(grad, imp_c, gc)
-    return energy
+    np.add.at(grad, imp_c, -(ga + gb + gd))
+    return 0.5 * k_oop * float(np.sum(vol * vol))
 
 
 def _chiral_volume_energy(
@@ -198,62 +223,53 @@ def _chiral_volume_energy(
     chi_c: np.ndarray,
     chi_d: np.ndarray,
     chi_vmin: np.ndarray,
-    k_chiral: float = 60.0,
+    k_chiral: float = _CHIRAL_K,
 ) -> float:
     """One-sided signed tetrahedral volume penalty ``0.5 * k * max(0, v_min - vol)^2``."""
     if chi_a.size == 0:
         return 0.0
-    v1 = coords[chi_a] - coords[chi_d]
-    v2 = coords[chi_b] - coords[chi_d]
-    v3 = coords[chi_c] - coords[chi_d]
-    v2_x_v3 = np.cross(v2, v3)
-    vol = 0.25 * np.einsum("ij,ij->i", v1, v2_x_v3)
+    vol = np.asarray(signed_tetrahedral_volume(coords, chi_a, chi_b, chi_c, chi_d), dtype=float)
     diff = vol - chi_vmin
     violated = diff < 0.0
     if not np.any(violated):
         return 0.0
 
-    idx_a = chi_a[violated]
-    idx_b = chi_b[violated]
-    idx_c = chi_c[violated]
-    idx_d = chi_d[violated]
-    v1_v = v1[violated]
-    v2_v = v2[violated]
-    v3_v = v3[violated]
+    idx_a, idx_b, idx_c, idx_d = chi_a[violated], chi_b[violated], chi_c[violated], chi_d[violated]
+    v1_v = coords[idx_a] - coords[idx_d]
+    v2_v = coords[idx_b] - coords[idx_d]
+    v3_v = coords[idx_c] - coords[idx_d]
     diff_v = diff[violated]
-
-    energy = 0.5 * k_chiral * float(np.sum(diff_v * diff_v))
     scale = (0.25 * k_chiral * diff_v)[:, None]
-    ga = scale * v2_x_v3[violated]
+    ga = scale * np.cross(v2_v, v3_v)
     gb = scale * np.cross(v3_v, v1_v)
     gc = scale * np.cross(v1_v, v2_v)
-    gd = -(ga + gb + gc)
     np.add.at(grad, idx_a, ga)
     np.add.at(grad, idx_b, gb)
     np.add.at(grad, idx_c, gc)
-    np.add.at(grad, idx_d, gd)
-    return energy
+    np.add.at(grad, idx_d, -(ga + gb + gc))
+    return 0.5 * k_chiral * float(np.sum(diff_v * diff_v))
 
 
 class _UFFModel:
     """Cached vectorized bond, angle, torsion, improper, and nonbonded terms for one graph."""
 
-    def __init__(self, graph: MolGraph, params: Sequence[AtomParams]) -> None:
+    def __init__(
+        self,
+        graph: MolGraph,
+        params: Sequence[AtomParams],
+        *,
+        ideal_bonds: Mapping[tuple[int, int], float] | None = None,
+    ) -> None:
         self.n_atoms = graph.n_atoms
 
-        bond_i: list[int] = []
-        bond_j: list[int] = []
-        bond_r0: list[float] = []
-        bond_k: list[float] = []
-        ideal: dict[tuple[int, int], float] = {}
-        for i, j, order in graph.bonds:
-            length = bond_length(params[i], params[j], order)
-            bond_i.append(i)
-            bond_j.append(j)
-            bond_r0.append(length)
-            bond_k.append(bond_force_constant(params[i], params[j], length))
-            ideal[(i, j)] = length
-            ideal[(j, i)] = length
+        ideal = resolve_ideal_bonds(graph, params, ideal_bonds)
+        bond_i = [i for i, _j, _o in graph.bonds]
+        bond_j = [j for _i, j, _o in graph.bonds]
+        bond_r0 = [ideal[bond_key(i, j)] for i, j, _o in graph.bonds]
+        bond_k = [
+            bond_force_constant(params[i], params[j], r0)
+            for (i, j, _o), r0 in zip(graph.bonds, bond_r0, strict=True)
+        ]
         self.bond_i = np.asarray(bond_i, dtype=np.intp)
         self.bond_j = np.asarray(bond_j, dtype=np.intp)
         self.bond_r0 = np.asarray(bond_r0, dtype=float)
@@ -266,22 +282,13 @@ class _UFFModel:
         ang_kang: list[float] = []
         ang_cn: list[int] = []
         for i, j, k in graph.angle_indices():
-            r_ij = ideal.get((i, j))
-            r_jk = ideal.get((j, k))
-            if r_ij is None or r_jk is None:
-                continue
+            r_ij, r_jk = ideal[bond_key(i, j)], ideal[bond_key(j, k)]
             ang_i.append(i)
             ang_j.append(j)
             ang_k.append(k)
             ang_theta0.append(math.radians(params[j].theta))
             ang_kang.append(
-                angle_force_constant(
-                    params[i].zstar,
-                    params[k].zstar,
-                    r_ij,
-                    r_jk,
-                    params[j].theta,
-                )
+                angle_force_constant(params[i].zstar, params[k].zstar, r_ij, r_jk, params[j].theta)
             )
             ang_cn.append(params[j].cn)
         self.ang_i = np.asarray(ang_i, dtype=np.intp)
@@ -300,20 +307,20 @@ class _UFFModel:
         tor_v2: list[float] = []
         tor_v1: list[float] = []
         tor_v1_sign: list[float] = []
-
         for j, k, order in graph.bonds:
-            is_planar_pi = (
-                order >= 1.4
-                and 105.0 <= params[j].theta <= 135.0
-                and 105.0 <= params[k].theta <= 135.0
-            )
-            quartets = [(a, b) for a in neigh[j] if a != k for b in neigh[k] if b not in {j, a}]
+            is_planar_pi = is_planar_pi_bond(order, params[j].theta, params[k].theta)
+            quartets = torsion_quartets(neigh, j, k)
             if not quartets:
                 continue
-            base_v2 = (40.0 if order >= 1.75 else 24.0) / len(quartets) if is_planar_pi else 0.0
+            base_v2 = (
+                (_PLANAR_V2_DOUBLE if order >= DOUBLE_ORDER_THRESHOLD else _PLANAR_V2_AROMATIC)
+                / len(quartets)
+                if is_planar_pi
+                else 0.0
+            )
             for a, b in quartets:
                 label = stereo.get((a, j, k, b))
-                v1 = 20.0 if label in {"cis", "trans"} else 0.0
+                v1 = _EZ_V1_BARRIER if label in {"cis", "trans"} else 0.0
                 if base_v2 <= 0.0 and v1 <= 0.0:
                     continue
                 tor_i.append(a)
@@ -332,17 +339,13 @@ class _UFFModel:
         self.tor_v1 = np.asarray(tor_v1, dtype=float)
         self.tor_v1_sign = np.asarray(tor_v1_sign, dtype=float)
 
-        imp_c: list[int] = []
-        imp_a: list[int] = []
-        imp_b: list[int] = []
-        imp_d: list[int] = []
-        pyramidal_elements = {"P", "As", "Sb", "Bi", "S", "Se", "Te"}
+        imp_c, imp_a, imp_b, imp_d = [], [], [], []
         for center, nbs in enumerate(neigh):
             if (
                 len(nbs) == 3
                 and params[center].cn == 3
-                and 115.0 <= params[center].theta <= 125.0
-                and graph.elements[center] not in pyramidal_elements
+                and _IMPROPER_THETA_RANGE[0] <= params[center].theta <= _IMPROPER_THETA_RANGE[1]
+                and graph.elements[center] not in PYRAMIDAL_ELEMENTS
             ):
                 imp_c.append(center)
                 imp_a.append(nbs[0])
@@ -353,47 +356,36 @@ class _UFFModel:
         self.imp_b = np.asarray(imp_b, dtype=np.intp)
         self.imp_d = np.asarray(imp_d, dtype=np.intp)
 
-        chi_a: list[int] = []
-        chi_b: list[int] = []
-        chi_c: list[int] = []
-        chi_d: list[int] = []
-        chi_vmin: list[float] = []
-        for spec in graph.chiral:
-            chi_a.append(spec.neighbors[0])
-            chi_b.append(spec.neighbors[1])
-            chi_c.append(spec.neighbors[2])
-            chi_d.append(spec.neighbors[3])
-            chi_vmin.append(0.08 if spec.center in spec.neighbors else 0.15)
-        self.chi_a = np.asarray(chi_a, dtype=np.intp)
-        self.chi_b = np.asarray(chi_b, dtype=np.intp)
-        self.chi_c = np.asarray(chi_c, dtype=np.intp)
-        self.chi_d = np.asarray(chi_d, dtype=np.intp)
-        self.chi_vmin = np.asarray(chi_vmin, dtype=float)
+        self.chi_a = np.asarray([s.neighbors[0] for s in graph.chiral], dtype=np.intp)
+        self.chi_b = np.asarray([s.neighbors[1] for s in graph.chiral], dtype=np.intp)
+        self.chi_c = np.asarray([s.neighbors[2] for s in graph.chiral], dtype=np.intp)
+        self.chi_d = np.asarray([s.neighbors[3] for s in graph.chiral], dtype=np.intp)
+        self.chi_vmin = np.asarray(
+            [
+                _CHIRAL_VMIN_IMPLICIT_H if s.center in s.neighbors else _CHIRAL_VMIN_EXPLICIT
+                for s in graph.chiral
+            ],
+            dtype=float,
+        )
 
         n = graph.n_atoms
-        topo = np.asarray([_topo_distance(neigh, i) for i in range(n)], dtype=int)
+        topo = _topo_distance_matrix(n, graph.bonds)
         i_idx, j_idx = np.triu_indices(n, k=1)
         separation = topo[i_idx, j_idx]
-        keep = (separation < 0) | (separation >= 4)
-        i_keep = i_idx[keep]
-        j_keep = j_idx[keep]
-        separation_keep = separation[keep]
+        # 1-4 pairs sit at topological distance 3 (three edges apart) and get 0.5 scaling.
+        keep = (separation < 0) | (separation >= 3)
+        i_keep, j_keep, sep_keep = i_idx[keep], j_idx[keep], separation[keep]
         xs = np.asarray([p.x for p in params], dtype=float)
         ds = np.asarray([p.d for p in params], dtype=float)
-        x_ij = np.sqrt(np.maximum(xs[i_keep] * xs[j_keep], 1e-8))
+        x_ij = np.sqrt(np.maximum(xs[i_keep] * xs[j_keep], _NORM_EPS))
         depth = np.sqrt(np.maximum(ds[i_keep] * ds[j_keep], 0.0))
-        valid = (x_ij > 0.0) & (depth > 0.0)
-        pair_i = i_keep[valid]
-        pair_j = j_keep[valid]
-        pair_x = x_ij[valid]
-        pair_d = depth[valid]
-        sep_valid = separation_keep[valid]
-        pair_w = np.where(sep_valid == 4, 0.5, 1.0)
-        self.pair_i = np.asarray(pair_i, dtype=np.intp)
-        self.pair_j = np.asarray(pair_j, dtype=np.intp)
-        self.pair_x = np.asarray(pair_x, dtype=float)
-        self.pair_d = np.asarray(pair_d, dtype=float)
-        self.pair_w = np.asarray(pair_w, dtype=float)
+        valid = depth > 0.0
+        self.pair_i = np.asarray(i_keep[valid], dtype=np.intp)
+        self.pair_j = np.asarray(j_keep[valid], dtype=np.intp)
+        self.pair_x = np.asarray(x_ij[valid], dtype=float)
+        self.pair_d = np.asarray(depth[valid], dtype=float)
+        self.pair_w = np.asarray(np.where(sep_keep[valid] == 3, _LJ_14_SCALE, 1.0), dtype=float)
+        self.pair_repulsive_only = np.asarray(sep_keep[valid] < 0, dtype=bool)
 
     def energy_grad(self, x: np.ndarray) -> tuple[float, np.ndarray]:
         coords = np.asarray(x, dtype=float).reshape(self.n_atoms, 3)
@@ -403,11 +395,10 @@ class _UFFModel:
         if self.bond_i.size > 0:
             vec = coords[self.bond_j] - coords[self.bond_i]
             dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
-            tiny = dist < 1e-8
-            dist_use = np.where(tiny, 1e-8, dist)
+            tiny = dist < _NORM_EPS
+            dist_use = np.where(tiny, _NORM_EPS, dist)
             hat = np.zeros_like(vec)
-            safe = ~tiny
-            hat[safe] = vec[safe] / dist_use[safe, None]
+            hat[~tiny] = vec[~tiny] / dist_use[~tiny, None]
             hat[tiny, 0] = 1.0
             diff = dist_use - self.bond_r0
             energy += 0.5 * float(np.sum(self.bond_k * diff * diff))
@@ -420,40 +411,38 @@ class _UFFModel:
             v2 = coords[self.ang_k] - coords[self.ang_j]
             n1 = np.sqrt(np.einsum("ij,ij->i", v1, v1))
             n2 = np.sqrt(np.einsum("ij,ij->i", v2, v2))
-            valid = (n1 >= 1e-8) & (n2 >= 1e-8)
+            valid = (n1 >= _NORM_EPS) & (n2 >= _NORM_EPS)
             if np.any(valid):
-                ai = self.ang_i[valid]
-                aj = self.ang_j[valid]
-                ak = self.ang_k[valid]
-                n1_v = n1[valid]
-                n2_v = n2[valid]
-                u1 = v1[valid] / n1_v[:, None]
-                u2 = v2[valid] / n2_v[:, None]
+                ai, aj, ak = self.ang_i[valid], self.ang_j[valid], self.ang_k[valid]
+                n1_v, n2_v = n1[valid], n2[valid]
+                u1, u2 = v1[valid] / n1_v[:, None], v2[valid] / n2_v[:, None]
                 cos_t = np.clip(np.einsum("ij,ij->i", u1, u2), -1.0, 1.0)
                 theta = np.arccos(cos_t)
-                target = self.ang_theta0[valid].copy()
-                cn_v = self.ang_cn[valid]
-                if np.any(cn_v >= 5):
-                    half_pi = 0.5 * math.pi
-                    two_third_pi = 2.0 * math.pi / 3.0
-                    mask6 = cn_v >= 6
-                    if np.any(mask6):
-                        t6 = theta[mask6]
-                        target[mask6] = np.where(
-                            np.abs(t6 - half_pi) <= np.abs(t6 - math.pi), half_pi, math.pi
-                        )
-                    mask5 = cn_v == 5
-                    if np.any(mask5):
-                        t5 = theta[mask5]
-                        opts5 = np.array([half_pi, two_third_pi, math.pi])
-                        best5 = np.argmin(np.abs(t5[:, None] - opts5[None, :]), axis=1)
-                        target[mask5] = opts5[best5]
-
-                kang_v = self.ang_kang[valid]
-                delta = theta - target
-                energy += 0.5 * float(np.sum(kang_v * delta * delta))
-                sin_use = np.maximum(np.sin(theta), 1e-8)
+                cn_v, kang_v = self.ang_cn[valid], self.ang_kang[valid]
+                delta = theta - self.ang_theta0[valid]
+                ang_energy = 0.5 * kang_v * delta * delta
                 d_theta = kang_v * delta
+
+                if np.any(cn_v >= 5):
+                    for mask, opts_tuple in (
+                        (cn_v >= 6, CN_ANGLE_TARGETS[6]),
+                        (cn_v == 5, CN_ANGLE_TARGETS[5]),
+                    ):
+                        if not np.any(mask):
+                            continue
+                        opts = np.asarray(opts_tuple, dtype=float)
+                        k_m = kang_v[mask]
+                        tau = np.maximum(0.05 * k_m * (math.pi / 12.0) ** 2, 1e-3)
+                        diffs = theta[mask][:, None] - opts[None, :]
+                        e_wells = 0.5 * k_m[:, None] * diffs * diffs
+                        e_min = np.min(e_wells, axis=1)
+                        exp_terms = np.exp(-(e_wells - e_min[:, None]) / tau[:, None])
+                        denom = np.sum(exp_terms, axis=1)
+                        ang_energy[mask] = e_min - tau * np.log(denom)
+                        d_theta[mask] = k_m * np.sum((exp_terms / denom[:, None]) * diffs, axis=1)
+
+                energy += float(np.sum(ang_energy))
+                sin_use = np.maximum(np.sin(theta), _NORM_EPS)
                 g1 = (d_theta / (n1_v * sin_use))[:, None] * (cos_t[:, None] * u1 - u2)
                 g2 = (d_theta / (n2_v * sin_use))[:, None] * (cos_t[:, None] * u2 - u1)
                 np.add.at(grad, ai, g1)
@@ -472,28 +461,22 @@ class _UFFModel:
             self.tor_v1_sign,
         )
         energy += _improper_planar_energy(
-            coords,
-            grad,
-            self.imp_c,
-            self.imp_a,
-            self.imp_b,
-            self.imp_d,
+            coords, grad, self.imp_c, self.imp_a, self.imp_b, self.imp_d
         )
         energy += _chiral_volume_energy(
-            coords,
-            grad,
-            self.chi_a,
-            self.chi_b,
-            self.chi_c,
-            self.chi_d,
-            self.chi_vmin,
+            coords, grad, self.chi_a, self.chi_b, self.chi_c, self.chi_d, self.chi_vmin
         )
         energy += _nonbonded_energy(
-            coords, grad, self.pair_i, self.pair_j, self.pair_x, self.pair_d, self.pair_w
+            coords,
+            grad,
+            self.pair_i,
+            self.pair_j,
+            self.pair_x,
+            self.pair_d,
+            self.pair_w,
+            repulsive_only=self.pair_repulsive_only,
         )
-
-        flat = np.ascontiguousarray(grad.reshape(-1))
-        return float(energy), flat
+        return float(energy), np.ascontiguousarray(grad.reshape(-1))
 
 
 def relax_coordinates(
@@ -508,19 +491,37 @@ def relax_coordinates(
         return np.array(coords, dtype=float, copy=True)
     active_model = model if model is not None else _UFFModel(graph, params)
     x0 = np.asarray(coords, dtype=float).reshape(-1)
-    e0, _grad0 = active_model.energy_grad(x0)
+    e0, _ = active_model.energy_grad(x0)
     result = minimize(
         active_model.energy_grad,
         x0,
         method="L-BFGS-B",
         jac=True,
-        options={"maxiter": 80, "maxfun": 200, "ftol": 1e-8, "gtol": 1e-4},
+        options={
+            "maxiter": _LBFGS_MAXITER,
+            "maxfun": _LBFGS_MAXFUN,
+            "ftol": _LBFGS_FTOL,
+            "gtol": _LBFGS_GTOL,
+        },
     )
     candidate = np.asarray(result.x, dtype=float).reshape(graph.n_atoms, 3)
     if (
         not np.isfinite(candidate).all()
         or not math.isfinite(float(result.fun))
-        or float(result.fun) > e0 + 1e-6
+        or float(result.fun) > e0 + _ENERGY_IMPROVE_TOL
     ):
+        logger.debug(
+            "UFF cleanup rejected step (success=%s, e0=%.6g, e_final=%.6g)",
+            result.success,
+            e0,
+            float(result.fun) if math.isfinite(float(result.fun)) else float("nan"),
+        )
         return x0.reshape(graph.n_atoms, 3)
+    if not result.success:
+        logger.debug(
+            "UFF cleanup did not fully converge (%s): e0=%.6g -> e_final=%.6g",
+            result.message,
+            e0,
+            float(result.fun),
+        )
     return candidate

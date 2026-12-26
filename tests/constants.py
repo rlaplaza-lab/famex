@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA
-from famex.optimizers.constants import DEFAULT_FMAX
-
 # ============================================================================
 # Delta Values (for finite differences)
 # ============================================================================
 
-DEFAULT_DELTA = DEFAULT_FD_HESSIAN_DELTA
+# Literal reference values (not imported from production) so tests catch
+# accidental changes to production defaults and avoid heavy import chains.
+DEFAULT_DELTA = 0.01
 TIGHT_DELTA = 0.001
 LOOSE_DELTA = 0.02
 
 # ============================================================================
 # Convergence Thresholds
 # ============================================================================
+
+DEFAULT_FMAX = 0.05
 
 TIGHT_FMAX = 0.01
 LOOSE_FMAX = 0.1
@@ -26,7 +27,6 @@ VERY_LOOSE_FMAX = 0.5
 # ============================================================================
 
 TIGHT_TOL = (1e-6, 1e-6)
-HARMONIC_TOL = (1e-6, 1e-6)
 
 # ============================================================================
 # Iteration Counts
@@ -49,7 +49,6 @@ __all__ = [
     "DEFAULT_DELTA",
     "DEFAULT_FMAX",
     "DEFAULT_STEPS",
-    "HARMONIC_TOL",
     "HESSIAN_SYMMETRY_TOL",
     "LONG_STEPS",
     "LOOSE_DELTA",

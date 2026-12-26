@@ -8,12 +8,19 @@ from typing import Any, cast
 import numpy as np
 from ase import Atoms
 
-from famex.analysis.physics_constants import IMAGINARY_MODE_THRESHOLD_CM
+from famex.analysis.physics_constants import (
+    IMAGINARY_MODE_THRESHOLD_CM,
+    normalize_frequencies_cm1,
+)
 from famex.io.xyz_io import write_xyz_with_metadata
 from famex.optimizers.constants import DEFAULT_MODE_AMPLITUDE, DEFAULT_MODE_FRAMES
 from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
-from famex.utils.path_security import PathSecurityError, validate_output_path
-from famex.utils.validation import require_positive_float
+from famex.utils.path_security import (
+    PathSecurityError,
+    validate_filename_token,
+    validate_output_path,
+)
+from famex.utils.validation import require_int_at_least, require_positive_float
 
 __all__ = [
     "modes_output_dir",
@@ -33,15 +40,12 @@ def modes_output_dir(output_path: str | Path) -> Path:
 def _validate_filename_prefix(filename_prefix: str) -> str:
     if not isinstance(filename_prefix, str):
         raise ValueError("filename_prefix must be a string")
-    if (
-        "/" in filename_prefix
-        or "\\" in filename_prefix
-        or ".." in filename_prefix
-        or "\x00" in filename_prefix
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in filename_prefix)
-    ):
-        raise ValueError(f"Unsafe filename_prefix: {filename_prefix!r}")
-    return filename_prefix
+    if not filename_prefix:
+        return ""
+    try:
+        return validate_filename_token(filename_prefix, name="filename_prefix", allow_dots=True)
+    except PathSecurityError as exc:
+        raise ValueError(f"Unsafe filename_prefix: {filename_prefix!r}") from exc
 
 
 def write_vibrational_modes(
@@ -57,9 +61,7 @@ def write_vibrational_modes(
 ) -> list[str]:
     """Write one multi-frame XYZ animation per selected vibrational mode."""
     amplitude = require_positive_float("amplitude", amplitude)
-    if isinstance(nframes, bool) or nframes < 3:
-        msg = "nframes must be at least 3"
-        raise ValueError(msg)
+    nframes = require_int_at_least("nframes", nframes, 3)
     if which not in ("all", "imaginary"):
         msg = f"which must be 'all' or 'imaginary', got {which!r}"
         raise ValueError(msg)
@@ -76,23 +78,11 @@ def write_vibrational_modes(
         raise ValueError(msg)
 
     destination = validate_output_path(Path(output_dir))
-    if destination.is_symlink():
-        raise PathSecurityError(
-            f"Refusing to write vibrational modes through symlink: {destination}"
-        )
     destination.mkdir(parents=True, exist_ok=True)
-    if destination.is_symlink():
-        raise PathSecurityError(
-            f"Refusing to write vibrational modes through symlink: {destination}"
-        )
-    resolved_destination = destination.resolve()
     fixed = fixed_atom_indices(atoms)
     written: list[str] = []
     for column in selected:
         frequency = float(frequencies[column])
-        if not np.isfinite(frequency):
-            msg = f"Mode {column} has non-finite frequency {frequency!r}"
-            raise ValueError(msg)
         direction = _scaled_mode(
             normal_modes[:, column],
             atom_indices,
@@ -103,13 +93,6 @@ def write_vibrational_modes(
         )
         frames = _oscillate(atoms, direction, nframes, column, frequency)
         filename = destination / f"{filename_prefix}mode_{column:03d}_{frequency:.1f}cm-1.xyz"
-        if filename.is_symlink():
-            raise PathSecurityError(
-                f"Refusing to write vibrational mode through symlink: {filename}"
-            )
-        if filename.resolve().parent != resolved_destination:
-            msg = f"Resolved mode output path escapes output_dir: {filename}"
-            raise ValueError(msg)
         write_xyz_with_metadata(frames, filename)
         written.append(str(filename))
     return written
@@ -122,7 +105,9 @@ def _frequencies_and_modes(
         msg = "frequency_result must contain 'frequencies' and 'normal_modes'"
         raise ValueError(msg)
 
-    frequencies = np.asarray(frequency_result["frequencies"], dtype=float).reshape(-1)
+    frequencies = normalize_frequencies_cm1(frequency_result["frequencies"]).reshape(-1)
+    if not np.all(np.isfinite(frequencies)):
+        raise ValueError("frequency_result contains non-finite frequency values")
     normal_modes = np.asarray(frequency_result["normal_modes"], dtype=float)
     if normal_modes.ndim != 2 or normal_modes.shape[1] != frequencies.shape[0]:
         msg = (
@@ -140,7 +125,12 @@ def _select_mode_indices(
 ) -> list[int]:
     n_modes = int(frequencies.shape[0])
     if mode_indices is not None:
-        selected = [int(index) for index in mode_indices]
+        cleaned_indices: list[int] = []
+        for index in mode_indices:
+            if isinstance(index, (bool, np.bool_)) or not isinstance(index, (int, np.integer)):
+                raise ValueError(f"Mode index must be an integer, got {index!r}")
+            cleaned_indices.append(int(index))
+        selected = list(dict.fromkeys(cleaned_indices))
         if not selected:
             msg = "No vibrational modes selected"
             raise ValueError(msg)
@@ -191,8 +181,7 @@ def _scaled_mode(
         raise ValueError(msg)
 
     displacement = np.zeros((n_atoms, 3), dtype=float)
-    for local_index, atom_index in enumerate(atom_indices):
-        displacement[atom_index] = local[local_index]
+    displacement[np.asarray(atom_indices, dtype=np.intp)] = local
 
     raw_max = float(np.linalg.norm(displacement, axis=1).max())
     if raw_max == 0.0:
@@ -209,34 +198,20 @@ def _scaled_mode(
     return displacement * (amplitude / max_length)
 
 
-def _displace(
-    atoms: Atoms,
-    displacement: np.ndarray,
-    *,
-    fixed: np.ndarray | None = None,
-) -> Atoms:
-    """Copy ``atoms`` and apply a Cartesian displacement that honors constraints."""
-    shift = np.array(displacement, dtype=float, copy=True)
-    fixed_idx = fixed_atom_indices(atoms) if fixed is None else fixed
-    if fixed_idx.size:
-        shift[fixed_idx] = 0.0
-
-    if atoms.constraints:
-        frame = atoms.copy()
-        frame.set_positions(frame.positions + shift)
-        return cast(Atoms, frame)
-
-    frame = Atoms(
-        symbols=atoms.get_chemical_symbols(),
-        positions=atoms.get_positions() + shift,
-        cell=atoms.get_cell(),
-        pbc=atoms.get_pbc(),
-    )
-    if hasattr(atoms, "info") and isinstance(atoms.info, dict):
-        for key in ("charge", "spin"):
-            if key in atoms.info:
-                frame.info[key] = atoms.info[key]
-    return frame
+def _displace(atoms: Atoms, displacement: np.ndarray) -> Atoms:
+    """Copy ``atoms`` and apply a Cartesian displacement preserving masses, arrays, and info."""
+    frame = atoms.copy()
+    frame.calc = None
+    frame.set_positions(frame.positions + np.asarray(displacement, dtype=float))
+    frame.arrays.pop("forces", None)
+    if isinstance(frame.info, dict):
+        frame.info.pop("energy", None)
+        frame.info.pop("potential_energy", None)
+    if hasattr(frame, "_energy"):
+        frame._energy = None
+    if hasattr(frame, "_forces"):
+        frame._forces = None
+    return cast(Atoms, frame)
 
 
 def _oscillate(
@@ -245,14 +220,11 @@ def _oscillate(
     nframes: int,
     mode_index: int,
     frequency: float,
-    *,
-    fixed: np.ndarray | None = None,
 ) -> list[Atoms]:
-    fixed_idx = np.empty(0, dtype=int) if fixed is None else fixed
     frames: list[Atoms] = []
     for step in range(nframes):
         phase = float(np.sin(2.0 * np.pi * step / nframes))
-        frame = _displace(atoms, phase * direction, fixed=fixed_idx)
+        frame = _displace(atoms, phase * direction)
         frame.info["mode"] = mode_index
         frame.info["frequency"] = frequency
         frames.append(frame)

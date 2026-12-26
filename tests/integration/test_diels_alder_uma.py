@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from famex.backends.availability import is_backend_available
 from famex.core.explorer import Explorer
 from famex.io.geometry import read_geometry
 from famex.io.reaction import align_endpoints, load_complex, split_reaction_smiles
+from tests.helpers import requires_backend
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "diels_alder"
 REACTANT_XYZ = DATA_DIR / "reactant.xyz"
@@ -23,10 +23,7 @@ DIELS_ALDER_RXN_MAPPED = (
     "[CH2:1]=[CH:2][CH:3]=[CH2:4].[CH2:5]=[CH2:6]>>[CH2:1]1[CH2:6][CH2:5][CH2:4][CH:3]=[CH:2]1"
 )
 
-requires_uma = pytest.mark.skipif(
-    not is_backend_available("uma"),
-    reason="UMA backend not available",
-)
+requires_uma = requires_backend("uma")
 
 
 def _opt_minima(atoms, *, fmax: float = 0.05, steps: int = 200):
@@ -144,14 +141,12 @@ def test_diels_alder_from_xyz_fixtures():
     trajectory = path_result.get("trajectory") or path_result.get("optimized_atoms")
     assert trajectory is not None
     frames = trajectory if isinstance(trajectory, list) else [trajectory]
-    assert len(frames) >= 2
+    assert len(frames) == 9
 
 
-@requires_uma
-@pytest.mark.slow
 @pytest.mark.integration
 def test_diels_alder_cli_xyz_load():
-    """CLI accepts the XYZ fixture pair without requiring pysmiles."""
+    """CLI accepts the XYZ fixture pair without requiring pysmiles or UMA."""
     from click.testing import CliRunner
 
     from famex.cli import main
@@ -175,11 +170,9 @@ def test_diels_alder_cli_xyz_load():
     assert xyz.exit_code == 0, xyz.output
 
 
-@requires_uma
-@pytest.mark.slow
 @pytest.mark.integration
 def test_diels_alder_cli_smiles_dry_run():
-    """CLI accepts the reaction SMILES when pysmiles is available."""
+    """CLI accepts the reaction SMILES in dry-run mode when pysmiles is available."""
     pytest.importorskip("pysmiles")
     from click.testing import CliRunner
 

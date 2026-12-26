@@ -1,16 +1,11 @@
-"""Backend availability checking for FAMEX.
-
-This module provides fast, dependency-based backend availability checking
-that avoids expensive calculator instantiation while still catching most
-compatibility issues. It combines the core availability logic with
-convenience functions for logging and user-friendly interfaces.
-"""
+"""Dependency-based backend availability checking for FAMEX."""
 
 from __future__ import annotations
 
+import threading
+
 from famex.backends.constants import (
     ALL_BACKENDS,
-    BACKEND_MACE,
     BACKEND_MOCK,
     BACKEND_PACKAGE_NAMES,
     BACKEND_REQUIREMENTS,
@@ -18,93 +13,48 @@ from famex.backends.constants import (
     format_install_command,
 )
 from famex.backends.dependencies import deps
-from famex.backends.mace_compat import (
-    E3NN_FAIRCHEM_CONFLICT_PREFIXES,
-    MACE_BUILT_E3NN_VERSION,
-    get_e3nn_version,
-    mace_accepts_installed_e3nn,
-)
 from famex.utils.logging import get_famex_logger
 
 logger = get_famex_logger(__name__)
-
-
-def _candidate_backends(include_mock: bool = True) -> list[str]:
-    if include_mock:
-        return list(ALL_BACKENDS)
-    return [b for b in ALL_BACKENDS if b != BACKEND_MOCK]
-
-
-def _check_e3nn_conflict() -> str | None:
-    """Check for e3nn version conflicts with installed MACE metadata."""
-    if not deps.has(BACKEND_MACE):
-        return None
-
-    e3nn_version = get_e3nn_version()
-    if e3nn_version == "unknown":
-        return None
-
-    accepts = mace_accepts_installed_e3nn(e3nn_version)
-    if accepts is True:
-        return None
-    if accepts is False:
-        return (
-            f"e3nn version conflict: installed mace-torch is incompatible with e3nn {e3nn_version}"
-        )
-
-    if deps.has("fairchem") and e3nn_version.startswith(E3NN_FAIRCHEM_CONFLICT_PREFIXES):
-        return (
-            f"e3nn version conflict: MACE requires e3nn=={MACE_BUILT_E3NN_VERSION} but "
-            f"e3nn {e3nn_version} is installed (required by FairChem)"
-        )
-
-    return None
 
 
 class BackendAvailabilityChecker:
     """Fast, dependency-based backend availability checker."""
 
     def __init__(self) -> None:
-        """Initialize the availability checker with empty caches."""
-        self._cache: dict[str, bool] = {}
-        self._conflict_cache: dict[str, str | None] = {}
         self._reason_cache: dict[str, str | None] = {}
-
-    def _check_basic_dependencies(self, backend: str) -> bool:
-        """Check basic package dependencies for a backend."""
-        required = BACKEND_REQUIREMENTS.get(backend.lower(), ())
-        return all(deps.has(pkg) for pkg in required)
+        self._generation = 0
+        self._deps_env_generation: int = deps.env_generation
+        self._lock = threading.RLock()
 
     def _check_import_compatibility(self, backend: str) -> str | None:
-        """Fast non-importing hook for backend compatibility checks."""
-        _ = backend
-        return None
+        from famex.backends.registry import calculator_registry
 
-    def _check_known_conflicts(self, backend: str) -> str | None:
-        """Check for known package version conflicts."""
-        backend_key = backend.lower()
-        if backend_key in self._conflict_cache:
-            return self._conflict_cache[backend_key]
-
-        conflict = None
-        if backend_key == BACKEND_MACE:
-            conflict = _check_e3nn_conflict()
-
-        self._conflict_cache[backend_key] = conflict
-        return conflict
+        load_err = calculator_registry.get_load_error(backend)
+        return f"{type(load_err).__name__}: {load_err}" if load_err is not None else None
 
     def _unavailable_reason(self, backend: str) -> str | None:
         """Return an unavailability reason, or ``None`` when the backend is usable."""
-        backend_key = backend.lower()
-        if backend_key in self._reason_cache:
-            return self._reason_cache[backend_key]
+        backend_key = backend.strip().lower()
+        current_env_gen = deps.env_generation
+        with self._lock:
+            if current_env_gen != self._deps_env_generation:
+                self._deps_env_generation = current_env_gen
+                self._generation += 1
+                self._reason_cache.clear()
+            if backend_key in self._reason_cache:
+                return self._reason_cache[backend_key]
+            gen = self._generation
 
         reason: str | None = None
         if backend_key == BACKEND_MOCK:
             reason = None
         elif backend_key not in ALL_BACKENDS:
-            reason = f"Unknown backend: {backend}"
-        elif not self._check_basic_dependencies(backend_key):
+            from famex.backends.registry import calculator_registry
+
+            if not calculator_registry.is_registered(backend_key):
+                reason = f"Unknown backend: {backend_key}"
+        else:
             required = BACKEND_REQUIREMENTS.get(backend_key, ())
             pkg_names = BACKEND_PACKAGE_NAMES.get(backend_key, required)
             missing = [
@@ -112,51 +62,43 @@ class BackendAvailabilityChecker:
                 for req, pkg_name in zip(required, pkg_names, strict=True)
                 if not deps.has(req)
             ]
-            missing_list = missing or list(pkg_names)
-            reason = f"Missing dependencies: {', '.join(missing_list)}"
-        else:
-            conflict = self._check_known_conflicts(backend_key)
-            if conflict:
-                reason = f"Known conflict: {conflict}"
-            else:
-                import_error = self._check_import_compatibility(backend_key)
-                if import_error:
-                    reason = f"Import issue: {import_error}"
+            if missing:
+                reason = f"Missing dependencies: {', '.join(missing)}"
+            elif import_error := self._check_import_compatibility(backend_key):
+                reason = f"Import issue: {import_error}"
 
-        self._reason_cache[backend_key] = reason
+        with self._lock:
+            if self._generation == gen:
+                self._reason_cache[backend_key] = reason
         return reason
 
     def is_backend_available(self, backend: str) -> bool:
-        """Check if a backend is available using fast dependency and metadata checks."""
-        backend_key = backend.lower()
-        if backend_key in self._cache:
-            return self._cache[backend_key]
-
-        available = self._unavailable_reason(backend_key) is None
-        self._cache[backend_key] = available
-        return available
+        return self._unavailable_reason(backend) is None
 
     def get_availability_reason(self, backend: str) -> str:
-        """Get detailed reason why a backend is or isn't available."""
-        backend_key = backend.lower()
-        if backend_key == BACKEND_MOCK:
+        if backend.strip().lower() == BACKEND_MOCK:
             return "Always available"
-
-        reason = self._unavailable_reason(backend_key)
+        reason = self._unavailable_reason(backend)
         return "Available" if reason is None else reason
 
     def get_available_backends(self, include_mock: bool = True) -> list[str]:
-        """Get list of all available backends."""
-        return [b for b in _candidate_backends(include_mock) if self.is_backend_available(b)]
+        from famex.backends.registry import calculator_registry
+
+        candidates = (
+            list(ALL_BACKENDS) if include_mock else [b for b in ALL_BACKENDS if b != BACKEND_MOCK]
+        )
+        for custom in calculator_registry.registered_backends():
+            if custom not in candidates and (include_mock or custom != BACKEND_MOCK):
+                candidates.append(custom)
+        return [b for b in candidates if self.is_backend_available(b)]
 
     def clear_cache(self) -> None:
-        """Clear the availability cache (useful for testing)."""
-        self._cache.clear()
-        self._conflict_cache.clear()
-        self._reason_cache.clear()
+        with self._lock:
+            self._generation += 1
+            self._deps_env_generation = deps.env_generation
+            self._reason_cache.clear()
 
 
-# Global instance
 _checker = BackendAvailabilityChecker()
 
 
@@ -175,25 +117,37 @@ def get_available_backends(include_mock: bool = True) -> list[str]:
     return _checker.get_available_backends(include_mock)
 
 
-def clear_availability_cache() -> None:
+def _clear_reason_cache() -> None:
+    """Invalidate only the backend availability reason cache (preserving deps/CUDA probes)."""
+    _checker.clear_cache()
+
+
+def clear_availability_cache(*, clear_load_errors: bool = True) -> None:
     """Clear the availability cache, dependency sentinel cache, and CUDA probe cache."""
+    from famex.backends.registry import calculator_registry
     from famex.utils.device import is_cuda_available
 
-    _checker.clear_cache()
     deps.clear_failed_cache()
+    if clear_load_errors:
+        calculator_registry.clear_load_errors()
     is_cuda_available.cache_clear()
+    _checker.clear_cache()
 
 
 def get_backend_error_message(backend: str) -> str:
-    """Get a clear error message for why backend is unavailable."""
-    reason = get_availability_reason(backend)
-
-    if backend.lower() == BACKEND_MOCK:
-        return f"Backend '{backend}': {reason}"
-
-    cmd = format_install_command(backend)
-
-    return f"Backend '{backend}' is not available.\nReason: {reason}\nInstall with: {cmd}"
+    """Get a clear error message explaining backend availability."""
+    backend_key = backend.strip().lower()
+    if backend_key == BACKEND_MOCK:
+        return f"Backend '{backend}': Always available"
+    reason = _checker._unavailable_reason(backend_key)
+    if reason is None:
+        return f"Backend '{backend}': Available"
+    if backend_key not in ALL_BACKENDS:
+        return f"Backend '{backend}' is not available.\nReason: {reason}"
+    return (
+        f"Backend '{backend}' is not available.\nReason: {reason}\n"
+        f"Install with: {format_install_command(backend_key)}"
+    )
 
 
 def get_available_ml_backends(verbose: bool = False) -> list[str]:
@@ -210,19 +164,10 @@ def get_available_ml_backends(verbose: bool = False) -> list[str]:
 
 def filter_available_backends(requested_backends: list[str], verbose: bool = False) -> list[str]:
     """Filter a list of requested backends to only include those that are available."""
-    available = []
-    unavailable = []
-
-    for backend in requested_backends:
-        if is_backend_available(backend):
-            available.append(backend)
-        else:
-            unavailable.append(backend)
-
+    available = [b for b in requested_backends if is_backend_available(b)]
+    unavailable = [b for b in requested_backends if b not in available]
     if verbose and unavailable:
         logger.info("Unavailable backends (skipped): %s", unavailable)
-
     if verbose and available:
         logger.info("Available backends: %s", available)
-
     return available

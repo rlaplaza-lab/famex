@@ -11,7 +11,7 @@ from famex.analysis.hessian import HessianCalculator
 from famex.potentials.mock_potential import MockCalculator
 from tests.constants import TIGHT_TOL
 
-ASE_COMPARISON_TOL = (1e-4, 1e-4)
+ASE_COMPARISON_TOL = (1e-10, 1e-10)
 
 
 class TestFAMEXvsASEHessian:
@@ -43,8 +43,7 @@ class TestFAMEXvsASEHessian:
             indices=indices,
             verbose=0,
         )
-        famex_hess_raw = hc._calculate_hessian_fixed()
-        famex_hess = 0.5 * (famex_hess_raw + famex_hess_raw.T)
+        famex_hess = hc.calculate_numerical_hessian()
 
         # Independent ASE Vibrations Hessian and frequencies
         vib = Vibrations(atoms, indices=indices, delta=delta, name=str(tmp_path / "vib"))
@@ -82,6 +81,6 @@ class TestFAMEXvsASEHessian:
 
             assert fq_famex.shape == fq_ase.shape == (3,)
             assert np.all(fq_famex > 100.0)
-            np.testing.assert_allclose(fq_famex, fq_ase, rtol=1e-4, atol=1.0)
+            np.testing.assert_allclose(fq_famex, fq_ase, rtol=1e-6, atol=1e-6)
         finally:
             vib.clean()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -12,32 +13,20 @@ from ase.vibrations import VibrationsData
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.hessian import HessianCalculator
 from famex.analysis.utils import get_calculator_property, has_calculator_property
-from famex.core.exceptions import DownloadError
-from famex.optimizers.sella_utils import validate_calculator_supports_hessian
+from famex.optimizers.ase_wrappers import validate_calculator_supports_hessian
 from famex.potentials.aimnet2_potential import AIMNet2Potential
-from tests.helpers import requires_backend
+from famex.utils.device import release_cuda_cache
+from tests.helpers import requires_backend, water_c2v_atoms
 
 
-def _load_aimnet2_or_skip(**kwargs) -> AIMNet2Potential:
+def _load_aimnet2(**kwargs) -> AIMNet2Potential:
     pot = AIMNet2Potential(**kwargs)
-    try:
-        pot.ensure_loaded()
-    except DownloadError as exc:
-        pytest.skip(f"AIMNet2 checkpoint download unavailable offline: {exc}")
+    pot.ensure_loaded()
     return pot
 
 
-def _water_equilibrium() -> Atoms:
-    half_theta = np.radians(104.5 / 2.0)
-    r = 0.9572
-    pos = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [0.0, r * np.sin(half_theta), r * np.cos(half_theta)],
-            [0.0, -r * np.sin(half_theta), r * np.cos(half_theta)],
-        ]
-    )
-    return Atoms("H2O", positions=pos)
+def _h2_equilibrium() -> Atoms:
+    return Atoms("H2", positions=[[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]])
 
 
 @pytest.mark.integration
@@ -46,16 +35,16 @@ def _water_equilibrium() -> Atoms:
 class TestAIMNet2AnalyticalHessian:
     """Integration tests for AIMNet2 analytical Hessian against live checkpoint."""
 
-    @pytest.fixture
-    def aimnet2_pot(self) -> AIMNet2Potential:
-        return _load_aimnet2_or_skip(device=None)
+    @pytest.fixture(scope="class")
+    def aimnet2_pot(self) -> Iterator[AIMNet2Potential]:
+        pot = _load_aimnet2(device=None)
+        yield pot
+        del pot
+        release_cuda_cache()
 
     @pytest.mark.parametrize(
         "atoms_factory",
-        [
-            lambda: Atoms("H2", positions=[[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]]),
-            _water_equilibrium,
-        ],
+        [_h2_equilibrium, water_c2v_atoms],
         ids=["h2", "water"],
     )
     def test_hessian_symmetry_and_fd_agreement(
@@ -71,23 +60,22 @@ class TestAIMNet2AnalyticalHessian:
         ).calculate_numerical_hessian()
         np.testing.assert_allclose(h_analytical, h_fd, atol=5e-2, rtol=1e-2)
 
-    def test_h2_and_water_frequencies_sensible(self, aimnet2_pot: AIMNet2Potential) -> None:
-        for atoms in (
-            Atoms("H2", positions=[[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]]),
-            _water_equilibrium(),
-        ):
+    def test_h2_and_water_frequencies_sensible(
+        self, aimnet2_pot: AIMNet2Potential, water_c2v: Atoms
+    ) -> None:
+        for atoms in (_h2_equilibrium(), water_c2v.copy()):
             h_mat = aimnet2_pot.get_hessian(atoms)
             freqs = np.abs(np.asarray(VibrationsData.from_2d(atoms, h_mat).get_frequencies()))
             assert np.all(np.isfinite(freqs))
             assert 3000.0 < float(freqs.max()) < 5500.0
 
     def test_property_dispatch_and_frequency_analysis_auto(
-        self, aimnet2_pot: AIMNet2Potential
+        self, aimnet2_pot: AIMNet2Potential, water_c2v: Atoms
     ) -> None:
         assert has_calculator_property(aimnet2_pot, "hessian")
         validate_calculator_supports_hessian(aimnet2_pot)
 
-        atoms = _water_equilibrium()
+        atoms = water_c2v.copy()
         atoms.calc = aimnet2_pot
         hessian = get_calculator_property(aimnet2_pot, "hessian", atoms)
         assert hessian.shape == (9, 9)
@@ -99,9 +87,8 @@ class TestAIMNet2AnalyticalHessian:
         assert float(np.abs(freq.get_frequencies()).max()) > 3000.0
 
     def test_charge_mult_handling(self) -> None:
-        pot = _load_aimnet2_or_skip(device=None, charge=1, mult=2)
-        atoms = Atoms("H2", positions=[[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]])
-        h_mat = pot.get_hessian(atoms)
+        pot = _load_aimnet2(device=None, charge=1, mult=2)
+        h_mat = pot.get_hessian(_h2_equilibrium())
         assert h_mat.shape == (6, 6)
         assert float(np.max(np.abs(h_mat - h_mat.T))) < 1e-4
         assert np.all(np.isfinite(h_mat))
@@ -127,7 +114,7 @@ class TestAIMNet2PackageSmoke:
 
     @pytest.mark.slow
     def test_aimnet2_2025_analytical_hessian_matches_fd(self) -> None:
-        atoms = Atoms("H2", positions=[[0.0, 0.0, -0.3707], [0.0, 0.0, 0.3707]])
+        atoms = _h2_equilibrium()
         pot = AIMNet2Potential(model_name="aimnet2-2025", device=None, charge=0, mult=1)
         atoms.calc = pot
         h_analytical = pot.get_hessian(atoms)
@@ -149,6 +136,8 @@ class TestAIMNet2PackageSmoke:
         assert math.isfinite(float(neutral.get_potential_energy()))
 
         charged = water_c2v.copy()
-        charged.calc = AIMNet2Potential(model_name="aimnet2-rxn", device=None, charge=-1, mult=1)
+        # Water has 10 electrons, so charge=-1 (11 electrons) requires a doublet (mult=2)
+        # to satisfy electron/spin parity and exercise aimnet2-rxn's net-neutral guardrail.
+        charged.calc = AIMNet2Potential(model_name="aimnet2-rxn", device=None, charge=-1, mult=2)
         with pytest.raises(ValueError, match="net-neutral"):
             charged.get_potential_energy()

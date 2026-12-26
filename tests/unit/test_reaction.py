@@ -18,7 +18,6 @@ from famex.io.reaction import (
     concatenate_fragments,
     get_bonds,
     load_complex,
-    split_reaction_smiles,
 )
 from famex.io.reaction_mapping import (
     connected_components,
@@ -143,22 +142,6 @@ def _assert_docked(
     return aligned
 
 
-def test_split_reaction_smiles() -> None:
-    assert split_reaction_smiles("C=C.C=C>>C1CCC1") == ("C=C.C=C", "C1CCC1")
-    assert split_reaction_smiles("CCO") is None
-    with pytest.raises(ValueError, match="non-empty"):
-        split_reaction_smiles("C=C>>")
-    with pytest.raises(ValueError, match="agent"):
-        split_reaction_smiles("C=C>O>CC")
-
-
-def test_formula_mismatch_raises() -> None:
-    c_atom = Atoms("C", positions=[[0.0, 0.0, 0.0]])
-    o_atom = Atoms("O", positions=[[0.0, 0.0, 0.0]])
-    with pytest.raises(ValueError, match="formulas do not match"):
-        align_endpoints([c_atom, o_atom])
-
-
 def test_explicit_atom_map_preserves_hydroxyl_after_rotation() -> None:
     pytest.importorskip("pysmiles")
     reactant = Geometry.from_smiles("[CH3:1][OH:2]")
@@ -185,77 +168,54 @@ def test_explicit_atom_map_preserves_hydroxyl_after_rotation() -> None:
     assert aligned[0].info.get("broken_bonds") == []
 
 
-def test_unmapped_diels_alder_docks_forming_bonds() -> None:
-    _assert_docked(
-        "C=CC=C.C=C",
-        "C1CCC=CC1",
-        mobile=0,
-        n_formed=2,
-        n_broken=0,
-        formed_elems={frozenset({"C"})},
-    )
-
-
 @pytest.mark.parametrize(
-    ("reactant_smi", "product_smi", "n_formed", "n_broken", "mobile"),
+    ("r_smi", "p_smi", "mobile", "n_f", "n_b", "formed", "broken", "extra"),
     [
-        ("C=O.O", "OC(O)", 1, 0, 0),
-        ("OC(O)", "C=O.O", 0, 1, 1),
+        ("C=O.O", "OC(O)", 0, 1, 0, {frozenset({"C", "O"})}, set(), {"forbid_ch": True}),
+        ("OC(O)", "C=O.O", 1, 0, 1, set(), {frozenset({"C", "O"})}, {"forbid_ch": True}),
+        ("C1CCC1", "C=C.C=C", 1, 0, 2, None, {frozenset({"C"})}, {}),
+        (
+            "CCl.O",
+            "CO.Cl",
+            0,
+            1,
+            1,
+            {frozenset({"C", "O"})},
+            {frozenset({"C", "Cl"})},
+            {"min_pieces": 2},
+        ),
+        (
+            "C=COCC=C",
+            "C=CCCC=O",
+            0,
+            1,
+            1,
+            {frozenset({"C"})},
+            {frozenset({"C", "O"})},
+            {"min_pieces": 2},
+        ),
     ],
+    ids=["hydration_fwd", "hydration_rev", "cyclobutane", "substitution", "claisen"],
 )
-def test_formaldehyde_hydration_both_directions(
-    reactant_smi: str,
-    product_smi: str,
-    n_formed: int,
-    n_broken: int,
+def test_docked_reactions(
+    r_smi: str,
+    p_smi: str,
     mobile: int,
+    n_f: int,
+    n_b: int,
+    formed: set[frozenset[str]] | None,
+    broken: set[frozenset[str]] | None,
+    extra: dict[str, object],
 ) -> None:
     _assert_docked(
-        reactant_smi,
-        product_smi,
+        r_smi,
+        p_smi,
         mobile=mobile,
-        n_formed=n_formed,
-        n_broken=n_broken,
-        formed_elems={frozenset({"C", "O"})} if n_formed else set(),
-        broken_elems={frozenset({"C", "O"})} if n_broken else set(),
-        forbid_ch=True,
-    )
-
-
-def test_cyclobutane_dissociation_docks_product_fragments() -> None:
-    _assert_docked(
-        "C1CCC1",
-        "C=C.C=C",
-        mobile=1,
-        n_formed=0,
-        n_broken=2,
-        broken_elems={frozenset({"C"})},
-    )
-
-
-def test_substitution_docks_rigid_molecules_without_collapsing_endpoints() -> None:
-    _assert_docked(
-        "CCl.O",
-        "CO.Cl",
-        mobile=0,
-        n_formed=1,
-        n_broken=1,
-        formed_elems={frozenset({"C", "O"})},
-        broken_elems={frozenset({"C", "Cl"})},
-        min_pieces=2,
-    )
-
-
-def test_claisen_rearrangement_keeps_intact_molecule_rigid() -> None:
-    _assert_docked(
-        "C=COCC=C",
-        "C=CCCC=O",
-        mobile=0,
-        n_formed=1,
-        n_broken=1,
-        formed_elems={frozenset({"C"})},
-        broken_elems={frozenset({"C", "O"})},
-        min_pieces=2,
+        n_formed=n_f,
+        n_broken=n_b,
+        formed_elems=formed,
+        broken_elems=broken,
+        **extra,  # type: ignore[arg-type]
     )
 
 
@@ -391,18 +351,6 @@ def test_index_aligned_pair_keeps_identity_map() -> None:
     assert list(aligned[1].info["endpoint_map"]) == list(range(len(reactant)))
 
 
-def test_partial_atom_map_raises() -> None:
-    pytest.importorskip("pysmiles")
-    reactant = Geometry.from_smiles("[C:1]O")
-    product = Geometry.from_smiles("[C:1]O")
-    reactant.info["atom_map"] = [
-        1 if sym == "C" else None for sym in reactant.get_chemical_symbols()
-    ]
-    product.info["atom_map"] = [None] * len(product)
-    with pytest.raises(ValueError, match="both reactant and product|Partial atom maps|id sets"):
-        align_endpoints([reactant, product])
-
-
 def test_charge_spin_conflict_raises() -> None:
     reactant = _water()
     product = _water()
@@ -410,39 +358,44 @@ def test_charge_spin_conflict_raises() -> None:
     product.charge = 1
     reactant.info["charge"] = 0
     product.info["charge"] = 1
-    with pytest.raises(ValueError, match="Charge mismatch"):
+    with pytest.raises(ValueError, match="Inconsistent explicit charges"):
         align_endpoints([reactant, product])
 
 
-def test_assembled_complex_sums_charges_and_spins_unless_overridden() -> None:
-    # Explicit per-fragment charges and spins sum when not overridden (Option A)
+def test_assembled_complex_sums_charges_and_rejects_ambiguous_open_shell_spins() -> None:
     a, b = _water(), _water()
     ensure_atoms_charge_spin(a, 1, 2, overwrite=True)
     ensure_atoms_charge_spin(b, -2, 2, overwrite=True)
-    summed = concatenate_fragments([a, b])
-    assert int(summed.info["charge"]) == -1
-    assert int(summed.info["spin"]) == 3
+    with pytest.raises(ValueError, match="Cannot infer total spin multiplicity"):
+        concatenate_fragments([a, b])
 
-    # Explicit overrides take precedence over fragment sums
-    overridden = concatenate_fragments([a, b], charge=-1, spin=1)
-    assert int(overridden.info["charge"]) == -1
-    assert int(overridden.info["spin"]) == 1
+    explicit_spin = concatenate_fragments([a, b], spin=3)
+    assert (int(explicit_spin.info["charge"]), int(explicit_spin.info["spin"])) == (-1, 3)
+
+    overridden = concatenate_fragments([a, b], charge=0, spin=1)
+    assert (int(overridden.info["charge"]), int(overridden.info["spin"])) == (0, 1)
+
+    s1, s2 = _water(), _water()
+    ensure_atoms_charge_spin(s1, 1, 1, overwrite=True)
+    ensure_atoms_charge_spin(s2, -1, 1, overwrite=True)
+    singlet_sum = concatenate_fragments([s1, s2])
+    assert (int(singlet_sum.info["charge"]), int(singlet_sum.info["spin"])) == (0, 1)
 
 
-def test_assembled_smiles_complex_sums_charges_and_spins() -> None:
+def test_assembled_smiles_complex_sums_charges_without_inferring_spin() -> None:
     pytest.importorskip("pysmiles")
-    # SMILES fragments sum formal charges and reconcile parity-inferred spins
+    # SMILES fragments sum formal charges and never infer spin
     ion_pair = load_complex(["[NH4+]", "[Cl-]"])
     assert int(ion_pair.info["charge"]) == 0
-    assert int(ion_pair.info["spin"]) == 1
+    assert "spin" not in ion_pair.info
 
     dication = load_complex(["[NH4+]", "[NH4+]"])
     assert int(dication.info["charge"]) == 2
-    assert int(dication.info["spin"]) == 1
+    assert "spin" not in dication.info
 
     radical_pair = load_complex(["[CH3]", "[OH]"])
     assert int(radical_pair.info["charge"]) == 0
-    assert int(radical_pair.info["spin"]) == 1
+    assert "spin" not in radical_pair.info
 
 
 def test_load_complex_single_keeps_smiles_charge_unless_overridden() -> None:
@@ -462,13 +415,13 @@ def test_load_complex_single_keeps_smiles_charge_unless_overridden() -> None:
             "interpolate",
             "--dry-run",
             "--backend",
-            "mock",
+            "aimnet2",
             "C=C.C=C",
             "--product",
             "C1CCC1",
         ],
         ["path", "--strategy", "interpolate", "--dry-run", "--backend", "mock", "[CH3].[OH]>>CO"],
-        ["ts", "--strategy", "interpolate", "--dry-run", "--backend", "mock", "C1CCC1>>C=C.C=C"],
+        ["ts", "--strategy", "interpolate", "--dry-run", "--backend", "aimnet2", "C1CCC1>>C=C.C=C"],
     ],
 )
 def test_cli_reaction_dry_run(args: list[str]) -> None:
@@ -482,27 +435,6 @@ def test_get_bonds_perceives_water() -> None:
     assert (0, 1) in bonds and (0, 2) in bonds
 
 
-def test_reconcile_charge_spin_when_one_side_omits_metadata() -> None:
-    reactant = Geometry(
-        atoms=["O", "H", "H"],
-        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
-        charge=1,
-        mult=2,
-    )
-    reactant.info["charge"] = 1
-    reactant.info["spin"] = 2
-    product = _water()
-    assert "charge" not in product.info and "spin" not in product.info
-
-    aligned = align_endpoints([reactant, product])
-    for atoms in aligned:
-        assert int(atoms.info["charge"]) == 1
-        assert int(atoms.info["spin"]) == 2
-        if hasattr(atoms, "charge"):
-            assert atoms.charge == 1
-            assert atoms.mult == 2
-
-
 def test_dock_fragments_preserves_reference_centroid() -> None:
     from famex.io.reaction_align import dock_fragments
 
@@ -513,8 +445,8 @@ def test_dock_fragments_preserves_reference_centroid() -> None:
     mobile.set_positions(mobile.get_positions() @ _proper_rotation(4).T)
 
     docked = dock_fragments(mobile, ref)
-    assert np.allclose(
-        docked.get_positions().mean(axis=0), ref.get_positions().mean(axis=0), atol=0.1
+    np.testing.assert_allclose(
+        docked.get_positions().mean(axis=0), ref.get_positions().mean(axis=0), atol=1e-10
     )
 
 
@@ -532,7 +464,7 @@ def test_file_reactant_with_smiles_product_docks_product() -> None:
 
 
 def test_hydrogen_counts_ignores_h_h_bonds_and_perceive_bonds_guards_dummy() -> None:
-    from famex.io.reaction_assemble import perceive_bonds
+    from famex.io.reaction import perceive_bonds
     from famex.io.reaction_mapping import hydrogen_counts
 
     assert hydrogen_counts(["H", "H"], [(0, 1)]) == [0, 0]
@@ -575,58 +507,47 @@ def test_solve_mapping_h_shift_tautomerization_not_blocked_by_hcount() -> None:
     assert mapping[0] == 0 and mapping[1] == 1 and mapping[2] == 2
 
 
-def test_component_gap_radii_uses_vdw_scaling() -> None:
-    from famex.io.reaction_assemble import _component_gap_radii
+def test_fragment_vdw_gap_uses_vdw_scaling() -> None:
+    from famex.io.reaction import fragment_vdw_gap
 
-    cc_gap = _component_gap_radii(["C"], ["C"])
+    cc_gap = fragment_vdw_gap([6], [6])
     assert cc_gap == pytest.approx(2.72, abs=0.05)
-    ii_gap = _component_gap_radii(["I"], ["I"])
+    ii_gap = fragment_vdw_gap([53], [53])
     assert ii_gap > cc_gap
-    assert _component_gap_radii(["X"], ["X"]) == pytest.approx(2.4, abs=1e-6)
+    assert fragment_vdw_gap([0], [0]) == pytest.approx(2.4, abs=1e-6)
 
 
 def test_align_endpoints_three_structures_reconciles_charge_spin_in_one_pass() -> None:
-    r = _water()
+    r = Geometry(
+        atoms=["O", "H", "H"],
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+    )
     mid = _water()
     p = _water()
     p.info["charge"] = 1
     p.info["spin"] = 2
 
     aligned = align_endpoints([r, mid, p])
-    assert len(aligned) == 3
+    assert len(aligned) == 3 and isinstance(aligned[0], Geometry)
+    assert (aligned[0].charge, aligned[0].mult) == (1, 2)
     for atoms in aligned:
-        assert int(atoms.info["charge"]) == 1
-        assert int(atoms.info["spin"]) == 2
+        assert (int(atoms.info["charge"]), int(atoms.info["spin"])) == (1, 2)
 
     p_conflict = _water()
     p_conflict.info["charge"] = -1
-    with pytest.raises(ValueError, match="Charge mismatch"):
+    with pytest.raises(ValueError, match="Inconsistent explicit charges"):
         align_endpoints([r, p, p_conflict])
 
 
-def test_permute_atoms_reorders_atom_maps_and_fragment_charge_spin_summation(tmp_path) -> None:
+def test_permute_atoms_and_cli_default_charge_override(tmp_path) -> None:
     from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
 
     atoms = Atoms("OH", positions=[[0, 0, 0], [1.0, 0, 0]])
     atoms.info["atom_map"] = [10, 20]
-    atoms.info["atom_maps"] = [10, 20]
-    permuted = permute_atoms(atoms, [1, 0])
-    assert permuted.info["atom_map"] == [20, 10]
-    assert permuted.info["atom_maps"] == [20, 10]
-
-    f1 = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-    f1.info = {"charge": 1, "spin": 1}
-    f2 = Atoms("H", positions=[[2.0, 0.0, 0.0]])
-    f2.info = {"charge": -2, "spin": 2}
-    f3 = Atoms("H", positions=[[4.0, 0.0, 0.0]])
-    f3.info = {"charge": 0, "spin": 2}
-    combined = concatenate_fragments([f1, f2, f3])
-    assert combined.info["charge"] == -1 and combined.info["spin"] == 3
-    overridden = concatenate_fragments([f1, f2, f3], charge=0, spin=1)
-    assert overridden.info["charge"] == 0 and overridden.info["spin"] == 1
+    assert permute_atoms(atoms, [1, 0]).info["atom_map"] == [20, 10]
 
     r_xyz = tmp_path / "r.xyz"
-    a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    a = Atoms("He", positions=[[0.0, 0.0, 0.0]])
     a.info = {"charge": 1, "spin": 2}
     write_xyz_with_metadata(a, str(r_xyz))
     runner = CliRunner()
@@ -648,14 +569,14 @@ def test_permute_atoms_reorders_atom_maps_and_fragment_charge_spin_summation(tmp
             "--steps",
             "1",
             "--default-charge",
-            "-1",
+            "0",
             "--default-spin",
             "1",
         ],
     )
     assert res_explicit.exit_code == 0, res_explicit.output
     out_explicit = read_xyz_with_metadata(str(r_xyz.with_suffix(".minima.xyz")))
-    assert not isinstance(out_explicit, list) and out_explicit.info["charge"] == -1
+    assert not isinstance(out_explicit, list) and out_explicit.info["charge"] == 0
 
 
 def test_explorer_from_reaction_propagates_cation_charge() -> None:
@@ -707,22 +628,281 @@ def test_pre_indexed_degenerate_sn2_preserves_identity_order_by_default() -> Non
 
 
 def test_substitution_reaction_keeps_molecules_rigid_and_separated() -> None:
+    from famex.io.reaction_align import dock_fragments
+
     reactant = Atoms(
         ["Cl", "H", "Br"],
         positions=[[8.0, 2.0, -3.0], [0.0, 0.0, 0.0], [1.42, 0.0, 0.0]],
     )
     reactant.info["bonds"] = np.array([[1, 2]], dtype=np.int64)
-    reactant.info["dock"] = True
+    reactant.info["assembled_from_fragments"] = True
 
     product = Atoms(
         ["Cl", "H", "Br"],
-        positions=[[0.0, 0.0, 0.0], [1.28, 0.0, 0.0], [-7.0, 4.0, 1.0]],
+        positions=[[0.0, 0.0, 0.0], [1.28, 0.0, 0.0], [3.5, 0.0, 0.0]],
     )
     product.info["bonds"] = np.array([[0, 1]], dtype=np.int64)
-    product.info["dock"] = True
+    product.info["assembled_from_fragments"] = True
 
     r_aligned, p_aligned = align_endpoints([reactant, product])
     assert r_aligned.get_distance(1, 2) == pytest.approx(1.42, abs=1e-6)
     assert p_aligned.get_distance(0, 1) == pytest.approx(1.28, abs=1e-6)
-    assert r_aligned.get_distance(0, 1) > 2.2
-    assert p_aligned.get_distance(1, 2) > 2.2
+    # Cl(0) is docked from ~8.8 Å into a tight pre-reactive contact with H(1).
+    assert 1.8 <= r_aligned.get_distance(0, 1) <= 3.0
+
+    # Docking a far-apart product onto the aligned reactant pulls Br(2) into a tight contact too.
+    far_product = product.copy()
+    far_product.positions[2] = [-7.0, 4.0, 1.0]
+    p_docked = dock_fragments(far_product, r_aligned)
+    assert p_docked.get_distance(0, 1) == pytest.approx(1.28, abs=1e-6)
+    assert 1.8 <= p_docked.get_distance(1, 2) <= 3.0
+
+
+def test_load_complex_and_reaction_endpoints_reject_bare_strings() -> None:
+    from famex.io.reaction import load_reaction_endpoints
+
+    with pytest.raises(TypeError, match="not a bare string"):
+        load_complex("CCO")
+    with pytest.raises(TypeError, match="not a bare string"):
+        load_reaction_endpoints("CCO", "OCC")
+
+
+def test_required_shift_along_direction_clears_trailing_guest() -> None:
+    from famex.io.reaction_align import _required_shift_along_direction
+
+    anchor_pos = np.array([[0.0, 0.0, 0.0]])
+    guest_pos = np.array([[-0.3, 0.0, 0.0]])
+    radii = np.array([0.75, 0.75], dtype=float)
+    shift = _required_shift_along_direction(
+        anchor_pos, [0], guest_pos, [1], np.array([1.0, 0.0, 0.0]), radii, set()
+    )
+    moved = guest_pos + shift * np.array([1.0, 0.0, 0.0])
+    assert float(np.linalg.norm(moved[0] - anchor_pos[0])) >= 2.025 - 1e-6
+
+
+def test_perceive_bonds_rejects_periodic_and_handles_non_periodic() -> None:
+    from famex.io.reaction import perceive_bonds
+
+    periodic = Atoms(
+        "H2", positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]], cell=[10.0, 10.0, 10.0], pbc=True
+    )
+    non_periodic = Atoms(
+        "H2", positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]], cell=[10.0, 10.0, 10.0], pbc=False
+    )
+    with pytest.raises(ValueError, match="non-periodic"):
+        perceive_bonds(periodic)
+    assert perceive_bonds(non_periodic) == []
+
+
+def test_rodrigues_roll_filters_product_hydrogens_symmetrically() -> None:
+    from famex.io.reaction_mapping import _aligned_product_positions_per_component
+
+    r_pos = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [-0.5, 0.9, 0.0], [4.0, 0.0, 0.0]])
+    p_pos = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [-0.5, 0.0, 0.9], [-0.5, -1.4, 0.0]])
+    aligned = _aligned_product_positions_per_component(
+        mapping=[0, 1, 2, 3],
+        r_symbols=["C", "C", "H", "O"],
+        p_symbols=["C", "C", "H", "O"],
+        r_bonds=[(0, 1), (0, 2)],
+        p_bonds=[(0, 1), (0, 2), (0, 3)],
+        r_pos=r_pos,
+        p_pos=p_pos,
+    )
+    assert aligned[2, 1] > 0.7 and abs(aligned[2, 2]) < 0.3
+
+
+def test_long_smiles_enametoolong_not_treated_as_file() -> None:
+    import errno
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from famex.io.reaction import load_structure_or_smiles
+
+    fake_h2 = Atoms("H2", positions=[(0, 0, 0), (0.74, 0, 0)])
+    with (
+        patch.object(Path, "is_file", side_effect=OSError(errno.ENAMETOOLONG, "too long")),
+        patch("famex.embed.api.smiles_to_atoms", return_value=fake_h2) as mock_smiles,
+    ):
+        atoms = load_structure_or_smiles("C" * 300)
+    assert len(atoms) == 2
+    mock_smiles.assert_called_once()
+
+
+def test_forbid_reaction_smiles_helpers() -> None:
+    from famex.io.reaction_smiles import (
+        forbid_multi_arg_reaction_smiles,
+        forbid_reaction_smiles_single_loader,
+    )
+
+    forbid_multi_arg_reaction_smiles(("C", "O"))
+    with pytest.raises(ValueError, match="single string"):
+        forbid_multi_arg_reaction_smiles(("C>>O", "extra"))
+
+    forbid_reaction_smiles_single_loader("CCO")
+    with pytest.raises(ValueError, match="reaction SMILES"):
+        forbid_reaction_smiles_single_loader("C>>O")
+
+    from famex.io.reaction_smiles import split_reaction_smiles
+
+    assert split_reaction_smiles("[NH3]->[BH3]") is None
+    assert split_reaction_smiles("[NH3]->[BH3]>>N#B") == ("[NH3]->[BH3]", "N#B")
+    assert split_reaction_smiles("[NH3].[BH3]>>[NH3]->[BH3]") == ("[NH3].[BH3]", "[NH3]->[BH3]")
+    with pytest.raises(ValueError, match="agent/reagent syntax"):
+        split_reaction_smiles("A>B>C")
+    with pytest.raises(ValueError, match="exactly one '>>'"):
+        split_reaction_smiles("A>B>>C")
+
+
+class TestMultiFragmentDockingAndAlignEndpoints:
+    """Pure-ASE tests for multi-fragment rigid docking and endpoint alignment (no pysmiles needed)."""
+
+    def test_dock_fragments_bimolecular_reactive_and_spectator_clearance(self) -> None:
+        from famex.io.reaction_align import (
+            _required_shift_along_direction,
+            align_endpoints,
+            dock_fragments,
+        )
+
+        # Reference product: bonded C-C-O-H chain + spectator He (6 atoms, 1 reactive + 1 spectator)
+        ref = Atoms(
+            "CCOHHH",
+            positions=[
+                [0.0, 0.0, 0.0],  # C0
+                [1.50, 0.0, 0.0],  # C1
+                [2.90, 0.0, 0.0],  # O2 (bonded to C1 in product)
+                [3.40, 0.80, 0.0],  # H3 (on O2)
+                [-0.50, 0.90, 0.0],  # H4 (on C0)
+                [0.0, 3.50, 0.0],  # H5 (spectator far away)
+            ],
+        )
+        ref.info["bonds"] = [[0, 1], [1, 2], [2, 3], [0, 4]]
+
+        # Mobile reactant: C0-C1-H4 fragment, O2-H3 fragment (unbonded to C1, overlapping), H5 spectator
+        mobile = Atoms(
+            "CCOHHH",
+            positions=[
+                [10.0, 5.0, 0.0],
+                [11.50, 5.0, 0.0],
+                [
+                    10.0,
+                    5.0,
+                    0.0,
+                ],  # deliberately placed right on top of C0 to force steric clearance!
+                [10.50, 5.80, 0.0],
+                [9.50, 5.90, 0.0],
+                [10.0, 5.0, 0.0],  # spectator also overlapping C0!
+            ],
+        )
+        mobile.info["bonds"] = [[0, 1], [0, 4], [2, 3]]
+        mobile.info["embedder"] = "test"
+
+        docked = dock_fragments(mobile, ref)
+        # Centroid matches reference
+        np.testing.assert_allclose(
+            docked.positions.mean(axis=0), ref.positions.mean(axis=0), atol=1e-10
+        )
+        # Intramolecular bond lengths preserved rigidly
+        assert docked.get_distance(0, 1) == pytest.approx(1.50, abs=1e-10)
+        assert docked.get_distance(2, 3) == pytest.approx(mobile.get_distance(2, 3), abs=1e-10)
+        # Inter-fragment steric clashes resolved (all inter-fragment distances >= 1.45 Å)
+        for i in (0, 1, 4):
+            for j in (2, 3, 5):
+                assert docked.get_distance(i, j) >= 1.44
+
+        # Single-atom & zero-atom / mismatch / periodic guards
+        assert len(dock_fragments(Atoms(), Atoms())) == 0
+        with pytest.raises(ValueError, match="index-matched"):
+            dock_fragments(Atoms("H"), Atoms("HH"))
+        periodic = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=[10, 10, 10], pbc=True)
+        with pytest.raises(ValueError, match="non-periodic"):
+            dock_fragments(periodic, Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]))
+        with pytest.raises(ValueError, match="non-periodic"):
+            align_endpoints([periodic, Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])])
+
+        # Edge cases in _required_shift_along_direction
+        assert (
+            _required_shift_along_direction(
+                np.zeros((1, 3)), [0], np.zeros((1, 3)), [1], np.zeros(3), np.ones(2), set()
+            )
+            == 0.0
+        )
+
+        # align_endpoints with len < 2 and 3 dockable structures
+        assert len(align_endpoints([ref])) == 1
+        mid = mobile.copy()
+        aligned3 = align_endpoints([mobile, mid, ref])
+        assert len(aligned3) == 3
+        assert aligned3[0].info["formed_bonds"] == [[1, 2]]
+        assert aligned3[0].info["broken_bonds"] == []
+
+    def test_dock_fragments_1_and_2_heavy_atom_cores(self) -> None:
+        from famex.io.reaction_align import dock_fragments
+
+        # 1-heavy-atom core: O-H + H (water formation)
+        ref = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+        ref.info["bonds"] = [[0, 1], [0, 2]]
+        mob = Atoms("OHH", positions=[[5.0, 5.0, 0.0], [5.0, 5.96, 0.0], [8.0, 8.0, 0.0]])
+        mob.info["bonds"] = [[0, 1]]
+        docked = dock_fragments(mob, ref)
+        assert docked.get_distance(0, 1) == pytest.approx(0.96, abs=1e-10)
+        assert docked.get_distance(0, 2) >= 1.44
+
+
+def test_reaction_mapping_helpers_and_atom_map_edge_cases() -> None:
+    """Direct tests for conserved_bonds, bond_changes, assign_hydrogens, and mapping_from_atom_maps."""
+    from famex.io.reaction_mapping import (
+        assign_hydrogens,
+        bond_changes,
+        check_same_formula,
+        conserved_bonds,
+        mapping_from_atom_maps,
+    )
+
+    check_same_formula(["C", "H", "H"], ["H", "C", "H"])
+    with pytest.raises(ValueError, match="formula"):
+        check_same_formula(["C", "H"], ["O", "H"])
+
+    # Reactant-to-product index mapping
+    r_bonds = [(0, 1), (1, 2)]
+    p_bonds = [(0, 1), (1, 2)]
+    mapping = [1, 0, 2]
+    assert conserved_bonds(mapping, r_bonds, set(p_bonds)) == 1
+    formed, broken = bond_changes(mapping, r_bonds, p_bonds)
+    assert formed == [(0, 2)] and broken == [(1, 2)]
+
+    # mapping_from_atom_maps: complete mapping & error branches
+    r_atoms = Atoms("COHH", positions=[[0, 0, 0], [1.4, 0, 0], [-0.5, 0.9, 0], [1.9, 0.9, 0]])
+    p_atoms = Atoms("OCHH", positions=[[1.4, 0, 0], [0, 0, 0], [1.9, 0.9, 0], [-0.5, 0.9, 0]])
+    r_b = [(0, 1), (0, 2), (1, 3)]
+    p_b = [(0, 1), (0, 2), (1, 3)]
+    mapped = mapping_from_atom_maps(
+        r_atoms, p_atoms, [1, 2, None, None], [2, 1, None, None], r_b, p_b
+    )
+    assert mapped == [1, 0, 3, 2]
+
+    with pytest.raises(ValueError, match="Duplicate"):
+        mapping_from_atom_maps(r_atoms, p_atoms, [1, 1, None, None], [2, 1, None, None], r_b, p_b)
+    with pytest.raises(ValueError, match="differ"):
+        mapping_from_atom_maps(r_atoms, p_atoms, [1, 2, None, None], [1, 3, None, None], r_b, p_b)
+    with pytest.raises(ValueError, match="empty on both sides"):
+        mapping_from_atom_maps(r_atoms, p_atoms, [None] * 4, [None] * 4, r_b, p_b)
+    with pytest.raises(ValueError, match="maps C to O"):
+        mapping_from_atom_maps(r_atoms, p_atoms, [1, 2, None, None], [1, 2, None, None], r_b, p_b)
+    with pytest.raises(ValueError, match="every non-hydrogen atom"):
+        mapping_from_atom_maps(
+            r_atoms, p_atoms, [1, None, None, None], [None, 1, None, None], r_b, p_b
+        )
+
+    # assign_hydrogens matches hydrogens by parent heavy atom and proximity
+    h_map = [1, 0, -1, -1]
+    assign_hydrogens(
+        h_map,
+        {0, 1},
+        ["C", "O", "H", "H"],
+        ["O", "C", "H", "H"],
+        r_b,
+        p_b,
+        r_atoms.positions,
+        p_atoms.positions,
+    )
+    assert h_map == [1, 0, 3, 2]

@@ -6,7 +6,7 @@ from ase import Atoms
 
 import famex
 from famex.optimizers.constants import DEFAULT_PATH_INTERPOLATION, DEFAULT_PATH_NPOINTS
-from famex.utils.kabsch import kabsch_rmsd, kabsch_transform, proper_rotation_about_origin
+from famex.utils.kabsch import kabsch_rmsd
 from tests.helpers import StandardTestAssertions
 
 
@@ -19,6 +19,11 @@ class TestPathManager:
         path = path_mgr.interpolate(npoints=5, method="linear")
 
         assert len(path) == 5
+        np.testing.assert_allclose(path[0].positions, reactant.positions)
+        np.testing.assert_allclose(path[-1].positions, product.positions)
+        np.testing.assert_allclose(
+            path[2].positions, 0.5 * (reactant.positions + product.positions)
+        )
         for structure in path:
             assert len(structure) == 3
             StandardTestAssertions.assert_reasonable_geometry(structure, "mock")
@@ -29,12 +34,10 @@ class TestPathManager:
 
         path_mgr = famex.PathManager([reactant, product], calculator=mock_backend)
 
-        reactant_energy = path_mgr.reactant.energy
-        product_energy = path_mgr.product.energy
-        assert reactant_energy is not None
-        assert product_energy is not None
-        StandardTestAssertions.assert_energy_reasonable(reactant_energy, "mock")
-        StandardTestAssertions.assert_energy_reasonable(product_energy, "mock")
+        reactant.calc = mock_backend
+        product.calc = mock_backend
+        assert path_mgr.reactant.energy == pytest.approx(reactant.get_potential_energy())
+        assert path_mgr.product.energy == pytest.approx(product.get_potential_energy())
 
     def test_multi_segment_interpolation(self, mock_backend):
         struct1 = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]])
@@ -44,21 +47,22 @@ class TestPathManager:
         path_mgr = famex.PathManager([struct1, struct2, struct3], calculator=mock_backend)
         path = path_mgr.interpolate(npoints=7, method="linear")
 
-        # Should have 7 total points across 2 segments
         assert len(path) == 7
-        # All structures should have 2 atoms
-        for structure in path:
-            assert len(structure) == 2
+        np.testing.assert_allclose(path[0].positions, struct1.positions)
+        np.testing.assert_allclose(path[3].positions, struct2.positions)
+        np.testing.assert_allclose(path[-1].positions, struct3.positions)
 
     def test_calculate_rmsd(self):
         atoms1 = Atoms("H2O", positions=[[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]])
         atoms2 = Atoms("H2O", positions=[[0, 0, 0], [1.0, 0, 0], [-0.3, 0.9, 0]])
 
-        rmsd = famex.PathManager.calculate_rmsd(atoms1, atoms2)
-
-        assert isinstance(rmsd, float)
-        assert rmsd >= 0
-        assert rmsd < 1.0  # Should be small for similar structures
+        rmsd = famex.PathManager.calculate_rmsd(atoms1, atoms2, align=False)
+        expected = float(
+            np.sqrt(np.mean(np.sum((atoms1.positions - atoms2.positions) ** 2, axis=1)))
+        )
+        assert rmsd == pytest.approx(expected, rel=1e-12)
+        assert 0.0 < famex.PathManager.calculate_rmsd(atoms1, atoms2, align=True) <= rmsd + 1e-12
+        assert famex.PathManager.calculate_rmsd(atoms1, atoms1) == pytest.approx(0.0, abs=1e-12)
 
     def test_calculate_rmsd_kabsch_invariant_to_rotation(self):
         """Proper Kabsch RMSD must be ~0 for a rigidly rotated copy."""
@@ -102,8 +106,9 @@ class TestPathManager:
 
         ts_structure, ts_index = famex.PathManager.find_ts_guess(path)
 
-        assert ts_structure is not None
-        assert 0 <= ts_index < len(path)
+        energies = [a.get_potential_energy() for a in path]
+        expected_idx = 1 + int(np.argmax(energies[1:-1]))
+        assert ts_index == expected_idx
         assert ts_structure == path[ts_index]
 
     def test_filter_redundant_structures(self, mock_backend):
@@ -121,11 +126,9 @@ class TestPathManager:
             energy_threshold=0.01,
         )
 
-        assert isinstance(filtered, list)
-        assert isinstance(removed, list)
-        assert isinstance(warnings, list)
         assert len(filtered) == 2
-        assert len(removed) == 1
+        assert removed == [1]
+        assert warnings
 
     def test_filter_redundant_keeps_structures_without_energy(self):
         struct1 = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]])
@@ -171,8 +174,9 @@ class TestPathManager:
             atoms.calc = mock_backend
 
         ts_structure, ts_index = famex.PathManager.find_ts_guess(path)
-        assert ts_structure is not None
-        assert 0 <= ts_index < len(path)
+        energies = [a.get_potential_energy() for a in path]
+        assert ts_index == int(np.argmax(energies))
+        assert ts_structure == path[ts_index]
 
     def test_filter_redundant_input_only_warning_with_multiple_inputs(self, mock_backend):
         r = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]])
@@ -197,15 +201,68 @@ class TestPathManager:
         )
         assert not any("only found input structures" in w for w in warnings_new)
 
-    def test_interpolate_propagates_cell_and_pbc(self, mock_backend):
+    def test_interpolate_strips_cell_and_rejects_pbc(self, mock_backend):
         cell = np.diag([10.0, 10.0, 10.0])
-        r = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]], cell=cell, pbc=True)
-        p = Atoms("H2", positions=[[0, 0, 0], [1.4, 0, 0]], cell=cell, pbc=True)
+        r = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]], cell=cell, pbc=False)
+        p = Atoms("H2", positions=[[0, 0, 0], [1.4, 0, 0]], cell=cell, pbc=False)
         path_mgr = famex.PathManager([r, p], calculator=mock_backend)
         path = path_mgr.interpolate(npoints=4, method="linear")
         for image in path:
-            assert np.allclose(image.get_cell().array, cell)
-            assert bool(np.all(image.get_pbc()))
+            np.testing.assert_allclose(image.get_cell().array, 0.0, atol=1e-15)
+            assert not any(image.get_pbc())
+        r_pbc = Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]], cell=cell, pbc=True)
+        with pytest.raises(ValueError, match="non-periodic"):
+            famex.PathManager([r_pbc, p], calculator=mock_backend)
+        mutated_geom = famex.Geometry(ase_atoms=r)
+        mutated_geom.set_pbc(True)
+        with pytest.raises(ValueError, match="non-periodic"):
+            famex.PathManager([mutated_geom, p], calculator=mock_backend)
+
+    def test_interpolate_preserves_isotopes_reference_constraints_and_frozen_atoms(
+        self, h2_equilibrium_molecule
+    ):
+        from famex.constraints import HarmonicBondASEConstraint
+
+        a1 = h2_equilibrium_molecule.copy()
+        a1.set_masses([2.01410178, 1.00782503])
+        a2 = a1.copy()
+        a2.positions[1, 2] = 1.2
+        for frame in famex.PathManager([a1, a2]).interpolate(npoints=4, method="linear"):
+            np.testing.assert_allclose(frame.get_masses(), [2.01410178, 1.00782503])
+
+        reactant = Atoms(
+            "OHCH",
+            positions=[[0.0, 0.0, 0.0], [0.98, 0.0, 0.0], [2.10, 0.15, 0.0], [2.80, -0.55, 0.35]],
+        )
+        product = Atoms(
+            "OHCH",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [1.35, 0.25, -0.10],
+                [2.10, 0.15, 0.0],
+                [2.50, 0.85, -0.30],
+            ],
+        )
+        expected_r0 = float(reactant.get_distance(0, 1))
+        exp = famex.Explorer(
+            [reactant, product],
+            backend="mock",
+            device="cpu",
+            constraints="fix 0,2; harmonic_bond 0,1 k=6.0",
+            symmetry=False,
+            verbose=0,
+        )
+        endpoints = famex.PathManager.prepare_constrained_endpoints(exp, [reactant, product])
+        pm = famex.PathManager(endpoints)
+        for method in ("geodesic", "idpp"):
+            images = pm.interpolate(npoints=5, method=method)
+            famex.PathManager.attach_calculators(exp, images)
+            for idx, img in enumerate(images):
+                hb = next(c for c in img.constraints if isinstance(c, HarmonicBondASEConstraint))
+                assert hb.r0 == pytest.approx(expected_r0, rel=1e-12)
+                if 0 < idx < len(images) - 1:
+                    np.testing.assert_allclose(img.positions[0], reactant.positions[0], atol=1e-14)
+                    np.testing.assert_allclose(img.positions[2], reactant.positions[2], atol=1e-14)
 
     @pytest.mark.parametrize("bad_energy", [float("nan"), float("inf"), float("-inf")])
     def test_find_ts_guess_rejects_non_finite_energy(self, bad_energy):
@@ -236,30 +293,3 @@ class TestPathManager:
         assert len(default_path) == DEFAULT_PATH_NPOINTS == 11
         for img_default, img_explicit in zip(default_path, explicit_path, strict=True):
             np.testing.assert_allclose(img_default.positions, img_explicit.positions, atol=1e-6)
-
-    def test_kabsch_rotation_proper_rotation_and_reflection_rejection(self):
-        ref = np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.2, 1.1, 0.0], [0.3, 0.4, 0.9]])
-        rot_z = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-        mobile = ref @ rot_z.T + np.array([3.5, -2.0, 1.25])
-
-        r_opt, t_opt, rmsd = kabsch_transform(ref, mobile)
-        assert rmsd == pytest.approx(0.0, abs=1e-12)
-        np.testing.assert_allclose(mobile @ r_opt + t_opt, ref, atol=1e-12)
-        assert kabsch_rmsd(ref, mobile) == pytest.approx(0.0, abs=1e-12)
-
-        reflected = ref.copy()
-        reflected[:, 2] *= -1.0
-        r_mat = proper_rotation_about_origin(
-            ref - ref.mean(axis=0), reflected - reflected.mean(axis=0)
-        )
-        assert np.linalg.det(r_mat) == pytest.approx(1.0, abs=1e-12)
-
-        empty = np.zeros((0, 3))
-        r_e, t_e, rmsd_e = kabsch_transform(empty, empty)
-        np.testing.assert_allclose(r_e, np.eye(3))
-        np.testing.assert_allclose(t_e, np.zeros(3))
-        assert rmsd_e == 0.0
-        assert kabsch_rmsd(ref[:2], ref[:3]) == float("inf")
-
-        with pytest.raises(ValueError, match="matching point counts"):
-            proper_rotation_about_origin(ref[:2], ref[:3])

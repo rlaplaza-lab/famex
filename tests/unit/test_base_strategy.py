@@ -1,65 +1,11 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from ase import Atoms
 
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from tests.helpers import StandardTestAssertions
-
-
-class TestStrategyMetadata:
-    def test_metadata_creation(self):
-        metadata = StrategyMetadata(
-            name="test:strategy",
-            target="test",
-            strategy="strategy",
-            description="Test strategy",
-            aliases=["test", "ts"],
-        )
-        assert metadata.name == "test:strategy"
-        assert metadata.target == "test"
-        assert metadata.strategy == "strategy"
-        assert metadata.description == "Test strategy"
-        assert metadata.aliases == ["test", "ts"]
-        assert metadata.requires_multiple_structures is False
-
-    def test_metadata_multiple_structures_flag(self):
-        metadata = StrategyMetadata(
-            name="test:multi",
-            target="path",
-            strategy="neb",
-            description="Multi-structure strategy",
-            aliases=["neb"],
-            requires_multiple_structures=True,
-        )
-        assert metadata.requires_multiple_structures is True
-
-    def test_metadata_empty_aliases(self):
-        metadata = StrategyMetadata(
-            name="test:noalias",
-            target="test",
-            strategy="strategy",
-            description="No aliases",
-            aliases=[],
-        )
-        assert metadata.aliases == []
-
-    def test_metadata_equality(self):
-        metadata1 = StrategyMetadata(
-            name="test:strategy",
-            target="test",
-            strategy="strategy",
-            description="Test",
-            aliases=["test"],
-        )
-        metadata2 = StrategyMetadata(
-            name="test:strategy",
-            target="test",
-            strategy="strategy",
-            description="Test",
-            aliases=["test"],
-        )
-        assert metadata1 == metadata2
 
 
 class ConcreteTestStrategy(BaseStrategy):
@@ -69,139 +15,110 @@ class ConcreteTestStrategy(BaseStrategy):
         strategy="concrete",
         description="Concrete test strategy",
         aliases=["test", "concrete"],
-        requires_multiple_structures=False,
     )
 
-    def run(
-        self,
-        atoms_list,
-        **kwargs,
-    ):
+    def run(self, atoms_list, **kwargs):
         self.validate_inputs(atoms_list)
         optimized = atoms_list[0].copy()
         result = self.prepare_result(optimized, converged=True, steps_taken=10)
         return self._merge_profiler_results(result)
 
 
+class MultiStructureTestStrategy(ConcreteTestStrategy):
+    metadata = StrategyMetadata(
+        name="test:multi",
+        target="path",
+        strategy="multi",
+        description="Multi-structure test strategy",
+        aliases=["multi"],
+        requires_multiple_structures=True,
+    )
+
+
 class TestBaseStrategy:
-    def test_strategy_initialization(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
+    def test_metadata_defaults_and_equality(self):
+        m1 = StrategyMetadata("test:s", "test", "s", "Desc", ["a"])
+        m2 = StrategyMetadata("test:s", "test", "s", "Desc", ["a"])
+        assert m1 == m2
+        assert m1.requires_multiple_structures is False
+        assert MultiStructureTestStrategy.metadata.requires_multiple_structures is True
 
-        assert strategy.explorer is explorer_mock
-        assert strategy.profiler is None
-
-    def test_strategy_initialization_with_profiler(self):
-        explorer_mock = object()
-        profiler_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock, profiler=profiler_mock)
-
-        assert strategy.explorer is explorer_mock
-        assert strategy.profiler is profiler_mock
-
-    def test_validate_inputs_empty_list(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
+    def test_validate_inputs_errors_and_multi_structure(self):
+        strategy = ConcreteTestStrategy(object())
+        h2 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+        strategy.validate_inputs([h2])
 
         with pytest.raises(ValueError, match="No atoms provided"):
             strategy.validate_inputs([])
 
-    def test_validate_inputs_valid_list(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
+        periodic = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=[10, 10, 10], pbc=True)
+        with pytest.raises(ValueError, match="non-periodic"):
+            strategy.validate_inputs([periodic])
+
+        multi = MultiStructureTestStrategy(object())
+        with pytest.raises(ValueError, match="requires multiple structures"):
+            multi.validate_inputs([h2])
+
+        h2_b = Atoms("H2", positions=[[0, 0, 0], [1.1, 0, 0]])
+        multi.validate_inputs([h2, h2_b])
+
+        with pytest.raises(ValueError, match="Element mismatch"):
+            multi.validate_inputs([h2, Atoms("He2", positions=[[0, 0, 0], [1.0, 0, 0]])])
+
+        h2_c1 = h2.copy()
+        h2_c2 = h2_b.copy()
+        h2_c1.info["charge"] = 0
+        h2_c2.info["charge"] = 1
+        with pytest.raises(ValueError, match="Inconsistent explicit charges"):
+            multi.validate_inputs([h2_c1, h2_c2])
+
+    def test_prepare_result_standard_numpy_scalars_and_custom_types(self):
+        strategy = ConcreteTestStrategy(object())
         atoms = Atoms("H2")
-
-        # Should not raise
-        strategy.validate_inputs([atoms])
-
-    def test_prepare_result_single_atoms(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
-        atoms = Atoms("H2")
-
-        result = strategy.prepare_result(atoms, converged=True, steps_taken=5)
-
-        assert result["optimized_atoms"] == atoms
-        assert result["strategy"] == "test:concrete"
-        assert result["converged"] is True
-        assert result["steps_taken"] == 5
-
-    def test_prepare_result_list_atoms(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
         atoms_list = [Atoms("H2"), Atoms("H2")]
 
-        result = strategy.prepare_result(atoms_list, converged=True)
+        class _Custom:
+            def __str__(self) -> str:
+                return "custom-repr"
 
-        assert result["optimized_atoms"] == atoms_list
-        assert result["strategy"] == "test:concrete"
-        assert result["converged"] is True
+        arr = np.array([1.0, 2.0])
+        res = strategy.prepare_result(
+            atoms,
+            converged=np.bool_(True),
+            steps_taken=np.int64(5),
+            energy=np.float32(-1.25),
+            metadata={"key": "value"},
+            pair=(1, 2),
+            values=arr,
+            custom=_Custom(),
+        )
+        assert res["optimized_atoms"] == atoms
+        assert res["strategy"] == "test:concrete"
+        assert res["converged"] is True and type(res["converged"]) is bool
+        assert res["steps_taken"] == 5 and type(res["steps_taken"]) is int
+        assert res["energy"] == -1.25 and type(res["energy"]) is float
+        assert res["metadata"] == {"key": "value"}
+        assert res["pair"] == (1, 2)
+        assert res["values"] is arr
+        assert res["custom"] == "custom-repr"
 
-    def test_prepare_result_with_non_standard_types(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
-        atoms = Atoms("H2")
+        res_list = strategy.prepare_result(atoms_list, converged=True)
+        assert res_list["optimized_atoms"] == atoms_list
 
-        # Use a dict or list as metadata (should be converted to string)
-        result = strategy.prepare_result(atoms, metadata={"key": "value"})
-
-        assert result["optimized_atoms"] == atoms
-        assert result["strategy"] == "test:concrete"
-        # Metadata dict should be converted to string
-        assert isinstance(result["metadata"], str)
-
-    def test_merge_profiler_results_no_profiler(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
-        result = {"test": "value"}
-
-        merged = strategy._merge_profiler_results(result)
-
-        assert merged == result
-        assert "performance" not in merged
-
-    def test_merge_profiler_results_with_profiler(self):
-        explorer_mock = object()
-
+    def test_merge_profiler_results_and_run(self):
         class MockProfiler:
             def get_summary(self):
                 return {"time": 1.0, "memory": 100}
 
-        profiler = MockProfiler()
-        strategy = ConcreteTestStrategy(explorer_mock, profiler=profiler)
-        result = {"test": "value"}
+        bare = ConcreteTestStrategy(object())
+        assert "performance" not in bare._merge_profiler_results({"x": 1})
 
-        merged = strategy._merge_profiler_results(result)
-
-        assert merged["test"] == "value"
-        assert "performance" in merged
-        assert merged["performance"] == {"time": 1.0, "memory": 100}
-
-    def test_run_abstract_method(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
-        atoms = Atoms("H2")
-
-        # Concrete implementation should work
-        result = strategy.run([atoms])
-
+        with_prof = ConcreteTestStrategy(object(), profiler=MockProfiler())  # type: ignore[arg-type]
+        result = with_prof.run([Atoms("H2")])
         StandardTestAssertions.assert_optimization_result(result)
         assert result["strategy"] == "test:concrete"
-        assert result["converged"] is True
         assert result["steps_taken"] == 10
+        assert result["performance"] == {"time": 1.0, "memory": 100}
 
-    def test_run_validates_inputs(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
-
-        # Should raise ValueError for empty list
         with pytest.raises(ValueError, match="No atoms provided"):
-            strategy.run([])
-
-    def test_metadata_attribute_exists(self):
-        explorer_mock = object()
-        strategy = ConcreteTestStrategy(explorer_mock)
-
-        assert hasattr(strategy, "metadata")
-        assert isinstance(strategy.metadata, StrategyMetadata)
-        assert strategy.metadata.name == "test:concrete"
+            bare.run([])

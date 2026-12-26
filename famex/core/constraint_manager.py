@@ -2,47 +2,50 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections import Counter
 from typing import Any
 
 import numpy as np
 from ase import Atoms
 from ase.constraints import FixConstraint
 
-from famex.constraints.constants import (
+from famex.constraints.constraints import (
     MANAGED_CONSTRAINT_ATTR,
     MANAGED_CONSTRAINT_TOKEN_ATTR,
+    parse_constraints,
 )
-from famex.constraints.parser import parse_constraints
+
+# 9 decimals matches CONSTRAINT_TARGET_EQ_TOL (1e-9); 32-entry FIFO bounds history memory.
+_SIG_FLOAT_DECIMALS = 9
+_MAX_TOKEN_HISTORY = 32
 
 
-class _UnfreezableConstraintError(Exception):
-    """Raised internally when a constraint dictionary contains arbitrary unhashable objects."""
+def _merge_max_counts(
+    dst: Counter[tuple[Any, ...]],
+    src: Counter[tuple[Any, ...]],
+) -> None:
+    for sig, cnt in src.items():
+        dst[sig] = max(dst[sig], cnt)
 
 
 def _freeze_signature_value(value: Any) -> Any:
     if isinstance(value, np.ndarray):
-        if np.issubdtype(value.dtype, np.floating):
-            return tuple(round(float(x), 9) for x in value.ravel())
-        if np.issubdtype(value.dtype, np.integer):
-            return tuple(int(x) for x in value.ravel())
-        if np.issubdtype(value.dtype, np.bool_):
-            return tuple(bool(x) for x in value.ravel())
         return tuple(_freeze_signature_value(x) for x in value.ravel().tolist())
     if isinstance(value, bool | np.bool_):
         return bool(value)
     if isinstance(value, int | np.integer):
         return int(value)
     if isinstance(value, float | np.floating):
-        if not np.isfinite(float(value)):
-            return repr(float(value))
-        return round(float(value), 9)
+        fval = float(value)
+        return repr(fval) if not np.isfinite(fval) else round(fval, _SIG_FLOAT_DECIMALS)
     if value is None or isinstance(value, str | bytes):
         return value
     if isinstance(value, list | tuple):
         return tuple(_freeze_signature_value(item) for item in value)
     if isinstance(value, dict):
         return tuple(sorted((str(k), _freeze_signature_value(v)) for k, v in value.items()))
-    raise _UnfreezableConstraintError
+    raise TypeError(f"Unfreezable constraint value: {type(value).__name__}")
 
 
 def _constraint_signature(constraint: Any) -> tuple[Any, ...] | None:
@@ -52,18 +55,24 @@ def _constraint_signature(constraint: Any) -> tuple[Any, ...] | None:
         return None
     try:
         raw = todict_fn()
-    except Exception:
+    except (NotImplementedError, AttributeError, TypeError, ValueError, KeyError):
         return None
     if not isinstance(raw, dict) or "name" not in raw:
         return None
     try:
         return (type(constraint), _freeze_signature_value(raw))
-    except _UnfreezableConstraintError:
+    except TypeError:
         return None
 
 
 def _is_managed_constraint(constraint: Any) -> bool:
     return getattr(constraint, MANAGED_CONSTRAINT_ATTR, False) is True
+
+
+def _tag_managed(constraint: Any, token: tuple[Any, ...] | None) -> None:
+    with contextlib.suppress(AttributeError):
+        setattr(constraint, MANAGED_CONSTRAINT_ATTR, True)
+        setattr(constraint, MANAGED_CONSTRAINT_TOKEN_ATTR, token)
 
 
 class ConstraintManager:
@@ -74,19 +83,23 @@ class ConstraintManager:
         constraints_spec: str | list[str] | list[FixConstraint] | None = None,
     ) -> None:
         self.constraints_spec = constraints_spec
-        self._signatures_by_token: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
-        self._all_known_signatures: set[tuple[Any, ...]] = set()
+        self._signatures_by_token: dict[tuple[Any, ...], Counter[tuple[Any, ...]]] = {}
+        self._count_by_token: dict[tuple[Any, ...], int] = {}
+        self._all_known_signatures: Counter[tuple[Any, ...]] = Counter()
 
     def _spec_token(self) -> tuple[Any, ...]:
         spec = self.constraints_spec
         if isinstance(spec, str):
             return (id(self), "str", spec)
         if isinstance(spec, list):
-            return (
-                id(self),
-                "list",
-                tuple(item if isinstance(item, str) else id(item) for item in spec),
-            )
+            items: list[Any] = []
+            for item in spec:
+                if isinstance(item, str):
+                    items.append(("str", item))
+                else:
+                    sig = _constraint_signature(item)
+                    items.append(("sig", sig) if sig is not None else ("id", id(item)))
+            return (id(self), "list", tuple(items))
         return (id(self), "other", id(spec))
 
     def _rehydrate_copied_managed_tags(
@@ -95,73 +108,98 @@ class ConstraintManager:
         active_token: tuple[Any, ...] | None,
     ) -> None:
         """Re-tag constraints copied via ``atoms.copy()`` that lost custom attributes."""
-        active_sigs = (
-            self._signatures_by_token.get(active_token, set())
+        active_counts: Counter[tuple[Any, ...]] = (
+            Counter(self._signatures_by_token.get(active_token, Counter()))
             if active_token is not None
-            else set()
+            else Counter()
         )
+        known_counts: Counter[tuple[Any, ...]] = Counter(self._all_known_signatures)
         for constraint in existing:
+            if not _is_managed_constraint(constraint):
+                continue
+            sig = _constraint_signature(constraint)
+            if sig is None:
+                continue
+            if active_counts.get(sig, 0) > 0:
+                active_counts[sig] -= 1
+            if known_counts.get(sig, 0) > 0:
+                known_counts[sig] -= 1
+
+        for constraint in reversed(existing):
             if _is_managed_constraint(constraint):
                 continue
             sig = _constraint_signature(constraint)
             if sig is None:
                 continue
-            if sig in active_sigs:
-                try:
-                    setattr(constraint, MANAGED_CONSTRAINT_ATTR, True)
-                    setattr(constraint, MANAGED_CONSTRAINT_TOKEN_ATTR, active_token)
-                except AttributeError:
-                    pass
-            elif sig in self._all_known_signatures:
-                try:
-                    setattr(constraint, MANAGED_CONSTRAINT_ATTR, True)
-                    setattr(constraint, MANAGED_CONSTRAINT_TOKEN_ATTR, None)
-                except AttributeError:
-                    pass
+            if active_counts.get(sig, 0) > 0:
+                active_counts[sig] -= 1
+                if known_counts.get(sig, 0) > 0:
+                    known_counts[sig] -= 1
+                _tag_managed(constraint, active_token)
+            elif known_counts.get(sig, 0) > 0:
+                known_counts[sig] -= 1
+                _tag_managed(constraint, None)
 
     def apply_constraints(self, atoms: Atoms) -> list[Any]:
-        """Apply Explorer-managed constraints idempotently while preserving initial references.
-
-        If ``atoms`` already carries constraints attached by this manager
-        instance with the same ``constraints_spec`` (including copies created
-        via ``atoms.copy()``), they are retained untouched so harmonic
-        reference values (``r0``, ``theta0``, ``reference_positions``) never
-        drift when ``apply_constraints`` is called again at a displaced
-        geometry. Reassigning ``constraints_spec`` replaces managed constraints.
-        """
-        existing = list(getattr(atoms, "constraints", []) or [])
+        """Apply Explorer-managed constraints idempotently while preserving initial references."""
+        existing = list(atoms.constraints)
         if self.constraints_spec is None:
             self._rehydrate_copied_managed_tags(existing, None)
             if any(_is_managed_constraint(c) for c in existing):
                 user_only = [c for c in existing if not _is_managed_constraint(c)]
                 atoms.set_constraint(user_only)
                 return user_only
-            return []
+            return existing
 
         spec_token = self._spec_token()
         self._rehydrate_copied_managed_tags(existing, spec_token)
         managed_existing = [c for c in existing if _is_managed_constraint(c)]
-        if managed_existing and all(
-            getattr(c, MANAGED_CONSTRAINT_TOKEN_ATTR, None) == spec_token for c in managed_existing
+        expected_count = self._count_by_token.get(spec_token)
+        if (
+            managed_existing
+            and (expected_count is None or len(managed_existing) == expected_count)
+            and all(
+                getattr(c, MANAGED_CONSTRAINT_TOKEN_ATTR, None) == spec_token
+                for c in managed_existing
+            )
+        ):
+            return existing
+        if not managed_existing and (
+            self.constraints_spec == []
+            or (isinstance(self.constraints_spec, str) and not self.constraints_spec.strip())
         ):
             return existing
 
         user_constraints = [c for c in existing if not _is_managed_constraint(c)]
         user_ids = {id(c) for c in user_constraints}
         atoms.set_constraint(user_constraints)
-
-        all_constraints = parse_constraints(self.constraints_spec, atoms, verbose=0)
-        token_sigs = self._signatures_by_token.setdefault(spec_token, set())
+        try:
+            all_constraints = parse_constraints(self.constraints_spec, atoms, verbose=0)
+        except Exception:
+            atoms.set_constraint(existing)
+            raise
+        if (
+            len(self._signatures_by_token) >= _MAX_TOKEN_HISTORY
+            and spec_token not in self._signatures_by_token
+        ):
+            evicted = next(iter(self._signatures_by_token))
+            self._signatures_by_token.pop(evicted, None)
+            self._count_by_token.pop(evicted, None)
+        token_counts: Counter[tuple[Any, ...]] = Counter()
+        managed_added = 0
         for constraint in all_constraints:
             if id(constraint) in user_ids:
                 continue
-            try:
-                setattr(constraint, MANAGED_CONSTRAINT_ATTR, True)
-                setattr(constraint, MANAGED_CONSTRAINT_TOKEN_ATTR, spec_token)
-            except AttributeError:
-                pass
+            managed_added += 1
+            _tag_managed(constraint, spec_token)
             sig = _constraint_signature(constraint)
             if sig is not None:
-                token_sigs.add(sig)
-                self._all_known_signatures.add(sig)
+                token_counts[sig] += 1
+        existing_token_counts = self._signatures_by_token.setdefault(spec_token, Counter())
+        _merge_max_counts(existing_token_counts, token_counts)
+        self._count_by_token[spec_token] = managed_added
+        combined: Counter[tuple[Any, ...]] = Counter()
+        for counts in self._signatures_by_token.values():
+            _merge_max_counts(combined, counts)
+        self._all_known_signatures = combined
         return all_constraints

@@ -4,33 +4,74 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms, FixInternals
+from ase.constraints import FixAtoms, FixCom, FixInternals
 from ase.data import chemical_symbols
 from ase.io import read
 
+from famex.analysis.physics_constants import isotope_mass_amu
 from famex.backends.constants import DEFAULT_EMBEDDER
-from famex.constraints.constants import MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR
+from famex.constraints.constraints import copy_managed_constraint_attrs
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
     extract_charge_spin_from_atoms,
 )
-from famex.core.file_io import write_atoms_safely
-from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
-from famex.utils.hessian_ops import optional_int
+from famex.core.file_io import is_xyz_target, write_atoms_safely
+from famex.io.xyz_io import (
+    copy_extra_arrays,
+    read_xyz_with_metadata,
+    replace_comment_keys,
+    write_xyz_with_metadata,
+)
+from famex.utils.validation import bond_key, optional_int, require_non_periodic
+
+BOND_METADATA_KEYS: tuple[str, ...] = ("bonds", "formed_bonds", "broken_bonds")
+_VALID_ELEMENT_SYMBOLS: frozenset[str] = frozenset(chemical_symbols[1:])
+_GAUSSIAN_OPT_RE = re.compile(
+    r"\bopt\b(?:\s*=\s*\(([^)]*)\)|\s*\(([^)]*)\)|\s*=\s*([^\s,()]+))?",
+    re.IGNORECASE,
+)
 
 
-def _copy_managed_constraint_attrs(source: Any, target: Any) -> Any:
-    for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
-        if hasattr(source, attr):
-            setattr(target, attr, getattr(source, attr))
-    return target
+def serialize_bonds(bonds: Iterable[Sequence[int]]) -> list[list[int]]:
+    """Canonicalize undirected bonds as sorted unique ``[i, j]`` pairs with ``i < j``."""
+    return [list(pair) for pair in sorted({bond_key(int(i), int(j)) for i, j in bonds})]
+
+
+def apply_isotope_masses(
+    atoms: Atoms,
+    *,
+    mass_numbers: Sequence[int] | None = None,
+    masses: Sequence[float] | None = None,
+) -> None:
+    """Apply positive per-atom isotope mass numbers or explicit masses (amu) onto ``atoms``."""
+    n = len(atoms)
+    if mass_numbers is not None and len(mass_numbers) == n and any(iso > 0 for iso in mass_numbers):
+        cur = atoms.get_masses().copy()
+        symbols = atoms.get_chemical_symbols()
+        for idx, iso in enumerate(mass_numbers):
+            if iso > 0:
+                cur[idx] = isotope_mass_amu(symbols[idx], int(iso))
+        atoms.set_masses(cur)
+    elif masses is not None and len(masses) == n and any(m > 0.0 for m in masses):
+        cur = atoms.get_masses().copy()
+        for idx, mass in enumerate(masses):
+            if mass > 0.0:
+                cur[idx] = float(mass)
+        atoms.set_masses(cur)
+
+
+def clone_constraint_preserving_tags(constraint: Any) -> Any:
+    """Clone an ASE constraint while preserving FAMEX managed-constraint tags."""
+    copy_fn = getattr(constraint, "copy", None)
+    cloned = copy_fn() if callable(copy_fn) else copy.deepcopy(constraint)
+    return copy_managed_constraint_attrs(constraint, cloned)
 
 
 def _sync_info_comment_token(
@@ -42,23 +83,18 @@ def _sync_info_comment_token(
     comment = info.get("comment")
     if not isinstance(comment, str) or not comment.strip():
         return
-    pattern = re.compile(
-        rf"""(?<!\w)(?:{"|".join(re.escape(k) for k in aliases)})=(?:"[^"]*"|'[^']*'|[^\s"';,]+)"""
-        r"""(?=\s|$|["';,])""",
-        re.IGNORECASE,
-    )
-    replaced = False
-
-    def _repl(_match: re.Match[str]) -> str:
-        nonlocal replaced
-        if not replaced:
-            replaced = True
-            return f"{canonical_key}={value}"
-        return ""
-
-    updated = pattern.sub(_repl, comment)
+    updated, replaced = replace_comment_keys(comment, aliases, f"{canonical_key}={value}")
     if replaced:
         info["comment"] = re.sub(r" {2,}", " ", updated).strip()
+
+
+def _remap_index_attr(obj: Any, attr: str, inverse: list[int]) -> None:
+    raw = getattr(obj, attr)
+    if isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_)):
+        setattr(obj, attr, inverse[int(raw)])
+        return
+    remapped = [inverse[int(i)] for i in raw]
+    setattr(obj, attr, np.asarray(remapped, dtype=int) if isinstance(raw, np.ndarray) else remapped)
 
 
 def _remap_constraints_for_order(
@@ -76,71 +112,29 @@ def _remap_constraints_for_order(
     remapped: list[Any] = []
     for constraint in constraints:
         if isinstance(constraint, FixInternals):
-            raw_kwargs: dict[str, Any] = {}
-            if callable(getattr(constraint, "todict", None)):
-                raw_dict = constraint.todict()
-                if isinstance(raw_dict, dict) and isinstance(raw_dict.get("kwargs"), dict):
-                    raw_kwargs = raw_dict["kwargs"]
-
-            bonds = [
-                [val, [inverse[int(i)] for i in idxs]]
-                for val, idxs in (raw_kwargs.get("bonds") or [])
-            ]
-            if raw_kwargs.get("angles_deg"):
-                angles_deg = [
-                    [val, [inverse[int(i)] for i in idxs]] for val, idxs in raw_kwargs["angles_deg"]
-                ]
-            elif raw_kwargs.get("angles"):
-                angles_deg = [
-                    [float(np.degrees(val)), [inverse[int(i)] for i in idxs]]
-                    for val, idxs in raw_kwargs["angles"]
-                ]
-            else:
-                angles_deg = []
-
-            if raw_kwargs.get("dihedrals_deg"):
-                dihedrals_deg = [
+            raw_kwargs = constraint.todict().get("kwargs", {})
+            fi_kwargs: dict[str, Any] = {"epsilon": raw_kwargs.get("epsilon", 1e-7)}
+            for key in ("bonds", "angles_deg", "dihedrals_deg"):
+                entries = [
                     [val, [inverse[int(i)] for i in idxs]]
-                    for val, idxs in raw_kwargs["dihedrals_deg"]
+                    for val, idxs in (raw_kwargs.get(key) or [])
                 ]
-            elif raw_kwargs.get("dihedrals"):
-                dihedrals_deg = [
-                    [float(np.degrees(val)), [inverse[int(i)] for i in idxs]]
-                    for val, idxs in raw_kwargs["dihedrals"]
-                ]
-            else:
-                dihedrals_deg = []
-
+                if entries:
+                    fi_kwargs[key] = entries
             bondcombos = [
-                [
-                    val,
-                    [[inverse[int(term[0])], inverse[int(term[1])], *term[2:]] for term in terms],
-                ]
+                [val, [[inverse[int(t[0])], inverse[int(t[1])], *t[2:]] for t in terms]]
                 for val, terms in (raw_kwargs.get("bondcombos") or [])
             ]
-
-            fi_kwargs: dict[str, Any] = {
-                "epsilon": raw_kwargs.get("epsilon", getattr(constraint, "epsilon", 1e-7)),
-            }
-            if "mic" in raw_kwargs or hasattr(constraint, "mic"):
-                fi_kwargs["mic"] = bool(raw_kwargs.get("mic", getattr(constraint, "mic", False)))
-            if bonds:
-                fi_kwargs["bonds"] = bonds
-            if angles_deg:
-                fi_kwargs["angles_deg"] = angles_deg
-            if dihedrals_deg:
-                fi_kwargs["dihedrals_deg"] = dihedrals_deg
             if bondcombos:
                 fi_kwargs["bondcombos"] = bondcombos
-            remapped.append(_copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
+            remapped.append(copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
             continue
 
-        cloned = (
-            constraint.copy()
-            if callable(getattr(constraint, "copy", None))
-            else copy.deepcopy(constraint)
-        )
-        _copy_managed_constraint_attrs(constraint, cloned)
+        cloned = clone_constraint_preserving_tags(constraint)
+        if isinstance(cloned, FixCom):
+            remapped.append(cloned)
+            continue
+
         shuffle = getattr(cloned, "index_shuffle", None)
         if callable(shuffle):
             try:
@@ -149,19 +143,24 @@ def _remap_constraints_for_order(
                 continue
             except NotImplementedError:
                 pass
-            except IndexError:
-                continue
+            except IndexError as exc:
+                raw_index = getattr(cloned, "index", None)
+                if raw_index is not None and len(raw_index) == 0:
+                    continue
+                raise ValueError(
+                    f"Cannot remap constraint {type(constraint).__name__} across atom permutation"
+                ) from exc
 
-        if hasattr(cloned, "indices"):
-            was_array = isinstance(cloned.indices, np.ndarray)
-            new_idxs = [inverse[int(i)] for i in cloned.indices]
-            cloned.indices = np.asarray(new_idxs, dtype=int) if was_array else new_idxs
-            remapped.append(cloned)
-        elif hasattr(cloned, "index"):
-            was_array = isinstance(cloned.index, np.ndarray)
-            new_idxs = [inverse[int(i)] for i in cloned.index]
-            cloned.index = np.asarray(new_idxs, dtype=int) if was_array else new_idxs
-            remapped.append(cloned)
+        for attr in ("indices", "index"):
+            if hasattr(cloned, attr):
+                _remap_index_attr(cloned, attr, inverse)
+                remapped.append(cloned)
+                break
+        else:
+            raise ValueError(
+                f"Cannot remap constraint {type(constraint).__name__} across atom reordering: "
+                "constraint does not implement index_shuffle() or expose index/indices"
+            )
     return remapped
 
 
@@ -180,24 +179,24 @@ class Geometry(Atoms):
     ) -> None:
         charge_explicit = charge is not None
         mult_explicit = mult is not None
-        resolved_charge = DEFAULT_CHARGE if charge is None else int(charge)
-        resolved_mult = DEFAULT_MULTIPLICITY if mult is None else int(mult)
+        resolved_charge = self._validate_charge(charge) if charge is not None else DEFAULT_CHARGE
+        resolved_mult = self._validate_mult(mult) if mult is not None else DEFAULT_MULTIPLICITY
 
         if ase_atoms is not None:
+            require_non_periodic(ase_atoms, context="Geometry")
             super().__init__(
                 symbols=ase_atoms.get_chemical_symbols(),
                 positions=ase_atoms.get_positions(),
-                cell=ase_atoms.get_cell(),
-                pbc=ase_atoms.get_pbc(),
+                pbc=False,
                 **kwargs,
             )
-            for key, value in ase_atoms.arrays.items():
-                if key not in ("numbers", "positions"):
-                    self.arrays[key] = np.array(value, copy=True)
+            copy_extra_arrays(ase_atoms, self)
             if ase_atoms.calc is not None:
                 self.calc = ase_atoms.calc
             if ase_atoms.constraints:
-                self.set_constraint([copy.deepcopy(c) for c in ase_atoms.constraints])
+                self.set_constraint(
+                    [clone_constraint_preserving_tags(c) for c in ase_atoms.constraints]
+                )
             if hasattr(ase_atoms, "info") and isinstance(ase_atoms.info, dict) and ase_atoms.info:
                 self.info = copy.deepcopy(ase_atoms.info)
 
@@ -208,11 +207,12 @@ class Geometry(Atoms):
                 return_presence=True,
             )
             if not charge_explicit and src_c_present:
-                resolved_charge = src_charge
-                charge_explicit = True
+                resolved_charge, charge_explicit = src_charge, True
             if not mult_explicit and src_s_present:
-                resolved_mult = src_mult
-                mult_explicit = True
+                if src_mult >= 1:
+                    resolved_mult, mult_explicit = src_mult, True
+                elif src_mult < 0:
+                    self._validate_mult(src_mult)
         elif atoms is not None:
             if coords is not None:
                 coords_arr = np.array(coords)
@@ -221,27 +221,53 @@ class Geometry(Atoms):
                 positions = np.array(positions)
             else:
                 raise ValueError("Must provide either 'coords' or 'positions'")
-
             super().__init__(symbols=atoms, positions=positions, **kwargs)
         else:
             super().__init__(**kwargs)
+        require_non_periodic(self, context="Geometry")
+        self.set_cell(np.zeros((3, 3)), scale_atoms=False)
 
         self._charge = resolved_charge
         self._mult = resolved_mult
         self._charge_explicit = charge_explicit
         self._mult_explicit = mult_explicit
-        if charge is not None and isinstance(getattr(self, "info", None), dict):
-            self.info["charge"] = resolved_charge
-            _sync_info_comment_token(self.info, ("charge",), "charge", resolved_charge)
-        if mult is not None and isinstance(getattr(self, "info", None), dict):
-            self.info["spin"] = resolved_mult
+        if charge is not None:
+            self._sync_charge_info(resolved_charge)
+        if mult is not None:
+            self._sync_mult_info(resolved_mult)
+        self._energy: float | None = (
+            getattr(ase_atoms, "_energy", None) if ase_atoms is not None else None
+        )
+        raw_forces = getattr(ase_atoms, "_forces", None) if ase_atoms is not None else None
+        self._forces: np.ndarray | None = (
+            np.array(raw_forces, copy=True) if raw_forces is not None else None
+        )
+
+    @staticmethod
+    def _validate_charge(value: int) -> int:
+        parsed = optional_int(value)
+        if parsed is None:
+            raise ValueError(f"Invalid charge value: {value!r}")
+        return parsed
+
+    @staticmethod
+    def _validate_mult(value: int) -> int:
+        parsed = optional_int(value)
+        if parsed is None or parsed < 1:
+            raise ValueError(f"Invalid spin multiplicity value: {value!r} (must be >= 1)")
+        return parsed
+
+    def _sync_charge_info(self, value: int) -> None:
+        if isinstance(getattr(self, "info", None), dict):
+            self.info["charge"] = value
+            _sync_info_comment_token(self.info, ("charge",), "charge", value)
+
+    def _sync_mult_info(self, value: int) -> None:
+        if isinstance(getattr(self, "info", None), dict):
+            self.info["spin"] = value
             self.info.pop("mult", None)
             self.info.pop("multiplicity", None)
-            _sync_info_comment_token(
-                self.info, ("spin", "mult", "multiplicity"), "spin", resolved_mult
-            )
-        self._energy: float | None = None
-        self._forces: np.ndarray | None = None
+            _sync_info_comment_token(self.info, ("spin", "mult", "multiplicity"), "spin", value)
 
     @property
     def charge(self) -> int:
@@ -250,14 +276,10 @@ class Geometry(Atoms):
 
     @charge.setter
     def charge(self, value: int) -> None:
-        parsed = optional_int(value)
-        if parsed is None:
-            raise ValueError(f"Invalid charge value: {value!r}")
+        parsed = self._validate_charge(value)
         self._charge = parsed
         self._charge_explicit = True
-        if isinstance(getattr(self, "info", None), dict):
-            self.info["charge"] = parsed
-            _sync_info_comment_token(self.info, ("charge",), "charge", parsed)
+        self._sync_charge_info(parsed)
 
     @property
     def mult(self) -> int:
@@ -266,17 +288,10 @@ class Geometry(Atoms):
 
     @mult.setter
     def mult(self, value: int) -> None:
-        parsed = optional_int(value)
-        if parsed is None:
-            raise ValueError(f"Invalid spin multiplicity value: {value!r}")
+        parsed = self._validate_mult(value)
         self._mult = parsed
         self._mult_explicit = True
-        if isinstance(getattr(self, "info", None), dict):
-            self.info["spin"] = parsed
-            self.info.pop("mult", None)
-            self.info.pop("multiplicity", None)
-            self.info.pop("spin_inferred", None)
-            _sync_info_comment_token(self.info, ("spin", "mult", "multiplicity"), "spin", parsed)
+        self._sync_mult_info(parsed)
 
     @property
     def coords3d(self) -> np.ndarray:
@@ -294,45 +309,46 @@ class Geometry(Atoms):
 
     @coords.setter
     def coords(self, coords: np.ndarray) -> None:
-        coords_arr = np.array(coords)
-        self.coords3d = coords_arr.reshape(-1, 3)
+        self.coords3d = np.array(coords).reshape(-1, 3)
 
     @property
     def energy(self) -> float | None:
         """Potential energy in eV; can be set."""
         if self.calc is not None:
-            energy_val = self.get_potential_energy()
-            return float(energy_val) if energy_val is not None else None
+            return float(self.get_potential_energy())
         return self._energy
 
     @energy.setter
     def energy(self, value: float | None) -> None:
+        if self.calc is not None:
+            raise ValueError(
+                "Cannot manually set energy while a calculator is attached; "
+                "detach geometry.calc = None first."
+            )
         self._energy = value
 
     def get_forces(self, apply_constraint: bool = True, md: bool = False) -> np.ndarray | None:
         """Return the forces in eV/Å."""
         if self.calc is not None:
-            forces = super().get_forces(apply_constraint, md)
-            return np.array(forces) if forces is not None else None
-        return getattr(self, "_forces", None)
+            return np.array(super().get_forces(apply_constraint, md))
+        return self._forces
 
     def copy(self) -> Geometry:
-        atoms_copy = super().copy()
-        new_geom = Geometry(
-            ase_atoms=atoms_copy,
-            charge=self._charge if self._charge_explicit else None,
-            mult=self._mult if self._mult_explicit else None,
-        )
+        require_non_periodic(self, context="Geometry")
+        new_geom = cast(Geometry, super().copy())
+        new_geom.set_cell(np.zeros((3, 3)), scale_atoms=False)
         new_geom._charge = self._charge
         new_geom._mult = self._mult
         new_geom._charge_explicit = self._charge_explicit
         new_geom._mult_explicit = self._mult_explicit
         new_geom._energy = self._energy
         new_geom._forces = None if self._forces is None else np.array(self._forces, copy=True)
+        new_geom.info = copy.deepcopy(self.info)
         return new_geom
 
     def reorder_atoms(self, order: Sequence[int]) -> Geometry:
         """Return a copy with atoms reordered; ``order[new] = old``."""
+        require_non_periodic(self, context="Geometry")
         order_list = [int(i) for i in order]
         n_atoms = len(self)
         if sorted(order_list) != list(range(n_atoms)):
@@ -344,23 +360,19 @@ class Geometry(Atoms):
         geom = Geometry(
             atoms=[symbols[old] for old in order_list],
             positions=positions[order_list],
-            charge=self._charge if self._charge_explicit else None,
-            mult=self._mult if self._mult_explicit else None,
-            cell=self.get_cell(),
-            pbc=self.get_pbc(),
+            pbc=False,
         )
-        geom._charge = self._charge
-        geom._mult = self._mult
-        geom._charge_explicit = self._charge_explicit
-        geom._mult_explicit = self._mult_explicit
         geom._energy = self._energy
         if self._forces is not None:
             geom._forces = np.array(self._forces[order_list], copy=True)
 
-        for key, value in self.arrays.items():
-            if key not in ("numbers", "positions"):
-                geom.arrays[key] = np.array(value[order_list], copy=True)
+        copy_extra_arrays(self, geom, order=order_list)
         geom.info.update(copy.deepcopy(self.info))
+        geom.info.pop("endpoint_map", None)
+        if self._charge_explicit:
+            geom.charge = self._charge
+        if self._mult_explicit:
+            geom.mult = self._mult
 
         inverse = [0] * n_atoms
         for new, old in enumerate(order_list):
@@ -373,22 +385,18 @@ class Geometry(Atoms):
             if remapped_constraints:
                 geom.set_constraint(remapped_constraints)
 
-        maps = geom.info.get("atom_maps")
-        if maps is not None:
-            geom.info["atom_maps"] = [maps[old] for old in order_list]
         atom_map = geom.info.get("atom_map")
         if atom_map is not None:
             geom.info["atom_map"] = [atom_map[old] for old in order_list]
-        bonds = geom.info.get("bonds")
-        if bonds is not None:
-            remapped: list[list[int]] = []
-            for pair in bonds:
-                i, j = int(pair[0]), int(pair[1])
-                if not (0 <= i < n_atoms and 0 <= j < n_atoms) or i == j:
-                    raise ValueError(f"Invalid bond atom indices {(i, j)!r} for {n_atoms} atoms")
-                a, b = inverse[i], inverse[j]
-                remapped.append([a, b] if a < b else [b, a])
-            geom.info["bonds"] = sorted(remapped)
+        for bond_key_name in BOND_METADATA_KEYS:
+            bonds = geom.info.get(bond_key_name)
+            if bonds is not None:
+                from famex.io.reaction import normalize_bonds
+
+                normalized = normalize_bonds(bonds, n_atoms=n_atoms)
+                geom.info[bond_key_name] = serialize_bonds(
+                    [(inverse[i], inverse[j]) for i, j in normalized]
+                )
         return geom
 
     def __str__(self) -> str:
@@ -397,9 +405,8 @@ class Geometry(Atoms):
     def __repr__(self) -> str:
         return self.__str__()
 
-    @classmethod
+    @staticmethod
     def from_smiles(
-        cls,
         smiles: str,
         *,
         seed: int = 0,
@@ -411,9 +418,8 @@ class Geometry(Atoms):
 
         return smiles_to_atoms(smiles, n_conf=1, seed=seed, add_h=add_h, embedder=embedder)
 
-    @classmethod
+    @staticmethod
     def from_pubchem(
-        cls,
         query: str,
         *,
         embedder: str = DEFAULT_EMBEDDER,
@@ -434,17 +440,19 @@ def _validate_finite_positions(geom: Geometry, filename: str | Path) -> Geometry
 def read_geometry(filename: str | Path, **kwargs: Any) -> Geometry | list[Geometry]:
     """Read a structure file into FAMEX geometries."""
     path = Path(filename)
-    path_str = str(path)
-    lower_str = path_str.lower()
+    lower_str = str(path).lower()
 
     if lower_str.endswith((".xyz", ".extxyz")):
         return read_xyz_with_metadata(path, **kwargs)
 
-    if lower_str.endswith((".gjf", ".com")) and not kwargs:
-        geom, _job_type = _parse_gaussian_input(path, require_opt_route=False)
-        return _validate_finite_positions(geom, path)
+    if lower_str.endswith((".gjf", ".com")):
+        idx = kwargs.get("index")
+        if not kwargs or (set(kwargs) == {"index"} and idx in (0, -1, None, ":")):
+            geom, _job_type = _parse_gaussian_input(path, require_opt_route=False)
+            validated = _validate_finite_positions(geom, path)
+            return [validated] if idx == ":" else validated
 
-    atoms = read(path_str, **kwargs)
+    atoms = read(str(path), **kwargs)
     if isinstance(atoms, list):
         return [_validate_finite_positions(Geometry(ase_atoms=atom), path) for atom in atoms]
     return _validate_finite_positions(Geometry(ase_atoms=atoms), path)
@@ -453,13 +461,14 @@ def read_geometry(filename: str | Path, **kwargs: Any) -> Geometry | list[Geomet
 def write_geometry(geometry: Geometry | Atoms, filename: str | Path, **kwargs: Any) -> None:
     """Write a structure to a file."""
     path = Path(filename)
-
-    if str(path).lower().endswith((".xyz", ".extxyz")):
-        energy = kwargs.pop("energy", None)
-        write_xyz_with_metadata(geometry, path, energy=energy, **kwargs)
+    write_kwargs = dict(kwargs)
+    fmt = write_kwargs.get("format")
+    if is_xyz_target(path, fmt):
+        energy = write_kwargs.pop("energy", None)
+        write_xyz_with_metadata(geometry, path, energy=energy, **write_kwargs)
         return
-
-    write_atoms_safely(geometry, path, format=kwargs.get("format"))
+    write_kwargs.pop("format", None)
+    write_atoms_safely(geometry, path, format=fmt, **write_kwargs)
 
 
 def _is_charge_mult_line(line: str) -> bool:
@@ -468,40 +477,75 @@ def _is_charge_mult_line(line: str) -> bool:
         return False
     try:
         int(parts[0])
-        mult = int(parts[1])
+        return int(parts[1]) >= 1
     except ValueError:
         return False
-    return mult >= 1
 
 
-def _parse_gaussian_float(token: str) -> float:
-    return float(token.replace("D", "e").replace("d", "e"))
-
-
-def _looks_like_gaussian_coord_line(line: str) -> bool:
+def _parse_gaussian_coord_line(
+    line: str, *, strict_element: bool
+) -> tuple[str, list[float], int] | None:
+    """Parse a Gaussian Cartesian coordinate line as ``(symbol, xyz, freeze_flag)``."""
     parts = line.strip().split()
+    freeze_flag = 0
     if len(parts) == 4:
-        coord_tokens = parts[1:4]
+        symbol_token, coord_tokens = parts[0].strip(), parts[1:4]
     elif len(parts) == 5:
         try:
-            int(parts[1])
+            freeze_flag = int(parts[1])
         except ValueError:
-            return False
-        coord_tokens = parts[2:5]
+            return None
+        symbol_token, coord_tokens = parts[0].strip(), parts[2:5]
     else:
-        return False
-    sym = parts[0].strip()
-    if sym.isdigit():
-        if not (1 <= int(sym) < len(chemical_symbols)):
-            return False
-    elif sym.capitalize() not in chemical_symbols[1:]:
-        return False
+        return None
+
     try:
-        for tok in coord_tokens:
-            _parse_gaussian_float(tok)
+        pos = [float(tok.replace("D", "e").replace("d", "e")) for tok in coord_tokens]
     except ValueError:
-        return False
-    return True
+        return None
+
+    if symbol_token.isdigit():
+        atomic_num = int(symbol_token)
+        if 1 <= atomic_num < len(chemical_symbols):
+            symbol = chemical_symbols[atomic_num]
+        elif strict_element:
+            raise ValueError(f"Invalid atomic number in Gaussian input: {symbol_token!r}")
+        else:
+            return None
+    else:
+        symbol = symbol_token.capitalize()
+        if symbol not in _VALID_ELEMENT_SYMBOLS:
+            if strict_element:
+                raise ValueError(f"Invalid element symbol in Gaussian input: {parts[0]!r}")
+            return None
+    if strict_element and not all(np.isfinite(pos)):
+        raise ValueError("Gaussian input contains non-finite atomic coordinates.")
+    return symbol, pos, freeze_flag
+
+
+def _classify_gaussian_route(route_line: str, *, require_opt_route: bool) -> str:
+    match = _GAUSSIAN_OPT_RE.search(route_line)
+    if match is None:
+        if not require_opt_route:
+            return "single_point"
+        raise ValueError("Could not determine job type. Route line must contain 'opt' or 'opt=ts'.")
+
+    opt_spec = next((g for g in match.groups() if g is not None), "")
+    saddle_match = re.search(r"\bsaddle\s*=\s*(\d+)\b", opt_spec)
+    if saddle_match is not None:
+        order = int(saddle_match.group(1))
+        if order != 1:
+            if require_opt_route:
+                raise ValueError(
+                    f"Unsupported higher-order saddle={order} in Gaussian route; only "
+                    "first-order transition states ('opt=ts' or 'opt=(saddle=1)') and minima "
+                    "('opt') are supported."
+                )
+            return f"saddle_{order}"
+        return "transition_state"
+    if re.search(r"\b(?:ts|qst2|qst3|saddle)\b(?!\s*=)", opt_spec):
+        return "transition_state"
+    return "minimize"
 
 
 def _parse_gaussian_input(
@@ -509,165 +553,90 @@ def _parse_gaussian_input(
 ) -> tuple[Geometry, str]:
     path = Path(filename)
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.readlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
     except UnicodeDecodeError:
-        with open(path, encoding="latin-1") as f:
-            lines = f.readlines()
+        lines = path.read_text(encoding="latin-1").splitlines()
 
-    route_lines: list[str] = []
-    route_start = -1
-    route_end = -1
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if route_start == -1:
-            if stripped.startswith("#"):
-                route_start = i
-                route_lines.append(stripped.lower())
-        else:
-            if not stripped:
-                route_end = i
-                break
-            route_lines.append(stripped.lower())
-
+    route_start = next((i for i, line in enumerate(lines) if line.strip().startswith("#")), -1)
     if route_start == -1:
-        msg = "Route section (starting with #) not found in Gaussian input."
-        raise ValueError(msg)
-
-    if route_end == -1:
-        route_end = route_start + len(route_lines)
-    route_line = " ".join(route_lines)
-
-    higher_saddle_match = re.search(
-        r"\bopt\s*(?:=\s*\([^)]*\bsaddle\s*=\s*(\d+)\b[^)]*\)"
-        r"|=\s*saddle\s*=\s*(\d+)\b"
-        r"|\([^)]*\bsaddle\s*=\s*(\d+)\b[^)]*\))",
-        route_line,
+        raise ValueError("Route section (starting with #) not found in Gaussian input.")
+    route_end = next(
+        (i for i in range(route_start, len(lines)) if not lines[i].strip()), len(lines)
     )
-    higher_saddle_order = (
-        int(next(g for g in higher_saddle_match.groups() if g is not None))
-        if higher_saddle_match is not None
-        else None
-    )
+    route_text = " ".join(line.strip().lower() for line in lines[route_start:route_end])
+    job_type = _classify_gaussian_route(route_text, require_opt_route=require_opt_route)
 
-    if higher_saddle_order is not None and higher_saddle_order != 1:
-        if require_opt_route:
-            msg = (
-                f"Unsupported higher-order saddle={higher_saddle_order} in Gaussian route; "
-                "only first-order transition states ('opt=ts' or 'opt=(saddle=1)') and minima "
-                "('opt') are supported."
-            )
-            raise ValueError(msg)
-        job_type = f"saddle_{higher_saddle_order}"
-    elif re.search(
-        r"\bopt\s*(?:=\s*\([^)]*\b(?:ts|qst2|qst3|saddle(?:\s*=\s*1)?)\b(?!\s*=)[^)]*\)"
-        r"|=\s*(?:ts|qst2|qst3|saddle(?:\s*=\s*1)?)\b(?!\s*=)"
-        r"|\([^)]*\b(?:ts|qst2|qst3|saddle(?:\s*=\s*1)?)\b(?!\s*=)[^)]*\))",
-        route_line,
-    ):
-        job_type = "transition_state"
-    elif re.search(r"\bopt\b", route_line):
-        job_type = "minimize"
-    elif not require_opt_route:
-        job_type = "single_point"
-    else:
-        msg = "Could not determine job type. Route line must contain 'opt' or 'opt=ts'."
-        raise ValueError(msg)
+    def _next_block(pos: int) -> tuple[int, int]:
+        while pos < len(lines) and not lines[pos].strip():
+            pos += 1
+        end = pos
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        return pos, end
 
-    title_start = route_end + 1
-    while title_start < len(lines) and not lines[title_start].strip():
-        title_start += 1
-    title_end = title_start
-    while title_end < len(lines) and lines[title_end].strip():
-        title_end += 1
-    mol_start = title_end
-    while mol_start < len(lines) and not lines[mol_start].strip():
-        mol_start += 1
+    title_start, title_end = _next_block(route_end + 1)
+    mol_start, mol_end = _next_block(title_end)
 
-    charge_mult_line_index = -1
     if mol_start < len(lines):
-        # Standard Gaussian layout: blank line separates title block from molecule specification.
-        # Never scan back into the title block so a two-integer title line is not misparsed.
-        for i in range(mol_start, len(lines)):
-            if not lines[i].strip():
-                break
-            if _is_charge_mult_line(lines[i]):
-                charge_mult_line_index = i
-                break
+        charge_mult_line_index = next(
+            (i for i in range(mol_start, mol_end) if _is_charge_mult_line(lines[i])), -1
+        )
     else:
-        # Compact layout without blank line after title: first non-blank line is title.
-        for i in range(title_start + 1, title_end):
-            if _is_charge_mult_line(lines[i]) and (
-                i + 1 >= title_end or _looks_like_gaussian_coord_line(lines[i + 1])
-            ):
-                charge_mult_line_index = i
-                break
-
+        charge_mult_line_index = next(
+            (
+                i
+                for i in range(title_start, title_end)
+                if _is_charge_mult_line(lines[i])
+                and (
+                    i + 1 >= title_end
+                    or _parse_gaussian_coord_line(lines[i + 1], strict_element=False) is not None
+                )
+            ),
+            -1,
+        )
     if charge_mult_line_index == -1:
-        msg = "Could not find charge and multiplicity line."
-        raise ValueError(msg)
+        raise ValueError("Could not find charge and multiplicity line.")
 
-    parts = lines[charge_mult_line_index].strip().split()
-    charge = int(parts[0])
-    multiplicity = int(parts[1])
-    if multiplicity < 1:
-        raise ValueError(f"Invalid spin multiplicity in Gaussian input: {multiplicity}")
+    cm_parts = lines[charge_mult_line_index].strip().split()
+    charge, multiplicity = int(cm_parts[0]), int(cm_parts[1])
 
-    coord_lines = lines[charge_mult_line_index + 1 :]
     symbols: list[str] = []
     positions: list[list[float]] = []
     frozen_indices: list[int] = []
-    for line in coord_lines:
-        parts = line.strip().split()
-        if not parts:
+    for line in lines[charge_mult_line_index + 1 :]:
+        if not line.strip():
             break
-        freeze_flag = 0
-        if len(parts) == 4:
-            symbol_token = parts[0].strip()
-            coord_tokens = parts[1:4]
-        elif len(parts) == 5:
-            try:
-                freeze_flag = int(parts[1])
-            except ValueError:
-                break
-            symbol_token = parts[0].strip()
-            coord_tokens = parts[2:5]
-        else:
+        parsed = _parse_gaussian_coord_line(line, strict_element=True)
+        if parsed is None:
+            first = line.strip().split()[0]
+            if (
+                first.isdigit() and 1 <= int(first) < len(chemical_symbols)
+            ) or first.capitalize() in _VALID_ELEMENT_SYMBOLS:
+                raise ValueError(f"Malformed Gaussian coordinate line: {line!r}")
             break
-        try:
-            pos = [_parse_gaussian_float(p) for p in coord_tokens]
-        except ValueError:
-            break
-        if symbol_token.isdigit():
-            atomic_num = int(symbol_token)
-            if 1 <= atomic_num < len(chemical_symbols):
-                symbol_token = chemical_symbols[atomic_num]
-            else:
-                msg = f"Invalid atomic number in Gaussian input: {symbol_token!r}"
-                raise ValueError(msg)
-        else:
-            symbol_token = symbol_token.capitalize()
-            if symbol_token not in chemical_symbols[1:]:
-                msg = f"Invalid element symbol in Gaussian input: {parts[0]!r}"
-                raise ValueError(msg)
-        if not all(np.isfinite(pos)):
-            raise ValueError("Gaussian input contains non-finite atomic coordinates.")
+        symbol, pos, freeze_flag = parsed
         if freeze_flag == -1:
             frozen_indices.append(len(symbols))
-        symbols.append(symbol_token)
+        symbols.append(symbol)
         positions.append(pos)
 
     if not symbols:
-        msg = "No atomic coordinates found in the input file."
-        raise ValueError(msg)
+        raise ValueError("No atomic coordinates found in the input file.")
 
-    atoms = Atoms(symbols=symbols, positions=positions)
-    geom = Geometry(ase_atoms=atoms, charge=charge, mult=multiplicity)
+    geom = Geometry(
+        ase_atoms=Atoms(symbols=symbols, positions=positions), charge=charge, mult=multiplicity
+    )
     if frozen_indices:
         geom.set_constraint(FixAtoms(indices=frozen_indices))
-    geom.info["charge"] = charge
-    geom.info["spin"] = multiplicity
     return geom, job_type
+
+
+def copy_atoms_with_calc(atoms: Atoms) -> Atoms:
+    """Copy ``atoms`` while preserving its attached ``.calc`` reference."""
+    copied = cast(Atoms, atoms.copy())
+    if getattr(atoms, "calc", None) is not None:
+        copied.calc = atoms.calc
+    return copied
 
 
 def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:

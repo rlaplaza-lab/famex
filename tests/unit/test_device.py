@@ -1,227 +1,260 @@
 from __future__ import annotations
 
+import contextlib
+import sys
+import types
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
+from famex.core.exceptions import ConfigurationError
+from famex.utils import device as dev_mod
 from famex.utils.device import (
+    free_cuda_memory_bytes,
     get_device_info,
     get_optimal_device,
+    is_cuda_available,
+    is_cuda_device,
     normalize_device,
-    print_device_info,
+    release_cuda_cache,
     resolve_backend_device,
 )
+from tests.helpers import FakeTensor
 
 
 class TestDeviceUtilities:
-    def test_normalize_device_aliases(self):
+    def test_normalize_and_is_cuda_device(self):
         assert normalize_device("gpu") == "cuda"
         assert normalize_device("cuda:0") == "cuda:0"
         assert normalize_device("CUDA:1") == "cuda:1"
         assert normalize_device("cpu") == "cpu"
 
-    def test_normalize_device_rejects_unknown(self):
-        with pytest.raises(ValueError, match="Unknown device"):
-            normalize_device("tpu")
-        with pytest.raises(ValueError, match="blank"):
-            normalize_device("   ")
+        for bad, match in (
+            ("tpu", "Unknown device"),
+            ("tpu:0", "Unknown device"),
+            ("   ", "blank"),
+        ):
+            with pytest.raises(ConfigurationError, match=match):
+                normalize_device(bad)
 
-    def test_get_optimal_device_explicit(self):
+        assert is_cuda_device("cuda") is True
+        assert is_cuda_device("gpu") is True
+        assert is_cuda_device("cuda:0") is True
+        assert is_cuda_device("cuda:invalid") is False
+        assert is_cuda_device("cpu") is False
+        assert is_cuda_device(None) is False
+        assert is_cuda_device(types.SimpleNamespace(type="cuda")) is True
+        assert is_cuda_device(types.SimpleNamespace(type="cpu")) is False
+
+    def test_get_optimal_device_explicit_and_auto(self):
         assert get_optimal_device("cpu") == "cpu"
-        assert get_optimal_device("CUDA") == "cuda"  # Should lowercase
-        assert get_optimal_device("cuda") == "cuda"
-        assert get_optimal_device("cuda:0") == "cuda:0"
-        assert get_optimal_device("CUDA:1") == "cuda:1"
         assert get_optimal_device("  ") == get_optimal_device(None)
+        with patch(
+            "famex.utils.device.validate_cuda_device",
+            side_effect=lambda dev, **_kw: normalize_device(dev),
+        ) as mock_validate:
+            for raw, expected in (
+                ("CUDA", "cuda"),
+                ("cuda", "cuda"),
+                ("cuda:0", "cuda:0"),
+                ("CUDA:1", "cuda:1"),
+            ):
+                assert get_optimal_device(raw) == expected
+            assert mock_validate.call_count == 4
 
-    @patch("famex.utils.device.is_cuda_available", return_value=True)
-    def test_get_optimal_device_auto_detect_cuda(self, _mock_cuda):
-        assert get_optimal_device(None) == "cuda"
+        with (
+            patch("famex.utils.device.is_cuda_available", return_value=False),
+            pytest.raises(ConfigurationError, match="CUDA is not available"),
+        ):
+            get_optimal_device("cuda")
 
-    @patch("famex.utils.device.is_cuda_available", return_value=False)
-    def test_get_optimal_device_auto_detect_cpu(self, _mock_cuda):
-        assert get_optimal_device(None) == "cpu"
+        with patch("famex.utils.device.is_cuda_available", return_value=True):
+            assert get_optimal_device(None) == "cuda"
+        with patch("famex.utils.device.is_cuda_available", return_value=False):
+            assert get_optimal_device(None) == "cpu"
+
+    def test_validate_cuda_device_out_of_range_index_raises(self):
+        mock_torch = MagicMock()
+        mock_torch.cuda.is_available.return_value = True
+        mock_torch.cuda.device_count.return_value = 1
+        with (
+            patch("famex.utils.device.is_cuda_available", return_value=True),
+            patch("famex.backends.dependencies.deps.has", return_value=True),
+            patch("famex.backends.dependencies.deps.get", return_value=mock_torch),
+            pytest.raises(ConfigurationError, match="reports only 1 CUDA device"),
+        ):
+            resolve_backend_device("uma", "cuda:2")
 
     def test_is_cuda_available_handles_missing_torch_and_runtime_error(self, monkeypatch):
         from famex.backends.dependencies import deps
-        from famex.utils.device import is_cuda_available
 
         is_cuda_available.cache_clear()
         try:
-            monkeypatch.setattr(deps, "has", lambda name: False)
+            monkeypatch.setattr(deps, "has", lambda _name: False)
             assert is_cuda_available() is False
 
             is_cuda_available.cache_clear()
-            monkeypatch.setattr(deps, "has", lambda name: True)
+            monkeypatch.setattr(deps, "has", lambda _name: True)
             monkeypatch.setattr(
-                deps, "get", lambda name: (_ for _ in ()).throw(RuntimeError("bad driver"))
+                deps, "get", lambda _name: (_ for _ in ()).throw(RuntimeError("bad driver"))
             )
             assert is_cuda_available() is False
         finally:
             is_cuda_available.cache_clear()
 
-    def test_resolve_backend_device_tblite_defaults_cpu(self):
-        assert resolve_backend_device("tblite", None) == "cpu"
-        assert resolve_backend_device("tblite", "cpu") == "cpu"
-        assert resolve_backend_device("TBLite", "CPU") == "cpu"
-        assert resolve_backend_device("pyscf", None) == "cpu"
-        assert resolve_backend_device("pyscf", "cpu") == "cpu"
+    def test_resolve_backend_device_cpu_only_and_mlip(self):
+        for backend, dev in (
+            ("tblite", None),
+            ("tblite", "cpu"),
+            ("TBLite", "CPU"),
+            ("pyscf", None),
+            ("pyscf", "cpu"),
+        ):
+            assert resolve_backend_device(backend, dev) == "cpu"
 
-    def test_resolve_backend_device_tblite_explicit_cuda_errors(self):
-        with pytest.raises(ValueError, match="does not support CUDA"):
-            resolve_backend_device("tblite", "cuda")
-        with pytest.raises(ValueError, match="does not support CUDA"):
-            resolve_backend_device("tblite", "cuda:1")
-        with pytest.raises(ValueError, match="does not support CUDA"):
-            resolve_backend_device("TBLite", "CUDA")
-        with pytest.raises(ValueError, match="does not support CUDA"):
-            resolve_backend_device("tblite", "gpu")
-        with pytest.raises(ValueError, match="does not support CUDA"):
-            resolve_backend_device("pyscf", "cuda:0")
+        for backend, dev in (
+            ("tblite", "cuda"),
+            ("tblite", "cuda:1"),
+            ("TBLite", "CUDA"),
+            ("tblite", "gpu"),
+            ("pyscf", "cuda:0"),
+        ):
+            with pytest.raises(ConfigurationError, match="does not support CUDA"):
+                resolve_backend_device(backend, dev)
 
-    @patch("famex.utils.device.get_optimal_device", return_value="cuda")
-    def test_resolve_backend_device_mlip_auto_cuda(self, _mock_optimal):
-        assert resolve_backend_device("mace", None) == "cuda"
-        assert resolve_backend_device("uma", None) == "cuda"
-        assert resolve_backend_device("aimnet2", None) == "cuda"
-        assert resolve_backend_device("orb", None) == "cuda"
-        assert resolve_backend_device("so3lr", None) == "cuda"
-        assert resolve_backend_device("pet", None) == "cuda"
+        with patch("famex.utils.device.get_optimal_device", return_value="cuda"):
+            for backend in ("mace", "uma", "aimnet2", "orb", "so3lr", "pet"):
+                assert resolve_backend_device(backend, None) == "cuda"
 
-    def test_resolve_backend_device_mlip_explicit_cpu(self):
         assert resolve_backend_device("mace", "cpu") == "cpu"
         assert resolve_backend_device("uma", "CPU") == "cpu"
 
-    def test_resolve_backend_device_uma_cuda_index(self):
-        assert resolve_backend_device("uma", "cuda:0") == "cuda:0"
-        assert resolve_backend_device("uma", "CUDA:1") == "cuda:1"
-        assert resolve_backend_device("uma", "gpu") == "cuda"
+        with patch(
+            "famex.utils.device.validate_cuda_device",
+            side_effect=lambda dev, **_kw: normalize_device(dev),
+        ) as mock_validate:
+            assert resolve_backend_device("uma", "cuda:0") == "cuda:0"
+            assert resolve_backend_device("uma", "CUDA:1") == "cuda:1"
+            assert resolve_backend_device("uma", "gpu") == "cuda"
+            assert mock_validate.call_count == 3
 
-    @patch("famex.backends.dependencies.deps")
-    def test_get_device_info_cpu(self, mock_deps):
-        info = get_device_info("cpu")
+    def test_get_device_info_torch_so3lr_and_out_of_range(self):
+        assert get_device_info("cpu") == {
+            "device": "cpu",
+            "cuda_available": False,
+            "gpu_name": None,
+            "gpu_memory": None,
+        }
 
-        assert info["device"] == "cpu"
-        assert info["cuda_available"] is False
-        assert info["gpu_name"] is None
-        assert info["gpu_memory"] is None
-
-    @patch("famex.backends.dependencies.deps")
-    def test_get_device_info_cuda_available(self, mock_deps):
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = True
+        mock_torch.cuda.device_count.return_value = 1
         mock_torch.cuda.get_device_name.return_value = "Test GPU"
-        mock_device_props = MagicMock()
-        mock_device_props.total_memory = 8 * 1024**3  # 8 GB
-        mock_torch.cuda.get_device_properties.return_value = mock_device_props
-        mock_deps.has.return_value = True
-        mock_deps.get.return_value = mock_torch
+        mock_torch.cuda.get_device_properties.return_value = MagicMock(total_memory=8 * 1024**3)
 
-        info = get_device_info("cuda")
+        with patch("famex.backends.dependencies.deps") as mock_deps:
+            mock_deps.has.return_value = True
+            mock_deps.get.return_value = mock_torch
+            info = get_device_info("cuda")
+            assert info == {
+                "device": "cuda",
+                "cuda_available": True,
+                "gpu_name": "Test GPU",
+                "gpu_memory": 8 * 1024**3,
+            }
+            # Out-of-range PyTorch CUDA index reports unavailable.
+            assert get_device_info("cuda:3", backend="uma")["cuda_available"] is False
 
-        assert info["device"] == "cuda"
-        assert info["cuda_available"] is True
-        assert info["gpu_name"] == "Test GPU"
-        assert info["gpu_memory"] == 8 * 1024**3
+            mock_torch.cuda.is_available.return_value = False
+            assert get_device_info("cuda", backend="uma")["cuda_available"] is False
 
-    @patch("famex.backends.dependencies.deps")
-    def test_get_device_info_cuda_not_available(self, mock_deps):
-        mock_torch = MagicMock()
-        mock_torch.cuda.is_available.return_value = False
-        mock_deps.has.return_value = True
-        mock_deps.get.return_value = mock_torch
+            mock_deps.has.side_effect = ImportError("No module")
+            assert get_device_info("cuda", backend="uma")["cuda_available"] is False
 
-        info = get_device_info("cuda")
+        # SO3LR / JAX GPU info and out-of-range index.
+        fake_jax = MagicMock()
+        fake_jax.devices.return_value = [types.SimpleNamespace(device_kind="NVIDIA H100")]
+        with patch("famex.backends.dependencies.deps.get", return_value=fake_jax):
+            assert get_device_info("cuda:0", backend="so3lr") == {
+                "device": "cuda:0",
+                "cuda_available": True,
+                "gpu_name": "NVIDIA H100",
+                "gpu_memory": None,
+            }
+            assert get_device_info("cuda:2", backend="so3lr")["cuda_available"] is False
 
-        assert info["device"] == "cuda"
-        assert info["cuda_available"] is False
-        assert info["gpu_name"] is None
-        assert info["gpu_memory"] is None
-
-    @patch("famex.backends.dependencies.deps")
-    def test_get_device_info_import_error(self, mock_deps):
-        mock_deps.has.side_effect = ImportError("No module")
-
-        info = get_device_info("cuda")
-
-        assert info["device"] == "cuda"
-        assert info["cuda_available"] is False
-        assert info["gpu_name"] is None
-        assert info["gpu_memory"] is None
-
-    @patch("famex.utils.device.logger")
-    @patch("famex.backends.dependencies.deps")
-    def test_print_device_info_cpu(self, mock_deps, mock_logger):
-        print_device_info("cpu")
-
-        mock_logger.info.assert_called_with("Using CPU device")
-
-    @patch("famex.utils.device.logger")
-    @patch("famex.backends.dependencies.deps")
-    def test_print_device_info_cuda_available(
-        self,
-        mock_deps,
-        mock_logger,
-    ):
+    def test_free_cuda_memory_bytes_and_release_cuda_cache(self, monkeypatch):
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = True
-        mock_torch.cuda.get_device_name.return_value = "Test GPU"
-        mock_deps.has.return_value = True
-        mock_deps.get.return_value = mock_torch
+        mock_torch.cuda.mem_get_info.return_value = (123456, 654321)
 
-        print_device_info("cuda")
+        with patch("famex.backends.dependencies.deps") as mock_deps:
+            mock_deps.get.return_value = mock_torch
+            assert free_cuda_memory_bytes("gpu") == 123456
+            mock_torch.cuda.mem_get_info.assert_called_with("cuda")
+            assert free_cuda_memory_bytes("CUDA:0") == 123456
+            mock_torch.cuda.mem_get_info.assert_called_with("cuda:0")
+            assert free_cuda_memory_bytes("cpu") is None
 
-        # Should log GPU name
-        mock_logger.info.assert_called()
-        call_args = str(mock_logger.info.call_args)
-        assert "CUDA" in call_args or "Test GPU" in call_args
+        monkeypatch.setitem(sys.modules, "torch", mock_torch)
+        release_cuda_cache(run_gc=False)
+        mock_torch.cuda.empty_cache.assert_called_once()
 
-    @patch("famex.utils.device.logger")
-    @patch("famex.backends.dependencies.deps")
-    def test_print_device_info_cuda_not_available(
-        self,
-        mock_deps,
-        mock_logger,
-    ):
-        mock_torch = MagicMock()
-        mock_torch.cuda.is_available.return_value = False
-        mock_deps.has.return_value = True
-        mock_deps.get.return_value = mock_torch
+        monkeypatch.delitem(sys.modules, "torch", raising=False)
+        release_cuda_cache(run_gc=False)
 
-        print_device_info("cuda")
+    def test_cuda_oom_tensor_device_context_and_so3lr_validation(self, monkeypatch):
+        assert dev_mod.is_cuda_oom(RuntimeError("CUDA out of memory")) is True
+        assert dev_mod.is_cuda_oom(RuntimeError("CUBLAS out of memory")) is True
+        assert dev_mod.is_cuda_oom(RuntimeError("regular error")) is False
 
-        # Should log warning about CUDA not available
-        mock_logger.warning.assert_called()
-        call_args = str(mock_logger.warning.call_args)
-        assert "CUDA" in call_args or "not available" in call_args
+        np.testing.assert_allclose(dev_mod.tensor_to_numpy(FakeTensor([1.0, 2.0])), [1.0, 2.0])
 
-    @patch("famex.utils.device.logger")
-    @patch("famex.backends.dependencies.deps")
-    def test_print_device_info_no_torch(
-        self,
-        mock_deps,
-        mock_logger,
-    ):
-        mock_deps.has.return_value = False
+        with dev_mod.torch_cuda_device_context("cpu"):
+            pass
 
-        print_device_info("cuda")
+        entered: list[int] = []
+        fake_torch = types.ModuleType("torch")
 
-        # Should log warning about PyTorch not available
-        mock_logger.warning.assert_called()
-        call_args = str(mock_logger.warning.call_args)
-        assert "PyTorch" in call_args or "not available" in call_args
+        @contextlib.contextmanager
+        def _fake_dev(idx: int):
+            entered.append(idx)
+            yield
 
-    @patch("famex.utils.device.logger")
-    @patch("famex.backends.dependencies.deps")
-    def test_print_device_info_import_error(
-        self,
-        mock_deps,
-        mock_logger,
-    ):
-        mock_deps.has.side_effect = ImportError("No module")
+        fake_cuda = MagicMock()
+        fake_cuda.is_available.return_value = True
+        fake_cuda.device_count.return_value = 2
+        fake_cuda.device.side_effect = _fake_dev
+        fake_torch.cuda = fake_cuda  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        monkeypatch.setattr(
+            "famex.backends.dependencies.deps.get",
+            lambda name: fake_torch if name == "torch" else None,
+        )
 
-        # Should not raise exception
-        print_device_info("cuda")
+        with dev_mod.torch_cuda_device_context("cuda:1"):
+            pass
+        assert entered == [1]
 
-        # Should log warning
-        mock_logger.warning.assert_called()
+        with pytest.raises(ConfigurationError, match="only 2 CUDA"):
+            dev_mod.torch_cuda_device_context("cuda:5")
+
+        assert dev_mod.validate_cuda_device("cuda:0", backend="mock") == "cuda:0"
+        with pytest.raises(ConfigurationError, match="JAX is not installed"):
+            dev_mod.validate_cuda_device("cuda:0", backend="so3lr")
+
+        fake_jax = MagicMock()
+        fake_jax.devices.return_value = []
+        monkeypatch.setattr(
+            "famex.backends.dependencies.deps.get",
+            lambda name: fake_jax if name == "jax" else fake_torch,
+        )
+        with pytest.raises(ConfigurationError, match="no JAX GPU"):
+            dev_mod.validate_cuda_device("cuda:0", backend="so3lr")
+
+        fake_jax.devices.return_value = ["gpu0"]
+        with pytest.raises(ConfigurationError, match="only 1 GPU"):
+            dev_mod.validate_cuda_device("cuda:2", backend="so3lr")
+        assert dev_mod.validate_cuda_device("cuda:0", backend="so3lr") == "cuda:0"
+        assert get_optimal_device(None, backend="so3lr") == "cuda"

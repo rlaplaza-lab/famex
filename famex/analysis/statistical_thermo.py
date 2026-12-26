@@ -1,8 +1,4 @@
-"""Statistical thermodynamics contributions for thermochemistry.
-
-This module provides translational, rotational, and electronic contributions
-to energy and entropy for statistical thermodynamics calculations.
-"""
+"""Statistical thermodynamics contributions for thermochemistry."""
 
 from __future__ import annotations
 
@@ -11,47 +7,86 @@ import math
 import numpy as np
 from ase import Atoms
 
-from famex.analysis.molecular_properties import (
-    is_linear_molecule,
-    rotational_temperatures_from_atoms,
-)
 from famex.analysis.physics_constants import (
+    AMU_ANGSTROM2_TO_KG_M2,
     AMU_TO_KG,
     AVOGADRO_CONSTANT,
     BOLTZMANN_CONSTANT,
     GAS_CONSTANT,
     GHZ_TO_CM1,
+    HBAR,
     HC_OVER_KB,
+    LITERS_PER_M3,
     PLANCK_CONSTANT,
     ROTATIONAL_TEMPERATURE_FLOOR,
     STANDARD_MOLAR_VOLUME_ML_PER_L,
     STANDARD_SOLUTION_CONCENTRATION_M,
 )
-from famex.utils.validation import require_positive_float, require_positive_int
+from famex.utils.hessian_ops import (
+    _linearity_moment_tol,
+    is_linear_molecule,
+    principal_moments_and_axes,
+)
+from famex.utils.validation import (
+    require_non_empty_molecular_atoms,
+    require_positive_float,
+    require_positive_int,
+)
 
 __all__ = [
     "StatisticalThermodynamics",
-    "calculate_translational_energy",
-    "calculate_translational_entropy",
+    "calculate_electronic_entropy",
     "calculate_rotational_energy",
     "calculate_rotational_entropy",
-    "calculate_electronic_entropy",
+    "calculate_translational_energy",
+    "calculate_translational_entropy",
+    "rotational_temperatures_from_atoms",
 ]
 
 
+def _require_non_negative_array(
+    name: str, values: np.ndarray | list[float], *, flatten: bool = False
+) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64)
+    if flatten:
+        arr = arr.reshape(-1)
+    if np.any(~np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError(f"{name} must be finite and non-negative, got {values!r}")
+    return arr
+
+
+def _require_valid_masses(atoms: Atoms) -> np.ndarray:
+    masses = np.asarray(atoms.get_masses(), dtype=np.float64)
+    if not np.all(np.isfinite(masses)) or np.any(masses < 0.0) or float(np.sum(masses)) <= 0.0:
+        raise ValueError("Atoms must have finite non-negative masses with positive total mass")
+    return masses
+
+
+def rotational_temperatures_from_atoms(atoms: Atoms, linear: bool) -> np.ndarray:
+    """Compute rotational temperatures (K) from principal moments of inertia."""
+    require_non_empty_molecular_atoms(atoms, context="rotational_temperatures_from_atoms")
+    masses = _require_valid_masses(atoms)
+    if len(atoms) == 1:
+        return np.array([0.0, 0.0, 0.0], dtype=np.float64)
+
+    _, moments_amu_ang2, _ = principal_moments_and_axes(
+        np.asarray(atoms.get_positions(), dtype=np.float64), masses
+    )
+    tol_amu_ang2 = _linearity_moment_tol(float(moments_amu_ang2[-1]))
+    candidates_amu = moments_amu_ang2[1:] if linear else moments_amu_ang2
+    valid_kg_m2 = candidates_amu[candidates_amu > tol_amu_ang2] * AMU_ANGSTROM2_TO_KG_M2
+    if valid_kg_m2.size == 0:
+        return np.zeros(1 if linear else 3, dtype=np.float64)
+    thetas = (HBAR**2) / (2.0 * valid_kg_m2 * BOLTZMANN_CONSTANT)
+    return (
+        np.array([float(np.mean(thetas))], dtype=np.float64)
+        if linear
+        else np.asarray(thetas, dtype=np.float64)
+    )
+
+
 def calculate_translational_energy(temperature: float) -> float:
-    """Calculate translational energy contribution.
-
-    Parameters
-    ----------
-    temperature : float
-        Temperature in Kelvin
-
-    Returns
-    -------
-    float
-        Translational energy in J/mol
-    """
+    """Calculate translational energy contribution (J/mol)."""
     require_positive_float("temperature", temperature)
     return 1.5 * GAS_CONSTANT * temperature
 
@@ -62,26 +97,7 @@ def calculate_translational_entropy(
     concentration: float = STANDARD_SOLUTION_CONCENTRATION_M,
     free_space_ml_per_l: float = STANDARD_MOLAR_VOLUME_ML_PER_L,
 ) -> float:
-    """Calculate translational entropy contribution.
-
-    Uses the Sackur-Tetrode equation for ideal gas entropy.
-
-    Parameters
-    ----------
-    molecular_mass : float
-        Molecular mass in atomic mass units (amu)
-    temperature : float
-        Temperature in Kelvin
-    concentration : float
-        Concentration in mol/L (default: 1.0 for 1M standard state)
-    free_space_ml_per_l : float
-        Free space in mL per L of solution (default: 1000 for gas phase)
-
-    Returns
-    -------
-    float
-        Translational entropy in J/(mol·K)
-    """
+    """Calculate Sackur-Tetrode translational entropy contribution in J/(mol·K)."""
     require_positive_float("molecular_mass", molecular_mass)
     require_positive_float("temperature", temperature)
     require_positive_float("concentration", concentration)
@@ -90,9 +106,12 @@ def calculate_translational_entropy(
         math.sqrt(2.0 * math.pi * molecular_mass * AMU_TO_KG * BOLTZMANN_CONSTANT * temperature)
         / PLANCK_CONSTANT
     )
-
-    # mol/L -> molecules/m³, reduced by the accessible volume fraction.
-    number_density = concentration * 1000.0 * AVOGADRO_CONSTANT / (free_space_ml_per_l / 1000.0)
+    number_density = (
+        concentration
+        * LITERS_PER_M3
+        * AVOGADRO_CONSTANT
+        / (free_space_ml_per_l / STANDARD_MOLAR_VOLUME_ML_PER_L)
+    )
     return GAS_CONSTANT * (2.5 + math.log(inverse_thermal_wavelength**3 / number_density))
 
 
@@ -101,28 +120,27 @@ def calculate_rotational_energy(
     linear: bool = False,
     is_atom: bool = False,
 ) -> float:
-    """Calculate rotational energy contribution.
-
-    Parameters
-    ----------
-    temperature : float
-        Temperature in Kelvin
-    linear : bool
-        Whether the molecule is linear (default: False for non-linear)
-    is_atom : bool
-        Whether this is a single atom (default: False)
-
-    Returns
-    -------
-    float
-        Rotational energy in J/mol
-    """
+    """Calculate rotational energy contribution in J/mol."""
     require_positive_float("temperature", temperature)
     if is_atom:
         return 0.0
-    if linear:
-        return GAS_CONSTANT * temperature
-    return 1.5 * GAS_CONSTANT * temperature
+    return (1.0 if linear else 1.5) * GAS_CONSTANT * temperature
+
+
+def _linear_rotational_temperature(positive: np.ndarray) -> float:
+    """Return the unique linear-rotor temperature in Kelvin from positive values."""
+    if positive.size > 3:
+        raise ValueError(
+            f"Linear rotational entropy expects at most 3 rotational temperatures, got {positive.size} positive values"
+        )
+    if positive.size == 3:
+        sorted_vals = np.sort(positive)
+        positive = (
+            sorted_vals[:2]
+            if (sorted_vals[1] - sorted_vals[0]) <= (sorted_vals[2] - sorted_vals[1])
+            else sorted_vals[1:]
+        )
+    return float(np.mean(positive))
 
 
 def calculate_rotational_entropy(
@@ -132,114 +150,38 @@ def calculate_rotational_entropy(
     linear: bool = False,
     is_atom: bool = False,
 ) -> float:
-    """Calculate rotational entropy contribution.
-
-    Uses rotational partition function: q_rot = π^(1/2) (T^3 / (Θ_A Θ_B Θ_C))^(1/2) / σ
-    for non-linear molecules, or q_rot = T / (Θ_rot σ) for linear molecules.
-
-    Parameters
-    ----------
-    rotational_temperatures : array-like
-        Rotational temperatures in Kelvin [Θ_A, Θ_B, Θ_C] for non-linear,
-        or [Θ_rot] for linear molecules
-    symmetry_number : int
-        Symmetry number for rotational degeneracy
-    temperature : float
-        Temperature in Kelvin
-    linear : bool
-        Whether the molecule is linear (default: False)
-    is_atom : bool
-        Whether this is a single atom (default: False)
-
-    Returns
-    -------
-    float
-        Rotational entropy in J/(mol·K)
-
-    Notes
-    -----
-    Atoms and an empty temperature list contribute nothing. A linear molecule
-    uses one rotational temperature: a degenerate pair is averaged, and a third
-    near-zero or outlying axis temperature is dropped. A non-linear molecule
-    requires three positive rotational temperatures.
-    """
+    """Calculate rotational entropy contribution in J/(mol·K)."""
     require_positive_float("temperature", temperature)
     require_positive_int("symmetry_number", symmetry_number)
-    rotational_temps = np.asarray(rotational_temperatures, dtype=np.float64).reshape(-1)
-    if np.any(~np.isfinite(rotational_temps)) or np.any(rotational_temps < 0.0):
-        raise ValueError(
-            f"rotational_temperatures must be finite and non-negative, got {rotational_temperatures!r}"
-        )
-    if is_atom or rotational_temps.size == 0 or bool(np.all(rotational_temps == 0.0)):
+    rotational_temps = _require_non_negative_array(
+        "rotational_temperatures", rotational_temperatures, flatten=True
+    )
+    positive = rotational_temps[rotational_temps > ROTATIONAL_TEMPERATURE_FLOOR]
+    if is_atom or positive.size == 0:
         return 0.0
 
     if linear:
-        theta = _linear_rotational_temperature(rotational_temps)
-        if theta == 0.0:
-            return 0.0
+        theta = _linear_rotational_temperature(positive)
         q_rot = float(temperature) / theta
         return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.0)
 
-    positive = rotational_temps[rotational_temps > 0.0]
     if positive.size != 3:
-        msg = (
-            "Non-linear rotational entropy expects 3 positive rotational temperatures, "
-            f"got {positive.size}"
+        raise ValueError(
+            "Non-linear rotational entropy expects 3 positive rotational temperatures "
+            f"(> {ROTATIONAL_TEMPERATURE_FLOOR:g} K), got {positive.size}"
         )
-        raise ValueError(msg)
-
     q_rot = math.sqrt(math.pi * float(temperature) ** 3 / float(np.prod(positive)))
     return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.5)
 
 
-def _linear_rotational_temperature(rotational_temperatures: np.ndarray) -> float:
-    """Return the unique linear-rotor temperature in kelvin.
-
-    Three positive values mean an outlying axis temperature is still present
-    (either a near-zero value or a huge value from a tiny moment of inertia).
-    The extreme value farthest from the middle value is dropped and the
-    degenerate pair is averaged.
-    """
-    positive = rotational_temperatures[rotational_temperatures > ROTATIONAL_TEMPERATURE_FLOOR]
-    if positive.size == 0:
-        return 0.0
-    if positive.size > 3:
-        msg = (
-            "Linear rotational entropy expects at most 3 rotational temperatures, "
-            f"got {positive.size} positive values"
-        )
-        raise ValueError(msg)
-    if positive.size == 3:
-        sorted_vals = np.sort(positive)
-        if (sorted_vals[1] - sorted_vals[0]) <= (sorted_vals[2] - sorted_vals[1]):
-            positive = sorted_vals[:2]
-        else:
-            positive = sorted_vals[1:]
-    return float(np.mean(positive))
-
-
 def calculate_electronic_entropy(multiplicity: int) -> float:
-    """Calculate electronic entropy contribution.
-
-    Parameters
-    ----------
-    multiplicity : int
-        Spin multiplicity (2S+1)
-
-    Returns
-    -------
-    float
-        Electronic entropy in J/(mol·K)
-    """
+    """Calculate electronic entropy contribution ``R ln(2S + 1)`` in J/(mol·K)."""
     require_positive_int("multiplicity", multiplicity)
-    if multiplicity == 1:
-        # For singlet, entropy is 0
-        return 0.0
-    return GAS_CONSTANT * math.log(int(multiplicity))
+    return 0.0 if multiplicity == 1 else GAS_CONSTANT * math.log(int(multiplicity))
 
 
 class StatisticalThermodynamics:
-    """Calculate statistical thermodynamics contributions for molecules."""
+    """Calculate translational, rotational, and electronic statistical thermodynamics."""
 
     def __init__(
         self,
@@ -249,102 +191,48 @@ class StatisticalThermodynamics:
         symmetry_number: int = 1,
         linear: bool | None = None,
         multiplicity: int = 1,
-    ):
-        """Initialize statistical thermodynamics calculator.
-
-        Parameters
-        ----------
-        atoms : Atoms
-            Molecular structure
-        rotational_temperatures : array-like, optional
-            Rotational temperatures in Kelvin [Θ_A, Θ_B, Θ_C]
-        rotational_constants : array-like, optional
-            Rotational constants in GHz (alternative to temperatures)
-        symmetry_number : int
-            Symmetry number for rotational degeneracy (default: 1 for C1)
-        linear : bool, optional
-            Whether molecule is linear. If None, auto-detect.
-        multiplicity : int
-            Spin multiplicity 2S+1 (default: 1 for singlet)
-        """
-        if len(atoms) == 0:
-            raise ValueError("Atoms object must contain at least one atom")
+        include_rotation: bool = True,
+    ) -> None:
+        require_non_empty_molecular_atoms(atoms, context="StatisticalThermodynamics")
         require_positive_int("symmetry_number", symmetry_number)
         require_positive_int("multiplicity", multiplicity)
         self.atoms = atoms
+        self.include_rotation = bool(include_rotation)
         self.multiplicity = int(multiplicity)
         self.symmetry_number = int(symmetry_number)
-
-        # Determine molecular mass
-        self.molecular_mass = np.sum(atoms.get_masses())
-
-        # Determine linearity if not specified
-        if linear is None:
-            self.linear = is_linear_molecule(atoms, list(range(len(atoms))))
-        else:
-            self.linear = linear
-
-        # Determine if atom
+        self.molecular_mass = float(np.sum(_require_valid_masses(atoms)))
         self.is_atom = len(atoms) == 1
-
-        # Handle rotational temperatures/constants
-        self.rotational_temperatures = self._process_rotational_data(
-            rotational_temperatures,
-            rotational_constants,
+        self.linear = (
+            is_linear_molecule(atoms, list(range(len(atoms)))) if linear is None else bool(linear)
         )
+        if not self.include_rotation:
+            if rotational_temperatures is not None and rotational_constants is not None:
+                raise ValueError(
+                    "Specify at most one of rotational_temperatures and rotational_constants"
+                )
+            self.rotational_temperatures = np.zeros(0, dtype=np.float64)
+        else:
+            self.rotational_temperatures = self._process_rotational_data(
+                rotational_temperatures, rotational_constants
+            )
 
     def _process_rotational_data(
         self,
         rotational_temperatures: np.ndarray | None,
         rotational_constants: np.ndarray | None,
     ) -> np.ndarray:
-        """Process rotational temperatures or constants.
-
-        Parameters
-        ----------
-        rotational_temperatures : array-like, optional
-            Rotational temperatures in Kelvin
-        rotational_constants : array-like, optional
-            Rotational constants in GHz
-
-        Returns
-        -------
-        np.ndarray
-            Rotational temperatures in Kelvin
-        """
+        if rotational_temperatures is not None and rotational_constants is not None:
+            raise ValueError(
+                "Specify at most one of rotational_temperatures and rotational_constants"
+            )
         if rotational_temperatures is not None:
-            temps = np.asarray(rotational_temperatures, dtype=np.float64)
-            if np.any(~np.isfinite(temps)) or np.any(temps < 0.0):
-                raise ValueError(
-                    f"rotational_temperatures must be finite and non-negative, got {rotational_temperatures!r}"
-                )
-            return temps
-
+            return _require_non_negative_array("rotational_temperatures", rotational_temperatures)
         if rotational_constants is not None:
-            constants = np.asarray(rotational_constants, dtype=np.float64)
-            if np.any(~np.isfinite(constants)) or np.any(constants < 0.0):
-                raise ValueError(
-                    f"rotational_constants must be finite and non-negative, got {rotational_constants!r}"
-                )
-            # Θ = hcB/k_B. 1 GHz = 1e9 / c(cm/s) cm^-1.
-            rotational_constants_cm1 = constants * GHZ_TO_CM1
-            return HC_OVER_KB * rotational_constants_cm1
-
+            constants = _require_non_negative_array("rotational_constants", rotational_constants)
+            return np.asarray(HC_OVER_KB * constants * GHZ_TO_CM1, dtype=np.float64)
         return rotational_temperatures_from_atoms(self.atoms, self.linear)
 
     def translational_energy(self, temperature: float) -> float:
-        """Calculate translational energy.
-
-        Parameters
-        ----------
-        temperature : float
-            Temperature in Kelvin
-
-        Returns
-        -------
-        float
-            Translational energy in J/mol
-        """
         return calculate_translational_energy(temperature)
 
     def translational_entropy(
@@ -353,57 +241,20 @@ class StatisticalThermodynamics:
         concentration: float = STANDARD_SOLUTION_CONCENTRATION_M,
         free_space_ml_per_l: float = STANDARD_MOLAR_VOLUME_ML_PER_L,
     ) -> float:
-        """Calculate translational entropy.
-
-        Parameters
-        ----------
-        temperature : float
-            Temperature in Kelvin
-        concentration : float
-            Concentration in mol/L
-        free_space_ml_per_l : float
-            Free space in mL per L (1000 for gas phase)
-
-        Returns
-        -------
-        float
-            Translational entropy in J/(mol·K)
-        """
         return calculate_translational_entropy(
-            self.molecular_mass,
-            temperature,
-            concentration,
-            free_space_ml_per_l,
+            self.molecular_mass, temperature, concentration, free_space_ml_per_l
         )
 
     def rotational_energy(self, temperature: float) -> float:
-        """Calculate rotational energy.
-
-        Parameters
-        ----------
-        temperature : float
-            Temperature in Kelvin
-
-        Returns
-        -------
-        float
-            Rotational energy in J/mol
-        """
+        if not self.include_rotation:
+            require_positive_float("temperature", temperature)
+            return 0.0
         return calculate_rotational_energy(temperature, self.linear, self.is_atom)
 
     def rotational_entropy(self, temperature: float) -> float:
-        """Calculate rotational entropy.
-
-        Parameters
-        ----------
-        temperature : float
-            Temperature in Kelvin
-
-        Returns
-        -------
-        float
-            Rotational entropy in J/(mol·K)
-        """
+        if not self.include_rotation:
+            require_positive_float("temperature", temperature)
+            return 0.0
         return calculate_rotational_entropy(
             self.rotational_temperatures,
             self.symmetry_number,
@@ -413,11 +264,4 @@ class StatisticalThermodynamics:
         )
 
     def electronic_entropy(self) -> float:
-        """Calculate electronic entropy.
-
-        Returns
-        -------
-        float
-            Electronic entropy in J/(mol·K)
-        """
         return calculate_electronic_entropy(self.multiplicity)

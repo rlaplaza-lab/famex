@@ -2,7 +2,7 @@ name: Kaggle GPU tests
 
 # GPU CI via Kaggle. CPU CI in ci.yml stays unchanged.
 # Runs aimnet2, mace, orb, pet, and uma suites in separate kernels (avoid e3nn conflicts).
-# Kaggle allows at most 2 concurrent batch GPU sessions — matrix uses max-parallel: 2.
+# Kaggle allows at most 2 concurrent batch GPU sessions — matrix uses max-parallel: 1.
 #
 # mode=smoke (default): pytest -m "not slow" — cheap enough for weekly cron.
 # mode=full: entire tests/ suite (manual only; burns Kaggle GPU quota).

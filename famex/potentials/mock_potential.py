@@ -11,14 +11,20 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator, all_changes
+from ase.calculators.calculator import Calculator, PropertyNotImplementedError, all_changes
 from ase.data import covalent_radii
 
 # Constants for mock potential calculations
 from ase.units import Ang, eV
 
-from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
+from famex.backends.constants import BACKEND_GENERIC, DEFAULT_MOCK_MODEL
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    resolve_spin_alias_kwargs,
+)
 from famex.utils.device import normalize_device
+from famex.utils.validation import optional_int, require_non_periodic
 
 BOND_TOLERANCE_FACTOR = 1.25  # Multiplier for covalent radius cutoff
 MIN_BOND_CUTOFF = 2.0 * Ang  # Minimum bond cutoff distance
@@ -33,6 +39,10 @@ DEFAULT_ANGLE_FORCE_RATIO = 0.5  # Angle force constant as fraction of bond forc
 DEFAULT_EPSILON = 0.1 * eV  # LJ well depth
 DEFAULT_SIGMA = 3.4 * Ang  # LJ size parameter
 LJ_CUTOFF = 10.0 * Ang  # Cutoff for non-bonded interactions
+_DEFAULT_FALLBACK_REQ = 1.0 * Ang  # Fallback r_eq if covalent radius sum is 0
+_ZERO_DIST_JITTER_SCALE = 1e-6 * Ang  # Deterministic jitter for coincident atoms
+_MIN_ANGLE_BOND_LENGTH = 1e-8 * Ang  # Floor bond length for angle evaluation
+_EQ_ANGLE_COS = 0.0  # Equilibrium cosine for harmonic angle potential (90 deg)
 
 
 def _quintic_switch(dist: float, r_on: float, r_off: float) -> tuple[float, float]:
@@ -77,7 +87,7 @@ class MockCalculator(Calculator):
 
     def __init__(
         self,
-        backend: str = "generic",
+        backend: str = BACKEND_GENERIC,
         force_constant: float = DEFAULT_FORCE_CONSTANT,
         **kwargs: Any,
     ) -> None:
@@ -100,20 +110,10 @@ class MockCalculator(Calculator):
             else "cpu"
         )
         raw_model_name = kwargs.get("model_name")
-        resolved_model_name = str(raw_model_name) if raw_model_name is not None else "mock-model"
-
-        spin_candidates: list[tuple[str, Any]] = []
-        for key in ("mult", "spin", "multiplicity"):
-            val = kwargs.get(key)
-            if val is not None:
-                spin_candidates.append((key, val))
-        if len(spin_candidates) > 1:
-            first_key, first_val = spin_candidates[0]
-            for other_key, other_val in spin_candidates[1:]:
-                if other_val != first_val:
-                    raise ValueError(
-                        f"Conflicting spin values: {first_key}={first_val}, {other_key}={other_val}"
-                    )
+        resolved_model_name = (
+            str(raw_model_name) if raw_model_name is not None else DEFAULT_MOCK_MODEL
+        )
+        resolved_mult = resolve_spin_alias_kwargs(kwargs)
 
         super().__init__()
         self.backend = backend
@@ -121,10 +121,16 @@ class MockCalculator(Calculator):
         self.model_name: str = resolved_model_name
         self.force_constant = float(force_constant)
         raw_charge = kwargs.get("charge")
-        self.charge = DEFAULT_CHARGE if raw_charge is None else raw_charge
-        self.mult = spin_candidates[0][1] if spin_candidates else DEFAULT_MULTIPLICITY
         self.default_charge = int(kwargs.get("default_charge", DEFAULT_CHARGE))
         self.default_spin = int(kwargs.get("default_spin", DEFAULT_MULTIPLICITY))
+        if raw_charge is None:
+            self.charge = self.default_charge
+        else:
+            parsed_charge = optional_int(raw_charge)
+            if parsed_charge is None:
+                raise ValueError(f"charge must be an integer, got {raw_charge!r}")
+            self.charge = parsed_charge
+        self.mult = resolved_mult if resolved_mult is not None else self.default_spin
         # angle force constant (harmonic in angle space). Default is
         # moderately weaker than bond force to avoid over-constraining
         # small test systems.
@@ -209,35 +215,6 @@ class MockCalculator(Calculator):
         force_mag = -k * dr
         return energy, force_mag
 
-    def _add_nonbonded_interactions(
-        self,
-        positions: np.ndarray,
-        forces: np.ndarray,
-        *,
-        skip_pairs: set[tuple[int, int]] | None = None,
-    ) -> float:
-        """Accumulate Lennard-Jones energy and forces for non-bonded pairs."""
-        skip = skip_pairs or set()
-        natoms = len(positions)
-        energy = 0.0
-        for i in range(natoms):
-            for j in range(i + 1, natoms):
-                if (i, j) in skip:
-                    continue
-                rij = positions[i] - positions[j]
-                dist = np.linalg.norm(rij)
-                if dist <= self.lj_cutoff:
-                    lj_energy, lj_force_mag = self._lennard_jones_energy_force(
-                        float(dist),
-                        self.epsilon,
-                        self.sigma,
-                    )
-                    energy += lj_energy
-                    fij = lj_force_mag * (rij / dist)
-                    forces[i] += fij
-                    forces[j] -= fij
-        return energy
-
     def calculate(
         self,
         atoms: Atoms | None = None,
@@ -264,20 +241,25 @@ class MockCalculator(Calculator):
         and applies harmonic potential around equilibrium bond lengths.
 
         """
-        if atoms is None and self.atoms is None:
+        props = list(properties) if properties is not None else list(self.implemented_properties)
+        unsupported = [p for p in props if p not in self.implemented_properties]
+        if unsupported:
+            raise PropertyNotImplementedError(
+                f"Properties {unsupported} not supported by {self.__class__.__name__}"
+            )
+        super().calculate(
+            atoms,
+            props,
+            all_changes if system_changes is None else system_changes,
+        )
+        target = self.atoms
+        if target is None:
             raise ValueError("atoms cannot be None")
-        if properties is None:
-            properties = self.implemented_properties
-        if system_changes is None:
-            system_changes = all_changes
-        super().calculate(atoms, properties, system_changes)
-        if self.atoms is None:
-            raise ValueError("atoms cannot be None")
-        atoms = self.atoms
+        require_non_periodic(target, "MockCalculator")
 
-        positions = atoms.get_positions()
-        numbers = atoms.get_atomic_numbers()
-        natoms = len(atoms)
+        positions = target.get_positions()
+        numbers = target.get_atomic_numbers()
+        natoms = len(target)
 
         forces = np.zeros_like(positions)
         energy = 0.0
@@ -295,13 +277,13 @@ class MockCalculator(Calculator):
         for i in range(natoms):
             for j in range(i + 1, natoms):
                 r0 = float(covalent_radii[numbers[i]] + covalent_radii[numbers[j]])
-                cutoff = max(r0 * BOND_TOLERANCE_FACTOR if r0 > 0 else 1.6, MIN_BOND_CUTOFF)
-                r_eq = r0 if r0 > 0 else 1.0
+                cutoff = max(r0 * BOND_TOLERANCE_FACTOR, MIN_BOND_CUTOFF)
+                r_eq = r0 if r0 > 0 else _DEFAULT_FALLBACK_REQ
 
                 rij = positions[i] - positions[j]
                 dist = float(np.linalg.norm(rij))
                 if dist == 0.0:
-                    rij = np.random.RandomState(0).normal(scale=1e-6, size=3)
+                    rij = np.random.default_rng(0).normal(scale=_ZERO_DIST_JITTER_SCALE, size=3)
                     dist = float(np.linalg.norm(rij))
                 uij = rij / dist
 
@@ -326,20 +308,12 @@ class MockCalculator(Calculator):
                 else:
                     nb_energy, nb_force_mag = 0.0, 0.0
 
-                if w_bond == 1.0:
-                    pair_energy = bond_energy
-                    pair_force_mag = bond_force_mag
-                elif w_bond == 0.0:
-                    pair_energy = nb_energy
-                    pair_force_mag = nb_force_mag
-                else:
-                    pair_energy = w_bond * bond_energy + (1.0 - w_bond) * nb_energy
-                    denergy_dr = (
-                        w_bond * (-bond_force_mag)
-                        + (1.0 - w_bond) * (-nb_force_mag)
-                        + dw_bond * (bond_energy - nb_energy)
-                    )
-                    pair_force_mag = -denergy_dr
+                pair_energy = w_bond * bond_energy + (1.0 - w_bond) * nb_energy
+                pair_force_mag = (
+                    w_bond * bond_force_mag
+                    + (1.0 - w_bond) * nb_force_mag
+                    - dw_bond * (bond_energy - nb_energy)
+                )
 
                 energy += pair_energy
                 if pair_force_mag != 0.0:
@@ -354,18 +328,17 @@ class MockCalculator(Calculator):
                     continue
                 for a in range(len(neigh)):
                     i, w1, dw1, r1_norm, n1 = neigh[a]
-                    if n1 < 1e-8:
+                    if n1 < _MIN_ANGLE_BOND_LENGTH:
                         continue
                     for b in range(a + 1, len(neigh)):
                         k_idx, w2, dw2, r2_norm, n2 = neigh[b]
-                        if n2 < 1e-8:
+                        if n2 < _MIN_ANGLE_BOND_LENGTH:
                             continue
 
                         cos_angle = float(np.dot(r1_norm, r2_norm))
                         cos_angle = max(-1.0, min(1.0, cos_angle))
 
-                        cos_eq = 0.0
-                        dcos = cos_angle - cos_eq
+                        dcos = cos_angle - _EQ_ANGLE_COS
                         ang_energy_raw = 0.5 * k_angle * dcos * dcos
                         w_ang = w1 * w2
                         energy += w_ang * ang_energy_raw
@@ -385,7 +358,6 @@ class MockCalculator(Calculator):
                         forces[k_idx] += fk
 
         self.results = {"energy": float(energy), "forces": forces}
-        return
 
 
 __all__ = ["MockCalculator"]

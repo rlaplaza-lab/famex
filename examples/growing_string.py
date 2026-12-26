@@ -6,15 +6,13 @@ saddle with UMA. ``require_ts=True`` makes a missed saddle a hard failure.
 
 Equivalent CLI::
 
-    famex ts --strategy growing_string example_files/zimmermann_002_reactant.xyz
-        --product example_files/zimmermann_002_product.xyz
+    famex ts --strategy growing_string example_files/zimmermann_002_reactant.xyz \
+        --product example_files/zimmermann_002_product.xyz \
         --npoints 11 --distance-threshold 0.5 --freq --require-ts
 """
 
 import sys
 from pathlib import Path
-
-from ase.io import read
 
 import famex
 
@@ -26,23 +24,26 @@ PATH_OUTPUT = HERE / "growing_string_path.xyz"
 
 
 def main() -> None:
-    reactant = read(REACTANT)
-    product = read(PRODUCT)
-    explorer = famex.Explorer(
-        atoms=[reactant, product],
+    explorer = famex.Explorer.from_reaction(
+        str(REACTANT),
+        str(PRODUCT),
         target="ts",
         strategy="growing_string",
         verbose=0,  # match CLI default quietness
     )
-    result = explorer.run(
-        npoints=11,
-        fmax=0.05,
-        steps=200,
-        step_size=0.1,
-        distance_threshold=0.5,
-        calculate_frequencies=True,
-        require_ts=True,
-    )
+    try:
+        result = explorer.run(
+            npoints=11,
+            fmax=0.05,
+            steps=200,
+            step_size=0.1,
+            distance_threshold=0.5,
+            calculate_frequencies=True,
+            require_ts=True,
+        )
+    except famex.TSValidationError as exc:
+        print(f"TS validation failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
     ts = result["optimized_atoms"]
     path = result.get("trajectory", [])
     explorer.save_structure(ts, str(OUTPUT))
@@ -57,8 +58,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except RuntimeError as exc:
-        print(exc, file=sys.stderr)
-        raise SystemExit(1) from exc
+    main()

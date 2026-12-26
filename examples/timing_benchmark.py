@@ -1,188 +1,199 @@
 #!/usr/bin/env python3
 """FAMEX Timing Benchmark - ML Backend Performance Analysis."""
 
+import argparse
 import sys
 import time
-import warnings
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 from ase import Atoms
+from ase.io import read
 
-from famex.backends.registry import calculator_registry
-from famex.core.explorer import Explorer
-from famex.example_utils import FAMEXExampleInterface, create_standard_epilog
+from famex import Explorer
+from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA, STANDARD_TEMPERATURE_K
+from famex.backends.availability import (
+    filter_available_backends,
+    get_available_ml_backends,
+    is_backend_available,
+)
+from famex.core.file_io import atomic_write_json
 from famex.optimizers.constants import max_atomic_force
-from famex.utils.device import get_optimal_device, print_device_info
+from famex.utils.device import (
+    normalize_device,
+    resolve_backend_device,
+)
+from famex.utils.logging import get_famex_logger, setup_famex_logging
 
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
+logger = get_famex_logger(__name__)
+_PHASE_TIMING_KEYS = (
+    "initialization",
+    "structure_loading",
+    "single_energy_first",
+    "single_energy_second",
+    "single_forces",
+    "optimization",
+    "frequency_analysis",
+)
+
+
+def _split_backend_spec(spec: str, fallback_model: str | None = None) -> tuple[str, str | None]:
+    backend, _, model = spec.strip().partition(":")
+    return backend.strip(), model.strip() or fallback_model
+
+
+def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[list[str], str | None]:
+    available = get_available_ml_backends()
+    if not available:
+        return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
+    if not requested:
+        return available, None
+    filtered = [
+        s.strip()
+        for s in requested
+        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+    ]
+    return (
+        (filtered, None)
+        if filtered
+        else ([], f"Requested backend(s) {requested} unavailable. Installed: {available}.")
+    )
 
 
 def create_benchmark_molecule() -> Atoms:
     """Create a molecule for benchmarking using example files."""
-    import os
-
-    from ase.io import read
-
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    return read(os.path.join(script_dir, "example_files", "A_C_A_B_A_C_reactant.xyz"))
+    return read(Path(__file__).resolve().parent / "example_files" / "A_C_A_B_A_C_reactant.xyz")
 
 
 def benchmark_backend(
     backend: str,
     device: str | None = None,
     model_name: str | None = None,
-    verbose: bool = True,
+    verbose: int = 1,
 ) -> dict[str, Any]:
     """Benchmark a single backend for optimization and frequency analysis."""
-    device = get_optimal_device(device)
-
+    base_backend, resolved_model = _split_backend_spec(backend, model_name)
+    resolved_device = resolve_backend_device(base_backend, device)
     if verbose:
-        print_device_info(device)
+        logger.info("Using device: %s", resolved_device)
 
-    results = {
+    results: dict[str, Any] = {
         "backend": backend,
-        "device": device,
-        "model_name": model_name,
+        "optimizer": "lbfgs",
+        "device": resolved_device,
+        "model_name": resolved_model,
+        "test_ts": False,
         "available": False,
         "error": None,
         "timings": {},
         "optimization_results": {},
         "frequency_results": {},
     }
-
     try:
-        if not calculator_registry.is_backend_available(backend):
-            results["error"] = f"Backend {backend} not available (dependencies missing)"
+        if not is_backend_available(base_backend):
+            results["error"] = f"Backend '{base_backend}' is not available (dependencies missing)"
             return results
-
         results["available"] = True
+        structure = create_benchmark_molecule()
 
-        molecule = create_benchmark_molecule()
-
-        init_start = time.perf_counter()
-
+        t0 = time.perf_counter()
         explorer = Explorer(
-            atoms=molecule,
-            backend=backend,
-            model_name=model_name,
-            device=device,
+            atoms=structure,
+            backend=base_backend,
+            model_name=resolved_model,
+            device=resolved_device,
             default_charge=0,
             default_spin=1,
             local_optimizer="lbfgs",
             target="minima",
             strategy="local",
-            profile=True,  # Enable profiling for timing benchmark
+            profile=True,
+            verbose=int(verbose),
         )
+        results["timings"]["initialization"] = time.perf_counter() - t0
 
-        init_time = time.perf_counter() - init_start
-        results["timings"]["initialization"] = init_time
+        t1 = time.perf_counter()
+        explorer._create_and_attach_calculator(explorer.atoms_list[0], needs_hessian=True)
+        results["timings"]["structure_loading"] = time.perf_counter() - t1
 
-        load_start = time.perf_counter()
-        explorer._create_and_attach_calculator(explorer.atoms_list[0])
-
-        load_time = time.perf_counter() - load_start
-        results["timings"]["structure_loading"] = load_time
-
-        energy_first_start = time.perf_counter()
-
-        explorer.atoms_list[0].get_potential_energy()
-
-        energy_first_time = time.perf_counter() - energy_first_start
-        results["timings"]["single_energy_first"] = energy_first_time
-
-        energy_second_start = time.perf_counter()
-
-        explorer.atoms_list[0].get_potential_energy()
-
-        energy_second_time = time.perf_counter() - energy_second_start
-        results["timings"]["single_energy_second"] = energy_second_time
-
-        results["timings"]["single_energy"] = energy_second_time
-
-        force_start = time.perf_counter()
-
-        forces = explorer.atoms_list[0].get_forces()
-        max_force = max_atomic_force(forces)
-
-        force_time = time.perf_counter() - force_start
-        results["timings"]["single_forces"] = force_time
-
-        opt_start = time.perf_counter()
-        run_results = explorer.run(
-            fmax=0.01,
-            steps=1000,
+        atoms = explorer.atoms_list[0]
+        ts0 = time.perf_counter()
+        atoms.get_potential_energy()
+        results["timings"]["single_energy_first"] = time.perf_counter() - ts0
+        if atoms.calc is not None and hasattr(atoms.calc, "reset"):
+            atoms.calc.reset()
+        ts1 = time.perf_counter()
+        atoms.get_potential_energy()
+        results["timings"]["single_energy_second"] = results["timings"]["single_energy"] = (
+            time.perf_counter() - ts1
         )
+        ts2 = time.perf_counter()
+        forces = atoms.get_forces()
+        results["timings"]["single_forces"] = time.perf_counter() - ts2
+        results["single_point_max_force"] = max_atomic_force(forces)
 
-        opt_time = time.perf_counter() - opt_start
-
-        if isinstance(run_results, dict):
-            steps_taken = run_results.get("steps_taken", 0)
-            converged = run_results.get("converged", False)
-            optimized_atoms = run_results.get("optimized_atoms", explorer.atoms_list[0])
-        else:
-            steps_taken = 0
-            converged = True
-            optimized_atoms = run_results
-
-        if isinstance(steps_taken, int | float) and steps_taken > 0:
-            avg_time_per_step = opt_time / steps_taken
-        else:
-            avg_time_per_step = None
-
-        forces = optimized_atoms.get_forces()
-        max_force = max_atomic_force(forces)
-
-        opt_results = {
-            "converged": converged,
-            "final_energy": float(optimized_atoms.get_potential_energy()),
-            "steps_taken": steps_taken,
-            "optimized_atoms": optimized_atoms,
-            "max_force": max_force,
-        }
-
+        t2 = time.perf_counter()
+        run_results = explorer.run(fmax=0.01, steps=1000)
+        opt_time = time.perf_counter() - t2
+        steps_taken = run_results.get("steps_taken", 0)
+        optimized_atoms = run_results.get("optimized_atoms", explorer.atoms_list[0])
         results["timings"]["optimization"] = opt_time
-        results["timings"]["avg_time_per_step"] = avg_time_per_step
+        results["timings"]["avg_time_per_step"] = (
+            opt_time / steps_taken
+            if isinstance(steps_taken, int | float) and steps_taken > 0
+            else None
+        )
         results["optimization_results"] = {
-            "converged": opt_results["converged"],
-            "final_energy": opt_results["final_energy"],
-            "max_force": opt_results["max_force"],
+            "converged": bool(run_results.get("converged", False)),
+            "final_energy": float(optimized_atoms.get_potential_energy()),
+            "max_force": max_atomic_force(np.asarray(optimized_atoms.get_forces())),
             "steps_taken": steps_taken,
         }
-
         if isinstance(run_results, dict) and "performance" in run_results:
             results["performance"] = run_results["performance"]
 
-        freq_start = time.perf_counter()
-
-        freq_results = explorer.calculate_frequencies(
-            atoms=optimized_atoms,  # Use the optimized atoms with the correct calculator
-            delta=0.01,
-            method="auto",
-            temperature=298.15,
-            save_hessian=False,  # Don't save large Hessian matrix
+        t3 = time.perf_counter()
+        freq_results: dict[str, Any] = {}
+        try:
+            freq_results = explorer.calculate_frequencies(
+                atoms=optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
+                delta=DEFAULT_FD_HESSIAN_DELTA,
+                method="auto",
+                temperature=STANDARD_TEMPERATURE_K,
+                save_hessian=False,
+            )
+        except Exception as exc:
+            if verbose >= 1:
+                logger.warning("Frequency analysis failed: %s", exc)
+        results["timings"]["frequency_analysis"] = time.perf_counter() - t3
+        raw_freqs = freq_results.get("frequencies", []) if freq_results else []
+        freqs_list = (
+            raw_freqs.tolist() if isinstance(raw_freqs, np.ndarray) else list(raw_freqs or [])
         )
-
-        freq_time = time.perf_counter() - freq_start
-        results["timings"]["frequency_analysis"] = freq_time
+        min_analysis = freq_results.get("minima_analysis", {}) if freq_results else {}
         results["frequency_results"] = {
-            "n_frequencies": len(freq_results["frequencies"]),
-            "frequencies": freq_results["frequencies"][:10],  # First 10 frequencies
-            "zero_point_energy": freq_results["zero_point_energy"],
-            "is_transition_state": freq_results["is_ts"],
-            "is_minimum": freq_results.get("is_minimum", None),
-            "method_used": freq_results["method_used"],
+            "n_frequencies": len(freqs_list),
+            "frequencies": freqs_list[:10],
+            "zero_point_energy": freq_results.get("zero_point_energy", 0.0)
+            if freq_results
+            else 0.0,
+            "method_used": freq_results.get("method_used", "unknown")
+            if freq_results
+            else "not_calculated",
+            "is_minimum": bool(freq_results.get("is_minimum", False)),
+            "is_valid_result": bool(freq_results.get("is_minimum", False)),
+            "minima_analysis": min_analysis,
+            "result_type": "minima",
         }
-
         results["timings"]["total"] = sum(
-            v
-            for k, v in results["timings"].items()
-            if v is not None and k not in {"avg_time_per_step", "total"}
+            results["timings"][k]
+            for k in _PHASE_TIMING_KEYS
+            if results["timings"].get(k) is not None
         )
-
-    except Exception as e:
-        results["error"] = str(e)
-
+    except Exception as exc:
+        logger.exception("benchmark_backend failed for backend=%s", backend)
+        results["error"] = str(exc)
     return results
 
 
@@ -198,7 +209,7 @@ def print_summary(results_list: list[dict[str, Any]]) -> None:
     print("=" * 120)
 
     for results in results_list:
-        if results["available"]:
+        if results.get("available") and not results.get("error"):
             timings = results["timings"]
             opt_results = results.get("optimization_results", {})
             steps_taken = opt_results.get("steps_taken", 0)
@@ -209,7 +220,7 @@ def print_summary(results_list: list[dict[str, Any]]) -> None:
             final_energy = opt_results.get("final_energy", 0.0)
             max_force = opt_results.get("max_force", 0.0)
 
-            status = "✅"
+            status = "✅" if opt_results.get("converged") else "❌"
             print(
                 f"{backend:<12} {status:<8} {total_time:<12.3f} {steps_taken:<10} "
                 f"{time_per_step:<12.6f} {final_energy:<15.6f} {max_force:<12.6f}"
@@ -320,48 +331,66 @@ def print_performance_summary(results_list: list[dict[str, Any]]) -> None:
 
 def main() -> int:
     """Run the timing benchmark."""
-    interface = FAMEXExampleInterface(
-        name="Timing Benchmark",
+    start_time = time.time()
+    parser = argparse.ArgumentParser(
         description="Performance Analysis",
-        epilog=create_standard_epilog("timing_benchmark.py"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python timing_benchmark.py\n"
+            "  python timing_benchmark.py --backends uma,aimnet2\n"
+        ),
     )
-
-    parser = interface.create_parser()
+    parser.add_argument(
+        "--backends",
+        type=str,
+        help="Comma-separated list of backends to test (default: all available ML backends)",
+    )
+    parser.add_argument(
+        "--device",
+        type=normalize_device,
+        default=None,
+        help="Device to use for calculations: cpu, cuda, or cuda:<index> (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--verbose",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="Verbosity level: 0=quiet, 1=normal (default), 2=verbose",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        help="Output file for results (default: timing_benchmark_results.json)",
+    )
     args = parser.parse_args()
 
-    interface.print_header()
-
-    interface.setup_logging(args.verbose)
+    setup_famex_logging(verbosity=args.verbose)
+    logger.info("=" * 80)
+    logger.info("FAMEX Timing Benchmark")
+    logger.info("=" * 80)
 
     requested = [b.strip() for b in args.backends.split(",")] if args.backends else None
-    _, available_backends = interface.select_backend(
-        requested_backends=requested,
-        verbose=args.verbose,
-    )
+    available_backends, err = _select_backends(requested, verbose=args.verbose)
     if not available_backends:
-        interface.print_error("No available backends found")
+        logger.error("\n%s", err or "No available backends found")
         return 1
 
-    interface.print_backend_summary(available_backends, "Benchmarking Backends")
-
-    device = interface.get_device_info(args.device)
-
-    config = {
-        "Device": device,
-        "Output": args.output or interface.get_default_output_file(),
-        "Verbose": args.verbose,
-    }
-    interface.print_configuration(config)
+    device = args.device
+    logger.info("Using device: %s", device or "auto-detect")
+    output_file = args.output or "timing_benchmark_results.json"
 
     results_list = []
     for backend in available_backends:
         try:
-            results = benchmark_backend(backend=backend, device=device, verbose=args.verbose)
-            results_list.append(results)
+            results_list.append(
+                benchmark_backend(backend=backend, device=device, verbose=args.verbose)
+            )
         except KeyboardInterrupt:
             break
         except Exception as e:
-            interface.print_error(f"Unexpected error with {backend}: {e}")
+            logger.error("\nUnexpected error with %s: %s", backend, e)
             results_list.append(
                 {
                     "backend": backend,
@@ -375,10 +404,9 @@ def main() -> int:
 
     print_summary(results_list)
     print_performance_summary(results_list)
-
-    interface.save_results(results_list, args.output or interface.get_default_output_file())
-
-    interface.print_success()
+    atomic_write_json(output_file, results_list)
+    logger.info("\nCompleted successfully!")
+    logger.info("Total time: %.1f seconds", time.time() - start_time)
     return 0
 
 

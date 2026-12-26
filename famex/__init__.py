@@ -10,7 +10,7 @@ Key features:
 - TS strategies: local, interpolate, CI-NEB, DHS, and growing string
 - Frequency analysis and thermochemistry
 - Backends: UMA, AIMNet2, MACE, Orb, SO3LR, PET; optional TBLite and PySCF
-- Geometry I/O via ASE (XYZ, CIF, PDB, and others); SMILES and PubChem inputs
+- Geometry I/O via ASE (non-periodic molecular formats: XYZ, PDB, Gaussian, and others); SMILES and PubChem inputs
 - Mock calculator for tests without ML dependencies
 
 See the :doc:`/USER_GUIDE` and the :doc:`/TUTORIALS` for usage examples; the
@@ -20,9 +20,43 @@ main entry point is :class:`~famex.core.explorer.Explorer`.
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from famex.utils.ml_warnings import install_runtime_ml_filters as _install_ml_filters
+if TYPE_CHECKING:
+    from famex import cli
+    from famex.analysis.frequency import FrequencyAnalysis
+    from famex.analysis.hessian import HessianCalculator
+    from famex.analysis.thermodynamics import ThermodynamicProperties
+    from famex.backends import (
+        calculator_registry,
+        create_calculator,
+        deps,
+        get_available_backends,
+        is_backend_available,
+    )
+    from famex.core import Explorer
+    from famex.core.exceptions import (
+        BackendError,
+        ConfigurationError,
+        DependencyError,
+        FAMEXError,
+        TSValidationError,
+    )
+    from famex.embed.api import embed_smiles, smiles_pair_to_atoms, smiles_to_atoms
+    from famex.io.geometry import Geometry, read_gaussian_input, read_geometry, write_geometry
+    from famex.io.path_manager import PathManager
+    from famex.io.pubchem import fetch_pubchem
+    from famex.io.reaction import align_endpoints, load_complex
+    from famex.potentials import BasePotential, MockCalculator
+    from famex.potentials.aimnet2_potential import AIMNet2Potential
+    from famex.potentials.mace_potential import MACEPotential
+    from famex.potentials.orb_potential import OrbPotential
+    from famex.potentials.pet_potential import PETPotential
+    from famex.potentials.pyscf_potential import PySCFPotential
+    from famex.potentials.so3lr_potential import SO3LRPotential
+    from famex.potentials.tblite_potential import TBLitePotential
+    from famex.potentials.uma_potential import UMAPotential
+    from famex.utils.profiler import PerformanceProfiler
 
 __version__ = "0.9.1"
 __author__ = "FAMEX Development Team"
@@ -33,9 +67,6 @@ import os as _os
 _os.environ.setdefault("MPLBACKEND", "Agg")
 # Qt-based backends should also be headless when unset without forcing DISPLAY=""
 _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-# Quiet FairChem/torch/triton noise as soon as famex is imported (verbosity < 2).
-_install_ml_filters(verbosity=0)
 
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     # core
@@ -53,7 +84,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "smiles_to_atoms": (f"{__name__}.embed.api", "smiles_to_atoms"),
     "smiles_pair_to_atoms": (f"{__name__}.embed.api", "smiles_pair_to_atoms"),
     "embed_smiles": (f"{__name__}.embed.api", "embed_smiles"),
-    "embed_smiles_pair": (f"{__name__}.embed.api", "embed_smiles_pair"),
     "fetch_pubchem": (f"{__name__}.io.pubchem", "fetch_pubchem"),
     "write_geometry": (f"{__name__}.io.geometry", "write_geometry"),
     "read_gaussian_input": (f"{__name__}.io.geometry", "read_gaussian_input"),
@@ -64,32 +94,26 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "FrequencyAnalysis": (f"{__name__}.analysis.frequency", "FrequencyAnalysis"),
     "HessianCalculator": (f"{__name__}.analysis.hessian", "HessianCalculator"),
     "ThermodynamicProperties": (
-        f"{__name__}.analysis.frequency",
+        f"{__name__}.analysis.thermodynamics",
         "ThermodynamicProperties",
     ),
     # potentials / calculators
     "BasePotential": (f"{__name__}.potentials", "BasePotential"),
     "MockCalculator": (f"{__name__}.potentials", "MockCalculator"),
     "UMAPotential": (f"{__name__}.potentials.uma_potential", "UMAPotential"),
-    "get_uma_calculator": (f"{__name__}.potentials", "get_uma_calculator"),
     "SO3LRPotential": (f"{__name__}.potentials.so3lr_potential", "SO3LRPotential"),
-    "get_so3lr_calculator": (f"{__name__}.potentials", "get_so3lr_calculator"),
     "AIMNet2Potential": (f"{__name__}.potentials.aimnet2_potential", "AIMNet2Potential"),
-    "get_aimnet2_calculator": (f"{__name__}.potentials", "get_aimnet2_calculator"),
     "MACEPotential": (f"{__name__}.potentials.mace_potential", "MACEPotential"),
-    "get_mace_calculator": (f"{__name__}.potentials", "get_mace_calculator"),
     "OrbPotential": (f"{__name__}.potentials.orb_potential", "OrbPotential"),
-    "get_orb_calculator": (f"{__name__}.potentials", "get_orb_calculator"),
     "PETPotential": (f"{__name__}.potentials.pet_potential", "PETPotential"),
-    "get_pet_calculator": (f"{__name__}.potentials", "get_pet_calculator"),
     "TBLitePotential": (f"{__name__}.potentials.tblite_potential", "TBLitePotential"),
-    "get_tblite_calculator": (f"{__name__}.potentials", "get_tblite_calculator"),
     "PySCFPotential": (f"{__name__}.potentials.pyscf_potential", "PySCFPotential"),
-    "get_pyscf_calculator": (f"{__name__}.potentials", "get_pyscf_calculator"),
     # errors
     "FAMEXError": (f"{__name__}.core.exceptions", "FAMEXError"),
     "DependencyError": (f"{__name__}.core.exceptions", "DependencyError"),
     "BackendError": (f"{__name__}.core.exceptions", "BackendError"),
+    "ConfigurationError": (f"{__name__}.core.exceptions", "ConfigurationError"),
+    "TSValidationError": (f"{__name__}.core.exceptions", "TSValidationError"),
     # expose the cli package as a module object
     "cli": (f"{__name__}.cli", None),
 }
@@ -100,7 +124,7 @@ def __getattr__(name: str) -> Any:
         mod_name, attr = _LAZY_IMPORTS[name]
     except KeyError:
         msg = f"module '{__name__}' has no attribute '{name}'"
-        raise AttributeError(msg)
+        raise AttributeError(msg) from None
 
     module = importlib.import_module(mod_name)
     value = module if attr is None else getattr(module, attr)
@@ -115,54 +139,39 @@ def __dir__() -> list[str]:
 __all__ = [
     "AIMNet2Potential",
     "BackendError",
-    # Base classes and registry
     "BasePotential",
+    "ConfigurationError",
     "DependencyError",
-    # Core classes
     "Explorer",
-    # Frequency analysis
+    "FAMEXError",
     "FrequencyAnalysis",
     "Geometry",
     "HessianCalculator",
     "MACEPotential",
+    "MockCalculator",
     "OrbPotential",
     "PETPotential",
-    "PySCFPotential",
-    "TBLitePotential",
-    # Mock calculators
-    "MockCalculator",
     "PathManager",
     "PerformanceProfiler",
-    # Error classes
-    "FAMEXError",
+    "PySCFPotential",
     "SO3LRPotential",
+    "TBLitePotential",
+    "TSValidationError",
     "ThermodynamicProperties",
-    # ML Potentials
     "UMAPotential",
-    "calculator_registry",
-    "create_calculator",
-    "cli",
-    # Backend management
-    "deps",
-    "is_backend_available",
-    "get_available_backends",
-    "get_aimnet2_calculator",
-    "get_mace_calculator",
-    "get_orb_calculator",
-    "get_pet_calculator",
-    "get_pyscf_calculator",
-    "get_so3lr_calculator",
-    "get_tblite_calculator",
-    "get_uma_calculator",
-    # I/O functions
-    "read_geometry",
-    "read_gaussian_input",
-    "write_geometry",
-    "smiles_to_atoms",
-    "smiles_pair_to_atoms",
-    "embed_smiles",
-    "embed_smiles_pair",
-    "fetch_pubchem",
     "align_endpoints",
+    "calculator_registry",
+    "cli",
+    "create_calculator",
+    "deps",
+    "embed_smiles",
+    "fetch_pubchem",
+    "get_available_backends",
+    "is_backend_available",
     "load_complex",
+    "read_gaussian_input",
+    "read_geometry",
+    "smiles_pair_to_atoms",
+    "smiles_to_atoms",
+    "write_geometry",
 ]

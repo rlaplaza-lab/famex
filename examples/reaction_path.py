@@ -3,13 +3,11 @@
 
 Equivalent CLI::
 
-    famex path --strategy neb example_files/A_C_A_B_A_C_reactant.xyz
-        example_files/A_C_A_B_A_C_product.xyz --npoints 5 --steps 300
+    famex path --strategy neb example_files/A_C_A_B_A_C_reactant.xyz \
+        example_files/A_C_A_B_A_C_product.xyz --npoints 5 --steps 300 --spring-constant 0.5
 """
 
 from pathlib import Path
-
-from ase.io import read
 
 import famex
 
@@ -20,10 +18,9 @@ OUTPUT = HERE / "neb_path.xyz"
 
 
 def main() -> None:
-    reactant = read(REACTANT)
-    product = read(PRODUCT)
-    explorer = famex.Explorer(
-        atoms=[reactant, product],
+    explorer = famex.Explorer.from_reaction(
+        str(REACTANT),
+        str(PRODUCT),
         target="path",
         strategy="neb",
         verbose=0,  # match CLI default quietness

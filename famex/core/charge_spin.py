@@ -2,154 +2,157 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from typing import Any, Literal, overload
 
 import numpy as np
 from ase import Atoms
 
+from famex.backends.constants import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY, DEFAULT_UMA_TASK
 from famex.io.xyz_io import parse_xyz_comment
-from famex.utils.hessian_ops import optional_int
+from famex.utils.validation import optional_int
 
-DEFAULT_CHARGE: int = 0
-DEFAULT_MULTIPLICITY: int = 1
 DEFAULT_STAMPED_CHARGE_KEY = "_famex_default_charge_val"
 DEFAULT_STAMPED_SPIN_KEY = "_famex_default_spin_val"
+
+# Field tuples: info_key, attr_name, explicit_flag, stamped_key, alt_keys, min_attr_val
+_FIELD_SPECS: tuple[tuple[str, str, str, str, tuple[str, ...], int | None], ...] = (
+    ("charge", "charge", "_charge_explicit", DEFAULT_STAMPED_CHARGE_KEY, (), None),
+    ("spin", "mult", "_mult_explicit", DEFAULT_STAMPED_SPIN_KEY, ("mult", "multiplicity"), 1),
+)
+
+
+def _resolve_spin_aliases(
+    items: Iterable[tuple[str, Any]],
+    *,
+    context: str = "",
+) -> int | None:
+    suffix = f" in {context}" if context else ""
+    first: tuple[str, int] | None = None
+    for key, val in items:
+        if val is None:
+            continue
+        parsed = optional_int(val)
+        if parsed is None:
+            raise ValueError(f"Invalid {key} value{suffix}: {val!r}")
+        if first is None:
+            first = (key, parsed)
+        elif parsed != first[1]:
+            raise ValueError(
+                f"Conflicting spin values{suffix}: {first[0]}={first[1]}, {key}={parsed}"
+            )
+    return first[1] if first is not None else None
+
+
+def resolve_spin_alias_kwargs(
+    kwargs: dict[str, Any],
+    *,
+    existing_mult: int | None = None,
+) -> int | None:
+    """Resolve mutually consistent ``mult``/``spin``/``multiplicity`` keyword aliases."""
+    return _resolve_spin_aliases(
+        (("mult", existing_mult), *((k, kwargs.get(k)) for k in ("mult", "spin", "multiplicity")))
+    )
+
+
+def normalize_uma_task_name(task_name: str | None) -> str:
+    """Normalize a UMA task name, defaulting empty/blank inputs to ``DEFAULT_UMA_TASK``."""
+    return (task_name or "").strip().lower() or DEFAULT_UMA_TASK
 
 
 def effective_uma_default_spin(task_name: str | None, default_spin: int) -> int:
     """Return effective default spin for UMA tasks (non-``omol`` heads default ``1 -> 0``)."""
-    from famex.backends.constants import DEFAULT_UMA_TASK
-
-    normalized_task = (task_name or DEFAULT_UMA_TASK).strip().lower()
-    if normalized_task == DEFAULT_UMA_TASK or default_spin != DEFAULT_MULTIPLICITY:
+    if (
+        normalize_uma_task_name(task_name) == DEFAULT_UMA_TASK
+        or default_spin != DEFAULT_MULTIPLICITY
+    ):
         return default_spin
     return 0
 
 
-def multiplicity_from_electron_count(n_electrons: int) -> int:
-    """Odd electron count → 2, else 1."""
-    return 2 if int(n_electrons) % 2 else 1
+def validate_electron_spin_parity(atoms: Atoms, charge: int, spin: int) -> None:
+    """Raise ``ValueError`` when ``(charge, spin)`` violates molecular electron parity.
 
-
-def check_electron_spin_parity(atoms: Atoms, charge: int, spin: int) -> str | None:
-    """Return a diagnostic message if ``(charge, spin)`` violates molecular electron parity.
-
-    ``spin == 0`` is permitted (used by FairChem UMA materials/catalysis task heads),
+    ``spin == 0`` is permitted (FairChem UMA materials/catalysis task heads),
     and structures containing dummy/unknown atomic numbers (``Z <= 0``) are skipped.
     """
     if spin <= 0 or len(atoms) == 0:
-        return None
-    numbers = [int(z) for z in atoms.get_atomic_numbers()]
-    if any(z <= 0 for z in numbers):
-        return None
-    n_electrons = sum(numbers) - int(charge)
+        return
+    numbers = atoms.get_atomic_numbers()
+    if bool(np.any(numbers <= 0)):
+        return
+    n_electrons = int(np.sum(numbers)) - int(charge)
     unpaired = int(spin) - 1
     if n_electrons < 0:
-        return f"Charge {charge} leaves a negative electron count ({n_electrons})"
+        raise ValueError(f"Charge {charge} leaves a negative electron count ({n_electrons})")
     if n_electrons < unpaired:
-        return (
+        raise ValueError(
             f"Spin multiplicity {spin} ({unpaired} unpaired electrons) exceeds total "
             f"electron count ({n_electrons}) at charge {charge}"
         )
     if (n_electrons - unpaired) % 2 != 0:
         expected_parity = "even (2, 4, ...)" if n_electrons % 2 == 1 else "odd (1, 3, ...)"
-        return (
+        raise ValueError(
             f"Charge {charge} gives {n_electrons} electrons, which is incompatible with "
             f"spin multiplicity {spin} (expected {expected_parity} multiplicity)"
         )
-    return None
 
 
-def _apply_source(
-    current: int | None,
-    present: bool,
-    raw: Any,
-    *,
-    prefer_existing: bool,
-) -> tuple[int | None, bool]:
-    parsed = optional_int(raw)
-    if parsed is None:
-        return current, present
-    if prefer_existing and current is not None:
-        return current, True
-    return parsed, True
+def validate_atoms_info_charge_spin(atoms: Atoms) -> None:
+    """Raise ``ValueError`` if ``atoms.info`` carries invalid or conflicting charge/spin values."""
+    info = getattr(atoms, "info", None)
+    if not isinstance(info, dict):
+        return
+    if "charge" in info and info["charge"] is not None and optional_int(info["charge"]) is None:
+        raise ValueError(f"Invalid charge value in atoms.info: {info['charge']!r}")
+    stamped_spin = info.get(DEFAULT_STAMPED_SPIN_KEY)
+    spin_val = info.get("spin")
+    spin_is_stamped = (
+        stamped_spin is not None and spin_val is not None and optional_int(spin_val) == stamped_spin
+    )
+    spin_keys = ("mult", "multiplicity") if spin_is_stamped else ("spin", "mult", "multiplicity")
+    _resolve_spin_aliases(((k, info.get(k)) for k in spin_keys), context="atoms.info")
 
 
 def _read_charge_spin_sources(
     atoms: Atoms,
     *,
     include_comment: bool = True,
-    ignore_inferred_spin: bool = False,
 ) -> tuple[int | None, int | None, bool, bool]:
-    """Values and presence flags from explicit attrs, ``atoms.info``, XYZ comment, then charges."""
-    charge: int | None = None
-    spin: int | None = None
-    charge_present = False
-    spin_present = False
-
+    """Read explicit charge/spin values from attrs, ``atoms.info``, and XYZ comment."""
     info = getattr(atoms, "info", None)
-    spin_is_inferred = isinstance(info, dict) and info.get("spin_inferred") is True
-
-    if hasattr(atoms, "charge") and getattr(atoms, "_charge_explicit", True):
-        charge, charge_present = _apply_source(
-            charge, charge_present, atoms.charge, prefer_existing=False
-        )
-    if (
-        hasattr(atoms, "mult")
-        and getattr(atoms, "_mult_explicit", True)
-        and not (ignore_inferred_spin and spin_is_inferred)
-    ):
-        spin, spin_present = _apply_source(spin, spin_present, atoms.mult, prefer_existing=False)
-
-    if isinstance(info, dict):
-        stamped_charge = info.get(DEFAULT_STAMPED_CHARGE_KEY)
-        if "charge" in info and (
-            stamped_charge is None or optional_int(info.get("charge")) != stamped_charge
-        ):
-            charge, charge_present = _apply_source(
-                charge, charge_present, info.get("charge"), prefer_existing=True
-            )
-        stamped_spin = info.get(DEFAULT_STAMPED_SPIN_KEY)
-        if (
-            "spin" in info
-            and not (ignore_inferred_spin and spin_is_inferred)
-            and (stamped_spin is None or optional_int(info.get("spin")) != stamped_spin)
-        ):
-            spin, spin_present = _apply_source(
-                spin, spin_present, info.get("spin"), prefer_existing=True
-            )
-        if not (ignore_inferred_spin and spin_is_inferred):
-            for alt_key in ("mult", "multiplicity"):
-                if not spin_present and alt_key in info:
-                    spin, spin_present = _apply_source(
-                        spin, spin_present, info.get(alt_key), prefer_existing=True
-                    )
-
-    if include_comment and isinstance(info, dict):
-        comment = info.get("comment", "")
+    info_dict = info if isinstance(info, dict) else None
+    comment_meta: dict[str, Any] = {}
+    if include_comment and info_dict is not None:
+        comment = info_dict.get("comment", "")
         if isinstance(comment, str) and comment:
-            metadata = parse_xyz_comment(comment)
-            if "charge" in metadata:
-                charge, charge_present = _apply_source(
-                    charge, charge_present, metadata["charge"], prefer_existing=True
-                )
-            if "spin" in metadata:
-                spin, spin_present = _apply_source(
-                    spin, spin_present, metadata["spin"], prefer_existing=True
-                )
+            comment_meta = parse_xyz_comment(comment)
 
-    if not charge_present and hasattr(atoms, "has") and atoms.has("initial_charges"):
-        try:
-            total_initial_charge = float(np.sum(atoms.get_initial_charges()))
-        except (TypeError, ValueError):
-            total_initial_charge = 0.0
-        if np.isfinite(total_initial_charge):
-            rounded_charge = round(total_initial_charge)
-            if rounded_charge != 0:
-                charge = rounded_charge
-                charge_present = True
-
-    return charge, spin, charge_present, spin_present
+    vals: list[int | None] = []
+    pres: list[bool] = []
+    for info_key, attr_name, explicit_flag, stamped_key, alt_keys, _ in _FIELD_SPECS:
+        cur: int | None = None
+        if hasattr(atoms, attr_name) and getattr(atoms, explicit_flag, True):
+            cur = optional_int(getattr(atoms, attr_name))
+        if cur is None and info_dict is not None:
+            stamped = info_dict.get(stamped_key)
+            if info_key in info_dict:
+                parsed = optional_int(info_dict.get(info_key))
+                if parsed is not None and (stamped is None or parsed != stamped):
+                    cur = parsed
+            if cur is None:
+                for alt in alt_keys:
+                    if (
+                        alt in info_dict
+                        and (parsed := optional_int(info_dict.get(alt))) is not None
+                    ):
+                        cur = parsed
+                        break
+        if cur is None and info_key in comment_meta:
+            cur = optional_int(comment_meta[info_key])
+        vals.append(cur)
+        pres.append(cur is not None)
+    return vals[0], vals[1], pres[0], pres[1]
 
 
 @overload
@@ -160,7 +163,6 @@ def extract_charge_spin_from_atoms(
     *,
     return_presence: Literal[False] = False,
     include_comment: bool = True,
-    ignore_inferred_spin: bool = False,
 ) -> tuple[int, int]: ...
 
 
@@ -172,7 +174,6 @@ def extract_charge_spin_from_atoms(
     *,
     return_presence: Literal[True],
     include_comment: bool = True,
-    ignore_inferred_spin: bool = False,
 ) -> tuple[int, int, bool, bool]: ...
 
 
@@ -183,21 +184,62 @@ def extract_charge_spin_from_atoms(
     *,
     return_presence: bool = False,
     include_comment: bool = True,
-    ignore_inferred_spin: bool = False,
 ) -> tuple[int, int] | tuple[int, int, bool, bool]:
-    """Extract charge/spin. Precedence: explicit attrs → info → XYZ comment → initial_charges."""
+    """Extract charge/spin. Precedence: explicit attrs -> info -> XYZ comment -> defaults."""
     charge, spin, charge_present, spin_present = _read_charge_spin_sources(
-        atoms,
-        include_comment=include_comment,
-        ignore_inferred_spin=ignore_inferred_spin,
+        atoms, include_comment=include_comment
     )
-    if charge is None:
-        charge = default_charge
-    if spin is None:
-        spin = default_spin
+    resolved_charge = default_charge if charge is None else charge
+    resolved_spin = default_spin if spin is None else spin
     if return_presence:
-        return charge, spin, charge_present, spin_present
-    return charge, spin
+        return resolved_charge, resolved_spin, charge_present, spin_present
+    return resolved_charge, resolved_spin
+
+
+def validate_resolved_spin_and_parity(
+    atoms: Atoms | None,
+    charge: int,
+    spin: int,
+    *,
+    allow_zero_spin: bool = False,
+    task_label: str | None = None,
+) -> None:
+    """Validate minimum spin multiplicity and molecular electron/spin parity."""
+    min_spin = 0 if allow_zero_spin else 1
+    if spin < min_spin:
+        if task_label is not None:
+            raise ValueError(f"Invalid spin multiplicity {spin} for task {task_label!r}")
+        raise ValueError(f"Spin multiplicity must be >= {min_spin}, got {spin}")
+    if atoms is not None and spin >= 1:
+        validate_electron_spin_parity(atoms, charge, spin)
+
+
+@overload
+def resolve_charge_and_spin(
+    atoms: Atoms | None = None,
+    *,
+    explicit_charge: Any = None,
+    explicit_spin: Any = None,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
+    allow_zero_spin: bool = False,
+    task_label: str | None = None,
+    return_presence: Literal[False] = False,
+) -> tuple[int, int]: ...
+
+
+@overload
+def resolve_charge_and_spin(
+    atoms: Atoms | None = None,
+    *,
+    explicit_charge: Any = None,
+    explicit_spin: Any = None,
+    default_charge: int = DEFAULT_CHARGE,
+    default_spin: int = DEFAULT_MULTIPLICITY,
+    allow_zero_spin: bool = False,
+    task_label: str | None = None,
+    return_presence: Literal[True],
+) -> tuple[int, int, bool, bool]: ...
 
 
 def resolve_charge_and_spin(
@@ -208,23 +250,20 @@ def resolve_charge_and_spin(
     default_charge: int = DEFAULT_CHARGE,
     default_spin: int = DEFAULT_MULTIPLICITY,
     allow_zero_spin: bool = False,
-    coerce_zero_spin_to_one: bool = True,
     task_label: str | None = None,
-    ignore_inferred_spin: bool = False,
-) -> tuple[int, int]:
-    """Resolve ``(charge, spin)`` from explicit calculator settings, ``atoms``, and defaults."""
+    return_presence: bool = False,
+) -> tuple[int, int] | tuple[int, int, bool, bool]:
+    """Resolve ``(charge, spin)`` from explicit settings, ``atoms``, and neutral-singlet defaults."""
     if atoms is not None:
-        atoms_charge, atoms_spin, _c_pres, s_pres = extract_charge_spin_from_atoms(
+        validate_atoms_info_charge_spin(atoms)
+        atoms_charge, atoms_spin, c_pres, s_pres = extract_charge_spin_from_atoms(
             atoms,
             default_charge=default_charge,
             default_spin=default_spin,
             return_presence=True,
-            ignore_inferred_spin=ignore_inferred_spin,
         )
-        if not s_pres:
-            atoms_spin = default_spin
     else:
-        atoms_charge, atoms_spin = default_charge, default_spin
+        atoms_charge, atoms_spin, c_pres, s_pres = default_charge, default_spin, False, False
 
     parsed_charge = optional_int(explicit_charge) if explicit_charge is not None else None
     if explicit_charge is not None and parsed_charge is None:
@@ -236,14 +275,81 @@ def resolve_charge_and_spin(
     resolved_charge = parsed_charge if parsed_charge is not None else atoms_charge
     resolved_spin = parsed_spin if parsed_spin is not None else atoms_spin
 
-    if coerce_zero_spin_to_one and resolved_spin == 0:
-        resolved_spin = DEFAULT_MULTIPLICITY
-    min_spin = 0 if allow_zero_spin else 1
-    if resolved_spin < min_spin:
-        if task_label is not None:
-            raise ValueError(f"Invalid spin multiplicity {resolved_spin} for task {task_label!r}")
-        raise ValueError(f"Spin multiplicity must be >= 1, got {resolved_spin}")
+    validate_resolved_spin_and_parity(
+        atoms,
+        resolved_charge,
+        resolved_spin,
+        allow_zero_spin=allow_zero_spin,
+        task_label=task_label,
+    )
+    if return_presence:
+        return resolved_charge, resolved_spin, c_pres, s_pres
     return resolved_charge, resolved_spin
+
+
+def _write_field(
+    atoms: Atoms,
+    spec: tuple[str, str, str, str, tuple[str, ...], int | None],
+    value: int,
+    *,
+    write_attr: bool,
+    write_info: bool,
+) -> None:
+    info_key, attr_name, explicit_flag, _, alt_keys, min_attr_val = spec
+    has_explicit = hasattr(atoms, explicit_flag)
+    wrote_attr = False
+    must_write_info = write_info
+    if write_attr and (has_explicit or hasattr(atoms, attr_name)):
+        if not has_explicit or min_attr_val is None or value >= min_attr_val:
+            try:
+                setattr(atoms, attr_name, value)
+                wrote_attr = True
+            except AttributeError:
+                pass
+        else:
+            must_write_info = True
+            setattr(atoms, explicit_flag, False)
+            wrote_attr = True
+    if must_write_info or not wrote_attr or not has_explicit:
+        atoms.info[info_key] = value
+        for alt in alt_keys:
+            atoms.info.pop(alt, None)
+
+
+def apply_charge_spin_override(
+    atoms: Atoms,
+    *,
+    charge: int | None = None,
+    spin: int | None = None,
+    overwrite_charge: bool = False,
+    overwrite_spin: bool = False,
+) -> None:
+    """Apply optional charge/spin defaults or explicit overrides to ``atoms``."""
+    if charge is None and spin is None:
+        return
+    _ext_c, _ext_s, c_pres, s_pres = extract_charge_spin_from_atoms(atoms, return_presence=True)
+    new_c = int(charge) if charge is not None and (overwrite_charge or not c_pres) else None
+    new_s = int(spin) if spin is not None and (overwrite_spin or not s_pres) else None
+    if new_c is not None or new_s is not None:
+        set_explicit_charge_spin(atoms, charge=new_c, spin=new_s)
+
+
+def set_explicit_charge_spin(
+    atoms: Atoms,
+    *,
+    charge: int | None = None,
+    spin: int | None = None,
+) -> None:
+    """Attach explicit integer ``charge`` and/or ``spin`` without stamping omitted fields."""
+    if charge is None and spin is None:
+        return
+    if getattr(atoms, "info", None) is None:
+        atoms.info = {}
+    for spec, raw in zip(_FIELD_SPECS, (charge, spin), strict=True):
+        if raw is None:
+            continue
+        atoms.info.pop(spec[3], None)
+        _write_field(atoms, spec, int(raw), write_attr=True, write_info=False)
 
 
 def ensure_atoms_charge_spin(
@@ -254,30 +360,46 @@ def ensure_atoms_charge_spin(
     overwrite: bool = False,
     overwrite_charge: bool | None = None,
     overwrite_spin: bool | None = None,
+    write_attr_charge: bool | None = None,
+    write_attr_spin: bool | None = None,
 ) -> None:
     """Ensure integer charge/spin on ``atoms.info``; raise on invalid values."""
     if getattr(atoms, "info", None) is None:
         atoms.info = {}
     info: dict[str, Any] = atoms.info
-
-    should_overwrite_charge = overwrite if overwrite_charge is None else overwrite_charge
-    should_overwrite_spin = overwrite if overwrite_spin is None else overwrite_spin
-
-    if should_overwrite_charge or "charge" not in info or info.get("charge") is None:
-        info["charge"] = int(charge)
-    else:
-        parsed = optional_int(info.get("charge"))
-        if parsed is None:
-            raise ValueError(f"Invalid charge value in atoms.info: {info.get('charge')!r}")
-        info["charge"] = parsed
-
-    if should_overwrite_spin or "spin" not in info or info.get("spin") is None:
-        info["spin"] = int(spin)
-    else:
-        parsed = optional_int(info.get("spin"))
-        if parsed is None:
-            raise ValueError(f"Invalid spin value in atoms.info: {info.get('spin')!r}")
-        info["spin"] = parsed
+    flags = (
+        overwrite if overwrite_charge is None else overwrite_charge,
+        overwrite if overwrite_spin is None else overwrite_spin,
+    )
+    attr_flags = (
+        flags[0] if write_attr_charge is None else write_attr_charge,
+        flags[1] if write_attr_spin is None else write_attr_spin,
+    )
+    for spec, val, should_overwrite, should_write_attr in zip(
+        _FIELD_SPECS, (charge, spin), flags, attr_flags, strict=True
+    ):
+        info_key = spec[0]
+        alt_keys = spec[4]
+        if should_overwrite:
+            _write_field(atoms, spec, int(val), write_attr=should_write_attr, write_info=True)
+            continue
+        if alt_keys:
+            existing = _resolve_spin_aliases(
+                ((k, info.get(k)) for k in (info_key, *alt_keys)), context="atoms.info"
+            )
+            if existing is None:
+                _write_field(atoms, spec, int(val), write_attr=should_write_attr, write_info=True)
+            else:
+                info[info_key] = existing
+                for alt in alt_keys:
+                    info.pop(alt, None)
+        elif info_key not in info or info.get(info_key) is None:
+            _write_field(atoms, spec, int(val), write_attr=should_write_attr, write_info=True)
+        else:
+            parsed = optional_int(info.get(info_key))
+            if parsed is None:
+                raise ValueError(f"Invalid {info_key} value in atoms.info: {info.get(info_key)!r}")
+            info[info_key] = parsed
 
 
 def sync_atoms_charge_spin(
@@ -289,27 +411,70 @@ def sync_atoms_charge_spin(
     spin_present: bool,
     force_charge: bool = False,
     force_spin: bool = False,
-    ignore_inferred_spin: bool = False,
 ) -> None:
     """Synchronize resolved ``(charge, spin)`` onto ``atoms.info`` and track default stamps."""
     info = getattr(atoms, "info", None)
-    has_stamped_c = isinstance(info, dict) and DEFAULT_STAMPED_CHARGE_KEY in info
-    has_stamped_s = isinstance(info, dict) and DEFAULT_STAMPED_SPIN_KEY in info
-    has_inferred_s = (
-        ignore_inferred_spin and isinstance(info, dict) and info.get("spin_inferred") is True
+    has_stamped = (
+        isinstance(info, dict) and DEFAULT_STAMPED_CHARGE_KEY in info,
+        isinstance(info, dict) and DEFAULT_STAMPED_SPIN_KEY in info,
     )
     ensure_atoms_charge_spin(
         atoms,
         charge,
         spin,
-        overwrite_charge=force_charge or charge_present or has_stamped_c,
-        overwrite_spin=force_spin or spin_present or has_stamped_s or has_inferred_s,
+        overwrite_charge=force_charge or charge_present or has_stamped[0],
+        overwrite_spin=force_spin or spin_present or has_stamped[1],
+        write_attr_charge=force_charge or charge_present,
+        write_attr_spin=force_spin or spin_present,
     )
-    if not charge_present and not force_charge:
-        atoms.info[DEFAULT_STAMPED_CHARGE_KEY] = int(charge)
-    else:
-        atoms.info.pop(DEFAULT_STAMPED_CHARGE_KEY, None)
-    if not spin_present and not force_spin:
-        atoms.info[DEFAULT_STAMPED_SPIN_KEY] = int(spin)
-    else:
-        atoms.info.pop(DEFAULT_STAMPED_SPIN_KEY, None)
+    for spec, val, present, forced in zip(
+        _FIELD_SPECS,
+        (charge, spin),
+        (charge_present, spin_present),
+        (force_charge, force_spin),
+        strict=True,
+    ):
+        if not present and not forced:
+            atoms.info[spec[3]] = int(val)
+        else:
+            atoms.info.pop(spec[3], None)
+
+
+def reconcile_electronic_states(
+    atoms_list: Sequence[Atoms],
+    labels: Sequence[str] | None = None,
+) -> tuple[int | None, int | None, bool, bool]:
+    """Validate & reconcile explicit ``(charge, spin)`` across multiple structures."""
+    names = (
+        list(labels) if labels is not None else [f"structure {i}" for i in range(len(atoms_list))]
+    )
+    refs: list[tuple[str, int] | None] = [None, None]
+    field_meta = (
+        ("explicit charges", "charge"),
+        ("explicit spin multiplicities", "spin"),
+    )
+
+    for name, atoms in zip(names, atoms_list, strict=True):
+        validate_atoms_info_charge_spin(atoms)
+        charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
+            atoms, return_presence=True
+        )
+        for idx, (val, present) in enumerate(((charge, charge_present), (spin, spin_present))):
+            if not present:
+                continue
+            ref = refs[idx]
+            if ref is None:
+                refs[idx] = (name, val)
+            elif val != ref[1]:
+                label_desc, key_name = field_meta[idx]
+                raise ValueError(
+                    f"Inconsistent {label_desc} across input structures: "
+                    f"{ref[0]} has {key_name}={ref[1]}, {name} has {key_name}={val}"
+                )
+
+    return (
+        refs[0][1] if refs[0] is not None else None,
+        refs[1][1] if refs[1] is not None else None,
+        refs[0] is not None,
+        refs[1] is not None,
+    )

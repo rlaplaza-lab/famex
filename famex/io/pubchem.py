@@ -16,31 +16,35 @@ import numpy as np
 import requests
 from ase.io import read as ase_read
 
-from famex.analysis.physics_constants import DEUTERIUM_MASS_AMU, TRITIUM_MASS_AMU
-from famex.core.charge_spin import multiplicity_from_electron_count
+from famex.analysis.physics_constants import (
+    DEUTERIUM_MASS_AMU,
+    TRITIUM_MASS_AMU,
+    isotope_mass_amu,
+)
+from famex.backends.constants import DEFAULT_EMBEDDER
 from famex.core.exceptions import DownloadError
-from famex.embed.api import DEFAULT_EMBEDDER, smiles_to_atoms
-from famex.io.geometry import Geometry
+from famex.embed.api import smiles_to_atoms
+from famex.io.geometry import Geometry, apply_isotope_masses, serialize_bonds
 from famex.io.http import TRANSIENT_STATUS_CODES, create_session, get_with_retries
-from famex.utils.device import BYTES_PER_MB
-from famex.utils.hessian_ops import bond_key
+from famex.io.xyz_io import CTRL_CHARS_RE
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import bond_key, optional_int
 
 logger = get_famex_logger(__name__)
 
 _BASE = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
 _MAX_NAME_LENGTH = 1024
 _MAX_CID_DIGITS = 12
-_MAX_PUBCHEM_BYTES = 16 * BYTES_PER_MB
+_ERROR_SNIPPET_LEN = 240
 _PUBCHEM_RETRY_STATUSES = frozenset(TRANSIENT_STATUS_CODES | {202})
 _SDF_ISOTOPE_LINE_RE = re.compile(
-    r"^(\s*[+-]?\d+\.\d+\s+[+-]?\d+\.\d+\s+[+-]?\d+\.\d+\s+)([DT])(\s+.*)$"
+    r"^(\s*[+-]?\d+\.\d+\s*[+-]?\d+\.\d+\s*[+-]?\d+\.\d+\s+)([DT])(\s+.*)$"
 )
 QueryKind = Literal["cid", "name"]
 
 
 def _clean_single_line(text: str) -> str:
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+    return CTRL_CHARS_RE.sub(" ", text).strip()
 
 
 def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
@@ -56,7 +60,7 @@ def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
         text = text.split(":", 1)[1].strip()
         if not text:
             raise ValueError("PubChem query is empty")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if CTRL_CHARS_RE.search(text):
         raise ValueError("PubChem query contains control characters")
     if text.isascii() and text.isdigit():
         if len(text) > _MAX_CID_DIGITS:
@@ -73,6 +77,15 @@ def parse_pubchem_query(query: str) -> tuple[QueryKind, str]:
     return "name", text
 
 
+def _parse_pubchem_charge(raw: Any, *, cid: int) -> int:
+    if raw is None or raw == "":
+        return 0
+    parsed = optional_int(raw)
+    if parsed is None:
+        raise ValueError(f"PubChem returned non-integer Charge {raw!r} for CID {cid}")
+    return parsed
+
+
 def fetch_pubchem(query: str, *, embedder: str = DEFAULT_EMBEDDER) -> Geometry:
     """Download a PubChem compound by name or CID."""
     kind, value = parse_pubchem_query(query)
@@ -81,14 +94,16 @@ def fetch_pubchem(query: str, *, embedder: str = DEFAULT_EMBEDDER) -> Geometry:
         cid = _resolve_cid(session, kind, value)
         props = _properties(session, cid)
         sdf = _conformer_sdf(session, cid)
-    except (DownloadError, requests.RequestException) as exc:
+    except DownloadError:
+        raise
+    except requests.RequestException as exc:
         raise DownloadError(f"PubChem request failed for {query!r}: {exc}") from exc
     finally:
         session.close()
 
     title = _clean_single_line(str(props.get("Title") or ""))
     smiles = _clean_single_line(_smiles_from_properties(props))
-    charge = int(props.get("Charge") or 0)
+    charge = _parse_pubchem_charge(props.get("Charge"), cid=cid)
     if sdf is not None:
         geom = _geometry_from_sdf(sdf, cid=cid, charge=charge)
         _stamp(geom, cid=cid, title=title, smiles=smiles, coordinates="pubchem-3d")
@@ -102,6 +117,13 @@ def fetch_pubchem(query: str, *, embedder: str = DEFAULT_EMBEDDER) -> Geometry:
         embedder,
     )
     geom = smiles_to_atoms(smiles, n_conf=1, seed=0, embedder=embedder)
+    if geom.charge != charge:
+        logger.warning(
+            "PubChem CID %s reported charge %d, but embedded SMILES has charge %d",
+            cid,
+            charge,
+            geom.charge,
+        )
     _stamp(geom, cid=cid, title=title, smiles=smiles, coordinates="embedded")
     return geom
 
@@ -109,24 +131,20 @@ def fetch_pubchem(query: str, *, embedder: str = DEFAULT_EMBEDDER) -> Geometry:
 def _resolve_cid(session: requests.Session, kind: QueryKind, value: str) -> int:
     if kind == "cid":
         return int(value)
-    url = f"{_BASE}/compound/name/{quote(value, safe='')}/cids/JSON"
-    response = _get(session, url)
+    response = _get(session, f"{_BASE}/compound/name/{quote(value, safe='')}/cids/JSON")
     if response.status_code == 404:
         raise ValueError(f"PubChem has no compound named {value!r}")
     _raise_for_status(response, value)
-    payload = _json_object(response)
-    id_list = payload.get("IdentifierList")
+    id_list = _json_object(response).get("IdentifierList")
     cids = id_list.get("CID", []) if isinstance(id_list, dict) else []
     if not isinstance(cids, list) or not cids:
         raise ValueError(f"PubChem has no compound named {value!r}")
     if len(cids) > 1:
-        logger.info(
-            "PubChem name %r matched %s compounds; using CID %s",
-            value,
-            len(cids),
-            cids[0],
-        )
-    return int(cids[0])
+        logger.info("PubChem name %r matched %s compounds; using CID %s", value, len(cids), cids[0])
+    parsed_cid = optional_int(cids[0])
+    if parsed_cid is None or parsed_cid <= 0:
+        raise ValueError(f"PubChem returned invalid CID {cids[0]!r} for name {value!r}")
+    return parsed_cid
 
 
 def _properties(session: requests.Session, cid: int) -> dict[str, Any]:
@@ -135,51 +153,68 @@ def _properties(session: requests.Session, cid: int) -> dict[str, Any]:
     if response.status_code == 404:
         raise ValueError(f"PubChem has no compound with CID {cid}")
     _raise_for_status(response, str(cid))
-    payload = _json_object(response)
-    prop_table = payload.get("PropertyTable")
+    prop_table = _json_object(response).get("PropertyTable")
     rows = prop_table.get("Properties", []) if isinstance(prop_table, dict) else []
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         raise ValueError(f"PubChem returned no properties for CID {cid}")
-    row: dict[str, Any] = rows[0]
-    return row
+    return rows[0]
 
 
 def _conformer_sdf(session: requests.Session, cid: int) -> str | None:
-    url = f"{_BASE}/compound/cid/{cid}/SDF?record_type=3d"
-    response = _get(session, url)
+    response = _get(session, f"{_BASE}/compound/cid/{cid}/SDF?record_type=3d")
     if response.status_code == 404:
         return None
     _raise_for_status(response, str(cid))
     text = response.text.strip()
-    if not text:
-        return None
-    return text
+    return text or None
 
 
 def _smiles_from_properties(props: dict[str, Any]) -> str:
-    for key in ("SMILES", "ConnectivitySMILES", "IsomericSMILES", "CanonicalSMILES"):
+    for key in ("SMILES", "ConnectivitySMILES"):
         value = props.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
 
 
-def _parse_v2000_rad_line(line: str, n_atoms: int, rad_codes: dict[int, int]) -> bool:
-    """Parse one V2000 ``M  RAD`` property line into ``rad_codes[atom_idx_0based] = code``."""
-    if not line.startswith("M  RAD"):
-        return False
-    tail = line[6:]
+def _parse_v2000_two_ints(line: str) -> tuple[int, int] | None:
+    """Parse two leading fixed-width (cols 0:3, 3:6) or whitespace-separated V2000 integers."""
+    if (
+        len(line) >= 6
+        and (len(line) == 6 or line[6].isspace())
+        and line[2].isdigit()
+        and line[5].isdigit()
+    ):
+        try:
+            return int(line[0:3].strip()), int(line[3:6].strip())
+        except ValueError:
+            pass
+    parts = line.split()
+    if len(parts) >= 2:
+        try:
+            return int(parts[0]), int(parts[1])
+        except ValueError:
+            pass
+    return None
+
+
+def _parse_v2000_pairs(line: str, prefix: str) -> list[tuple[int, int]] | None:
+    """Parse an MDL V2000 property line (e.g. ``M  ISO``) into ``(atom_1based, value)`` pairs."""
+    if not line.startswith(prefix):
+        return None
+    tail = line[len(prefix) :]
     tokens = tail.split()
     pairs: list[tuple[int, int]] = []
+    parsed_ws = False
     if tokens:
         try:
             count = int(tokens[0])
             if count >= 0 and len(tokens) >= 1 + 2 * count:
-                for k in range(count):
-                    pairs.append((int(tokens[1 + 2 * k]), int(tokens[2 + 2 * k])))
+                pairs.extend((int(tokens[1 + 2 * k]), int(tokens[2 + 2 * k])) for k in range(count))
+                parsed_ws = True
         except ValueError:
             pairs = []
-    if not pairs and len(tail) >= 3:
+    if not parsed_ws and len(tail) >= 3:
         try:
             count = int(tail[0:3].strip())
             for k in range(max(0, count)):
@@ -187,145 +222,99 @@ def _parse_v2000_rad_line(line: str, n_atoms: int, rad_codes: dict[int, int]) ->
                 if len(tail) < base + 8:
                     break
                 pairs.append(
-                    (
-                        int(tail[base : base + 4].strip()),
-                        int(tail[base + 4 : base + 8].strip()),
-                    )
+                    (int(tail[base : base + 4].strip()), int(tail[base + 4 : base + 8].strip()))
                 )
         except ValueError:
-            return False
-    for atom_1based, code in pairs:
-        atom_idx = atom_1based - 1
-        if 0 <= atom_idx < n_atoms and code in (0, 1, 2, 3):
-            rad_codes[atom_idx] = code
-    return True
+            return []
+    return pairs
 
 
 def _normalize_sdf_and_extract_bonds(
     sdf: str,
-) -> tuple[str, list[list[int]] | None, list[float], int | None]:
-    """Normalize V2000 ``D``/``T`` isotopes, parse bonds, and extract ``M  RAD`` unpaired counts."""
+) -> tuple[str, list[list[int]] | None, list[float]]:
+    """Normalize V2000 ``D``/``T`` and ``M  ISO`` isotopes and extract covalent bonds."""
     lines = sdf.splitlines()
     if len(lines) < 4:
-        return sdf, None, [], None
-    counts_line = lines[3]
-    try:
-        n_atoms = int(counts_line[0:3].strip())
-        n_bonds = int(counts_line[3:6].strip())
-    except ValueError:
-        parts = counts_line.split()
-        if len(parts) < 2:
-            return sdf, None, [], None
-        try:
-            n_atoms, n_bonds = int(parts[0]), int(parts[1])
-        except ValueError:
-            return sdf, None, [], None
-
+        return sdf, None, []
+    counts = _parse_v2000_two_ints(lines[3])
+    if counts is None:
+        return sdf, None, []
+    n_atoms, n_bonds = counts
     if n_atoms <= 0 or len(lines) < 4 + n_atoms:
-        return sdf, None, [], None
+        return sdf, None, []
 
     isotope_masses: dict[int, float] = {}
     out_lines = list(lines)
     for atom_idx in range(n_atoms):
-        line_idx = 4 + atom_idx
-        match = _SDF_ISOTOPE_LINE_RE.match(out_lines[line_idx])
+        match = _SDF_ISOTOPE_LINE_RE.match(out_lines[4 + atom_idx])
         if match:
-            sym = match.group(2)
-            isotope_masses[atom_idx] = DEUTERIUM_MASS_AMU if sym == "D" else TRITIUM_MASS_AMU
-            out_lines[line_idx] = f"{match.group(1)}H{match.group(3)}"
+            isotope_masses[atom_idx] = (
+                DEUTERIUM_MASS_AMU if match.group(2) == "D" else TRITIUM_MASS_AMU
+            )
+            out_lines[4 + atom_idx] = f"{match.group(1)}H{match.group(3)}"
 
     bonds: list[tuple[int, int]] = []
     prop_start = 4 + n_atoms
     if n_bonds >= 0 and len(out_lines) >= 4 + n_atoms + n_bonds:
         prop_start = 4 + n_atoms + n_bonds
         for bond_idx in range(n_bonds):
-            bline = out_lines[4 + n_atoms + bond_idx]
-            try:
-                a1 = int(bline[0:3].strip()) - 1
-                a2 = int(bline[3:6].strip()) - 1
-            except ValueError:
-                bparts = bline.split()
-                if len(bparts) < 2:
-                    continue
-                try:
-                    a1, a2 = int(bparts[0]) - 1, int(bparts[1]) - 1
-                except ValueError:
-                    continue
+            pair = _parse_v2000_two_ints(out_lines[4 + n_atoms + bond_idx])
+            if pair is None:
+                continue
+            a1, a2 = pair[0] - 1, pair[1] - 1
             if 0 <= a1 < n_atoms and 0 <= a2 < n_atoms and a1 != a2:
                 bonds.append(bond_key(a1, a2))
 
-    rad_codes: dict[int, int] = {}
-    saw_m_rad = False
+    iso_numbers: dict[int, int] = {}
     for pline in out_lines[prop_start:]:
-        stripped = pline.strip()
-        if stripped in ("M  END", "$$$$"):
+        if pline.strip() in ("M  END", "$$$$"):
             break
-        if _parse_v2000_rad_line(pline.lstrip(), n_atoms, rad_codes):
-            saw_m_rad = True
+        pairs = _parse_v2000_pairs(pline.lstrip(), "M  ISO")
+        if pairs is not None:
+            for atom_1based, mass_num in pairs:
+                if 0 <= atom_1based - 1 < n_atoms and mass_num > 0:
+                    iso_numbers[atom_1based - 1] = mass_num
 
-    radical_unpaired: int | None = None
-    if saw_m_rad:
-        radical_unpaired = sum(
-            1 if code == 2 else (2 if code == 3 else 0) for code in rad_codes.values()
-        )
+    for atom_idx, mass_num in iso_numbers.items():
+        atom_line = out_lines[4 + atom_idx]
+        symbol = atom_line[31:34].strip() if len(atom_line) >= 32 else ""
+        if not symbol.isalpha():
+            atom_parts = atom_line.split()
+            symbol = atom_parts[3] if len(atom_parts) >= 4 else ""
+        isotope_masses[atom_idx] = isotope_mass_amu(symbol, mass_num)
 
     masses = [isotope_masses.get(i, 0.0) for i in range(n_atoms)] if isotope_masses else []
-    bond_lists = [list(pair) for pair in sorted(set(bonds))] if bonds else None
-    return "\n".join(out_lines) + "\n", bond_lists, masses, radical_unpaired
+    bond_lists = serialize_bonds(bonds) if bonds else None
+    return "\n".join(out_lines) + "\n", bond_lists, masses
 
 
 def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
-    normalized_sdf, sdf_bonds, isotope_masses, radical_unpaired = _normalize_sdf_and_extract_bonds(
-        sdf
-    )
+    normalized_sdf, sdf_bonds, isotope_masses = _normalize_sdf_and_extract_bonds(sdf)
     try:
         loaded = ase_read(StringIO(normalized_sdf), format="sdf")
     except (OSError, ValueError, IndexError, KeyError) as exc:
         raise ValueError(f"Could not read the PubChem 3D record for CID {cid}") from exc
-    if isinstance(loaded, list):
-        if not loaded:
-            raise ValueError(f"PubChem 3D record for CID {cid} is empty")
-        atoms = loaded[-1]
-    else:
-        atoms = loaded
+    atoms = (
+        loaded[-1]
+        if isinstance(loaded, list) and loaded
+        else (None if isinstance(loaded, list) else loaded)
+    )
     if atoms is None or len(atoms) == 0:
         raise ValueError(f"PubChem 3D record for CID {cid} is empty")
     if not np.all(np.isfinite(atoms.get_positions())):
         raise ValueError(f"PubChem 3D record for CID {cid} contains non-finite coordinates")
-    if isotope_masses and len(isotope_masses) == len(atoms):
-        cur_masses = atoms.get_masses()
-        for idx, iso_m in enumerate(isotope_masses):
-            if iso_m > 0.0:
-                cur_masses[idx] = iso_m
-        atoms.set_masses(cur_masses)
-    numbers = [int(number) for number in atoms.get_atomic_numbers()]
-    n_electrons = sum(numbers) - charge
-    if (
-        radical_unpaired is not None
-        and 0 <= radical_unpaired <= n_electrons
-        and (n_electrons - radical_unpaired) % 2 == 0
-    ):
-        mult = 1 + radical_unpaired
-        spin_inferred = False
-    else:
-        mult = multiplicity_from_electron_count(n_electrons)
-        spin_inferred = True
-    geom = Geometry(ase_atoms=atoms, charge=charge, mult=mult)
-    geom.info["spin_inferred"] = spin_inferred
+    apply_isotope_masses(atoms, masses=isotope_masses)
+    geom = Geometry(ase_atoms=atoms, charge=charge, mult=None)
     if sdf_bonds is not None:
         geom.info["bonds"] = sdf_bonds
     return geom
 
 
 def _stamp(geom: Geometry, *, cid: int, title: str, smiles: str, coordinates: str) -> None:
-    spin_inferred = bool(geom.info.get("spin_inferred", True))
     geom.info["source"] = "pubchem"
     geom.info["pubchem_cid"] = int(cid)
     geom.info["pubchem_title"] = title
     geom.info["coordinates"] = coordinates
-    geom.info["charge"] = int(geom.charge)
-    geom.info["spin"] = int(geom.mult)
-    geom.info["spin_inferred"] = spin_inferred
     if smiles:
         geom.info["smiles"] = smiles
 
@@ -335,13 +324,11 @@ def _get(session: requests.Session, url: str) -> requests.Response:
         url,
         session=session,
         retry_status_codes=_PUBCHEM_RETRY_STATUSES,
-        allow_redirects=False,
-        max_bytes=_MAX_PUBCHEM_BYTES,
+        allow_redirects=True,
+        context_label="PubChem",
     )
-    if response.status_code == 202:
-        raise ValueError("PubChem is still busy (HTTP 202) after retries")
     if 200 < response.status_code < 400:
-        raise ValueError(f"PubChem returned an unexpected status (HTTP {response.status_code})")
+        raise DownloadError(f"PubChem returned an unexpected status (HTTP {response.status_code})")
     return response
 
 
@@ -360,7 +347,8 @@ def _json_object(response: requests.Response) -> dict[str, Any]:
 def _raise_for_status(response: requests.Response, query: str) -> None:
     if response.status_code < 400:
         return
-    snippet = " ".join(response.text.split())[:240]
-    raise ValueError(
-        f"PubChem lookup failed for {query!r} (HTTP {response.status_code}): {snippet}"
-    )
+    snippet = " ".join(response.text.split())[:_ERROR_SNIPPET_LEN]
+    msg = f"PubChem lookup failed for {query!r} (HTTP {response.status_code}): {snippet}"
+    if response.status_code >= 500 or response.status_code in {408, 429}:
+        raise DownloadError(msg)
+    raise ValueError(msg)

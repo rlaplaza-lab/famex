@@ -1,33 +1,25 @@
-"""PET (UPET) Machine Learning Potential integration for ASE.
-
-This module implements integration with lab-cosmo's UPET universal interatomic
-potentials based on the Point Edge Transformer architecture.
-"""
+"""PET (UPET) Machine Learning Potential integration for ASE."""
 
 from __future__ import annotations
 
-import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from ase.calculators.calculator import all_changes
 
-from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL
+from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL, DEFAULT_PET_VERSION
 from famex.backends.dependencies import deps
-from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
-from famex.potentials._load_utils import (
-    load_backend_calculator,
-    validate_local_checkpoint_path,
-)
+from famex.backends.model_names import PET_SIZES, is_pet_checkpoint_spec, parse_pet_model_name
+from famex.potentials._load_utils import validate_local_checkpoint_path
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
-from famex.utils.hessian_ops import autograd_hessian_rows_from_forces, symmetrize_hessian
+from famex.utils.device import tensor_to_numpy
+from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
 from famex.utils.logging import get_famex_logger
-from famex.utils.ml_warnings import quiet_backend_loading
+from famex.utils.path_security import PathSecurityError, has_unsafe_components
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator
 
     from ase import Atoms
 
@@ -38,185 +30,141 @@ logger = get_famex_logger(__name__)
 def _math_attention_context() -> Iterator[None]:
     """Force math SDPA so CUDA second-order autograd can run."""
     deps.require("torch", purpose="PET Hessian math-attention context")
-    try:
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-    except ImportError:
-        import torch
-
-        with torch.backends.cuda.sdp_kernel(
-            enable_flash=False,
-            enable_math=True,
-            enable_mem_efficient=False,
-        ):
-            yield
-        return
+    from torch.nn.attention import SDPBackend, sdpa_kernel
 
     with sdpa_kernel([SDPBackend.MATH]):
         yield
-
-
-def parse_pet_model_name(model_name: str | None) -> tuple[str, str]:
-    """Parse FAMEX model_name into UPET model and version.
-
-    Supports optional version suffix: ``pet-mad-s@1.5.0`` → ``("pet-mad-s", "1.5.0")``.
-    """
-    if model_name is None:
-        return DEFAULT_PET_MODEL, "latest"
-    if "@" in model_name:
-        model, version = model_name.rsplit("@", 1)
-        return model, version
-    return model_name, "latest"
 
 
 class PETPotential(TorchSimBatchMixin, BasePotential):
     """ASE Calculator interface for UPET neural network potentials."""
 
     implemented_properties = ["energy", "forces", "hessian"]
+    _default_backend = BACKEND_PET
+    _default_model_name = DEFAULT_PET_MODEL
+    _use_delegated_calculate = True
+    _calculate_hessian_first = True
     _torchsim_wrapper_module = "metatomic_torchsim"
+    _extra_calc_attrs = ("_hessian_calc", "_exported_atomistic_model")
 
     def __init__(
         self,
         model_name: str | None = None,
-        device: str | None = None,
         model_path: str | None = None,
-        version: str = "latest",
-        charge: int | None = None,
-        mult: int | None = None,
-        default_charge: int = DEFAULT_CHARGE,
-        default_spin: int = DEFAULT_MULTIPLICITY,
+        version: str = DEFAULT_PET_VERSION,
         **kwargs: Any,
     ) -> None:
-        self._calc: Any | None = None
         self._hessian_calc: Any | None = None
         self._exported_atomistic_model: Any | None = None
-        self._init_torchsim_batch_state()
-        self.charge = charge
-        self.mult = mult
-        self.default_charge = int(default_charge)
-        self.default_spin = int(default_spin)
 
         if model_path is not None:
-            validate_local_checkpoint_path(model_path, must_exist=False, allow_absolute=True)
+            validate_local_checkpoint_path(model_path, must_exist=False)
         self.model_path = model_path
 
-        parsed_model, parsed_version = parse_pet_model_name(model_name)
-        if model_name is not None and "@" in model_name:
-            version = parsed_version
-        validate_local_checkpoint_path(parsed_model, must_exist=False, allow_absolute=True)
+        if (
+            self.model_path is None
+            and model_name is not None
+            and is_pet_checkpoint_spec(model_name, must_exist=False)
+        ):
+            stripped_model = model_name.strip()
+            validate_local_checkpoint_path(stripped_model, must_exist=False)
+            self.model_path = stripped_model
+            parsed_model = stripped_model
+        else:
+            parsed_model, parsed_version = parse_pet_model_name(model_name)
+            if model_name is not None and "@" in model_name:
+                version = parsed_version
+            if has_unsafe_components(parsed_model):
+                raise PathSecurityError(f"Unsafe model name: {parsed_model}")
+
+        if has_unsafe_components(version):
+            raise PathSecurityError(f"Unsafe model version: {version}")
         self.pet_model = parsed_model
         self.pet_version = version
-        if self.model_path is None and (
-            os.path.exists(self.pet_model) or os.path.islink(self.pet_model)
-        ):
-            validate_local_checkpoint_path(self.pet_model, must_exist=True, allow_absolute=True)
-            self.model_path = self.pet_model
 
-        super().__init__(
-            backend=BACKEND_PET,
-            model_name=model_name or DEFAULT_PET_MODEL,
-            device=device,
-            **kwargs,
+        super().__init__(model_name=model_name or DEFAULT_PET_MODEL, **kwargs)
+
+    def _resolve_model_path(self) -> str | None:
+        return (
+            validate_local_checkpoint_path(self.model_path, must_exist=True)
+            if self.model_path is not None
+            else None
         )
 
-    def reset(self) -> None:
-        super().reset()
-        reset_fn = getattr(self._hessian_calc, "reset", None)
-        if callable(reset_fn):
-            reset_fn()
-
     def _load_calculator(self) -> None:
-        """Load the UPET calculator implementation."""
         if self._calc is not None:
             return
-
-        if self.model_path is not None:
-            validate_local_checkpoint_path(self.model_path, must_exist=False, allow_absolute=True)
-        with load_backend_calculator(
-            BACKEND_PET,
-            self.pet_model,
-            self.model_path,
-            self.device,
-            show_model_info=False,
-        ):
+        resolved_path = self._resolve_model_path()
+        with self._load_context(label=self.model_path or self.pet_model):
             deps.require("torch", purpose="PET backend")
             deps.require(BACKEND_PET, purpose="PET backend")
-
             try:
                 from upet.ase import UPETCalculator
             except ImportError:
                 from upet.calculator import UPETCalculator
 
-            device = self.device
-            if self.model_path is not None:
-                self._calc = UPETCalculator(checkpoint_path=self.model_path, device=device)
+            if resolved_path is not None:
+                self._calc = UPETCalculator(checkpoint_path=resolved_path, device=self.device)
             else:
                 self._calc = UPETCalculator(
-                    model=self.pet_model,
-                    version=self.pet_version,
-                    device=device,
+                    model=self.pet_model, version=self.pet_version, device=self.device
                 )
 
     def _load_exported_atomistic_model(self) -> Any:
-        """Load the unscripted UPET AtomisticModel shared by Hessian and TorchSim."""
         if self._exported_atomistic_model is not None:
             return self._exported_atomistic_model
 
-        from upet._models import _get_upet_exported_atomistic_model
+        existing_model = getattr(self._calc, "_model", None) if self._calc is not None else None
+        if existing_model is not None and callable(getattr(existing_model, "parameters", None)):
+            for parameter in existing_model.parameters():
+                parameter.requires_grad_(False)
+            self._exported_atomistic_model = existing_model.eval()
+            return self._exported_atomistic_model
 
-        resolved_path = (
-            validate_local_checkpoint_path(self.model_path, must_exist=True, allow_absolute=True)
-            if self.model_path is not None
-            else None
-        )
-        with quiet_backend_loading(
-            BACKEND_PET,
-            self.pet_model,
-            resolved_path,
-            self.device,
-            show_model_info=False,
-        ):
+        resolved_path = self._resolve_model_path()
+        with self._load_context(label=self.model_path or self.pet_model):
+            from upet._models import _get_upet_exported_atomistic_model
+
             if resolved_path is not None:
                 model = _get_upet_exported_atomistic_model(checkpoint_path=resolved_path)
             else:
                 if "-" not in self.pet_model:
-                    msg = (
+                    raise ValueError(
                         f"Cannot infer PET model family and size from '{self.pet_model}' "
                         "(expected '<family>-<size>', e.g. 'pet-mad-s')."
                     )
-                    raise ValueError(msg)
-                base_model, size = self.pet_model.rsplit("-", 1)
-                if not base_model or not size:
-                    msg = f"Invalid PET model identifier '{self.pet_model}'"
-                    raise ValueError(msg)
-                model = _get_upet_exported_atomistic_model(
-                    model=base_model,
-                    size=size,
-                    version=self.pet_version,
-                )
-
+                parts = self.pet_model.rsplit("-", 1)
+                if len(parts) == 2 and parts[0] and parts[1].lower() in PET_SIZES:
+                    model = _get_upet_exported_atomistic_model(
+                        model=parts[0], size=parts[1], version=self.pet_version
+                    )
+                else:
+                    model = _get_upet_exported_atomistic_model(
+                        model=self.pet_model, version=self.pet_version
+                    )
             for parameter in model.parameters():
                 parameter.requires_grad_(False)
             self._exported_atomistic_model = model.eval()
         return self._exported_atomistic_model
 
     def _ensure_hessian_calculator(self) -> Any:
-        """Load an unscripted model; TorchScripted ASE path cannot second-differentiate."""
-        if self._hessian_calc is not None:
-            return self._hessian_calc
+        if self._hessian_calc is None:
+            from metatomic_ase import MetatomicCalculator
 
-        from metatomic_ase import MetatomicCalculator
-
-        model = self._load_exported_atomistic_model()
-        self._hessian_calc = MetatomicCalculator(
-            model,
-            device=self.device,
-            do_gradients_with_energy=False,
-        )
+            if self._calc is None and self._exported_atomistic_model is None:
+                self._require_calc()
+            self._hessian_calc = MetatomicCalculator(
+                self._load_exported_atomistic_model(),
+                device=self.device,
+                do_gradients_with_energy=False,
+            )
         return self._hessian_calc
 
     def _build_torchsim_model(self) -> Any:
         from metatomic_torchsim import MetatomicModel
 
+        if self._calc is None and self._exported_atomistic_model is None:
+            self._require_calc()
         return MetatomicModel(
             self._load_exported_atomistic_model(),
             device=self.device,
@@ -224,42 +172,14 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             compute_stress=False,
         )
 
-    def calculate(
-        self,
-        atoms: Atoms | None = None,
-        properties: Sequence[str] | None = None,
-        system_changes: Any = all_changes,
-    ) -> None:
-        """Calculate properties using the UPET calculator."""
-        props = list(properties) if properties is not None else ["energy", "forces"]
-        changes = all_changes if system_changes is None else system_changes
-        super().calculate(atoms, props, changes)
-
-        target = self._require_atoms()
-        self._prepare_atoms_charge_spin(target)
-        calc = self._require_calc()
-        ef_props = [p for p in props if p != "hessian"]
-        if ef_props:
-            calc.calculate(target, ef_props, changes)
-            self._record_results(target, **calc.results)
-        if "hessian" in props:
-            self.get_hessian(target)
-
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return the analytical Hessian (3N x 3N) in eV/Å²."""
-        if atoms is not None:
-            self.atoms = atoms
-        target = self._require_atoms()
-        self._prepare_atoms_charge_spin(target)
-        cached_hessian = self._get_cached_hessian(target)
-        if cached_hessian is not None:
-            return cached_hessian
-
-        return self._compute_hessian_with_fd_fallback(
-            target,
-            lambda: self._compute_analytical_hessian(target),
+        return self._get_hessian_with_fallback(
+            atoms,
+            self._compute_analytical_hessian,
             backend_label="PET",
             extra_exceptions=(ImportError,),
+            require_calc=(self._exported_atomistic_model is None),
         )
 
     def _compute_analytical_hessian(self, atoms: Atoms) -> np.ndarray:
@@ -269,23 +189,18 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
 
         hessian_calc = self._ensure_hessian_calculator()
         types, positions, cell, pbc = _ase_to_torch_data(
-            atoms=atoms,
-            dtype=hessian_calc._dtype,
-            device=hessian_calc._device,
+            atoms=atoms, dtype=hessian_calc._dtype, device=hessian_calc._device
         )
         positions = positions.clone().detach().requires_grad_(True)
-        system = System(types, positions, cell, pbc)
-        input_system = hessian_calc._nl_calculators.compute(systems=[system])[0]
+        input_system = hessian_calc._nl_calculators.compute(
+            systems=[System(types, positions, cell, pbc)]
+        )[0]
 
         for name, option in hessian_calc._model.requested_inputs(use_new_names=True).items():
             input_system.add_data(
                 name,
                 _get_ase_input(
-                    atoms,
-                    name,
-                    option,
-                    dtype=hessian_calc._dtype,
-                    device=hessian_calc._device,
+                    atoms, name, option, dtype=hessian_calc._dtype, device=hessian_calc._device
                 ),
             )
 
@@ -303,12 +218,12 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             )
             energy = predictions[hessian_calc._energy_key].block().values.sum()
             if energy.grad_fn is None:
-                msg = "PET energy has no autograd graph; cannot form an analytical Hessian"
-                raise RuntimeError(msg)
-
+                raise RuntimeError(
+                    "PET energy has no autograd graph; cannot form an analytical Hessian"
+                )
             forces = -torch.autograd.grad(energy, positions, create_graph=True, retain_graph=True)[
                 0
             ]
             rows = autograd_hessian_rows_from_forces(forces, positions)
-        hessian_np = np.asarray(torch.stack(rows).detach().cpu().numpy(), dtype=np.float64)
-        return symmetrize_hessian(hessian_np)
+        self._record_optional_energy_forces(atoms, energy, forces)
+        return tensor_to_numpy(torch.stack(rows))

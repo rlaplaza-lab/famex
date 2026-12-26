@@ -1,208 +1,108 @@
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from famex.io.geometry import Geometry, read_gaussian_input, read_geometry, write_geometry
 
 
 class TestGeometryInitialization:
-    def test_geometry_from_atoms_and_positions(self):
-        atoms = ["H", "H"]
-        positions = [[0, 0, 0], [0.74, 0, 0]]
+    @pytest.mark.parametrize(
+        ("kwargs", "expected_symbols", "expected_pos", "expected_cm"),
+        [
+            (
+                {"atoms": ["H", "H"], "positions": [[0, 0, 0], [0.74, 0, 0]]},
+                ["H", "H"],
+                [[0, 0, 0], [0.74, 0, 0]],
+                (0, 1),
+            ),
+            (
+                {"atoms": "HH", "positions": [[0, 0, 0], [0.74, 0, 0]]},
+                ["H", "H"],
+                [[0, 0, 0], [0.74, 0, 0]],
+                (0, 1),
+            ),
+            ({"atoms": "He", "positions": [[0, 0, 0]]}, ["He"], [[0, 0, 0]], (0, 1)),
+            (
+                {"atoms": "H2O", "positions": [[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]]},
+                ["H", "H", "O"],
+                [[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]],
+                (0, 1),
+            ),
+            (
+                {"atoms": ["H", "H"], "coords": [0, 0, 0, 0.74, 0, 0]},
+                ["H", "H"],
+                [[0, 0, 0], [0.74, 0, 0]],
+                (0, 1),
+            ),
+            (
+                {
+                    "atoms": ["H", "H"],
+                    "positions": [[0, 0, 0], [0.74, 0, 0]],
+                    "charge": 1,
+                    "mult": 2,
+                },
+                ["H", "H"],
+                [[0, 0, 0], [0.74, 0, 0]],
+                (1, 2),
+            ),
+            ({}, [], None, (0, 1)),
+        ],
+    )
+    def test_geometry_init_variants(self, kwargs, expected_symbols, expected_pos, expected_cm):
+        geom = Geometry(**kwargs)
+        assert list(geom.get_chemical_symbols()) == expected_symbols
+        assert (geom.charge, geom.mult) == expected_cm
+        if expected_pos is not None:
+            np.testing.assert_allclose(geom.get_positions(), expected_pos)
 
-        geom = Geometry(atoms=atoms, positions=positions)
-
-        assert len(geom) == 2
-        assert geom.charge == 0
-        assert geom.mult == 1
-
-    def test_geometry_from_atoms_string(self):
-        geom = Geometry(atoms="HH", positions=[[0, 0, 0], [0.74, 0, 0]])
-
-        assert len(geom) == 2
-        assert list(geom.get_chemical_symbols()) == ["H", "H"]
-
-        helium = Geometry(atoms="He", positions=[[0, 0, 0]])
-        assert list(helium.get_chemical_symbols()) == ["He"]
-
-        water = Geometry(atoms="H2O", positions=[[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]])
-        assert list(water.get_chemical_symbols()) == ["H", "H", "O"]
-
-    def test_geometry_from_coords_flat(self):
-        atoms = ["H", "H"]
-        coords = [0, 0, 0, 0.74, 0, 0]  # Flat array
-
-        geom = Geometry(atoms=atoms, coords=coords)
-
-        assert len(geom) == 2
-        positions = geom.get_positions()
-        assert positions.shape == (2, 3)
-
-    def test_geometry_from_ase_atoms(self, water_molecule):
-        atoms = water_molecule.copy()
-        atoms.info["charge"] = 1
-        atoms.info["spin"] = 2
-
-        geom = Geometry(ase_atoms=atoms)
-
-        assert len(geom) == len(atoms)
-        assert geom.charge == 1
-        assert geom.mult == 2
-
-    def test_geometry_with_charge_mult(self):
-        geom = Geometry(
-            atoms=["H", "H"],
-            positions=[[0, 0, 0], [0.74, 0, 0]],
-            charge=1,
-            mult=2,
-        )
-
-        assert geom.charge == 1
-        assert geom.mult == 2
-
-    def test_geometry_from_ase_atoms_extracts_charge_spin(self):
+    def test_geometry_from_ase_atoms_override_and_missing_coords(self):
         atoms = Atoms("H2")
-        atoms.info["charge"] = 1
-        atoms.info["spin"] = 3
-
-        geom = Geometry(ase_atoms=atoms)
-
-        assert geom.charge == 1
-        assert geom.mult == 3
-
-    def test_geometry_from_ase_atoms_with_constructor_override(self):
-        """Bug #4 regression: explicit charge=0 / mult=1 overrides atoms.info; None inherits info."""
-        atoms = Atoms("H2")
-        atoms.info["charge"] = 1
-        atoms.info["spin"] = 3
-
+        atoms.info.update({"charge": 1, "spin": 3})
         inherited = Geometry(ase_atoms=atoms)
-        assert inherited.charge == 1
-        assert inherited.mult == 3
+        assert (inherited.charge, inherited.mult) == (1, 3)
 
         overridden = Geometry(ase_atoms=atoms, charge=0, mult=1)
-        assert overridden.charge == 0
-        assert overridden.mult == 1
-        assert overridden._charge_explicit is True
-        assert overridden._mult_explicit is True
+        assert (overridden.charge, overridden.mult) == (0, 1)
+        assert overridden._charge_explicit is True and overridden._mult_explicit is True
 
-    def test_geometry_raises_error_without_coords_or_positions(self):
         with pytest.raises(ValueError, match="Must provide either"):
             Geometry(atoms=["H", "H"])
 
-    def test_geometry_empty_initialization(self):
-        geom = Geometry()
-
-        assert len(geom) == 0
-        assert geom.charge == 0
-        assert geom.mult == 1
-
 
 class TestGeometryProperties:
-    def test_coords3d_property(self):
-        geom = Geometry(
-            atoms=["H", "H"],
-            positions=[[0, 0, 0], [1, 0, 0]],
-        )
-
-        coords = geom.coords3d
-        assert coords.shape == (2, 3)
-        assert np.allclose(coords, [[0, 0, 0], [1, 0, 0]])
-
-    def test_coords3d_setter(self):
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
-
-        new_coords = np.array([[2, 0, 0], [3, 0, 0]])
-        geom.coords3d = new_coords
-
-        assert np.allclose(geom.get_positions(), new_coords)
-
-    def test_coords_property_flat(self):
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
-
-        coords = geom.coords
-        assert coords.shape == (6,)
-        assert np.allclose(coords, [0, 0, 0, 1, 0, 0])
-
-    def test_coords_setter(self):
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
-
-        flat_coords = [2, 0, 0, 3, 0, 0]
-        geom.coords = flat_coords
-
-        positions = geom.get_positions()
-        assert np.allclose(positions, [[2, 0, 0], [3, 0, 0]])
-
-    def test_energy_property_with_calculator(self):
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
-
-        # Mock calculator - ASE's get_potential_energy calls calc.calculate()
-        # then calc.get_potential_energy()
+    def test_coords_energy_and_forces_properties(self):
         from unittest.mock import MagicMock
 
-        mock_calc = MagicMock()
-        mock_calc.get_potential_energy.return_value = -1.0
-        mock_calc.calculate.return_value = None
+        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
+        assert geom.coords3d.shape == (2, 3) and np.allclose(geom.coords3d, [[0, 0, 0], [1, 0, 0]])
+        assert geom.coords.shape == (6,) and np.allclose(geom.coords, [0, 0, 0, 1, 0, 0])
 
-        geom.calc = mock_calc
+        geom.coords3d = np.array([[2, 0, 0], [3, 0, 0]])
+        assert np.allclose(geom.get_positions(), [[2, 0, 0], [3, 0, 0]])
+        geom.coords = [4, 0, 0, 5, 0, 0]
+        assert np.allclose(geom.get_positions(), [[4, 0, 0], [5, 0, 0]])
 
-        # Energy should come from calculator
-        energy = geom.energy
-        assert geom.calc is not None
-        assert energy == -1.0
-
-    def test_energy_property_without_calculator(self):
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
-
-        # No calculator, should return None
-        assert geom.energy is None
-
-        # Set energy directly
+        assert geom.energy is None and geom.get_forces() is None
         geom.energy = -2.0
         assert geom.energy == -2.0
 
-    def test_energy_property_propagates_calculator_error(self):
-        from unittest.mock import MagicMock
-
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
-
-        mock_calc = MagicMock()
-        mock_calc.get_potential_energy.side_effect = ValueError("Error")
-        mock_calc.calculate.return_value = None
-
-        geom.calc = mock_calc
-        geom.energy = -3.0
-
-        with pytest.raises(ValueError, match="Error"):
-            _ = geom.energy
-
-    def test_get_forces_with_calculator(self):
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
-
-        # Mock calculator - ASE's get_forces calls calc.calculate() then calc.get_forces()
-        from unittest.mock import MagicMock
-
         mock_forces = np.array([[0.1, 0, 0], [-0.1, 0, 0]])
         mock_calc = MagicMock()
+        mock_calc.get_potential_energy.return_value = -1.0
         mock_calc.get_forces.return_value = mock_forces
-        mock_calc.calculate.return_value = None
-
         geom.calc = mock_calc
+        assert geom.energy == -1.0 and np.allclose(geom.get_forces(), mock_forces)
+        with pytest.raises(ValueError, match="Cannot manually set energy"):
+            geom.energy = -3.0
 
-        forces = geom.get_forces()
-        assert geom.calc is not None
-        assert np.allclose(forces, mock_forces)
-
-    def test_get_forces_without_calculator(self):
-        geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]])
-
-        forces = geom.get_forces()
-        assert forces is None
+        mock_calc.get_potential_energy.side_effect = ValueError("Error")
+        with pytest.raises(ValueError, match="Error"):
+            _ = geom.energy
 
 
 class TestGeometryMethods:
@@ -263,10 +163,10 @@ class TestGeometryMethods:
             charge=0,
             mult=1,
         )
-        geom.info["atom_maps"] = [2, 1]
+        geom.info["atom_map"] = [2, 1]
         reordered = geom.reorder_atoms([1, 0])
         assert reordered.get_chemical_symbols() == ["C", "O"]
-        assert reordered.info["atom_maps"] == [1, 2]
+        assert reordered.info["atom_map"] == [1, 2]
         assert geom.get_chemical_symbols() == ["O", "C"]
 
 
@@ -276,88 +176,50 @@ class TestGeometryStringRepresentation:
 
         str_repr = str(geom)
         assert "Geometry" in str_repr
-        assert "2 atoms" in str_repr or "atoms" in str_repr
+        assert "2 atoms" in str_repr
         assert "charge=1" in str_repr
         assert "mult=2" in str_repr
 
 
 class TestReadGeometry:
-    def test_read_geometry_xyz(self, water_molecule, tmp_path):
-        atoms = water_molecule
-
+    @pytest.mark.parametrize("as_str", [True, False])
+    def test_read_geometry_xyz_str_and_path(self, water_molecule, tmp_path, as_str):
         test_file = tmp_path / "test.xyz"
-        atoms.write(str(test_file))
-
-        geom = read_geometry(str(test_file))
-
-        assert isinstance(geom, Geometry)
-        assert len(geom) == len(atoms)
-
-    def test_read_geometry_accepts_path(self, water_molecule, tmp_path):
-        test_file = tmp_path / "path_arg.xyz"
         water_molecule.write(str(test_file))
-        geom = read_geometry(test_file)
+        geom = read_geometry(str(test_file) if as_str else test_file)
         assert isinstance(geom, Geometry)
-        assert len(geom) == len(water_molecule)
+        assert list(geom.get_chemical_symbols()) == list(water_molecule.get_chemical_symbols())
+        np.testing.assert_allclose(geom.get_positions(), water_molecule.get_positions(), atol=1e-6)
 
     def test_read_geometry_multi_frame_defaults_to_last(self, tmp_path):
-        xyz_content = """2
-charge=0 spin=1
-H  0.0  0.0  0.0
-H  0.0  0.0  0.74
-2
-charge=1 spin=2
-H  0.0  0.0  0.0
-H  0.0  0.0  0.80
-"""
         test_file = tmp_path / "multi.xyz"
-        test_file.write_text(xyz_content, encoding="utf-8")
+        test_file.write_text(
+            "2\ncharge=0 spin=1\nH 0 0 0\nH 0 0 0.74\n2\ncharge=1 spin=2\nH 0 0 0\nH 0 0 0.80\n",
+            encoding="utf-8",
+        )
         geom = read_geometry(test_file)
-        assert isinstance(geom, Geometry)
-        assert geom.charge == 1
+        assert isinstance(geom, Geometry) and (geom.charge, geom.mult) == (1, 2)
+        np.testing.assert_allclose(geom.get_positions(), [[0, 0, 0], [0, 0, 0.80]], atol=1e-6)
 
     def test_read_geometry_nonexistent_file(self):
         with pytest.raises((FileNotFoundError, OSError)):
             read_geometry("nonexistent_file.xyz")
 
-    def test_read_geometry_xyz_with_metadata(self, water_molecule, tmp_path):
+    def test_write_and_read_geometry_xyz_metadata_roundtrip(self, water_molecule, tmp_path):
         geom_in = Geometry(ase_atoms=water_molecule.copy(), charge=1, mult=2)
-
-        test_file = tmp_path / "test.xyz"
-        write_geometry(geom_in, str(test_file))
-
-        geom = read_geometry(str(test_file))
-        assert isinstance(geom, Geometry)
-        assert geom.charge == 1
-        assert geom.mult == 2
-        assert geom.info["charge"] == 1
-        assert geom.info["spin"] == 2
+        out = tmp_path / "test.xyz"
+        write_geometry(geom_in, out)
+        loaded = read_geometry(str(out))
+        assert isinstance(loaded, Geometry)
+        assert (loaded.charge, loaded.mult) == (1, 2)
+        assert loaded.info["charge"] == 1 and loaded.info["spin"] == 2
+        np.testing.assert_allclose(
+            loaded.get_positions(), water_molecule.get_positions(), atol=1e-6
+        )
 
 
 class TestWriteGeometry:
-    def test_write_geometry_xyz(self):
-        geom = Geometry(
-            atoms=["H", "H"],
-            positions=[[0, 0, 0], [0.74, 0, 0]],
-            charge=1,
-            mult=2,
-        )
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".xyz", delete=False) as f:
-            temp_path = f.name
-
-        try:
-            write_geometry(geom, temp_path)
-
-            assert Path(temp_path).exists()
-
-            # Read it back
-            loaded = read_geometry(temp_path)
-            assert len(loaded) == len(geom)
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
-
-    def test_write_geometry_nested_path(self, tmp_path):
+    def test_write_geometry_nested_path(self, tmp_path: Path):
         geom = Geometry(
             atoms=["H", "H"],
             positions=[[0, 0, 0], [0.74, 0, 0]],
@@ -366,7 +228,10 @@ class TestWriteGeometry:
         )
         out = tmp_path / "nested" / "out.xyz"
         write_geometry(geom, out)
-        assert out.exists()
+        loaded = read_geometry(out)
+        assert isinstance(loaded, Geometry)
+        assert list(loaded.get_chemical_symbols()) == ["H", "H"]
+        np.testing.assert_allclose(loaded.get_positions(), geom.get_positions())
 
     def test_write_geometry_rejects_unsafe_path(self):
         geom = Geometry(
@@ -378,156 +243,75 @@ class TestWriteGeometry:
         with pytest.raises(ValueError, match="Unsafe output path"):
             write_geometry(geom, "../unsafe.xyz")
 
-    def test_write_geometry_ase_atoms(self, water_molecule):
+    def test_write_geometry_ase_atoms(self, water_molecule, tmp_path: Path):
         atoms = water_molecule.copy()
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".xyz", delete=False) as f:
-            temp_path = f.name
-
-        try:
-            write_geometry(atoms, temp_path)
-
-            assert Path(temp_path).exists()
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
+        out = tmp_path / "atoms.xyz"
+        write_geometry(atoms, out)
+        loaded = read_geometry(out)
+        assert isinstance(loaded, Geometry)
+        assert list(loaded.get_chemical_symbols()) == list(atoms.get_chemical_symbols())
+        np.testing.assert_allclose(loaded.get_positions(), atoms.get_positions())
 
 
 class TestReadGaussianInput:
-    def test_read_gaussian_input_minimize(self):
-        content = """# opt
+    @pytest.mark.parametrize(
+        ("content", "exp_job", "exp_cm", "exp_len"),
+        [
+            (
+                "# opt\n\nTitle\n\n0 1\nC 0 0 0\nH 1 0 0\nH 0 1 0\nH 0 0 1\n\n",
+                "minimize",
+                (0, 1),
+                4,
+            ),
+            ("# opt=ts\n\nTitle\n\n0 1\nH 0 0 0\nH 1 0 0\n\n", "transition_state", (0, 1), 2),
+            (
+                "# opt\n\ntitle line is not charge\n0 1\nH 0 0 0\nH 0 0 0.74\n",
+                "minimize",
+                (0, 1),
+                2,
+            ),
+            ("# opt\n\nTitle\n\n1 2\nH 0 0 0\nH 1 0 0\n\n", "minimize", (1, 2), 2),
+            (
+                "#p opt b3lyp/6-31g(d)\n\nReaction step title\n1 2\nstill title\n\n"
+                "-1 2\n6 0.0 0.0 0.0\n1 0.0 0.0 1.09\n\n",
+                "minimize",
+                (-1, 2),
+                2,
+            ),
+            (
+                "#p b3lyp/6-31g(d) opt=(saddle=1)\n\nTS job\n\n0 1\nH 0 0 0\nH 0 0 0.74\n\n",
+                "transition_state",
+                (0, 1),
+                2,
+            ),
+        ],
+    )
+    def test_read_gaussian_input_valid_variants(
+        self, tmp_path: Path, content: str, exp_job: str, exp_cm: tuple[int, int], exp_len: int
+    ):
+        gjf = tmp_path / "job.gjf"
+        gjf.write_text(content, encoding="utf-8")
+        geom, job_type = read_gaussian_input(gjf)
+        assert isinstance(geom, Geometry) and job_type == exp_job
+        assert (geom.charge, geom.mult, len(geom)) == (*exp_cm, exp_len)
 
-Title
+    @pytest.mark.parametrize(
+        ("content", "match"),
+        [
+            ("Title\n\n0 1\nH 0.0 0.0 0.0\n\n", "Route section"),
+            ("# opt\n\nTitle\n\n0 1\n\n", "No atomic coordinates"),
+            ("# opt\n\ntitle\n\n0 1\nH 0.0 0.0 0.0\nH bad_coord 0.0\n\n", "Malformed Gaussian"),
+        ],
+    )
+    def test_read_gaussian_input_errors(self, tmp_path: Path, content: str, match: str):
+        gjf = tmp_path / "bad.gjf"
+        gjf.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            read_gaussian_input(gjf)
 
-0 1
-C 0.0 0.0 0.0
-H 1.0 0.0 0.0
-H 0.0 1.0 0.0
-H 0.0 0.0 1.0
-
-"""
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".com", delete=False) as f:
-            temp_path = f.name
-            f.write(content)
-
-        try:
-            geom, job_type = read_gaussian_input(temp_path)
-
-            assert isinstance(geom, Geometry)
-            assert job_type == "minimize"
-            assert geom.charge == 0
-            assert geom.mult == 1
-            assert len(geom) == 4
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
-
-    def test_read_gaussian_input_transition_state(self):
-        content = """# opt=ts
-
-Title
-
-0 1
-H 0.0 0.0 0.0
-H 1.0 0.0 0.0
-
-"""
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".gjf", delete=False) as f:
-            temp_path = f.name
-            f.write(content)
-
-        try:
-            geom, job_type = read_gaussian_input(temp_path)
-
-            assert isinstance(geom, Geometry)
-            assert job_type == "transition_state"
-            assert len(geom) == 2
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
-
-    def test_read_gaussian_input_without_blank_after_title(self):
-        content = """# opt
-
-title line is not charge
-0 1
-H 0.0 0.0 0.0
-H 0.0 0.0 0.74
-"""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".gjf", delete=False) as f:
-            f.write(content)
-            temp_path = f.name
-
-        try:
-            geom, job_type = read_gaussian_input(temp_path)
-            assert job_type == "minimize"
-            assert geom.charge == 0
-            assert geom.mult == 1
-            assert len(geom) == 2
-        finally:
-            Path(temp_path).unlink()
-
-    def test_read_gaussian_input_with_charge_mult(self):
-        content = """# opt
-
-Title
-
-1 2
-H 0.0 0.0 0.0
-H 1.0 0.0 0.0
-
-"""
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".com", delete=False) as f:
-            temp_path = f.name
-            f.write(content)
-
-        try:
-            geom, job_type = read_gaussian_input(temp_path)
-
-            assert job_type == "minimize"
-            assert geom.charge == 1
-            assert geom.mult == 2
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
-
-    def test_read_gaussian_input_no_route_line(self):
-        content = """Title
-
-0 1
-H 0.0 0.0 0.0
-
-"""
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".com", delete=False) as f:
-            temp_path = f.name
-            f.write(content)
-
-        try:
-            with pytest.raises(ValueError, match="Route section"):
-                read_gaussian_input(temp_path)
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
-
-    def test_read_gaussian_input_no_coordinates(self):
-        content = """# opt
-
-Title
-
-0 1
-
-"""
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".com", delete=False) as f:
-            temp_path = f.name
-            f.write(content)
-
-        try:
-            with pytest.raises(ValueError, match="No atomic coordinates"):
-                read_gaussian_input(temp_path)
-        finally:
-            Path(temp_path).unlink(missing_ok=True)
-
-    def test_read_gaussian_input_multiline_route_opt_ts_freeze_and_trailing_text(self, tmp_path):
+    def test_read_gaussian_input_multiline_route_opt_ts_freeze_and_trailing_text(
+        self, tmp_path: Path
+    ):
         content = """#p b3lyp/6-31g(d)
 opt=(ts,calcfc,noeigen)
 
@@ -544,13 +328,14 @@ some trailing four words
 
         geom, job_type = read_gaussian_input(gjf)
         assert job_type == "transition_state"
-        assert geom.charge == -1
-        assert geom.mult == 2
+        assert (geom.charge, geom.mult) == (-1, 2)
         assert list(geom.get_chemical_symbols()) == ["C", "H"]
         assert np.allclose(geom.get_positions(), [[0.0, 0.0, 0.0], [0.0, 0.0, 1.09]])
+        assert len(geom.constraints) == 1 and isinstance(geom.constraints[0], FixAtoms)
+        assert list(geom.constraints[0].get_indices()) == [1]
 
     def test_structure_load_strips_whitespace_and_extra_suffixes(self, tmp_path):
-        from famex.io.structure_load import load_structure_or_smiles
+        from famex.io.reaction import load_structure_or_smiles
 
         xyz = tmp_path / "h2.xyz"
         xyz.write_text("2\n\nH 0 0 0\nH 0 0 0.74\n", encoding="utf-8")
@@ -561,47 +346,173 @@ some trailing four words
             with pytest.raises(ValueError, match="File not found"):
                 load_structure_or_smiles(missing)
 
-    def test_read_gaussian_input_multiline_title_and_atomic_numbers(self, tmp_path):
-        content = """#p opt b3lyp/6-31g(d)
+    def test_gaussian_route_word_boundary_and_extxyz_forces(self, tmp_path):
+        from famex.io.geometry import _classify_gaussian_route
+        from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
 
-Reaction step title
-1 2
-still part of title
+        assert (
+            _classify_gaussian_route("# b3lyp/def2svp polar=optrot", require_opt_route=False)
+            == "single_point"
+        )
 
--1 2
-6 0.0 0.0 0.0
-1 0.0 0.0 1.09
+        # _forces on Geometry must survive write/read round-trips.
+        extxyz = tmp_path / "forces_input.xyz"
+        extxyz.write_text(
+            '2\nProperties=species:S:1:pos:R:3 charge=2 spin=3 pbc="F F F"\n'
+            "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+            encoding="utf-8",
+        )
+        loaded = read_xyz_with_metadata(extxyz)
+        assert isinstance(loaded, Geometry)
+        assert (loaded.charge, loaded.mult) == (2, 3)
 
-"""
-        gjf = tmp_path / "atomic_nums.gjf"
-        gjf.write_text(content, encoding="utf-8")
+        loaded._forces = np.array([[0.1, -0.2, 0.3], [-0.1, 0.2, -0.3]])
+        out_xyz = tmp_path / "roundtrip_forces.xyz"
+        write_xyz_with_metadata(loaded, out_xyz)
+        reloaded = read_xyz_with_metadata(out_xyz)
+        assert isinstance(reloaded, Geometry) and reloaded._forces is not None
+        np.testing.assert_allclose(reloaded._forces, loaded._forces, atol=1e-8)
 
-        geom, job_type = read_gaussian_input(gjf)
-        assert job_type == "minimize"
-        assert geom.charge == -1
-        assert geom.mult == 2
-        assert list(geom.get_chemical_symbols()) == ["C", "H"]
-        assert np.allclose(geom.get_positions(), [[0.0, 0.0, 0.0], [0.0, 0.0, 1.09]])
-
-    def test_reorder_atoms_preserves_cell_pbc_arrays_and_deep_info(self):
+    def test_reorder_atoms_strips_cell_preserves_arrays_deep_info_and_rejects_pbc(self):
         cell = np.diag([10.0, 11.0, 12.0])
+        with pytest.raises(ValueError, match="non-periodic"):
+            Geometry(
+                atoms=["O", "H", "H"],
+                positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]],
+                cell=cell,
+                pbc=[True, False, True],
+            )
         geom = Geometry(
             atoms=["O", "H", "H"],
             positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]],
             charge=1,
             mult=2,
             cell=cell,
-            pbc=[True, False, True],
         )
+        np.testing.assert_allclose(geom.get_cell().array, 0.0, atol=1e-15)
         geom.set_tags([10, 20, 30])
         geom.info["nested"] = {"k": [1, 2]}
         geom.info["bonds"] = [[0, 1], [0, 2]]
+        geom.info["endpoint_map"] = [0, 1, 2]
 
         reordered = geom.reorder_atoms([2, 0, 1])
         assert list(reordered.get_chemical_symbols()) == ["H", "O", "H"]
-        assert np.allclose(reordered.get_cell().array, cell)
-        assert list(reordered.get_pbc()) == [True, False, True]
+        np.testing.assert_allclose(reordered.get_cell().array, 0.0, atol=1e-15)
+        assert not any(reordered.get_pbc())
         assert list(reordered.get_tags()) == [30, 10, 20]
         assert reordered.info["bonds"] == [[0, 1], [1, 2]]
+        assert "endpoint_map" not in reordered.info
         reordered.info["nested"]["k"].append(3)
         assert geom.info["nested"]["k"] == [1, 2]
+
+        # Post-init mutation to pbc=True must be rejected by copy() and reorder_atoms()
+        geom.set_pbc(True)
+        with pytest.raises(ValueError, match="non-periodic"):
+            geom.copy()
+        with pytest.raises(ValueError, match="non-periodic"):
+            geom.reorder_atoms([0, 1, 2])
+
+
+def test_geometry_write_xyz_preserves_metadata_and_unremappable_constraint_raises(
+    tmp_path: Path,
+) -> None:
+    from famex.io.xyz_io import read_xyz_with_metadata
+
+    geom = Geometry(
+        atoms=["O", "H", "H"],
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+        charge=-1,
+        mult=2,
+    )
+    out = tmp_path / "geom_fmt.xyz"
+    write_geometry(geom, str(out), format="xyz")
+    loaded = read_xyz_with_metadata(str(out))
+    assert isinstance(loaded, Atoms)
+    assert loaded.info["charge"] == -1 and loaded.info["spin"] == 2
+
+    class _OpaqueConstraint:
+        def adjust_positions(self, atoms: Atoms, _newpositions: np.ndarray) -> None:
+            _ = (atoms, _newpositions)
+
+        def adjust_forces(self, atoms: Atoms, forces: np.ndarray) -> None:
+            _ = (atoms, forces)
+
+        def copy(self) -> _OpaqueConstraint:
+            return _OpaqueConstraint()
+
+    geom.set_constraint(_OpaqueConstraint())
+    with pytest.raises(ValueError, match="Cannot remap constraint"):
+        geom.reorder_atoms([2, 1, 0])
+
+
+def test_geometry_reorder_atoms_remaps_fix_internals_and_harmonic_bond() -> None:
+    """Remap FixInternals (bonds, angles_deg) and HarmonicBondASEConstraint under ASE >= 3.26."""
+    from ase.constraints import FixInternals
+
+    from famex.constraints import HarmonicBondASEConstraint
+
+    geom = Geometry(
+        atoms=["O", "H", "H"],
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+    )
+    r01 = float(geom.get_distance(0, 1))
+    r02 = float(geom.get_distance(0, 2))
+    ang102 = float(geom.get_angle(1, 0, 2))
+
+    fix_int = FixInternals(bonds=[[r01, [0, 1]]], angles_deg=[[ang102, [1, 0, 2]]])
+    harm_bond = HarmonicBondASEConstraint(indices=[0, 2], r0=r02, k=4.0)
+    geom.set_constraint([harm_bond, fix_int])
+
+    reordered = geom.reorder_atoms([2, 0, 1])
+    assert reordered.get_chemical_symbols() == ["H", "O", "H"]
+    reordered_hb = next(
+        c for c in reordered.constraints if isinstance(c, HarmonicBondASEConstraint)
+    )
+    reordered_fi = next(c for c in reordered.constraints if isinstance(c, FixInternals))
+    assert list(reordered_hb.indices) == [1, 0]
+    assert reordered_hb.adjust_potential_energy(reordered) == pytest.approx(0.0, abs=1e-14)
+    fi_kwargs = reordered_fi.todict()["kwargs"]
+    assert fi_kwargs["bonds"][0][1] == [1, 2]
+    assert fi_kwargs["bonds"][0][0] == pytest.approx(r01)
+    assert fi_kwargs["angles_deg"][0][1] == [2, 1, 0]
+    assert fi_kwargs["angles_deg"][0][0] == pytest.approx(ang102)
+
+
+def test_read_gaussian_input_symbols_freeze_flags_title_and_higher_saddle(tmp_path: Path) -> None:
+    """Normalize lowercase symbols, honor -1 freeze flags, skip '1 2' title, reject saddle=2."""
+    from ase.constraints import FixAtoms
+
+    from famex.io.geometry import _parse_gaussian_input
+
+    gjf_min = tmp_path / "methane_frozen.gjf"
+    gjf_min.write_text(
+        "#p b3lyp/6-31g(d) opt\n\n1 2\n\n0 1\n"
+        "c  -1   0.000000   0.000000   0.000000\n"
+        "h   0   1.089000   0.000000   0.000000\n"
+        "h  -1  -0.363000   1.027000   0.000000\n"
+        "h   0  -0.363000  -0.513500   0.889400\n"
+        "h   0  -0.363000  -0.513500  -0.889400\n\n",
+        encoding="utf-8",
+    )
+    geom, job_type = read_gaussian_input(gjf_min)
+    assert job_type == "minimize"
+    assert (geom.charge, geom.mult) == (0, 1)
+    assert (geom.info["charge"], geom.info["spin"]) == (0, 1)
+    assert geom.get_chemical_symbols() == ["C", "H", "H", "H", "H"]
+    assert len(geom.constraints) == 1 and isinstance(geom.constraints[0], FixAtoms)
+    assert list(geom.constraints[0].get_indices()) == [0, 2]
+
+    gjf_saddle2 = tmp_path / "second_order_saddle.gjf"
+    gjf_saddle2.write_text(
+        "#p b3lyp/6-31g(d) opt=(saddle=2,calcfc)\n\nHigher-order saddle test\n\n0 1\n"
+        "O   0.000000   0.000000   0.000000\n"
+        "H   0.000000   0.757000   0.586000\n"
+        "H   0.000000  -0.757000   0.586000\n\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="saddle=2"):
+        read_gaussian_input(gjf_saddle2)
+    parsed_geom, non_opt_job = _parse_gaussian_input(gjf_saddle2, require_opt_route=False)
+    assert non_opt_job == "saddle_2"
+    loaded_geom = read_geometry(gjf_saddle2)
+    assert isinstance(loaded_geom, Geometry) and len(loaded_geom) == len(parsed_geom) == 3

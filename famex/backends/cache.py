@@ -1,89 +1,49 @@
-"""Unified caching utilities for FAMEX backends.
+"""In-memory bounded LRU calculator cache for FAMEX backends.
 
-This module provides both calculator instance caching and model file caching
-to avoid recreating calculators and re-downloading models on every run.
-
-Note: SO3LR calculators are excluded from caching due to internal state
-issues that cause "vmap got inconsistent sizes" errors when reused.
-This is a known limitation of the SO3LR backend's internal implementation.
-
-Thread safety: ``CalculatorCache``, ``ModelCache``, and the module-level
-singletons are not safe for concurrent ``get``/``put`` from multiple threads.
-Singleton creation is locked so only one instance is created. Parallel Hessian
-evaluation copies calculators instead of sharing this cache.
+Note: SO3LR calculators are excluded from caching due to internal JAX vmap
+state issues when reused across differing system sizes.
 """
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
-import re
-import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Generator, Iterable
-from pathlib import Path
+from collections.abc import Callable
 from typing import Any
-from weakref import WeakValueDictionary
 
-from famex.core.exceptions import DownloadError
-from famex.utils.device import BYTES_PER_GB, BYTES_PER_MB, normalize_device
-from famex.utils.hessian_ops import optional_int
-from famex.utils.logging import get_famex_logger
-from famex.utils.path_security import (
-    PathSecurityError,
-    atomic_write_bytes,
-    sanitize_filename,
-    validate_safe_path,
-)
+from famex.utils.device import is_cuda_device, normalize_device, release_cuda_cache
+from famex.utils.validation import optional_int
 
-logger = get_famex_logger(__name__)
-
-_cache_init_lock = threading.RLock()
-DEFAULT_MAX_MODEL_BYTES = 2 * BYTES_PER_GB  # 2 GiB
-_MAX_SAFE_MODEL_NAME_LEN = 128
-_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
+DEFAULT_CALCULATOR_CACHE_SIZE = 3
 
 
-def _open_readonly_nofollow(path: Path, *, binary: bool = True) -> Any:
-    """Open ``path`` read-only without following symlinks when ``O_NOFOLLOW`` is supported."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
-    mode = "rb" if binary else "r"
-    kwargs: dict[str, Any] = {} if binary else {"encoding": "utf-8"}
-    try:
-        return os.fdopen(fd, mode, **kwargs)
-    except Exception:
-        os.close(fd)
-        raise
+def _release_cuda_memory_if_needed(evicted: list[Any]) -> None:
+    """Drop strong references in ``evicted`` and release CUDA cache if any was on CUDA."""
+    had_cuda = any(is_cuda_device(getattr(calc, "device", None)) for calc in evicted)
+    evicted.clear()
+    if had_cuda:
+        release_cuda_cache(run_gc=True)
 
 
 class CalculatorCache:
-    """Bounded LRU calculator cache retaining strong references to active calculators."""
+    """Thread-safe bounded LRU calculator cache with per-key single-flight creation."""
 
-    def __init__(self, max_size: int = 10) -> None:
-        self.max_size = max_size
-        self._cache: WeakValueDictionary = WeakValueDictionary()
-        self._strong_refs: OrderedDict[str, Any] = OrderedDict()
-        self._access_order: dict[str, int] = {}
-        self._access_counter = 0
-
-    @staticmethod
-    def _normalize_key_device(device: str | None) -> str | None:
-        if device is None or not isinstance(device, str) or not device.strip():
-            return device
-        try:
-            return normalize_device(device)
-        except ValueError:
-            return device.strip().lower()
-
-    @staticmethod
-    def _should_retain_strong_ref(calculator: Any) -> bool:
-        return callable(getattr(calculator, "calculate", None)) or callable(
-            getattr(calculator, "get_potential_energy", None)
-        )
+    def __init__(self, max_size: int | None = None) -> None:
+        if max_size is None:
+            raw = os.environ.get("FAMEX_CALCULATOR_CACHE_SIZE")
+            parsed = optional_int(raw.strip()) if raw is not None else None
+            self.max_size = (
+                parsed if parsed is not None and parsed >= 0 else DEFAULT_CALCULATOR_CACHE_SIZE
+            )
+        else:
+            self.max_size = max(0, int(max_size))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[str, Any] = OrderedDict()
+        self._inflight_locks: dict[str, list[Any]] = {}
+        self._generation = 0
 
     def _generate_key(
         self,
@@ -92,20 +52,24 @@ class CalculatorCache:
         device: str | None,
         **kwargs: Any,
     ) -> str:
+        norm_device = device
+        if isinstance(device, str) and device.strip():
+            try:
+                norm_device = normalize_device(device)
+            except ValueError:
+                norm_device = device.strip().lower()
         params = {
-            "backend": backend.lower(),
+            "backend": backend.strip().lower(),
             "model_name": model_name,
-            "device": self._normalize_key_device(device),
+            "device": norm_device,
             **kwargs,
         }
         param_str = json.dumps(params, sort_keys=True, default=repr)
-        return hashlib.sha256(param_str.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(param_str.encode("utf-8")).hexdigest()
 
-    def _prune_access_order(self) -> None:
-        stale = [key for key in self._access_order if key not in self._cache]
-        for key in stale:
-            del self._access_order[key]
-            self._strong_refs.pop(key, None)
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
 
     def get(
         self,
@@ -114,18 +78,26 @@ class CalculatorCache:
         device: str | None,
         **kwargs: Any,
     ) -> Any | None:
-        self._prune_access_order()
         key = self._generate_key(backend, model_name, device, **kwargs)
-
-        calc = self._cache.get(key)
-        if calc is not None:
-            self._access_order[key] = self._access_counter
-            self._access_counter += 1
-            if key in self._strong_refs:
-                self._strong_refs.move_to_end(key)
+        with self._lock:
+            calc = self._entries.get(key)
+            if calc is not None:
+                self._entries.move_to_end(key)
             return calc
 
-        return None
+    def _put_locked(self, key: str, calculator: Any) -> list[Any]:
+        evicted: list[Any] = []
+        if self.max_size <= 0:
+            return evicted
+        if key in self._entries:
+            old = self._entries.pop(key)
+            if old is not calculator:
+                evicted.append(old)
+        while len(self._entries) >= self.max_size:
+            _, old_calc = self._entries.popitem(last=False)
+            evicted.append(old_calc)
+        self._entries[key] = calculator
+        return evicted
 
     def put(
         self,
@@ -135,777 +107,139 @@ class CalculatorCache:
         device: str | None,
         **kwargs: Any,
     ) -> str:
-        self._prune_access_order()
         key = self._generate_key(backend, model_name, device, **kwargs)
-
         if self.max_size <= 0:
             return key
-
-        while len(self._cache) >= self.max_size and key not in self._cache:
-            if not self._evict_oldest():
-                break
-
-        self._cache[key] = calculator
-        if self._should_retain_strong_ref(calculator):
-            self._strong_refs[key] = calculator
-            self._strong_refs.move_to_end(key)
-        else:
-            self._strong_refs.pop(key, None)
-        self._access_order[key] = self._access_counter
-        self._access_counter += 1
-
+        with self._lock:
+            evicted = self._put_locked(key, calculator)
+        if evicted:
+            _release_cuda_memory_if_needed(evicted)
         return key
 
-    def _evict_oldest(self) -> bool:
-        self._prune_access_order()
-        while self._access_order:
-            oldest_key = min(self._access_order, key=self._access_order.__getitem__)
-            self._access_order.pop(oldest_key, None)
-            self._strong_refs.pop(oldest_key, None)
-            if self._cache.pop(oldest_key, None) is not None:
-                return True
-        return False
+    def get_or_create(
+        self,
+        factory: Callable[[], Any],
+        backend: str,
+        model_name: str | None,
+        device: str | None,
+        **kwargs: Any,
+    ) -> Any:
+        """Return cached calculator or create it once under a per-key lock."""
+        if self.max_size <= 0:
+            return factory()
+        key = self._generate_key(backend, model_name, device, **kwargs)
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                return cached
+            entry = self._inflight_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._inflight_locks[key] = entry
+            entry[1] += 1
+            key_lock: threading.Lock = entry[0]
 
-    def evict_instance(self, calculator: Any) -> int:
-        self._prune_access_order()
-        matching_keys = [key for key, value in list(self._cache.items()) if value is calculator]
-        for key in matching_keys:
-            self._strong_refs.pop(key, None)
-            self._cache.pop(key, None)
-            self._access_order.pop(key, None)
-        return len(matching_keys)
+        evicted: list[Any] = []
+        try:
+            with key_lock:
+                with self._lock:
+                    cached = self._entries.get(key)
+                    if cached is not None:
+                        self._entries.move_to_end(key)
+                        return cached
+                    gen = self._generation
+                created = factory()
+                with self._lock:
+                    if self.max_size > 0 and self._generation == gen:
+                        evicted = self._put_locked(key, created)
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._inflight_locks.get(key) is entry:
+                    self._inflight_locks.pop(key, None)
+
+        if evicted:
+            _release_cuda_memory_if_needed(evicted)
+        return created
+
+    def evict_instance(self, calculator: Any, *, release_cuda: bool = False) -> int:
+        """Remove all cache entries holding ``calculator``; optionally flush CUDA cache."""
+        evicted: list[Any] = []
+        with self._lock:
+            matching = [k for k, v in self._entries.items() if v is calculator]
+            evicted.extend(self._entries.pop(k) for k in matching)
+        count = len(evicted)
+        if evicted and release_cuda:
+            _release_cuda_memory_if_needed(evicted)
+        return count
 
     def clear(self) -> None:
-        self._strong_refs.clear()
-        self._cache.clear()
-        self._access_order.clear()
-        self._access_counter = 0
+        with self._lock:
+            self._generation += 1
+            evicted = list(self._entries.values())
+            self._entries.clear()
+        if evicted:
+            _release_cuda_memory_if_needed(evicted)
 
 
-class ModelCache:
-    """Persistent model cache with version checking and integrity validation."""
-
-    def __init__(self, cache_dir: str | None = None) -> None:
-        if cache_dir is None:
-            cache_dir = str(Path.home() / ".famex" / "cache" / "models")
-
-        self.cache_dir: Path = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-
-        self.metadata_file = self.cache_dir / "metadata.json"
-        self._lock_file = self.cache_dir / ".metadata.lock"
-        self.metadata = self._load_metadata()
-
-    @contextlib.contextmanager
-    def _metadata_lock(self) -> Generator[None, None, None]:
-        """Acquire an advisory POSIX lock around metadata mutations when available."""
-        lock_fd: int | None = None
-        fcntl_mod: Any = None
-        try:
-            import fcntl as _fcntl
-
-            fcntl_mod = _fcntl
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            lock_fd = os.open(self._lock_file, flags, 0o600)
-            fcntl_mod.flock(lock_fd, fcntl_mod.LOCK_EX)
-        except (ImportError, OSError):
-            if lock_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(lock_fd)
-                lock_fd = None
-        try:
-            yield
-        finally:
-            if lock_fd is not None:
-                if fcntl_mod is not None:
-                    with contextlib.suppress(OSError):
-                        fcntl_mod.flock(lock_fd, fcntl_mod.LOCK_UN)
-                with contextlib.suppress(OSError):
-                    os.close(lock_fd)
-
-    def _atomic_write_bytes(self, target: Path, data: bytes) -> None:
-        """Atomically write bytes to ``target`` via a sibling temp file."""
-        atomic_write_bytes(target, data)
-
-    def _load_metadata(self) -> dict[str, Any]:
-        """Load cache metadata from file safely without following symlinks."""
-        if self.metadata_file.is_symlink():
-            logger.warning("Refusing to load symlinked cache metadata: %s", self.metadata_file)
-            return {}
-        if self.metadata_file.exists():
-            try:
-                with _open_readonly_nofollow(self.metadata_file, binary=False) as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        return data
-                    return {}
-            except (OSError, json.JSONDecodeError):
-                return {}
-        return {}
-
-    def _save_metadata(self) -> None:
-        """Save cache metadata to file atomically."""
-        if self.metadata_file.is_symlink():
-            logger.warning("Refusing to overwrite symlinked cache metadata: %s", self.metadata_file)
-            return
-        try:
-            payload = json.dumps(self.metadata, indent=2, default=str).encode("utf-8")
-            self._atomic_write_bytes(self.metadata_file, payload)
-        except (OSError, PathSecurityError) as e:
-            logger.warning("Could not save cache metadata: %s", e)
-
-    def _get_model_hash(self, model_name: str, model_url: str) -> str:
-        """Generate a hash for model identification."""
-        content = f"{model_name}:{model_url}"
-        return hashlib.sha256(content.encode()).hexdigest()[:16]
-
-    def _resolve_entry_path(
-        self, raw_filename: Any, *, resolved_cache_dir: Path | None = None
-    ) -> Path | None:
-        """Validate a metadata filename strictly and return its path within ``cache_dir``."""
-        if not isinstance(raw_filename, str) or not raw_filename:
-            return None
-        if Path(raw_filename).name != raw_filename or raw_filename in {
-            self.metadata_file.name,
-            self._lock_file.name,
-        }:
-            return None
-        try:
-            if sanitize_filename(raw_filename, allow_path_sep=False) != raw_filename:
-                return None
-            candidate = self.cache_dir / raw_filename
-            if candidate.is_symlink():
-                return None
-            base_resolved = (
-                self.cache_dir.resolve() if resolved_cache_dir is None else resolved_cache_dir
-            )
-            resolved = validate_safe_path(
-                raw_filename,
-                base_dir=base_resolved,
-                must_exist=False,
-                allow_absolute=False,
-            )
-        except PathSecurityError:
-            return None
-        if resolved.parent != base_resolved:
-            return None
-        return resolved
-
-    def _cached_path_from_entry(
-        self, entry: Any, *, resolved_cache_dir: Path | None = None
-    ) -> Path | None:
-        if not isinstance(entry, dict):
-            return None
-        return self._resolve_entry_path(
-            entry.get("filename"), resolved_cache_dir=resolved_cache_dir
-        )
-
-    def _prepare_target_filename(self, model_name: str, model_hash: str) -> tuple[str, Path]:
-        try:
-            safe_name = sanitize_filename(model_name, allow_path_sep=False)
-        except PathSecurityError as e:
-            raise ValueError(f"Invalid model name: {e}") from e
-        safe_name = safe_name[:_MAX_SAFE_MODEL_NAME_LEN].rstrip("._ ")
-        if not safe_name:
-            raise ValueError(f"Invalid model name: {model_name!r}")
-        filename = f"{safe_name}_{model_hash}.jpt"
-        cached_path = self._resolve_entry_path(filename)
-        if cached_path is None:
-            raise ValueError(f"Cannot create safe cache path for '{filename}'")
-        return filename, cached_path
-
-    def _delete_metadata_entries(
-        self,
-        model_hashes: Iterable[str],
-        *,
-        unlink_paths: Iterable[Path] = (),
-    ) -> None:
-        """Remove targeted metadata keys and optional files atomically under ``_metadata_lock``."""
-        hashes = set(model_hashes)
-        with self._metadata_lock():
-            for path in unlink_paths:
-                if not path.is_symlink():
-                    path.unlink(missing_ok=True)
-            disk_meta = self._load_metadata()
-            changed_on_disk = False
-            for model_hash in hashes:
-                if model_hash in disk_meta:
-                    del disk_meta[model_hash]
-                    changed_on_disk = True
-                self.metadata.pop(model_hash, None)
-            if disk_meta or self.metadata_file.exists():
-                self.metadata = disk_meta
-                if changed_on_disk:
-                    self._save_metadata()
-
-    def _record_cached_entry(
-        self,
-        *,
-        model_hash: str,
-        model_name: str,
-        model_url: str,
-        filename: str,
-        checksum: str,
-        size: int,
-    ) -> None:
-        from famex.io.http import redact_url_for_display
-
-        with self._metadata_lock():
-            disk_meta = self._load_metadata()
-            disk_meta[model_hash] = {
-                "model_name": model_name,
-                "model_url": redact_url_for_display(model_url),
-                "filename": filename,
-                "checksum": checksum,
-                "size": size,
-            }
-            self.metadata = disk_meta
-            self._save_metadata()
-
-    def get_cached_model(self, model_name: str, model_url: str) -> Path | None:
-        """Get cached model if available and valid."""
-        model_hash = self._get_model_hash(model_name, model_url)
-
-        if model_hash not in self.metadata:
-            disk_meta = self._load_metadata()
-            if model_hash in disk_meta:
-                self.metadata[model_hash] = disk_meta[model_hash]
-            else:
-                return None
-
-        cache_entry = self.metadata[model_hash]
-        cached_path = self._cached_path_from_entry(cache_entry)
-        if cached_path is None:
-            logger.warning(
-                "Cached model %s has unsafe filename in metadata; removing entry",
-                model_name,
-            )
-            self._delete_metadata_entries((model_hash,))
-            return None
-
-        if not cached_path.is_file():
-            self._delete_metadata_entries((model_hash,))
-            return None
-
-        checksum = cache_entry.get("checksum")
-        if (
-            not isinstance(checksum, str)
-            or not checksum
-            or not self._verify_checksum(cached_path, checksum)
-        ):
-            logger.warning(
-                "Cached model %s missing or failed checksum verification; evicting entry",
-                model_name,
-            )
-            self._delete_metadata_entries((model_hash,), unlink_paths=(cached_path,))
-            return None
-
-        logger.info("Using cached model: %s", cached_path)
-        return cached_path
-
-    def cache_model(self, model_name: str, model_url: str, model_data: bytes) -> Path:
-        """Cache a downloaded model payload atomically."""
-        return self.cache_model_stream(
-            model_name,
-            model_url,
-            (model_data,),
-            max_bytes=max(len(model_data), 1),
-            allow_empty=True,
-        )
-
-    def cache_model_stream(
-        self,
-        model_name: str,
-        model_url: str,
-        chunks: Iterable[bytes | bytearray],
-        *,
-        max_bytes: int = DEFAULT_MAX_MODEL_BYTES,
-        expected_sha256: str | None = None,
-        allow_empty: bool = False,
-    ) -> Path:
-        """Stream chunks directly into a sibling temp file, verify SHA-256, and atomically commit."""
-        model_hash = self._get_model_hash(model_name, model_url)
-        filename, cached_path = self._prepare_target_filename(model_name, model_hash)
-
-        if cached_path.is_symlink():
-            raise ValueError(f"Cannot write safe cache path: symlink detected at {cached_path}")
-
-        digest = hashlib.sha256()
-        total = 0
-        tmp_path: str | None = None
-        committed = False
-        try:
-            with tempfile.NamedTemporaryFile(
-                dir=self.cache_dir,
-                prefix=f".{filename[:160]}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = tmp_file.name
-                for raw_chunk in chunks:
-                    chunk_obj: Any = raw_chunk
-                    if not isinstance(chunk_obj, (bytes, bytearray)):
-                        raise DownloadError(
-                            f"Invalid chunk type while caching model {model_name}: "
-                            f"expected bytes, got {type(chunk_obj).__name__}"
-                        )
-                    chunk = bytes(chunk_obj)
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise DownloadError(
-                            f"Downloaded model {model_name} exceeds maximum allowed size "
-                            f"({max_bytes} bytes)"
-                        )
-                    digest.update(chunk)
-                    tmp_file.write(chunk)
-                tmp_file.flush()
-
-            if total == 0 and not allow_empty:
-                raise DownloadError(f"Downloaded empty payload for model {model_name}")
-
-            checksum = digest.hexdigest()
-            if expected_sha256 is not None and checksum != expected_sha256.lower():
-                raise DownloadError(
-                    f"Checksum mismatch for model {model_name}: "
-                    f"expected {expected_sha256.lower()}, got {checksum}"
-                )
-
-            from famex.io.http import redact_url_for_display
-
-            with self._metadata_lock():
-                if cached_path.is_symlink():
-                    raise ValueError(
-                        f"Cannot write safe cache path: symlink detected at {cached_path}"
-                    )
-                os.replace(tmp_path, cached_path)
-                committed = True
-                disk_meta = self._load_metadata()
-                disk_meta[model_hash] = {
-                    "model_name": model_name,
-                    "model_url": redact_url_for_display(model_url),
-                    "filename": filename,
-                    "checksum": checksum,
-                    "size": total,
-                }
-                self.metadata = disk_meta
-                self._save_metadata()
-        finally:
-            if tmp_path is not None and not committed:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-
-        logger.info("Cached model: %s", cached_path)
-        return cached_path
-
-    def verify_entries(self) -> list[dict[str, Any]]:
-        """Verify all metadata entries safely and return structured results."""
-        results: list[dict[str, Any]] = []
-        base_resolved = self.cache_dir.resolve()
-        for model_hash, entry in self.metadata.items():
-            if not isinstance(entry, dict):
-                results.append(
-                    {
-                        "model_hash": model_hash,
-                        "model_name": str(model_hash),
-                        "filename": None,
-                        "valid": False,
-                        "status": "invalid_metadata",
-                        "reason": "invalid metadata entry",
-                    }
-                )
-                continue
-
-            model_name = str(entry.get("model_name") or model_hash)
-            raw_filename = entry.get("filename")
-            cached_path = self._cached_path_from_entry(entry, resolved_cache_dir=base_resolved)
-            if cached_path is None:
-                results.append(
-                    {
-                        "model_hash": model_hash,
-                        "model_name": model_name,
-                        "filename": raw_filename,
-                        "valid": False,
-                        "status": "unsafe",
-                        "reason": "unsafe filename",
-                    }
-                )
-                continue
-
-            if not cached_path.is_file():
-                results.append(
-                    {
-                        "model_hash": model_hash,
-                        "model_name": model_name,
-                        "filename": raw_filename,
-                        "valid": False,
-                        "status": "missing",
-                        "reason": "missing file",
-                    }
-                )
-                continue
-
-            checksum = entry.get("checksum")
-            if not isinstance(checksum, str) or not checksum:
-                results.append(
-                    {
-                        "model_hash": model_hash,
-                        "model_name": model_name,
-                        "filename": raw_filename,
-                        "valid": False,
-                        "status": "invalid_metadata",
-                        "reason": "missing checksum",
-                    }
-                )
-                continue
-
-            if not self._verify_checksum(cached_path, checksum):
-                results.append(
-                    {
-                        "model_hash": model_hash,
-                        "model_name": model_name,
-                        "filename": raw_filename,
-                        "valid": False,
-                        "status": "corrupted",
-                        "reason": "checksum mismatch",
-                    }
-                )
-                continue
-
-            results.append(
-                {
-                    "model_hash": model_hash,
-                    "model_name": model_name,
-                    "filename": raw_filename,
-                    "valid": True,
-                    "status": "ok",
-                    "reason": None,
-                }
-            )
-        return results
-
-    def _verify_checksum(self, file_path: Path, expected_checksum: str) -> bool:
-        """Verify file checksum safely without following symlinks."""
-        if file_path.is_symlink():
-            return False
-        try:
-            digest = hashlib.sha256()
-            with _open_readonly_nofollow(file_path, binary=True) as f:
-                while True:
-                    chunk = f.read(BYTES_PER_MB)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-            return digest.hexdigest() == expected_checksum.lower()
-        except OSError:
-            return False
-
-    def clear_cache(self, model_name: str | None = None) -> int:
-        """Clear cache, optionally for a specific model."""
-        base_resolved = self.cache_dir.resolve()
-        if model_name is None:
-            with self._metadata_lock():
-                disk_meta = self._load_metadata()
-                disk_meta.update(self.metadata)
-                removed = len(disk_meta)
-                for entry in disk_meta.values():
-                    cached_path = self._cached_path_from_entry(
-                        entry, resolved_cache_dir=base_resolved
-                    )
-                    if (
-                        cached_path is not None
-                        and cached_path.is_file()
-                        and not cached_path.is_symlink()
-                    ):
-                        cached_path.unlink(missing_ok=True)
-                # Also sweep orphaned .jpt / .tmp files directly inside cache_dir
-                with contextlib.suppress(OSError):
-                    for child in self.cache_dir.iterdir():
-                        if (
-                            not child.is_symlink()
-                            and child.is_file()
-                            and child.suffix in {".jpt", ".tmp"}
-                        ):
-                            child.unlink(missing_ok=True)
-                self.metadata = {}
-                if self.metadata_file.exists() and not self.metadata_file.is_symlink():
-                    self.metadata_file.unlink(missing_ok=True)
-                return removed
-
-        with self._metadata_lock():
-            disk_meta = self._load_metadata()
-            combined_meta = {**disk_meta, **self.metadata}
-            to_remove = []
-            for model_hash, entry in combined_meta.items():
-                if isinstance(entry, dict) and entry.get("model_name") == model_name:
-                    cached_path = self._cached_path_from_entry(
-                        entry, resolved_cache_dir=base_resolved
-                    )
-                    if (
-                        cached_path is not None
-                        and cached_path.is_file()
-                        and not cached_path.is_symlink()
-                    ):
-                        cached_path.unlink(missing_ok=True)
-                    to_remove.append(model_hash)
-
-            changed_on_disk = False
-            for model_hash in to_remove:
-                if model_hash in disk_meta:
-                    del disk_meta[model_hash]
-                    changed_on_disk = True
-                self.metadata.pop(model_hash, None)
-            if disk_meta or self.metadata_file.exists():
-                self.metadata = disk_meta
-                if changed_on_disk:
-                    self._save_metadata()
-            return len(to_remove)
-
-    def get_cache_info(self) -> dict[str, Any]:
-        """Get information about cached models."""
-        total_size = 0
-        existing_models: list[dict[str, Any]] = []
-        base_resolved = self.cache_dir.resolve()
-
-        for entry in self.metadata.values():
-            cached_path = self._cached_path_from_entry(entry, resolved_cache_dir=base_resolved)
-            if cached_path is not None and cached_path.is_file() and isinstance(entry, dict):
-                raw_size = optional_int(entry.get("size", 0))
-                if raw_size is None or raw_size < 0:
-                    try:
-                        raw_size = int(cached_path.stat().st_size)
-                    except OSError:
-                        raw_size = 0
-                total_size += raw_size
-                existing_models.append(entry)
-
-        return {
-            "cache_dir": str(self.cache_dir),
-            "model_count": len(existing_models),
-            "total_size_mb": total_size / BYTES_PER_MB,
-            "models": existing_models,
-        }
+_calculator_cache = CalculatorCache()
 
 
-class UnifiedCache:
-    """Facade over the shared module-level calculator and model caches."""
-
-    def __init__(self) -> None:
-        self.calculator_cache = _get_calculator_cache()
-        self.model_cache = _get_model_cache()
-
-    def clear_all(self) -> None:
-        self.calculator_cache.clear()
-        self.model_cache.clear_cache()
-
-    def get_cache_info(self) -> dict[str, Any]:
-        return {
-            "calculator_cache": {
-                "size": len(self.calculator_cache._cache),
-                "max_size": self.calculator_cache.max_size,
-            },
-            "model_cache": self.model_cache.get_cache_info(),
-        }
-
-
-_calculator_cache: CalculatorCache | None = None
-_model_cache: ModelCache | None = None
-_unified_cache: UnifiedCache | None = None
-
-
-def _get_calculator_cache() -> CalculatorCache:
-    global _calculator_cache
-    if _calculator_cache is None:
-        with _cache_init_lock:
-            if _calculator_cache is None:
-                _calculator_cache = CalculatorCache()
+def get_calculator_cache() -> CalculatorCache:
+    """Return the shared in-memory :class:`CalculatorCache`."""
     return _calculator_cache
-
-
-def _get_model_cache() -> ModelCache:
-    global _model_cache
-    if _model_cache is None:
-        with _cache_init_lock:
-            if _model_cache is None:
-                _model_cache = ModelCache()
-    return _model_cache
-
-
-def _get_unified_cache() -> UnifiedCache:
-    global _unified_cache
-    if _unified_cache is None:
-        with _cache_init_lock:
-            if _unified_cache is None:
-                _unified_cache = UnifiedCache()
-    return _unified_cache
 
 
 def get_cached_calculator(
     backend: str,
-    model_name: str | None,
-    device: str | None,
+    model_name: str | None = None,
+    device: str | None = None,
     **kwargs: Any,
 ) -> Any | None:
-    """Get a cached calculator if available."""
-    cache = _get_calculator_cache()
-    return cache.get(backend, model_name, device, **kwargs)
+    """Return a cached calculator instance, or ``None`` if absent."""
+    return _calculator_cache.get(backend, model_name, device, **kwargs)
 
 
 def cache_calculator(
     calculator: Any,
     backend: str,
-    model_name: str | None,
-    device: str | None,
+    model_name: str | None = None,
+    device: str | None = None,
     **kwargs: Any,
 ) -> str:
-    """Cache a calculator."""
-    cache = _get_calculator_cache()
-    return cache.put(calculator, backend, model_name, device, **kwargs)
+    """Store a calculator instance in the shared LRU cache."""
+    return _calculator_cache.put(calculator, backend, model_name, device, **kwargs)
 
 
-def evict_cached_calculator(calculator: Any) -> int:
-    """Evict ``calculator`` from the global calculator cache if present."""
-    if _calculator_cache is None:
-        return 0
-    return _calculator_cache.evict_instance(calculator)
+def get_or_create_cached_calculator(
+    factory: Callable[[], Any],
+    backend: str,
+    model_name: str | None = None,
+    device: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Return a cached calculator or construct it once under a per-key lock."""
+    return _calculator_cache.get_or_create(factory, backend, model_name, device, **kwargs)
 
 
-def get_model_cache() -> ModelCache:
-    """Get the global model cache instance."""
-    return _get_model_cache()
-
-
-def _iter_response_chunks(response: Any, model_name: str, max_bytes: int) -> Iterable[bytes]:
-    """Yield byte chunks from ``response`` without extra full-payload copies."""
-    iter_content = getattr(response, "iter_content", None)
-    if callable(iter_content):
-        it = iter_content(chunk_size=BYTES_PER_MB)
-        if hasattr(it, "__iter__"):
-            streamed = False
-            for chunk in it:
-                if not isinstance(chunk, (bytes, bytearray)):
-                    raise DownloadError(
-                        f"Failed to download model {model_name}: "
-                        f"invalid stream chunk type {type(chunk).__name__}"
-                    )
-                streamed = True
-                if chunk:
-                    yield bytes(chunk)
-            if streamed:
-                return
-
-    raw_content = getattr(response, "content", None)
-    if not isinstance(raw_content, (bytes, bytearray)):
-        raise DownloadError(f"Failed to download model {model_name}: invalid payload")
-    if len(raw_content) > max_bytes:
-        raise DownloadError(
-            f"Downloaded model {model_name} exceeds maximum allowed size ({max_bytes} bytes)"
-        )
-    if raw_content:
-        yield bytes(raw_content)
-
-
-def download_and_cache_model(
-    model_name: str,
-    model_url: str,
-    *,
-    expected_sha256: str | None = None,
-    max_bytes: int = DEFAULT_MAX_MODEL_BYTES,
-) -> Path:
-    """Download and cache a model, using cache if available."""
-    from famex.io.http import (
-        get_https_with_redirects,
-        redact_url_for_display,
-        validate_https_public_url,
-    )
-
-    context_label = f"model '{model_name}'"
-    validate_https_public_url(model_url, context_label=context_label, is_redirect=False)
-
-    if max_bytes <= 0:
-        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
-
-    expected_digest: str | None = None
-    if expected_sha256 is not None:
-        stripped_sha = expected_sha256.strip()
-        if not _SHA256_RE.match(stripped_sha):
-            raise ValueError(
-                f"expected_sha256 must be a 64-character hex SHA-256 digest, got {expected_sha256!r}"
-            )
-        expected_digest = stripped_sha.lower()
-
-    cache = _get_model_cache()
-
-    cached_path = cache.get_cached_model(model_name, model_url)
-    if cached_path is not None:
-        if expected_digest is None or cache._verify_checksum(cached_path, expected_digest):
-            return cached_path
-        logger.warning(
-            "Cached model %s did not match expected SHA-256; re-downloading.",
-            model_name,
-        )
-        model_hash = cache._get_model_hash(model_name, model_url)
-        cache._delete_metadata_entries((model_hash,), unlink_paths=(cached_path,))
-
-    import requests
-
-    redacted_url = redact_url_for_display(model_url)
-    logger.info("Downloading model %s from %s", model_name, redacted_url)
-    response: Any | None = None
-    try:
-        response = get_https_with_redirects(
-            model_url,
-            max_bytes=max_bytes,
-            context_label=context_label,
-            stream=True,
-        )
-        response.raise_for_status()
-        status_code = getattr(response, "status_code", None)
-        if isinstance(status_code, int) and not (200 <= status_code < 300):
-            raise DownloadError(
-                f"Unexpected HTTP status {status_code} while downloading model {model_name}"
-            )
-
-        headers = getattr(response, "headers", None)
-        if headers is not None and hasattr(headers, "get"):
-            raw_len = headers.get("Content-Length") or headers.get("content-length")
-            if isinstance(raw_len, (int, str)):
-                try:
-                    content_length = int(raw_len)
-                except ValueError:
-                    content_length = None
-                if content_length is not None and content_length > max_bytes:
-                    raise DownloadError(
-                        f"Model {model_name} size ({content_length} bytes) exceeds limit "
-                        f"({max_bytes} bytes)"
-                    )
-
-        return cache.cache_model_stream(
-            model_name,
-            model_url,
-            _iter_response_chunks(response, model_name, max_bytes),
-            max_bytes=max_bytes,
-            expected_sha256=expected_digest,
-            allow_empty=False,
-        )
-    except DownloadError:
-        raise
-    except requests.RequestException as e:
-        logger.error("Failed to download model %s from %s: %s", model_name, redacted_url, e)
-        msg = f"Failed to download model {model_name}: {e}"
-        raise DownloadError(msg) from e
-    finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
-
-
-def get_unified_cache() -> UnifiedCache:
-    """Get the global unified cache instance."""
-    return _get_unified_cache()
+def evict_cached_calculator(calculator: Any, *, release_cuda: bool = False) -> int:
+    """Remove all cache entries holding ``calculator`` (pass ``release_cuda=True`` to flush VRAM)."""
+    return _calculator_cache.evict_instance(calculator, release_cuda=release_cuda)
 
 
 def clear_all_caches() -> None:
-    """Clear the module-level calculator/model caches via the unified facade."""
-    _get_unified_cache().clear_all()
+    """Clear the in-memory calculator cache."""
+    _calculator_cache.clear()
+
+
+__all__ = [
+    "DEFAULT_CALCULATOR_CACHE_SIZE",
+    "CalculatorCache",
+    "cache_calculator",
+    "clear_all_caches",
+    "evict_cached_calculator",
+    "get_cached_calculator",
+    "get_calculator_cache",
+    "get_or_create_cached_calculator",
+]

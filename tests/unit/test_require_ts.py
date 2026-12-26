@@ -8,70 +8,85 @@ from unittest.mock import MagicMock, patch
 import pytest
 from ase import Atoms
 
+from famex.core.exceptions import TSValidationError
 from famex.core.explorer import Explorer
 from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
 from famex.strategies.helpers import (
+    build_optimizer_kwargs,
     enforce_require_ts,
     resolve_require_ts,
-    strip_require_ts_from_optimizer_kwargs,
     ts_has_one_imaginary_mode,
 )
-from famex.strategies.ts import LocalTSStrategy
-from famex.strategies.ts_interpolate import MultiStructureTSGuessStrategy
+from famex.strategies.interpolate import MultiStructureTSGuessStrategy
+from famex.strategies.local import LocalTSStrategy
 
 
 def _water() -> Atoms:
     return Atoms("H2O", positions=[(0, 0, 0), (0.96, 0, 0), (-0.24, 0.93, 0)])
 
 
-class TestRequireTsHelpers:
-    def test_resolve_explicit_true_overrides_explorer(self) -> None:
-        explorer = MagicMock()
-        explorer.ts_kwargs = {"require_ts": False}
-        assert resolve_require_ts(True, explorer) is True
+def _run_local_ts_with_stubbed_freq(
+    atoms: Atoms,
+    freq: dict[str, Any],
+    *,
+    ts_kwargs: dict[str, Any] | None = None,
+    run_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    explorer = Explorer(
+        atoms, backend="mock", target="ts", strategy="local", ts_kwargs=ts_kwargs or {}
+    )
+    strategy = LocalTSStrategy(explorer)
+    with (
+        patch("famex.strategies.helpers._validate_ts_optimization_setup"),
+        patch(
+            "famex.strategies.helpers._run_local_optimization_pass",
+            return_value=([atoms], [1], [True], []),
+        ),
+        patch(
+            "famex.strategies.helpers._run_post_optimization_frequencies",
+            return_value=([freq], [None]),
+        ),
+    ):
+        return strategy.run([atoms], **(run_kwargs or {}))
 
-    def test_resolve_none_reads_explorer(self) -> None:
-        explorer = MagicMock()
+
+class TestRequireTsHelpers:
+    def test_resolve_require_ts(self) -> None:
+        explorer = MagicMock(ts_kwargs={"require_ts": False})
+        assert resolve_require_ts(True, explorer) is True
         explorer.ts_kwargs = {"require_ts": True}
         assert resolve_require_ts(None, explorer) is True
         explorer.ts_kwargs = {}
         assert resolve_require_ts(None, explorer) is False
 
-    def test_strip_require_ts_from_optimizer_kwargs(self) -> None:
-        kwargs = {"require_ts": True, "trust_radius": 0.02}
-        strip_require_ts_from_optimizer_kwargs(kwargs)
-        assert "require_ts" not in kwargs
-        assert kwargs["trust_radius"] == 0.02
+    @pytest.mark.parametrize(
+        ("freq", "expected"),
+        [
+            (None, False),
+            ({"is_ts": True}, True),
+            ({"n_imaginary_frequencies": 1}, True),
+            ({"n_imaginary_frequencies": 0}, False),
+            ({"n_imaginary_frequencies": 2}, False),
+            ({"is_ts": True, "n_imaginary_frequencies": 0}, False),
+            ({"is_ts": True, "n_imaginary_frequencies": 2}, False),
+            ({"ts_analysis": {"is_transition_state": True}}, True),
+            ({"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 0}}, False),
+        ],
+    )
+    def test_ts_has_one_imaginary_mode(self, freq, expected) -> None:
+        assert ts_has_one_imaginary_mode(freq) is expected
 
-    def test_ts_has_one_imaginary_mode(self) -> None:
-        assert ts_has_one_imaginary_mode(None) is False
-        assert ts_has_one_imaginary_mode({"is_ts": True}) is True
-        assert ts_has_one_imaginary_mode({"n_imaginary_frequencies": 1}) is True
-        assert ts_has_one_imaginary_mode({"n_imaginary_frequencies": 0}) is False
-        assert ts_has_one_imaginary_mode({"n_imaginary_frequencies": 2}) is False
-        assert ts_has_one_imaginary_mode({"is_ts": True, "n_imaginary_frequencies": 0}) is False
-        assert ts_has_one_imaginary_mode({"is_ts": True, "n_imaginary_frequencies": 2}) is False
-        assert ts_has_one_imaginary_mode({"ts_analysis": {"is_transition_state": True}}) is True
-        assert (
-            ts_has_one_imaginary_mode(
-                {"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 0}}
-            )
-            is False
-        )
-
-    def test_enforce_raises_when_not_saddle(self) -> None:
-        explorer = MagicMock()
-        with pytest.raises(RuntimeError, match="require_ts=True"):
+    def test_enforce_require_ts_cases(self) -> None:
+        with pytest.raises(TSValidationError, match="require_ts=True"):
             enforce_require_ts(
                 require_ts=True,
                 atoms=_water(),
-                explorer=explorer,
+                explorer=MagicMock(),
                 freq_analysis={"is_ts": False, "n_imaginary_frequencies": 0},
                 check_converged=True,
             )
 
-    def test_enforce_raises_when_not_converged(self) -> None:
-        with pytest.raises(RuntimeError, match="failed to converge"):
+        with pytest.raises(TSValidationError, match="failed to converge"):
             enforce_require_ts(
                 require_ts=True,
                 atoms=_water(),
@@ -80,24 +95,16 @@ class TestRequireTsHelpers:
                 check_converged=False,
             )
 
-    def test_enforce_noop_when_disabled(self) -> None:
         freq = {"is_ts": False}
         assert (
             enforce_require_ts(
-                require_ts=False,
-                atoms=_water(),
-                explorer=MagicMock(),
-                freq_analysis=freq,
+                require_ts=False, atoms=_water(), explorer=MagicMock(), freq_analysis=freq
             )
             is freq
         )
 
-    def test_enforce_computes_frequencies_when_missing(self) -> None:
         explorer = MagicMock()
-        explorer.calculate_frequencies.return_value = {
-            "is_ts": True,
-            "n_imaginary_frequencies": 1,
-        }
+        explorer.calculate_frequencies.return_value = {"is_ts": True, "n_imaginary_frequencies": 1}
         result = enforce_require_ts(
             require_ts=True,
             atoms=_water(),
@@ -106,117 +113,43 @@ class TestRequireTsHelpers:
             check_converged=True,
         )
         explorer.calculate_frequencies.assert_called_once()
-        assert result["is_ts"] is True
+        assert result is not None and result["is_ts"] is True
 
 
 class TestLocalTSRequireTs:
-    def test_raises_when_require_ts_and_not_saddle(self) -> None:
+    def test_raises_or_passes_based_on_require_ts_and_explorer_ts_kwargs(self) -> None:
         atoms = _water()
-        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
-        strategy = LocalTSStrategy(explorer)
-        fake_result: dict[str, Any] = {
-            "optimized_atoms": atoms,
-            "converged": True,
-            "strategy": "ts:local",
-            "steps_taken": 1,
-            "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 0},
-        }
-        with (
-            patch("famex.strategies.ts._validate_ts_optimization_setup"),
-            patch(
-                "famex.strategies.ts._run_local_optimization_common",
-                return_value=fake_result,
-            ),
-            pytest.raises(RuntimeError, match="require_ts=True"),
-        ):
-            strategy.run([atoms], require_ts=True)
+        not_saddle = {"is_ts": False, "n_imaginary_frequencies": 0}
 
-    def test_does_not_raise_when_allow_ts(self) -> None:
-        atoms = _water()
-        explorer = Explorer(atoms, backend="mock", target="ts", strategy="local")
-        strategy = LocalTSStrategy(explorer)
-        fake_result: dict[str, Any] = {
-            "optimized_atoms": atoms,
-            "converged": True,
-            "strategy": "ts:local",
-            "steps_taken": 1,
-            "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 0},
-        }
-        with (
-            patch("famex.strategies.ts._validate_ts_optimization_setup"),
-            patch(
-                "famex.strategies.ts._run_local_optimization_common",
-                return_value=fake_result,
-            ),
-        ):
-            result = strategy.run([atoms], require_ts=False)
-        assert result["optimized_atoms"] is atoms
+        with pytest.raises(TSValidationError, match="require_ts=True"):
+            _run_local_ts_with_stubbed_freq(atoms, not_saddle, run_kwargs={"require_ts": True})
 
-    def test_reads_require_ts_from_explorer_ts_kwargs(self) -> None:
-        atoms = _water()
-        explorer = Explorer(
-            atoms,
-            backend="mock",
-            target="ts",
-            strategy="local",
-            ts_kwargs={"require_ts": True},
+        res_ok = _run_local_ts_with_stubbed_freq(
+            atoms, not_saddle, run_kwargs={"require_ts": False}
         )
-        strategy = LocalTSStrategy(explorer)
-        fake_result: dict[str, Any] = {
-            "optimized_atoms": atoms,
-            "converged": True,
-            "strategy": "ts:local",
-            "steps_taken": 1,
-            "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 2},
-        }
-        with (
-            patch("famex.strategies.ts._validate_ts_optimization_setup"),
-            patch(
-                "famex.strategies.ts._run_local_optimization_common",
-                return_value=fake_result,
-            ),
-            pytest.raises(RuntimeError, match="require_ts=True"),
-        ):
-            strategy.run([atoms])
+        assert res_ok["optimized_atoms"] is atoms
+
+        with pytest.raises(TSValidationError, match="require_ts=True"):
+            _run_local_ts_with_stubbed_freq(
+                atoms,
+                {"is_ts": False, "n_imaginary_frequencies": 2},
+                ts_kwargs={"require_ts": True},
+            )
 
     def test_require_ts_stripped_from_optimizer_kwargs(self) -> None:
-        atoms = _water()
         explorer = Explorer(
-            atoms,
+            _water(),
             backend="mock",
             target="ts",
             strategy="local",
             ts_kwargs={"require_ts": True, "trust_radius": 0.02},
         )
-        strategy = LocalTSStrategy(explorer)
-        captured: dict[str, Any] = {}
-
-        def fake_run(**kwargs: Any) -> dict[str, Any]:
-            prepare = kwargs["prepare_optimizer_kwargs"]
-            captured["opt_kwargs"] = prepare("rfo", explorer)
-            return {
-                "optimized_atoms": atoms,
-                "converged": True,
-                "strategy": "ts:local",
-                "steps_taken": 1,
-                "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
-            }
-
-        with (
-            patch("famex.strategies.ts._validate_ts_optimization_setup"),
-            patch(
-                "famex.strategies.ts._run_local_optimization_common",
-                side_effect=lambda **kw: fake_run(**kw),
-            ),
-        ):
-            strategy.run([atoms], require_ts=True)
-
-        assert "require_ts" not in captured["opt_kwargs"]
-        assert captured["opt_kwargs"]["trust_radius"] == 0.02
+        opt_kwargs = build_optimizer_kwargs("rfo", explorer, target="ts")
+        assert "require_ts" not in opt_kwargs and opt_kwargs["trust_radius"] == 0.02
 
 
-class TestInterpolateInheritsRequireTs:
-    def test_interpolate_raises_via_local_ts(self) -> None:
+class TestMultiStructureRequireTs:
+    def test_interpolate_inherits_require_ts(self) -> None:
         reactant = _water()
         product = reactant.copy()
         product.positions[0, 0] += 0.1
@@ -227,34 +160,27 @@ class TestInterpolateInheritsRequireTs:
             strategy="interpolate",
             ts_kwargs={"require_ts": True},
         )
-        strategy = MultiStructureTSGuessStrategy(explorer)
-        fake_result: dict[str, Any] = {
-            "optimized_atoms": reactant,
-            "converged": True,
-            "strategy": "ts:local",
-            "steps_taken": 1,
-            "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 0},
-        }
-
         with (
             patch(
-                "famex.strategies.ts_interpolate.interpolate_and_preflight",
+                "famex.strategies.interpolate.interpolate_and_preflight",
                 return_value=[reactant, product],
             ),
-            patch("famex.strategies.ts_interpolate.PathManager") as mock_pm,
-            patch("famex.strategies.ts._validate_ts_optimization_setup"),
+            patch("famex.strategies.interpolate.PathManager") as mock_pm,
+            patch("famex.strategies.helpers._validate_ts_optimization_setup"),
             patch(
-                "famex.strategies.ts._run_local_optimization_common",
-                return_value=fake_result,
+                "famex.strategies.helpers._run_local_optimization_pass",
+                return_value=([reactant], [1], [True], []),
             ),
-            pytest.raises(RuntimeError, match="require_ts=True"),
+            patch(
+                "famex.strategies.helpers._run_post_optimization_frequencies",
+                return_value=([{"is_ts": False, "n_imaginary_frequencies": 0}], [None]),
+            ),
+            pytest.raises(TSValidationError, match="require_ts=True"),
         ):
             mock_pm.find_ts_guess.return_value = (reactant, 0)
-            strategy.run([reactant, product], npoints=3, steps=1)
+            MultiStructureTSGuessStrategy(explorer).run([reactant, product], npoints=3, steps=1)
 
-
-class TestGrowingStringRequireTs:
-    def test_growing_string_passes_require_ts_false_to_local_refine(self) -> None:
+    def test_growing_string_passes_require_ts_false_and_enforces_after_refinement(self) -> None:
         reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
         product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
         explorer = Explorer(
@@ -264,11 +190,10 @@ class TestGrowingStringRequireTs:
             strategy="growing_string",
             ts_kwargs={"require_ts": True},
         )
-        strategy = MultiStructureGrowingStringStrategy(explorer)
         captured_kwargs: list[dict[str, Any]] = []
 
-        def fake_local_run(*_args: Any, **kwargs: Any) -> dict[str, Any]:
-            captured_kwargs.append(dict(kwargs))
+        def _fake_local_ok(*_a: Any, **kw: Any) -> dict[str, Any]:
+            captured_kwargs.append(dict(kw))
             return {
                 "optimized_atoms": reactant,
                 "converged": True,
@@ -277,8 +202,11 @@ class TestGrowingStringRequireTs:
                 "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
             }
 
-        with patch.object(LocalTSStrategy, "run", side_effect=fake_local_run):
-            result = strategy.run(
+        with (
+            patch("famex.strategies.helpers._validate_ts_optimization_setup"),
+            patch.object(LocalTSStrategy, "run", side_effect=_fake_local_ok),
+        ):
+            result = MultiStructureGrowingStringStrategy(explorer).run(
                 [reactant, product],
                 npoints=4,
                 steps=2,
@@ -286,37 +214,25 @@ class TestGrowingStringRequireTs:
                 refine_ts=True,
                 require_ts=True,
             )
-
-        assert captured_kwargs
-        assert all(kw.get("require_ts") is False for kw in captured_kwargs)
+        assert captured_kwargs and all(kw.get("require_ts") is False for kw in captured_kwargs)
         assert result.get("is_ts") is True
 
-    def test_growing_string_raises_when_not_saddle_even_if_strings_not_met(self) -> None:
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-        explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
-        )
-        strategy = MultiStructureGrowingStringStrategy(explorer)
-
-        def fake_local_run(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {
-                "optimized_atoms": reactant,
-                "converged": True,
-                "strategy": "ts:local",
-                "steps_taken": 1,
-                "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 0},
-                "strings_met": False,
-            }
-
         with (
-            patch.object(LocalTSStrategy, "run", side_effect=fake_local_run),
-            pytest.raises(RuntimeError, match="require_ts=True"),
+            patch("famex.strategies.helpers._validate_ts_optimization_setup"),
+            patch.object(
+                LocalTSStrategy,
+                "run",
+                return_value={
+                    "optimized_atoms": reactant,
+                    "converged": True,
+                    "strategy": "ts:local",
+                    "steps_taken": 1,
+                    "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 0},
+                },
+            ),
+            pytest.raises(TSValidationError, match="require_ts=True"),
         ):
-            strategy.run(
+            MultiStructureGrowingStringStrategy(explorer).run(
                 [reactant, product],
                 npoints=4,
                 steps=2,

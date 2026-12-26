@@ -10,10 +10,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ase.io import read
-
 import famex
-from famex.analysis import ThermodynamicProperties
 
 HERE = Path(__file__).resolve().parent
 REACTANT = HERE / "example_files" / "A_C_A_B_A_C_reactant.xyz"
@@ -25,21 +22,23 @@ def _require_frequencies(frequency_analysis: Any) -> list[float]:
     )
     if not isinstance(frequencies, list) or not frequencies:
         raise SystemExit("Frequency analysis did not return finite frequencies")
-    if not all(isinstance(value, int | float) and math.isfinite(value) for value in frequencies):
+    if not all(
+        not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+        for value in frequencies
+    ):
         raise SystemExit("Frequency analysis did not return finite frequencies")
     return [float(value) for value in frequencies]
 
 
 def main() -> None:
-    atoms = read(REACTANT)
-    explorer = famex.Explorer(atoms=atoms, target="minima", strategy="local")
+    explorer = famex.Explorer.from_file(REACTANT, target="minima", strategy="local")
     result = explorer.run(fmax=0.05, steps=500, calculate_frequencies=True)
     optimized = result["optimized_atoms"]
     frequencies = _require_frequencies(result.get("frequency_analysis"))
     energy = float(optimized.get_potential_energy())
     converged = bool(result.get("converged"))
 
-    thermo = ThermodynamicProperties(
+    thermo = famex.ThermodynamicProperties(
         frequencies,
         optimized,
         temperature=298.15,

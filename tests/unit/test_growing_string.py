@@ -1,278 +1,214 @@
+"""Unit tests for the Growing String Method (DE-GSM) strategy."""
+
 from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.calculator import Calculator, all_changes
 
 from famex.core.explorer import Explorer
 from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
-from tests.constants import (
-    COMPREHENSIVE_STEPS,
-    DEFAULT_STEPS,
-    QUICK_STEPS_EXTENDED,
-    VERY_LOOSE_FMAX,
-)
-from tests.helpers import QuadraticCalculator
+from famex.strategies.local import LocalMinimaStrategy, LocalTSStrategy
+from tests.constants import QUICK_STEPS_EXTENDED, VERY_LOOSE_FMAX
+from tests.helpers import ConstantForceCalculator, QuadraticCalculator
+
+
+def _h2_pair(r_start: float = 0.7, r_end: float = 1.5) -> tuple[Atoms, Atoms]:
+    return (
+        Atoms("H2", positions=[(0.0, 0.0, 0.0), (r_start, 0.0, 0.0)]),
+        Atoms("H2", positions=[(0.0, 0.0, 0.0), (r_end, 0.0, 0.0)]),
+    )
+
+
+def _bare_string(max_nodes: int = 9) -> MultiStructureGrowingStringStrategy:
+    """Strategy object with string geometry only; no explorer or calculator."""
+    gsm = MultiStructureGrowingStringStrategy(explorer=None)
+    gsm.max_nodes = max_nodes
+    gsm.sk = 1.0 / max(max_nodes - 1, 1)
+    gsm._perp_max_step = 0.05
+    return gsm
 
 
 class TestGrowingStringMethod:
-    def test_growing_string_basic(self):
-        # Create simple reactant and product structures (H2 molecule)
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-
-        # Create explorer with mock backend
+    def test_growing_string_basic_full_growth_and_convergence(self):
+        """Regression (Bug 1.1 & 1.2): grows full string on >0.70 Å path and converges."""
+        reactant, product = _h2_pair(0.7, 1.8)
         explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
+            [reactant, product], backend="mock", target="ts", strategy="growing_string"
         )
-
-        # Run growing string method
         result = explorer.run(
-            npoints=10,
+            npoints=8,
             fmax=VERY_LOOSE_FMAX,
-            steps=DEFAULT_STEPS,
+            steps=30,
             step_size=0.1,
-            optimize_endpoints=False,  # Skip endpoint optimization for speed
-            refine_ts=False,  # Skip TS refinement for speed
-        )
-
-        # Verify result structure
-        assert isinstance(result, dict)
-        assert "optimized_atoms" in result
-        assert "trajectory" in result
-        assert "converged" in result
-        assert "strategy" in result
-        assert "forward_string" in result
-        assert "backward_string" in result
-
-        # Verify strategy name
-        assert result["strategy"] == "ts:growing_string"
-
-        # Verify trajectory is a list
-        assert isinstance(result["trajectory"], list)
-        assert len(result["trajectory"]) >= 2
-
-        # Verify forward and backward strings
-        assert isinstance(result["forward_string"], list)
-        assert isinstance(result["backward_string"], list)
-        assert len(result["forward_string"]) >= 1
-        assert len(result["backward_string"]) >= 1
-
-        # Verify optimized_atoms is an Atoms object
-        assert isinstance(result["optimized_atoms"], Atoms)
-
-    def test_growing_string_requires_two_atoms(self):
-        single_atoms = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        explorer = Explorer(single_atoms, backend="mock", target="ts", strategy="growing_string")
-
-        # Should raise ValueError for single Atoms
-        # BaseStrategy validates first, so error message is from BaseStrategy
-        with pytest.raises(ValueError, match=r"requires multiple structures.*at least 2"):
-            explorer.run()
-
-        # Should raise ValueError for more than two Atoms
-        # Growing string strategy validates for exactly 2 after BaseStrategy check passes
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-        intermediate = Atoms("H2", positions=[(0, 0, 0), (1.0, 0, 0)])
-
-        explorer_multi = Explorer(
-            [reactant, intermediate, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
-        )
-        # With 3 atoms, BaseStrategy check passes, so we get the specific growing_string error
-        with pytest.raises(ValueError, match="exactly 2 Atoms objects"):
-            explorer_multi.run()
-
-    def test_growing_string_with_ts_refinement_fails(self):
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-
-        explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
-        )
-
-        # Mock backend doesn't support TS optimization, so this should fail
-        with pytest.raises(ValueError, match="not suitable for transition state"):
-            explorer.run(
-                npoints=8,
-                fmax=VERY_LOOSE_FMAX,
-                steps=QUICK_STEPS_EXTENDED,
-                optimize_endpoints=False,
-                refine_ts=True,  # This will fail with mock backend
-            )
-
-    def test_growing_string_strategy_registration(self):
-        # Create reactant and product
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-
-        explorer = Explorer([reactant, product], backend="mock")
-
-        # List all strategies and verify growing_string is present
-        all_strategies = explorer.list_strategies()
-        assert "ts:growing_string" in all_strategies
-        assert "growing_string" in all_strategies
-        assert "gsm" in all_strategies
-
-        # Verify it's registered as multi-structure strategy for TS
-        assert all_strategies["ts:growing_string"]["type"] == "multi-structure"
-        assert "growing string" in all_strategies["ts:growing_string"]["description"].lower()
-
-    def test_growing_string_limits_and_thresholds(self):
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-
-        explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
-        )
-        result = explorer.run(
-            npoints=10,
-            fmax=VERY_LOOSE_FMAX,
-            steps=COMPREHENSIVE_STEPS,
+            distance_threshold=0.05,
             optimize_endpoints=False,
             refine_ts=False,
         )
 
-        # Total images should not exceed npoints
-        total_images = len(result["forward_string"]) + len(result["backward_string"])
-        assert total_images <= 10
-        assert len(result["trajectory"]) >= 2
+        assert result["strategy"] == "ts:growing_string"
+        assert isinstance(result["optimized_atoms"], Atoms)
+        assert len(result["trajectory"]) == 8
+        assert len(result["forward_string"]) >= 1 and len(result["backward_string"]) >= 1
+        assert result["strings_met"] is True
+        assert result["converged"] is True
 
-
-def _bare_string() -> MultiStructureGrowingStringStrategy:
-    """Strategy object with string geometry only; no explorer or calculator."""
-    gsm = MultiStructureGrowingStringStrategy.__new__(MultiStructureGrowingStringStrategy)
-    gsm.explorer = None
-    gsm.max_nodes = 9
-    gsm.sk = 1.0 / (gsm.max_nodes - 1)
-    gsm.all_energies = []
-    gsm.all_forces = []
-    return gsm
-
-
-class TestGrowingStringGeometry:
-    def test_rf_refreshed_after_left_insert_before_right_growth(self):
-        """After left growth, right growth must use the updated rf index."""
-        left = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-        mid = Atoms("H", positions=[[5.0, 0.0, 0.0]])
-        right = Atoms("H", positions=[[10.0, 0.0, 0.0]])
-        gsm = _bare_string()
-        gsm.left_string = [left]
-        gsm.right_string = [right, mid]
-        gsm._set_images_from_strings()
-        # images: [left(0), mid(1), right(2)]; lf=0, rf=1
-
-        stale_rf = gsm.rf_ind
-        gsm.left_string.append(gsm.get_new_image(gsm.lf_ind))
-        gsm._set_images_from_strings()
-        refreshed_rf = gsm.rf_ind
-        assert refreshed_rf == stale_rf + 1
-
-        # Growing from stale rf would step from the new left frontier (wrong side).
-        wrong = gsm.get_new_image(stale_rf)
-        correct = gsm.get_new_image(refreshed_rf)
-        assert float(wrong.positions[0, 0]) < float(correct.positions[0, 0])
-
-    def test_right_frontier_advances_away_from_the_product(self):
-        reactant = Atoms("H3", positions=[[0.0, 0.0, 0.0], [0.9, 0.2, 0.0], [1.6, 0.8, 0.1]])
-        product = Atoms("H3", positions=[[0.2, 1.5, 0.0], [1.1, 1.6, 0.2], [2.0, 1.2, 0.4]])
-        gsm = _bare_string()
-        gsm.left_string = [reactant]
-        gsm.right_string = [product]
-        gsm._set_images_from_strings()
-
-        gsm.left_string.append(gsm.get_new_image(gsm.lf_ind))
-        gsm._set_images_from_strings()
-        gsm.right_string.append(gsm.get_new_image(gsm.rf_ind))
-        gsm._set_images_from_strings()
-        first_right = gsm.right_string[-1]
-        gsm.right_string.append(gsm.get_new_image(gsm.rf_ind))
-        gsm._set_images_from_strings()
-        newest = gsm.right_string[-1]
-        product_node = gsm.right_string[0]
-
-        newest_gap = float(np.linalg.norm(newest.positions - product_node.positions))
-        first_gap = float(np.linalg.norm(first_right.positions - product_node.positions))
-        assert newest_gap > first_gap
-
-        assert gsm.images[gsm.rf_ind] is newest
-        frontier_gap = float(
-            np.linalg.norm(gsm.left_string[-1].positions - gsm.right_string[-1].positions)
-        )
-        product_gap = float(
-            np.linalg.norm(gsm.left_string[-1].positions - gsm.right_string[0].positions)
-        )
-        neighbor_gap = float(
-            np.linalg.norm(gsm.images[gsm.lf_ind].positions - gsm.images[gsm.rf_ind].positions)
-        )
-        assert frontier_gap == pytest.approx(neighbor_gap)
-        assert frontier_gap < product_gap
-
-    def test_interior_tangent_blends_both_chords_at_equal_energy_drops(self):
-        gsm = _bare_string()
-        reactant = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-        left = Atoms("H", positions=[[1.0, 0.0, 0.0]])
-        middle = Atoms("H", positions=[[1.0, 1.0, 0.0]])
-        right = Atoms("H", positions=[[2.0, 1.0, 0.0]])
-        product = Atoms("H", positions=[[3.0, 0.0, 0.0]])
-        gsm.left_string = [reactant, left, middle]
-        gsm.right_string = [product, right]
-        gsm._set_images_from_strings()
-        gsm.all_energies = [[0.0, 1.0, 0.0, 0.0, 0.0]]
-
-        tangent = gsm.get_tangent(1)
-        v_prev = (left.positions - reactant.positions).ravel()
-        v_next = (middle.positions - left.positions).ravel()
-        expected = v_prev + v_next
-        expected = expected / np.linalg.norm(expected)
-        assert tangent == pytest.approx(expected)
-        crossed = v_next - v_prev
-        crossed = crossed / np.linalg.norm(crossed)
-        assert abs(float(np.dot(tangent, crossed))) < 0.2
-
-    def test_reparametrization_anchors_the_product_end(self):
-        gsm = _bare_string()
-        gsm.max_nodes = 11
-        gsm.sk = 1.0 / (gsm.max_nodes - 1)
-        reactant = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-        left = Atoms("H", positions=[[1.0, 0.0, 0.0]])
-        right = Atoms("H", positions=[[8.0, 0.0, 0.0]])
-        product = Atoms("H", positions=[[10.0, 0.0, 0.0]])
-        gsm.left_string = [reactant, left]
-        gsm.right_string = [product, right]
-        gsm._set_images_from_strings()
-
-        assert list(gsm.full_string_image_inds) == [0, 1, 9, 10]
-        gsm.reparam_cart(gsm.sk * gsm.full_string_image_inds)
-
-        assert float(left.positions[0, 0]) == pytest.approx(1.0, abs=1e-6)
-        assert float(right.positions[0, 0]) == pytest.approx(9.0, abs=1e-6)
-        assert float(product.positions[0, 0]) == pytest.approx(10.0)
-
-    def test_none_numeric_kwargs_and_local_keys_preserved(self):
-        from unittest.mock import patch
-
-        from famex.strategies.ts import LocalTSStrategy
-
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+    def test_perp_thresh_defaults_to_fmax_preventing_deadlock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Regression (Bug 1.2): fmax > 0.05 must not deadlock at 6 nodes due to 0.05 perp_thresh."""
+        reactant, product = _h2_pair(0.7, 1.5)
         explorer = Explorer(
             [reactant, product],
             backend="mock",
             target="ts",
             strategy="growing_string",
+            symmetry=False,
+        )
+        # Constant perpendicular force of 0.25 eV/Å: exceeds 0.05, but is below fmax=0.5.
+        calc = ConstantForceCalculator([[0.0, 0.25, 0.0], [0.0, 0.25, 0.0]])
+        monkeypatch.setattr(
+            explorer,
+            "_create_and_attach_calculator",
+            lambda atoms, **_kw: setattr(atoms, "calc", calc) or calc,
+        )
+        strategy = MultiStructureGrowingStringStrategy(explorer)
+        result = strategy.run(
+            [reactant, product],
+            npoints=8,
+            fmax=0.5,
+            steps=15,
+            optimize_endpoints=False,
+            refine_ts=False,
+        )
+        assert len(result["trajectory"]) == 8
+        assert result["strings_met"] is True
+        assert result["converged"] is True
+
+    def test_optimize_endpoints_forwards_verbose(self):
+        """Regression (Bug 1.6): verbose is forwarded to endpoint LocalMinimaStrategy."""
+        reactant, product = _h2_pair()
+        explorer = Explorer(
+            [reactant, product], backend="mock", target="ts", strategy="growing_string", verbose=0
+        )
+        seen_verbose: list[int | None] = []
+        orig_run = LocalMinimaStrategy.run
+
+        def _spy_minima_run(self, atoms_list, **kwargs):
+            seen_verbose.append(kwargs.get("verbose"))
+            return orig_run(self, atoms_list, **kwargs)
+
+        with patch.object(LocalMinimaStrategy, "run", _spy_minima_run):
+            MultiStructureGrowingStringStrategy(explorer).run(
+                [reactant, product],
+                npoints=4,
+                steps=1,
+                optimize_endpoints=True,
+                refine_ts=False,
+                verbose=0,
+            )
+        assert seen_verbose == [0]
+
+    def test_growing_string_validation_and_mock_refinement_rejected(self):
+        reactant, product = _h2_pair()
+        with pytest.raises(ValueError, match=r"requires multiple structures.*at least 2"):
+            Explorer(reactant, backend="mock", target="ts", strategy="growing_string").run()
+
+        mid = Atoms("H2", positions=[(0, 0, 0), (1.0, 0, 0)])
+        with pytest.raises(ValueError, match="exactly 2 Atoms objects"):
+            Explorer(
+                [reactant, mid, product], backend="mock", target="ts", strategy="growing_string"
+            ).run()
+
+        with pytest.raises(ValueError, match="not suitable for transition state"):
+            Explorer(
+                [reactant, product], backend="mock", target="ts", strategy="growing_string"
+            ).run(
+                npoints=8,
+                fmax=VERY_LOOSE_FMAX,
+                steps=QUICK_STEPS_EXTENDED,
+                optimize_endpoints=False,
+                refine_ts=True,
+            )
+
+
+class TestGrowingStringGeometry:
+    def test_rf_refreshed_after_left_insert_and_right_frontier_advances(self):
+        left = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+        mid = Atoms("H", positions=[[5.0, 0.0, 0.0]])
+        right = Atoms("H", positions=[[10.0, 0.0, 0.0]])
+        gsm = _bare_string()
+        gsm.left_string, gsm.right_string = [left], [right, mid]
+        gsm._set_images_from_strings()
+
+        stale_rf = gsm.rf_ind
+        gsm.left_string.append(gsm.get_new_image(gsm.lf_ind))
+        gsm._set_images_from_strings()
+        assert gsm.rf_ind == stale_rf + 1
+        assert float(gsm.get_new_image(stale_rf).positions[0, 0]) < float(
+            gsm.get_new_image(gsm.rf_ind).positions[0, 0]
+        )
+
+        # Right frontier moves away from product toward left frontier
+        reactant = Atoms("H3", positions=[[0.0, 0.0, 0.0], [0.9, 0.2, 0.0], [1.6, 0.8, 0.1]])
+        product = Atoms("H3", positions=[[0.2, 1.5, 0.0], [1.1, 1.6, 0.2], [2.0, 1.2, 0.4]])
+        gsm2 = _bare_string()
+        gsm2.left_string, gsm2.right_string = [reactant], [product]
+        gsm2._set_images_from_strings()
+        for side in ("left", "right", "right"):
+            if side == "left":
+                gsm2.left_string.append(gsm2.get_new_image(gsm2.lf_ind))
+            else:
+                gsm2.right_string.append(gsm2.get_new_image(gsm2.rf_ind))
+            gsm2._set_images_from_strings()
+        first_right, newest, prod_node = (
+            gsm2.right_string[1],
+            gsm2.right_string[-1],
+            gsm2.right_string[0],
+        )
+        assert np.linalg.norm(newest.positions - prod_node.positions) > np.linalg.norm(
+            first_right.positions - prod_node.positions
+        )
+        assert gsm2.images[gsm2.rf_ind] is newest
+
+    def test_interior_tangent_blends_chords_and_reparam_anchors_product(self):
+        gsm = _bare_string()
+        nodes = [
+            Atoms("H", positions=[p])
+            for p in (
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [3.0, 0.0, 0.0],
+            )
+        ]
+        gsm.left_string, gsm.right_string = nodes[:3], [nodes[4], nodes[3]]
+        gsm._set_images_from_strings()
+        gsm.all_energies = [[0.0, 1.0, 0.0, 0.0, 0.0]]
+
+        tangent = gsm.get_tangent(1)
+        expected = (nodes[2].positions - nodes[0].positions).ravel()
+        expected /= np.linalg.norm(expected)
+        assert tangent == pytest.approx(expected)
+
+        gsm2 = _bare_string(max_nodes=11)
+        r_nodes = [Atoms("H", positions=[[x, 0.0, 0.0]]) for x in (0.0, 1.0, 8.0, 10.0)]
+        gsm2.left_string, gsm2.right_string = [r_nodes[0], r_nodes[1]], [r_nodes[3], r_nodes[2]]
+        gsm2._set_images_from_strings()
+        assert list(gsm2.full_string_image_inds) == [0, 1, 9, 10]
+        gsm2.reparam_cart(gsm2.sk * gsm2.full_string_image_inds)
+        assert float(r_nodes[1].positions[0, 0]) == pytest.approx(1.0, abs=1e-6)
+        assert float(r_nodes[2].positions[0, 0]) == pytest.approx(9.0, abs=1e-6)
+        assert float(r_nodes[3].positions[0, 0]) == pytest.approx(10.0)
+
+    def test_none_kwargs_and_local_optimizer_forwarding(self):
+        reactant, product = _h2_pair()
+        explorer = Explorer(
+            [reactant, product], backend="mock", target="ts", strategy="growing_string"
         )
         strategy = MultiStructureGrowingStringStrategy(explorer)
         captured: list[dict] = []
@@ -287,7 +223,10 @@ class TestGrowingStringGeometry:
             }
 
         init_hess = np.eye(6)
-        with patch.object(LocalTSStrategy, "run", _fake_ts_run):
+        with (
+            patch("famex.strategies.helpers._validate_ts_optimization_setup"),
+            patch.object(LocalTSStrategy, "run", _fake_ts_run),
+        ):
             result = strategy.run(
                 [reactant, product],
                 npoints=4,
@@ -295,6 +234,7 @@ class TestGrowingStringGeometry:
                 fmax=None,
                 distance_threshold=None,
                 step_size=None,
+                local_optimizer_name="sella",
                 optimize_endpoints=False,
                 refine_ts=True,
                 verbose=0,
@@ -302,29 +242,20 @@ class TestGrowingStringGeometry:
                 cleanup_frequencies=True,
             )
 
-        assert result["converged"] is True
-        assert captured
-        assert captured[0]["verbose"] == 0
-        assert captured[0]["cleanup_frequencies"] is True
+        assert result["converged"] is True and captured
+        assert captured[0]["local_optimizer_name"] == "sella"
+        assert captured[0]["verbose"] == 0 and captured[0]["cleanup_frequencies"] is True
         np.testing.assert_array_equal(captured[0]["initial_hessian"], init_hess)
 
     def test_right_frontier_checks_pre_insertion_force_index(self):
-        gsm = _bare_string()
-        gsm.max_nodes = 8
-        gsm.sk = 1.0 / (gsm.max_nodes - 1)
+        gsm = _bare_string(max_nodes=8)
         gsm.perp_thresh_relaxed = 0.05
         gsm.reparam_check = "rms"
         gsm.reparam_in = 10
-        gsm.perp_forces_list = []
 
-        # 4 images: [left0(0), left_frontier(1), right_frontier(2), right0(3)]
         nodes = [Atoms("H", positions=[[float(x), 0.0, 0.0]]) for x in (0.0, 1.0, 4.0, 5.0)]
-        gsm.left_string = [nodes[0], nodes[1]]
-        gsm.right_string = [nodes[3], nodes[2]]
+        gsm.left_string, gsm.right_string = [nodes[0], nodes[1]], [nodes[3], nodes[2]]
         gsm._set_images_from_strings()
-        # Left frontier (idx 1) has tiny perp force (converged),
-        # right frontier (idx 2) has HUGE perp force (NOT converged),
-        # product (idx 3) has tiny perp force (would falsely trigger if post-insert rf=3 used!).
         gsm.all_forces = [
             [
                 np.array([[0.0, 0.0, 0.0]]),
@@ -334,12 +265,9 @@ class TestGrowingStringGeometry:
             ]
         ]
         gsm.reparametrize(perp_thresh=0.05, reparam_every=10, reparam_every_full=10)
-        assert gsm.left_size == 3
-        assert gsm.right_size == 2  # Must NOT have grown right frontier!
+        assert gsm.left_size == 3 and gsm.right_size == 2
 
     def test_perpendicular_deactivates_node_when_step_shrinks_below_min(self):
-        from ase.calculators.calculator import Calculator, all_changes
-
         class _AlwaysIncreasingEnergyCalc(Calculator):
             implemented_properties = ["energy", "forces"]
 
@@ -350,96 +278,51 @@ class TestGrowingStringGeometry:
             def calculate(self, atoms=None, properties=None, system_changes=all_changes):
                 super().calculate(atoms, properties, system_changes)
                 self.calls += 1
-                self.results = {
-                    "energy": float(self.calls),
-                    "forces": np.array([[0.0, 5.0, 0.0]]),
-                }
+                self.results = {"energy": float(self.calls), "forces": np.array([[0.0, 5.0, 0.0]])}
 
         gsm = _bare_string()
         gsm.supports_batch = False
-        gsm._endpoint_eval_cache = {}
         calc = _AlwaysIncreasingEnergyCalc()
         imgs = [Atoms("H", positions=[[float(x), 0.0, 0.0]]) for x in (0.0, 1.0, 2.0)]
         for img in imgs:
             img.calc = calc
-        gsm.left_string = [imgs[0], imgs[1]]
-        gsm.right_string = [imgs[2]]
+        gsm.left_string, gsm.right_string = [imgs[0], imgs[1]], [imgs[2]]
         gsm._set_images_from_strings()
 
-        # Starting step_size is 0.01; halving 7 times drops below 1e-4 -> deactivates early.
         gsm.optimize_perpendicular(fmax=0.01, max_steps=100)
-        # Seed (1) + at most 7 halving trials + 2 endpoints << 100
         assert calc.calls < 20
 
-    def test_initial_growth_respects_max_nodes_two(self):
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-        gsm = _bare_string()
-        gsm.max_nodes = 2
-        gsm.sk = 1.0
+    def test_initial_growth_max_nodes_two_and_post_growth_reparam(self):
+        reactant, product = _h2_pair()
+        gsm = _bare_string(max_nodes=2)
         gsm._initialize_growth_strings(reactant, product, reparam_every=2)
         assert len(gsm.images) == 2
 
-    def test_validate_ts_and_calculate_frequencies_runs_full_frequencies(self):
-        from unittest.mock import MagicMock
-
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
         explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
-        )
-        full_freq = {
-            "is_ts": False,
-            "frequencies": [100.0],
-            "thermochemistry": {"gibbs_free_energy": -1.0},
-            "n_imaginary_frequencies": 0,
-        }
-        explorer.calculate_frequencies = MagicMock(return_value=full_freq)  # type: ignore[method-assign]
-        strategy = MultiStructureGrowingStringStrategy(explorer)
-        result = strategy.run(
-            [reactant, product],
-            npoints=4,
-            steps=1,
-            optimize_endpoints=False,
-            refine_ts=False,
-            validate_ts=True,
-            calculate_frequencies=True,
-        )
-        explorer.calculate_frequencies.assert_called_once()
-        assert result["frequency_analysis"] is full_freq
-        assert "ts_validation" in result
-
-    def test_post_growth_relaxes_full_string_and_uses_reparam_every_full(self):
-        from unittest.mock import patch
-
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-        explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
+            [reactant, product], backend="mock", target="ts", strategy="growing_string"
         )
         strategy = MultiStructureGrowingStringStrategy(explorer)
-        perp_calls_when_full: list[bool] = []
-        reparam_calls_when_full: list[bool] = []
-        orig_opt_perp = strategy.optimize_perpendicular
-        orig_reparam = strategy.reparam_cart
-
-        def _spy_opt_perp(fmax, max_steps=20):
-            perp_calls_when_full.append(strategy.fully_grown)
-            return orig_opt_perp(fmax, max_steps=max_steps)
-
-        def _spy_reparam(desired):
-            reparam_calls_when_full.append(strategy.fully_grown)
-            return orig_reparam(desired)
+        perp_full: list[bool] = []
+        reparam_full: list[bool] = []
+        orig_opt, orig_rep = strategy.optimize_perpendicular, strategy.reparam_cart
 
         with (
-            patch.object(strategy, "optimize_perpendicular", side_effect=_spy_opt_perp),
-            patch.object(strategy, "reparam_cart", side_effect=_spy_reparam),
+            patch.object(
+                strategy,
+                "optimize_perpendicular",
+                side_effect=lambda fmax, max_steps=20: (
+                    perp_full.append(strategy.fully_grown),
+                    orig_opt(fmax, max_steps=max_steps),
+                )[1],
+            ),
+            patch.object(
+                strategy,
+                "reparam_cart",
+                side_effect=lambda desired: (
+                    reparam_full.append(strategy.fully_grown),
+                    orig_rep(desired),
+                )[1],
+            ),
         ):
             result = strategy.run(
                 [reactant, product],
@@ -452,57 +335,12 @@ class TestGrowingStringGeometry:
                 refine_ts=False,
             )
 
-        assert any(perp_calls_when_full)
-        assert any(reparam_calls_when_full)
-        assert result["steps_taken"] >= 1
+        assert any(perp_full) and any(reparam_full) and result["steps_taken"] >= 1
 
-    def test_refine_ts_preserves_sella_optimizer(self):
-        from unittest.mock import patch
-
-        from famex.strategies.ts import LocalTSStrategy
-
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
+    def test_validate_ts_and_calculate_frequencies_avoids_double_hessian(self):
+        reactant, product = _h2_pair()
         explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
-        )
-        strategy = MultiStructureGrowingStringStrategy(explorer)
-        seen_optimizers: list[str] = []
-
-        def _fake_ts_run(_self, atoms_list, **kwargs):
-            seen_optimizers.append(str(kwargs.get("local_optimizer_name")))
-            return {
-                "optimized_atoms": atoms_list[0].copy(),
-                "converged": True,
-                "steps_taken": 1,
-                "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
-            }
-
-        with patch.object(LocalTSStrategy, "run", _fake_ts_run):
-            strategy.run(
-                [reactant, product],
-                npoints=4,
-                steps=2,
-                local_optimizer_name="sella",
-                optimize_endpoints=False,
-                refine_ts=True,
-            )
-
-        assert seen_optimizers == ["sella"]
-
-    def test_validate_ts_and_calculate_frequencies_avoids_double_hessian_and_sets_free_energy(self):
-        from unittest.mock import MagicMock, patch
-
-        reactant = Atoms("H2", positions=[(0, 0, 0), (0.7, 0, 0)])
-        product = Atoms("H2", positions=[(0, 0, 0), (1.5, 0, 0)])
-        explorer = Explorer(
-            [reactant, product],
-            backend="mock",
-            target="ts",
-            strategy="growing_string",
+            [reactant, product], backend="mock", target="ts", strategy="growing_string"
         )
         full_freq = {
             "is_ts": True,
@@ -531,24 +369,22 @@ class TestGrowingStringGeometry:
         assert result["free_energy_correction"] == pytest.approx(0.123)
         assert result["ts_validation"]["is_transition_state"] is True
 
-    def test_fully_grown_tangent_and_simultaneous_reparam_and_peak_ranking(self) -> None:
-        gs = MultiStructureGrowingStringStrategy(explorer=None)
-        gs.max_nodes = 5
-        gs.sk = 1.0 / (gs.max_nodes - 1)
+    def test_fully_grown_tangent_simultaneous_reparam_and_peak_ranking(self) -> None:
+        gs = _bare_string(max_nodes=5)
         imgs = [
             Atoms("H2", positions=[[0.0, 0.0, 0.0], [float(x), 0.0, 0.0]])
             for x in (0.0, 0.2, 0.9, 1.7, 2.0)
         ]
         for idx, e_val in enumerate((0.0, 0.4, 1.2, 0.5, 0.1)):
             imgs[idx].calc = QuadraticCalculator(k=e_val + 0.1)
-        gs.left_string = [imgs[0], imgs[1], imgs[2]]
-        gs.right_string = [imgs[4], imgs[3]]
+        gs.left_string, gs.right_string = [imgs[0], imgs[1], imgs[2]], [imgs[4], imgs[3]]
         gs._set_images_from_strings()
         assert gs.fully_grown is True
 
         t2 = gs.get_tangent(2)
-        assert np.linalg.norm(t2) == pytest.approx(1.0)
-        assert abs(float(t2.reshape(-1, 3)[1, 0])) > 0.99
+        assert (
+            np.linalg.norm(t2) == pytest.approx(1.0) and abs(float(t2.reshape(-1, 3)[1, 0])) > 0.99
+        )
 
         gs.reparam_cart(np.linspace(0.0, 1.0, len(gs.images)))
         spacings = [
@@ -556,7 +392,91 @@ class TestGrowingStringGeometry:
             for i in range(len(gs.images) - 1)
         ]
         np.testing.assert_allclose(spacings, [0.5, 0.5, 0.5, 0.5], atol=1e-12)
-
         ranked = gs._rank_ts_guess_candidates(gs.images, [0.0, 0.9, 0.4, 0.85, 0.1])
-        assert ranked[0][0] == 1
-        assert ranked[1][0] == 3
+        assert (ranked[0][0], ranked[1][0]) == (1, 3)
+
+    def test_unconverged_perp_and_undergrown_strings_report_converged_false(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fully grown with unconverged perp -> strings_met=True, converged=False; under-grown -> both False."""
+        reactant = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        product = Atoms("H2", positions=[[6.0, 0.0, 0.0], [6.74, 0.0, 0.0]])
+        explorer = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+            symmetry=False,
+        )
+        calc = ConstantForceCalculator([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+        monkeypatch.setattr(
+            explorer,
+            "_create_and_attach_calculator",
+            lambda atoms, **_kw: setattr(atoms, "calc", calc) or calc,
+        )
+
+        res_full = MultiStructureGrowingStringStrategy(explorer).run(
+            [reactant, product],
+            npoints=5,
+            steps=4,
+            fmax=0.05,
+            distance_threshold=0.05,
+            optimize_endpoints=False,
+            refine_ts=False,
+            require_ts=False,
+        )
+        assert res_full["strings_met"] is True
+        assert res_full["converged"] is False
+
+        res_short = MultiStructureGrowingStringStrategy(explorer).run(
+            [reactant, product],
+            npoints=10,
+            steps=1,
+            fmax=0.05,
+            perp_thresh_relaxed=0.01,
+            distance_threshold=0.05,
+            optimize_endpoints=False,
+            refine_ts=False,
+            require_ts=False,
+        )
+        assert res_short["strings_met"] is False
+        assert res_short["converged"] is False
+
+    def test_gsm_holonomic_tangent_and_perp_max_steps_forwarding(self) -> None:
+        from tests.helpers import constrained_ohh_band
+
+        gsm_proj = MultiStructureGrowingStringStrategy(explorer=None)
+        gsm_proj.images = constrained_ohh_band(QuadraticCalculator(k=3.0))
+        perp_force, _ = gsm_proj._perpendicular_force(1, np.ones((3, 3)), energies=[0.1, 0.5, 0.2])
+        np.testing.assert_allclose(perp_force[0], 0.0, atol=1e-13)
+        assert abs(float(perp_force[1, 1])) < 1e-11
+
+        r, p = _h2_pair(0.74, 1.30)
+        gsm = MultiStructureGrowingStringStrategy(
+            Explorer([r, p], backend="mock", cleanup_frequencies=True)
+        )
+        seen_steps: list[int] = []
+        orig_opt = gsm.optimize_perpendicular
+        gsm.optimize_perpendicular = lambda fmax, max_steps=20: (  # type: ignore[method-assign]
+            seen_steps.append(max_steps),
+            orig_opt(fmax, max_steps=max_steps),
+        )[1]
+        res_gsm = gsm.run(
+            [r, p], npoints=4, steps=1, perp_max_steps=3, optimize_endpoints=False, refine_ts=False
+        )
+        assert seen_steps == [3] and "frequency_analysis" in res_gsm
+        assert len(res_gsm["frequency_analysis"]["frequencies"]) == 1
+
+        # Regression: non-LBFGS explorer.optimizer_kwargs must not crash GSM endpoint LBFGS.
+        exp_kw = Explorer(
+            [r, p],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+            optimizer_kwargs={"trust_radius": 0.2},
+            verbose=0,
+        )
+        res_ep = MultiStructureGrowingStringStrategy(exp_kw).run(
+            [r, p], npoints=4, steps=1, optimize_endpoints=True, refine_ts=False
+        )
+        assert len(res_ep["trajectory"]) >= 2

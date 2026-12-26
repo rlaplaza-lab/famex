@@ -7,29 +7,25 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from famex.analysis.frequency import FrequencyAnalysis
-    from famex.analysis.hessian import HessianCalculator
-    from famex.analysis.hessian_comparison import HessianComparisonReport, compare_hessian_methods
-    from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
+    from famex.analysis.hessian import EnergyBasedHessianCalculator, HessianCalculator
     from famex.analysis.noise_estimation import (
         estimate_force_noise,
         estimate_optimal_delta,
         estimate_richardson_noise,
     )
     from famex.analysis.quasiharmonic import QuasiHarmonicHandler
-    from famex.analysis.solvation import SolvationHandler
     from famex.analysis.statistical_thermo import StatisticalThermodynamics
     from famex.analysis.symmetry import (
         MolecularSymmetry,
         MolecularSymmetryPolicy,
         SymmetryHandler,
     )
-    from famex.analysis.thermodynamics import ThermodynamicProperties
+    from famex.analysis.thermodynamics import SolvationHandler, ThermodynamicProperties
 
 __all__ = [
     "EnergyBasedHessianCalculator",
     "FrequencyAnalysis",
     "HessianCalculator",
-    "HessianComparisonReport",
     "MolecularSymmetry",
     "MolecularSymmetryPolicy",
     "QuasiHarmonicHandler",
@@ -37,7 +33,6 @@ __all__ = [
     "StatisticalThermodynamics",
     "SymmetryHandler",
     "ThermodynamicProperties",
-    "compare_hessian_methods",
     "estimate_force_noise",
     "estimate_optimal_delta",
     "estimate_richardson_noise",
@@ -46,18 +41,7 @@ __all__ = [
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FrequencyAnalysis": ("famex.analysis.frequency", "FrequencyAnalysis"),
     "HessianCalculator": ("famex.analysis.hessian", "HessianCalculator"),
-    "HessianComparisonReport": (
-        "famex.analysis.hessian_comparison",
-        "HessianComparisonReport",
-    ),
-    "compare_hessian_methods": (
-        "famex.analysis.hessian_comparison",
-        "compare_hessian_methods",
-    ),
-    "EnergyBasedHessianCalculator": (
-        "famex.analysis.hessian_energy",
-        "EnergyBasedHessianCalculator",
-    ),
+    "EnergyBasedHessianCalculator": ("famex.analysis.hessian", "EnergyBasedHessianCalculator"),
     "estimate_force_noise": ("famex.analysis.noise_estimation", "estimate_force_noise"),
     "estimate_optimal_delta": ("famex.analysis.noise_estimation", "estimate_optimal_delta"),
     "estimate_richardson_noise": (
@@ -65,7 +49,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "estimate_richardson_noise",
     ),
     "QuasiHarmonicHandler": ("famex.analysis.quasiharmonic", "QuasiHarmonicHandler"),
-    "SolvationHandler": ("famex.analysis.solvation", "SolvationHandler"),
+    "SolvationHandler": ("famex.analysis.thermodynamics", "SolvationHandler"),
     "StatisticalThermodynamics": (
         "famex.analysis.statistical_thermo",
         "StatisticalThermodynamics",

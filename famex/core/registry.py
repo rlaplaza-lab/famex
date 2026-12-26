@@ -76,10 +76,7 @@ class StrategyRegistry:
 
         """
         if strategy_name not in self._strategies:
-            available = sorted(
-                {name for name, cls in self._strategies.items() if name == cls.metadata.name}
-            )
-            raise StrategyNotFoundError(strategy_name, available)
+            raise StrategyNotFoundError(strategy_name, sorted(self.list_strategies()))
         logger.debug(
             "Retrieved strategy '%s': %s",
             strategy_name,
@@ -87,19 +84,22 @@ class StrategyRegistry:
         )
         return self._strategies[strategy_name]
 
+    def __bool__(self) -> bool:
+        return bool(self._strategies)
+
+    def __contains__(self, strategy_name: object) -> bool:
+        return isinstance(strategy_name, str) and strategy_name in self._strategies
+
     def list_strategies(
         self,
         target: str | None = None,
-        strategy: str | None = None,
     ) -> dict[str, StrategyMetadata]:
-        """List all registered strategies, optionally filtered.
+        """List all registered strategies, optionally filtered by target.
 
         Parameters
         ----------
         target : str, optional
             Filter by target type ("minima", "ts", "path")
-        strategy : str, optional
-            Filter by strategy type ("local", "neb", "cineb", etc.)
 
         Returns
         -------
@@ -107,18 +107,11 @@ class StrategyRegistry:
             Dictionary mapping strategy names to metadata
 
         """
-        seen = set()
-        result = {}
+        result: dict[str, StrategyMetadata] = {}
         for cls in self._strategies.values():
             meta = cls.metadata
-            if meta.name not in seen:
-                # Apply filters if specified
-                if target is not None and meta.target != target:
-                    continue
-                if strategy is not None and meta.strategy != strategy:
-                    continue
-                result[meta.name] = meta
-                seen.add(meta.name)
+            if target is None or meta.target == target:
+                result.setdefault(meta.name, meta)
         return result
 
 

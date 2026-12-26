@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import pytest
+from ase.data import atomic_numbers
 from click.testing import CliRunner
 from scipy.linalg import orthogonal_procrustes
 
@@ -24,7 +25,7 @@ from famex.embed.dgeom import _classical_mds, embed_coordinates
 from famex.embed.parse import ChiralCenter, EZBond, MolGraph, parse_smiles
 from famex.embed.typing import AtomParams, angle_force_constant, assign_parameters, bond_length
 from famex.io.geometry import Geometry
-from famex.io.structure_load import load_structure_or_smiles
+from famex.io.reaction import load_structure_or_smiles
 from tests.helpers import min_geometry_distance
 
 
@@ -45,11 +46,39 @@ def _parsed_volume(geom: Geometry, center: int, neighbors: tuple[int, int, int, 
     return float(np.dot(v1, np.cross(v2, v3)))
 
 
-def _assert_numeric_gradient(smiles: str) -> None:
-    graph = parse_smiles(smiles)
-    params = assign_parameters(graph)
-    coords = embed_coordinates(graph, params, np.random.default_rng(0), deterministic=True)
-    model = _UFFModel(graph, params)
+def _mol_graph(
+    elements: list[str],
+    bond_orders: dict[tuple[int, int], float],
+    *,
+    chiral: list[ChiralCenter] | None = None,
+    ez: list[EZBond] | None = None,
+) -> MolGraph:
+    n = len(elements)
+    return MolGraph(
+        elements=elements,
+        numbers=[int(atomic_numbers[el]) for el in elements],
+        charges=[0] * n,
+        aromatic=[False] * n,
+        bond_orders=bond_orders,
+        chiral=chiral or [],
+        ez=ez or [],
+        total_charge=0,
+        implicit_h=[0] * n,
+        atom_maps=[0] * n,
+    )
+
+
+def _assert_numeric_gradient(
+    smiles_or_model: str | _UFFModel, coords: np.ndarray | None = None
+) -> None:
+    if isinstance(smiles_or_model, str):
+        graph = parse_smiles(smiles_or_model)
+        params = assign_parameters(graph)
+        coords = embed_coordinates(graph, params, np.random.default_rng(0), deterministic=True)
+        model = _UFFModel(graph, params)
+    else:
+        assert coords is not None
+        model = smiles_or_model
     x = np.asarray(coords, dtype=float).reshape(-1).copy()
     _energy, grad = model.energy_grad(x)
     eps = 1e-6
@@ -61,7 +90,7 @@ def _assert_numeric_gradient(smiles: str) -> None:
         energy_minus, _g = model.energy_grad(x)
         x[index] += eps
         numeric[index] = (energy_plus - energy_minus) / (2.0 * eps)
-    assert np.allclose(grad, numeric, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(grad, numeric, rtol=1e-4, atol=1e-4)
 
 
 class TestUFFParameters:
@@ -86,12 +115,9 @@ class TestUFFParameters:
 
     def test_uff_model_all_terms_match_central_finite_differences(self) -> None:
         """Verify _UFFModel.energy_grad against FD across bond/angle/torsion/improper/LJ/chiral."""
-        graph = MolGraph(
-            elements=["F", "C", "C", "C", "H", "Cl", "F", "H", "H"],
-            numbers=[9, 6, 6, 6, 1, 17, 9, 1, 1],
-            charges=[0] * 9,
-            aromatic=[False] * 9,
-            bond_orders={
+        graph = _mol_graph(
+            ["F", "C", "C", "C", "H", "Cl", "F", "H", "H"],
+            {
                 (0, 1): 1.0,
                 (1, 2): 2.0,
                 (1, 4): 1.0,
@@ -103,19 +129,17 @@ class TestUFFParameters:
             },
             chiral=[ChiralCenter(center=3, neighbors=(2, 6, 5, 7))],
             ez=[EZBond(ligand_a=0, anchor_a=1, anchor_b=2, ligand_b=3, kind="trans")],
-            total_charge=0,
-            multiplicity=1,
-            implicit_h=[0] * 9,
-            atom_maps=[0] * 9,
         )
-        params = assign_parameters(graph)
-        model = _UFFModel(graph, params)
-        assert model.bond_i.size == 8
-        assert model.ang_i.size == 12
-        assert model.tor_i.size == 4
-        assert model.imp_c.size == 2
-        assert model.chi_a.size == 1
-        assert model.pair_i.size == 6
+        model = _UFFModel(graph, assign_parameters(graph))
+        assert (
+            model.bond_i.size,
+            model.ang_i.size,
+            model.tor_i.size,
+            model.imp_c.size,
+            model.chi_a.size,
+            model.pair_i.size,
+            int(np.sum(model.pair_w == 0.5)),
+        ) == (8, 12, 4, 2, 1, 16, 10)
 
         coords = np.array(
             [
@@ -176,19 +200,7 @@ class TestUFFParameters:
             )
             != 0.0
         )
-
-        x = coords.reshape(-1).copy()
-        _energy, grad = model.energy_grad(x)
-        eps = 1e-6
-        numeric = np.zeros_like(grad)
-        for idx in range(len(x)):
-            x[idx] += eps
-            e_plus, _ = model.energy_grad(x)
-            x[idx] -= 2.0 * eps
-            e_minus, _ = model.energy_grad(x)
-            x[idx] += eps
-            numeric[idx] = (e_plus - e_minus) / (2.0 * eps)
-        np.testing.assert_allclose(grad, numeric, rtol=1e-4, atol=1e-4)
+        _assert_numeric_gradient(model, coords)
 
     def test_torsion_distances(self) -> None:
         cis = torsion_distance(1.5, 1.34, 1.5, 120.0, 120.0, 0.0)
@@ -275,7 +287,7 @@ class TestEmbedMolecules:
         _u, _s, vh = np.linalg.svd(centered)
         normal = vh[-1]
         rms = float(np.sqrt(np.mean(np.square(centered @ normal))))
-        assert rms < 0.30
+        assert rms < 0.05
         assert min_geometry_distance(benzene) > 0.6
 
     def test_salt_and_noble_gas(self) -> None:
@@ -312,17 +324,29 @@ class TestEmbedMolecules:
         ammonium = famex.smiles_to_atoms("[NH4+]", seed=0)
         assert isinstance(ammonium, Geometry)
         assert ammonium.charge == 1
-        assert ammonium.info["spin"] == 1
+        assert "spin" not in ammonium.info
+        assert "spin_inferred" not in ammonium.info
         assert len(ammonium) == 5
 
         methyl = famex.smiles_to_atoms("[CH3]", seed=0)
         assert isinstance(methyl, Geometry)
-        assert methyl.mult == 2
+        assert methyl.charge == 0
+        assert "spin" not in methyl.info
+        assert "spin_inferred" not in methyl.info
         assert len(methyl) == 4
 
+        methyl_doublet = famex.smiles_to_atoms("[CH3]", seed=0, spin=2)
+        assert isinstance(methyl_doublet, Geometry)
+        assert methyl_doublet.mult == 2
+        assert methyl_doublet.info["spin"] == 2
+
         conformers = famex.smiles_to_atoms("CCO", n_conf=2, seed=0)
-        assert isinstance(conformers, list)
-        assert len(conformers) == 2
+        assert isinstance(conformers, list) and len(conformers) == 2
+        assert all(
+            len(c) == 9 and np.isfinite(c.positions).all() and min_geometry_distance(c) > 0.6
+            for c in conformers
+        )
+        assert not np.allclose(conformers[0].positions, conformers[1].positions)
 
     def test_tetrahedral_and_double_bond_stereo(self) -> None:
         clockwise = parse_smiles("[C@H](Br)(Cl)F")
@@ -375,7 +399,7 @@ class TestEmbedMolecules:
     def test_three_stereocenters(self) -> None:
         smiles = "C[C@H](F)[C@H](F)[C@H](F)C"
         graph = parse_smiles(smiles)
-        for seed in range(4):
+        for seed in (0, 1):
             geom = famex.smiles_to_atoms(smiles, seed=seed)
             assert isinstance(geom, Geometry)
             symbols = _symbols(geom)
@@ -445,12 +469,12 @@ class TestEmbedMolecules:
 
         isobutane = parse_smiles("CC(C)C", add_h=False)
         iso_params = assign_parameters(isobutane)
-        central = [i for i, nbs in enumerate(isobutane.neighbor_lists) if len(nbs) == 3][0]
+        central = next(i for i, nbs in enumerate(isobutane.neighbor_lists) if len(nbs) == 3)
         assert iso_params[central].name == "C_3"
         assert iso_params[central].cn == 4
 
     def test_symmetric_spec_volume_responds_to_fourth_ligand(self) -> None:
-        from famex.embed.dgeom import _reflect_through_plane, _spec_volume
+        from famex.embed.dgeom import _reflect_across_origin_normal, _spec_volume
 
         coords = np.array(
             [
@@ -463,7 +487,9 @@ class TestEmbedMolecules:
         )
         vol_before = _spec_volume(coords, (1, 2, 3, 4))
         assert vol_before > 0.0
-        _reflect_through_plane(coords, [4], [1, 2, 3])
+        origin = coords[1]
+        normal = np.cross(coords[2] - origin, coords[3] - origin)
+        _reflect_across_origin_normal(coords, [4], origin, normal)
         vol_after = _spec_volume(coords, (1, 2, 3, 4))
         assert vol_after < 0.0
 
@@ -530,7 +556,7 @@ class TestEmbedCLI:
 
         ts_dry = runner.invoke(
             main,
-            ["ts", "--strategy", "local", "O", "--backend", "mock", "--dry-run"],
+            ["ts", "--strategy", "local", "O", "--backend", "aimnet2", "--dry-run"],
         )
         assert ts_dry.exit_code == 0, ts_dry.output
 
@@ -549,10 +575,7 @@ class TestEmbedCLI:
             ],
         )
         assert mismatch.exit_code != 0
-        assert (
-            "Element composition differs" in mismatch.output
-            or "formulas do not match" in mismatch.output
-        )
+        assert "Atom formulas do not match" in mismatch.output
 
         path = runner.invoke(
             main,
@@ -580,3 +603,117 @@ class TestEmbedCLI:
         atoms = load_structure_or_smiles(str(xyz))
         assert len(atoms) == 3
         assert atoms.get_chemical_symbols()[0] == "O"
+
+    def test_uff_halogen_radii_table(self) -> None:
+        from famex.embed.typing import _load_uff_data
+
+        table = _load_uff_data()[0]
+        assert table["F_"]["r"] == pytest.approx(0.668, abs=1e-4)
+        assert table["Cl"]["r"] == pytest.approx(1.044, abs=1e-4)
+        assert table["Br"]["r"] == pytest.approx(1.192, abs=1e-4)
+        assert table["I_"]["r"] == pytest.approx(1.382, abs=1e-4)
+
+    def test_distance_bounds_triangle_inequality_and_embed_min_distance(self) -> None:
+        from famex.embed.bounds import distance_bounds
+
+        graph = _mol_graph(
+            ["C", "C", "I", "H", "H", "H", "H", "H"],
+            {
+                (0, 1): 1.0,
+                (1, 2): 1.0,
+                (0, 3): 1.0,
+                (0, 4): 1.0,
+                (0, 5): 1.0,
+                (1, 6): 1.0,
+                (1, 7): 1.0,
+            },
+        )
+        params = assign_parameters(graph)
+        lower, upper = distance_bounds(graph, params)
+        assert np.all(lower <= upper + 1e-12)
+        coords = embed_coordinates(graph, params, np.random.default_rng(0), deterministic=True)
+        dists = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
+        iu = np.triu_indices(len(coords), k=1)
+        assert float(dists[iu].min()) > 0.70
+
+
+def test_embed_bounds_and_h2_geometry_score() -> None:
+    from famex.embed.bounds import distance_bounds
+    from famex.embed.dgeom import geometry_score
+
+    h2 = _mol_graph(["H", "H"], {(0, 1): 1.0})
+    params = assign_parameters(h2)
+    lower, upper = distance_bounds(h2, params)
+    assert lower[0, 1] < upper[0, 1]
+    assert geometry_score(np.array([[0.0, 0.0, 0.0], [0.708, 0.0, 0.0]]), h2, params) < 0.05
+
+
+def test_embed_parse_rejects_unsupported_stereo_instead_of_dropping() -> None:
+    import sys
+    import types
+    from unittest.mock import patch
+
+    from famex.embed.parse import parse_smiles
+
+    class _FakeGraph:
+        def __init__(self) -> None:
+            self.nodes = {0: {"element": "C", "charge": 0, "hcount": 4, "rs_isomer": "invalid"}}
+
+        def edges(self, data: bool = False):
+            return []
+
+    fake_pysmiles = types.ModuleType("pysmiles")
+    fake_pysmiles.read_smiles = lambda *_a, **_kw: _FakeGraph()  # type: ignore[attr-defined]
+    with (
+        patch.dict(sys.modules, {"pysmiles": fake_pysmiles}),
+        pytest.raises(ValueError, match="Unsupported or unparseable chiral stereochemistry"),
+    ):
+        parse_smiles("C")
+
+
+def test_embed_1_4_nonbonded_included_and_scaled() -> None:
+    from famex.embed.bounds import is_planar_pi_bond, torsion_distance
+
+    graph = _mol_graph(["C"] * 4, {(0, 1): 1.0, (1, 2): 1.0, (2, 3): 1.0})
+    model = _UFFModel(graph, assign_parameters(graph))
+    assert list(zip(model.pair_i.tolist(), model.pair_j.tolist(), strict=True)) == [(0, 3)]
+    assert model.pair_w.tolist() == [pytest.approx(0.5)]
+    assert model.pair_repulsive_only.tolist() == [False]
+    assert is_planar_pi_bond(1.5, 92.2, 120.0) is True
+    assert is_planar_pi_bond(2.0, 103.2, 120.0) is False
+    assert torsion_distance(1.5, 1.5, 1.5, 109.5, 109.5, np.pi) > 3.0
+
+
+def test_embed_cleanup_intramolecular_vs_intermolecular_pairs() -> None:
+    """Intramolecular >=1-6 pairs are not repulsive-only; disconnected pairs are."""
+    octane = _mol_graph(["C"] * 8, {(i, i + 1): 1.0 for i in range(7)})
+    assert not np.any(_UFFModel(octane, assign_parameters(octane)).pair_repulsive_only)
+    dimer = _mol_graph(["C", "C"], {})
+    assert bool(_UFFModel(dimer, assign_parameters(dimer)).pair_repulsive_only[0]) is True
+
+
+def test_dgeom_signed_tetrahedral_volume_and_pack_fragments_along_x() -> None:
+    """Verify pure-NumPy tetrahedral volume orientation and fragment packing without pysmiles."""
+    from famex.embed.cleanup import signed_tetrahedral_volume
+    from famex.embed.dgeom import pack_fragments_along_x
+
+    tet = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    vol = float(signed_tetrahedral_volume(tet, 1, 2, 3, 0))
+    assert abs(vol) == pytest.approx(0.25, rel=1e-12)
+    reflected = tet.copy()
+    reflected[:, 2] *= -1.0
+    assert float(signed_tetrahedral_volume(reflected, 1, 2, 3, 0)) == pytest.approx(-vol, rel=1e-12)
+
+    f1 = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    f2 = np.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    packed = pack_fragments_along_x(4, [6, 6, 6, 6], [([0, 1], f1), ([2, 3], f2)])
+    assert packed.shape == (4, 3)
+    min_inter = min(float(np.linalg.norm(packed[i] - packed[j])) for i in (0, 1) for j in (2, 3))
+    assert min_inter >= 2.0

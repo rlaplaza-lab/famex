@@ -10,12 +10,14 @@ from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.io import read as ase_read
 
-from famex.io.modes import write_vibrational_modes
+from famex.io.modes import _displace, _scaled_mode, write_vibrational_modes
 from famex.io.xyz_io import parse_xyz_comment
+from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
+from tests.helpers import h2_atoms
 
 
 def _h2() -> Atoms:
-    return Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    return h2_atoms(axis="z")
 
 
 def _modes(*columns: list[float]) -> np.ndarray:
@@ -121,10 +123,6 @@ def test_imaginary_selection_index_override_and_comment(tmp_path: Path) -> None:
 
 
 def test_fixed_and_mode_atom_indices() -> None:
-    from ase.constraints import FixAtoms
-
-    from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
-
     atoms = Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
     assert len(fixed_atom_indices(atoms)) == 0
     atoms.set_constraint([FixAtoms(indices=[2, 0]), FixAtoms(indices=[0])])
@@ -135,7 +133,104 @@ def test_fixed_and_mode_atom_indices() -> None:
 
     sub_modes = np.zeros((6, 6))
     assert mode_atom_indices(3, sub_modes, {"indices": [0, 2]}) == [0, 2]
-    assert mode_atom_indices(3, sub_modes, {"indices": [0, 0]}) is None
-    assert mode_atom_indices(3, sub_modes, {"indices": [0, 5]}) is None
-    assert mode_atom_indices(3, sub_modes, {"indices": [True, 2]}) is None
-    assert mode_atom_indices(3, full_modes, {"indices": [0, 2]}) is None
+    for bad_modes, bad_indices in (
+        (sub_modes, [0, 0]),
+        (sub_modes, [0, 5]),
+        (sub_modes, [True, 2]),
+        (full_modes, [0, 2]),
+    ):
+        assert mode_atom_indices(3, bad_modes, {"indices": bad_indices}) is None
+
+
+def test_modes_displace_preserves_isotopes_arrays_and_info() -> None:
+    atoms = Atoms("H2O", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+    atoms.set_masses([2.014, 2.014, 15.999])
+    atoms.set_tags([10, 20, 30])
+    atoms.info["charge"] = -1
+    atoms.info["custom"] = "keep-me"
+
+    moved = _displace(atoms, np.array([[0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]))
+    np.testing.assert_allclose(moved.get_masses(), [2.014, 2.014, 15.999])
+    np.testing.assert_array_equal(moved.get_tags(), [10, 20, 30])
+    assert moved.info["charge"] == -1 and moved.info["custom"] == "keep-me"
+    assert moved.positions[0, 0] == pytest.approx(0.1)
+    assert atoms.positions[0, 0] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("bad_prefix", ["../evil_", "sub/dir_", "sub\\dir_", "bad\x00_"])
+def test_write_vibrational_modes_rejects_unsafe_prefix(tmp_path: Path, bad_prefix: str) -> None:
+    never_dir = tmp_path / "never_created"
+    valid_result = {"frequencies": [500.0], "normal_modes": _modes([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])}
+    with pytest.raises(ValueError, match="Unsafe filename_prefix"):
+        write_vibrational_modes(
+            _h2(), valid_result, never_dir, filename_prefix=bad_prefix, nframes=3
+        )
+    assert not never_dir.exists()
+
+
+def test_write_vibrational_modes_applies_constraints_once_per_frame(tmp_path: Path) -> None:
+    calls = 0
+
+    class _CountingFixAtoms(FixAtoms):
+        def adjust_positions(self, atoms: Atoms, new: np.ndarray) -> None:
+            nonlocal calls
+            calls += 1
+            super().adjust_positions(atoms, new)
+
+        def copy(self) -> _CountingFixAtoms:
+            return self
+
+    constrained = _h2()
+    constrained.set_constraint(_CountingFixAtoms(indices=[0]))
+    valid_result = {"frequencies": [500.0], "normal_modes": _modes([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])}
+    write_vibrational_modes(constrained, valid_result, tmp_path / "once", nframes=4)
+    assert calls == 4
+
+
+_TWO_MODES = _modes([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+_ONE_MODE = _TWO_MODES[:, :1]
+_ONE_RES = {"frequencies": [500.0], "normal_modes": _ONE_MODE}
+_TWO_RES = {"frequencies": [100.0, 200.0], "normal_modes": _TWO_MODES}
+
+
+@pytest.mark.parametrize(
+    ("result", "kwargs", "match"),
+    [
+        (_ONE_RES, {"amplitude": float("nan")}, "amplitude"),
+        (_ONE_RES, {"amplitude": float("inf")}, "amplitude"),
+        (_ONE_RES, {"amplitude": -0.1}, "amplitude"),
+        (_ONE_RES, {"amplitude": 0.0}, "amplitude"),
+        (
+            {"frequencies": [500.0], "normal_modes": _modes([np.nan, 0, 0, 0, 0, 0])},
+            {},
+            "non-finite",
+        ),
+        (
+            {"frequencies": [500.0], "normal_modes": np.zeros((0, 1)), "indices": []},
+            {},
+            "does not match",
+        ),
+        (_ONE_RES, {"which": "bogus"}, "which must be"),
+        ({"frequencies": [100.0]}, {}, "must contain"),
+        ({"frequencies": [100.0], "normal_modes": _TWO_MODES}, {}, "one column per frequency"),
+        (_TWO_RES, {"mode_indices": [True]}, "must be an integer"),
+        (_TWO_RES, {"mode_indices": []}, "No vibrational modes selected"),
+        (_TWO_RES, {"mode_indices": [5]}, "outside 0..1"),
+        ({"frequencies": [float("nan")], "normal_modes": _ONE_MODE}, {}, "non-finite frequency"),
+        ({"frequencies": [100.0], "normal_modes": np.zeros((6, 1))}, {}, "zero displacement"),
+    ],
+)
+def test_write_vibrational_modes_validation_errors(
+    tmp_path: Path, result: dict, kwargs: dict, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        write_vibrational_modes(_h2(), result, tmp_path, **kwargs)
+
+
+def test_scaled_mode_validation_and_all_fixed() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        _scaled_mode(np.zeros(3), [], 2, 0.2, 0)
+    with pytest.raises(ValueError, match="Invalid atom_indices"):
+        _scaled_mode(np.ones(6), [0, 0], 2, 0.2, 0)
+    zero_disp = _scaled_mode(np.ones(6), [0, 1], 2, 0.2, 0, fixed=np.array([0, 1], dtype=int))
+    np.testing.assert_allclose(zero_disp, 0.0)

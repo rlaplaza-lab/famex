@@ -43,9 +43,14 @@ class TestRDKitEmbedder:
 
     def test_multiple_conformers_and_helpers(self) -> None:
         conformers = famex.smiles_to_atoms("CCO", n_conf=2, seed=0, embedder="rdkit")
-        assert isinstance(conformers, list)
-        assert len(conformers) == 2
-        assert all(len(geom) == 9 for geom in conformers)
+        assert isinstance(conformers, list) and len(conformers) == 2
+        assert all(
+            len(geom) == 9
+            and np.isfinite(geom.positions).all()
+            and min_geometry_distance(geom) > 0.7
+            for geom in conformers
+        )
+        assert not np.allclose(conformers[0].positions, conformers[1].positions)
 
         geom = Geometry.from_smiles("O", seed=0, embedder="rdkit")
         assert geom.info["embedder"] == "rdkit"
@@ -75,23 +80,52 @@ class TestRDKitEmbedder:
         assert float(d_inter.min()) > 1.5
 
     def test_add_h_false_radical_multiplicity_and_pair_embedding(self) -> None:
-        from famex.embed.api import embed_smiles_pair
+        from famex.embed.api import smiles_pair_to_atoms
 
         radical = famex.smiles_to_atoms("[CH3]", add_h=False, seed=0, embedder="rdkit")
         assert isinstance(radical, Geometry)
         assert radical.charge == 0
-        assert radical.mult == 2
+        assert "spin" not in radical.info
+        assert "spin_inferred" not in radical.info
+
+        radical_explicit = famex.smiles_to_atoms(
+            "[CH3]", add_h=False, seed=0, embedder="rdkit", spin=2
+        )
+        assert isinstance(radical_explicit, Geometry)
+        assert radical_explicit.mult == 2
+        assert radical_explicit.info["spin"] == 2
 
         ammonium = famex.smiles_to_atoms("[NH4+]", add_h=False, seed=0, embedder="rdkit")
         assert isinstance(ammonium, Geometry)
         assert ammonium.charge == 1
-        assert ammonium.mult == 1
+        assert "spin" not in ammonium.info
 
-        r_geom, p_geom = embed_smiles_pair("CCO", "OCC", seed=0, embedder="rdkit")
+        r_geom, p_geom = smiles_pair_to_atoms("CCO", "OCC", seed=0, embedder="rdkit")
         assert list(r_geom.get_chemical_symbols()) == list(p_geom.get_chemical_symbols())
 
         with pytest.raises(ValueError, match="seed"):
-            embed_smiles_pair("CCO", "OCC", seed=-1, embedder="rdkit")
+            smiles_pair_to_atoms("CCO", "OCC", seed=-1, embedder="rdkit")
+
+    def test_uff_halogen_bond_lengths_match_rdkit(self) -> None:
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+
+        from famex.embed.typing import AtomParams, _load_uff_data, bond_length
+
+        table = _load_uff_data()[0]
+        c_param = AtomParams("C_3", 6, **table["C_3"], cn=4)
+        for elem, z_num, uff_type in [
+            ("F", 9, "F_"),
+            ("Cl", 17, "Cl"),
+            ("Br", 35, "Br"),
+            ("I", 53, "I_"),
+        ]:
+            mol = Chem.AddHs(Chem.MolFromSmiles(f"C{elem}"))
+            AllChem.EmbedMolecule(mol, AllChem.ETKDGv3())
+            params = AllChem.GetUFFBondStretchParams(mol, 0, 1)
+            assert params is not None
+            x_param = AtomParams(uff_type, z_num, **table[uff_type], cn=1)
+            assert bond_length(c_param, x_param, 1.0) == pytest.approx(params[1], abs=0.01)
 
 
 class TestRDKitCLI:

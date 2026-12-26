@@ -184,7 +184,8 @@ def _dataset_tree_ready() -> bool:
 
 def _copy_dataset_tree() -> None:
     dataset_dir = _resolve_dataset_dir()
-    assert dataset_dir is not None
+    if dataset_dir is None:
+        raise RuntimeError("Bundled dataset directory not found")
     if WORKDIR.exists():
         shutil.rmtree(WORKDIR)
     log(f"Copying bundled source tree from {dataset_dir}")
@@ -251,13 +252,13 @@ def _install_numpy(py: list[str], pip: list[str]) -> None:
 
 
 def _install_torch_stack(py: list[str], pip: list[str]) -> None:
-    """Install CUDA torch on Kaggle where cu124 wheels may be 2.4–2.6 only."""
+    """Install CUDA torch on Kaggle (2.13.x satisfies fairchem-core>=2.25 and all other suites)."""
     attempts = (
         [
             *pip,
             "install",
             "--no-cache-dir",
-            "torch>=2.12.0,<2.13",
+            "torch>=2.13.0,<2.14",
             "torchvision",
             "--index-url",
             PYTORCH_CUDA_INDEX,
@@ -268,7 +269,7 @@ def _install_torch_stack(py: list[str], pip: list[str]) -> None:
             *pip,
             "install",
             "--no-cache-dir",
-            # Last-resort Kaggle workaround: unpinned torch when cu124 index lacks 2.12.x.
+            # Last-resort Kaggle workaround: unpinned torch when cu124 index lacks 2.13.x.
             "torch",
             "torchvision",
             "--index-url",
@@ -304,6 +305,68 @@ def _write_torch_constraint(py: list[str]) -> Path:
     return constraint_file
 
 
+def _python_version(py: list[str]) -> tuple[int, int]:
+    """Return ``(major, minor)`` for the target Python interpreter."""
+    out = subprocess.check_output(
+        [*py, "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+        text=True,
+    ).strip()
+    major, minor = out.split(".", 1)
+    return int(major), int(minor)
+
+
+def _orb_py313_deps(py: list[str]) -> list[str]:
+    """Resolve orb-models runtime deps on Python >=3.13, relaxing dm-tree==0.1.8 (no cp313 wheel)."""
+    out = subprocess.check_output(
+        [
+            *py,
+            "-c",
+            (
+                "import importlib.metadata\n"
+                "from packaging.requirements import Requirement\n"
+                "for raw in importlib.metadata.requires('orb-models') or []:\n"
+                "    req = Requirement(raw)\n"
+                "    if req.marker and not req.marker.evaluate({'extra': ''}):\n"
+                "        continue\n"
+                "    name = req.name.lower().replace('_', '-')\n"
+                "    if name == 'dm-tree':\n"
+                "        print('dm-tree>=0.1.9')\n"
+                "    elif name != 'torch':\n"
+                "        print(raw)\n"
+            ),
+        ],
+        text=True,
+    )
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _pin_installed_packages(
+    py: list[str], constraint_file: Path, packages: tuple[str, ...]
+) -> None:
+    """Append installed versions of sensitive packages to the pip constraint file."""
+    out = subprocess.check_output(
+        [
+            *py,
+            "-c",
+            (
+                "import importlib.metadata\n"
+                f"for pkg in {packages!r}:\n"
+                "    try:\n"
+                "        print(f'{pkg}=={importlib.metadata.version(pkg)}')\n"
+                "    except importlib.metadata.PackageNotFoundError:\n"
+                "        pass\n"
+            ),
+        ],
+        text=True,
+    )
+    extra_pins = [line.strip() for line in out.splitlines() if line.strip()]
+    if not extra_pins:
+        return
+    existing = constraint_file.read_text(encoding="utf-8")
+    constraint_file.write_text(existing + "\n".join(extra_pins) + "\n", encoding="utf-8")
+    log("Added optional-install pip constraints: " + ", ".join(extra_pins))
+
+
 def _install_famex_suite(py: list[str], pip: list[str], *, mlip_extra: str) -> None:
     """Install famex + one GPU suite (``aimnet2``, ``mace``, ``orb``, ``pet``, or ``uma``)."""
     if mlip_extra not in _SUITE_TO_EXTRA:
@@ -327,9 +390,17 @@ def _install_famex_suite(py: list[str], pip: list[str], *, mlip_extra: str) -> N
 
     editable = f".[{extra_name},dev]"
     run([*pip, "install", "--no-cache-dir", "-e", editable, "--no-deps"])
+
+    if mlip_extra == "orb" and _python_version(py) >= (3, 13):
+        orb_specs = [dep for dep in install_deps if dep.startswith("orb-models")]
+        install_deps = [dep for dep in install_deps if not dep.startswith("orb-models")]
+        run([*pip, "install", "--no-cache-dir", "--no-deps", *orb_specs])
+        install_deps.extend(_orb_py313_deps(py))
+
     run([*pip, "install", "--no-cache-dir", *constraint_args, *install_deps])
 
     if mlip_extra in _TORCHSIM_SUITES:
+        _pin_installed_packages(py, constraint_file, ("nvalchemi-toolkit-ops", "dm-tree"))
         log("Attempting optional torch-sim-atomistic install for batching smoke tests")
         ts_proc = subprocess.run(
             [*pip, "install", "--no-cache-dir", *constraint_args, "torch-sim-atomistic"],

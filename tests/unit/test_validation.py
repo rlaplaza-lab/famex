@@ -1,125 +1,203 @@
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from ase import Atoms
 
 from famex.core.explorer import Explorer
-from famex.utils.validation import (
-    BackendError,
-    DependencyError,
-    FAMEXError,
-    require_compatible_structures,
-    validate_atoms_compatibility,
+from famex.utils.kabsch import (
+    align_rigid_with_roll,
+    kabsch_rmsd,
+    kabsch_transform,
+    proper_rotation_about_origin,
+    rodrigues_rotation_matrix,
 )
-from tests.helpers import assert_error_contains
+from famex.utils.validation import (
+    bond_key,
+    clean_optional_str,
+    is_finite_number,
+    optional_finite_float,
+    optional_int,
+    require_compatible_structures,
+    require_int_at_least,
+    require_non_empty_molecular_atoms,
+    require_non_negative_float,
+    require_non_periodic,
+    require_positive_float,
+    require_positive_int,
+)
 
 
-class TestFAMEXError:
-    def test_famex_error_basic(self):
-        error = FAMEXError("Test error")
-        assert str(error) == "Test error"
-        assert error.message == "Test error"
-        assert error.suggestion is None
-
-    def test_famex_error_with_suggestion(self):
-        error = FAMEXError("Test error", "Try this instead")
-        expected = "Test error\n\n💡 Suggestion: Try this instead"
-        assert str(error) == expected
-        assert error.message == "Test error"
-        assert error.suggestion == "Try this instead"
-
-    def test_dependency_error(self):
-        error = DependencyError("torch", "calculations", "pip install torch")
-        assert "torch" in str(error)
-        assert "calculations" in str(error)
-        assert "pip install torch" in str(error)
-        assert error.dependency == "torch"
-        assert error.purpose == "calculations"
-        assert error.install_command == "pip install torch"
-        assert error.suggestion == "Install with: pip install torch"
-        assert isinstance(error, ImportError)
-
-    def test_deps_require_raises_dependency_error(self):
-        from famex.backends.dependencies import DependencyManager
-
-        deps = DependencyManager()
-        with pytest.raises(DependencyError) as exc_info:
-            deps.require("definitely_missing_package_xyz_123", purpose="unit testing")
-        assert isinstance(exc_info.value, ImportError)
-        assert "definitely_missing_package_xyz_123" in str(exc_info.value)
-
-    def test_backend_error(self):
-        available = ["uma", "aimnet2", "mace"]
-        error = BackendError("so3lr", available, "optimization")
-        assert "so3lr" in str(error)
-        assert "optimization" in str(error)
-        assert "uma" in str(error)
-        assert "aimnet2" in str(error)
-        assert "mace" in str(error)
-        assert error.backend == "so3lr"
-        assert error.available_backends == available
-        assert error.operation == "optimization"
-        assert error.suggestion is not None
-        assert "Available backends" in error.suggestion
-
-    def test_backend_error_no_available_backends(self):
-        """Test BackendError when no backends are available."""
-        error = BackendError("so3lr", [], "optimization")
-        assert "so3lr" in str(error)
-        assert "optimization" in str(error)
-        assert "No backends are currently available" in str(error)
-        assert "Install at least one backend" in str(error)
-        assert error.backend == "so3lr"
-        assert error.available_backends == []
-        assert error.operation == "optimization"
-
-
-class TestValidateAtomsCompatibility:
-    def test_compatible_atoms(self):
+class TestRequireCompatibleStructures:
+    def test_compatible_and_incompatible_atoms(self):
         atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
         atoms2 = Atoms("H2", positions=[[0, 0, 0], [1.1, 0, 0]])
+        require_compatible_structures([atoms1, atoms2], ["s0", "s1"])
 
-        # Should not raise any exception
-        validate_atoms_compatibility(atoms1, atoms2)
+        h2s = Atoms("H2S", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+        with pytest.raises(ValueError, match=r"Atom counts do not match.*2 atoms.*3 atoms"):
+            require_compatible_structures([atoms1, h2s], ["path segment 0", "s1"])
 
-    def test_different_number_of_atoms(self):
-        atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
-        atoms2 = Atoms("H2S", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+        he2 = Atoms("He2", positions=[[0, 0, 0], [1, 0, 0]])
+        with pytest.raises(ValueError, match=r"Element mismatch at index 0.*H.*He"):
+            require_compatible_structures([atoms1, he2], ["s0", "s1"])
 
-        with pytest.raises(ValueError) as exc_info:
-            validate_atoms_compatibility(atoms1, atoms2)
-
-        assert_error_contains(exc_info.value, "Atom counts do not match")
-        assert_error_contains(exc_info.value, "2 atoms")
-        assert_error_contains(exc_info.value, "3 atoms")
-
-    def test_different_atomic_symbols(self):
-        atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
-        atoms2 = Atoms(
-            "He2",
-            positions=[[0, 0, 0], [1, 0, 0]],
-        )  # Same number of atoms, different symbols
-
-        with pytest.raises(ValueError) as exc_info:
-            validate_atoms_compatibility(atoms1, atoms2)
-
-        assert_error_contains(exc_info.value, "Element mismatch at index 0")
-        assert_error_contains(exc_info.value, "H")
-        assert_error_contains(exc_info.value, "He")
-
-    def test_custom_context(self):
-        atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
-        atoms2 = Atoms("H2S", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-
-        with pytest.raises(ValueError) as exc_info:
-            validate_atoms_compatibility(atoms1, atoms2, "path segment 0")
-
-        assert_error_contains(exc_info.value, "path segment 0")
-
-    def test_require_compatible_structures_and_explorer_init(self):
         left = Atoms("CO", positions=[[0, 0, 0], [1.2, 0, 0]])
         right = Atoms("OC", positions=[[0, 0, 0], [1.2, 0, 0]])
         with pytest.raises(ValueError, match="Element mismatch at index 0"):
-            require_compatible_structures([left, right], ["reactant", "product"])
-        with pytest.raises(ValueError, match="Element mismatch at index 0"):
             Explorer([left, right], backend="mock", target="path", strategy="interpolate")
+
+        # Regression: 2-point align_rigid_with_roll rejects mismatched auxiliary lengths.
+        pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        with pytest.raises(ValueError, match="auxiliary point counts"):
+            align_rigid_with_roll(
+                pts, pts, pts, ref_aux=np.array([[0.0, 0.0, 1.0]]), mov_aux=np.zeros((2, 3))
+            )
+
+        # Regression: torch_sim / torch-sim install command and dependency lookup match.
+        from famex.backends.constants import format_install_command
+        from famex.backends.dependencies import PACKAGE_NAME_MAP
+
+        assert format_install_command("torch_sim") == "pip install torch-sim-atomistic"
+        assert PACKAGE_NAME_MAP["torch-sim"] == "torch_sim"
+
+
+def test_scalar_parsers_clean_str_and_bond_key() -> None:
+    assert optional_int(3) == 3
+    assert optional_int("7") == 7
+    assert optional_int(3.0) == 3
+    assert optional_int(np.float64(4.0)) == 4
+    for bad in (
+        None,
+        "x",
+        True,
+        False,
+        np.bool_(True),
+        3.5,
+        np.float64(-2.25),
+        float("nan"),
+        float("inf"),
+        np.array([1]),
+        np.complex128(1 + 5j),
+    ):
+        assert optional_int(bad) is None
+
+    assert optional_finite_float(np.complex128(1 + 5j)) is None
+    assert optional_finite_float(10**400) is None
+    assert is_finite_number(10**400) is False
+
+    assert clean_optional_str("  hello  ") == "hello"
+    assert clean_optional_str("") is None
+    assert clean_optional_str("   ") is None
+    assert clean_optional_str(None) is None
+
+    assert bond_key(2, 0) == (0, 2)
+    assert bond_key(1, 1) == (1, 1)
+
+
+def test_require_numeric_and_molecular_atoms_helpers() -> None:
+    assert require_positive_float("x", 1.5) == 1.5
+    for bad in (0.0, -1.0, float("nan"), float("inf"), True, "1"):
+        with pytest.raises(ValueError, match="positive"):
+            require_positive_float("x", bad)
+
+    assert require_non_negative_float("x", 0.0) == 0.0
+    assert require_non_negative_float("x", 2.5) == 2.5
+    for bad in (-0.1, float("nan"), float("inf"), False):
+        with pytest.raises(ValueError, match="non-negative"):
+            require_non_negative_float("x", bad)
+
+    assert require_int_at_least("n", 0, 0) == 0
+    assert require_int_at_least("n", np.int64(3), 2) == 3
+    for bad in (-1, 1.5, True, "3"):
+        with pytest.raises(ValueError, match="integer >="):
+            require_int_at_least("n", bad, 0)
+
+    assert require_positive_int("k", 1) == 1
+    for bad in (0, -2, False, 2.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            require_positive_int("k", bad)
+
+    h2 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    require_non_periodic(h2)
+    require_non_empty_molecular_atoms(h2, context="unit")
+
+    with pytest.raises(ValueError, match="at least one atom"):
+        require_non_empty_molecular_atoms(Atoms(), context="unit")
+
+    periodic = Atoms(
+        "H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=[10, 10, 10], pbc=[False, True, False]
+    )
+    with pytest.raises(ValueError, match="unit.*non-periodic"):
+        require_non_periodic(periodic, context="unit")
+    with pytest.raises(ValueError, match="unit.*non-periodic"):
+        require_non_empty_molecular_atoms(periodic, context="unit")
+
+
+def test_kabsch_rodrigues_and_align_rigid_with_roll() -> None:
+    # Zero axis -> identity; pi/2 about z maps x -> y; pi about z maps x -> -x
+    np.testing.assert_allclose(rodrigues_rotation_matrix(np.zeros(3), 1.2), np.eye(3), atol=1e-14)
+    rz90 = rodrigues_rotation_matrix(np.array([0.0, 0.0, 2.0]), 0.5 * np.pi)
+    assert float(np.linalg.det(rz90)) == pytest.approx(1.0, abs=1e-14)
+    np.testing.assert_allclose(rz90 @ rz90.T, np.eye(3), atol=1e-14)
+    np.testing.assert_allclose(rz90 @ np.array([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0], atol=1e-14)
+    rz180 = rodrigues_rotation_matrix(np.array([0.0, 0.0, 1.0]), np.pi)
+    np.testing.assert_allclose(rz180 @ np.array([1.0, 0.0, 0.0]), [-1.0, 0.0, 0.0], atol=1e-14)
+
+    # Edge cases in proper_rotation_about_origin, kabsch_transform, kabsch_rmsd
+    np.testing.assert_allclose(
+        proper_rotation_about_origin(np.zeros((0, 3)), np.zeros((0, 3))), np.eye(3)
+    )
+    with pytest.raises(ValueError, match="matching point counts"):
+        proper_rotation_about_origin(np.zeros((2, 3)), np.zeros((3, 3)))
+    with pytest.raises(ValueError, match="non-finite"):
+        proper_rotation_about_origin(np.array([[np.nan, 0.0, 0.0]]), np.zeros((1, 3)))
+
+    with pytest.raises(ValueError, match="matching point counts"):
+        kabsch_transform(np.zeros((1, 3)), np.zeros((2, 3)))
+    with pytest.raises(ValueError, match="non-finite"):
+        kabsch_transform(np.array([[np.nan, 0.0, 0.0]]), np.zeros((1, 3)))
+    assert kabsch_transform(np.zeros((0, 3)), np.zeros((0, 3)))[2] == 0.0
+    rot1, trans1, rmsd1 = kabsch_transform(np.array([[1.0, 2.0, 3.0]]), np.array([[0.0, 0.0, 0.0]]))
+    np.testing.assert_allclose(rot1, np.eye(3))
+    np.testing.assert_allclose(trans1, [1.0, 2.0, 3.0])
+    assert rmsd1 == 0.0
+    assert kabsch_rmsd(np.zeros((1, 3)), np.zeros((2, 3))) == float("inf")
+    assert kabsch_rmsd(np.zeros((0, 3)), np.zeros((0, 3))) == 0.0
+
+    # align_rigid_with_roll: mismatched cores rejected; 0-, 1-, 2-, and >=3-point cores handled
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    with pytest.raises(ValueError, match="matching core point counts"):
+        align_rigid_with_roll(np.zeros((1, 3)), np.zeros((2, 3)), pts)
+
+    np.testing.assert_allclose(align_rigid_with_roll(np.zeros((0, 3)), np.zeros((0, 3)), pts), pts)
+    out_1_no_aux = align_rigid_with_roll(
+        np.array([[2.0, 0.0, 0.0]]), np.array([[0.0, 0.0, 0.0]]), pts
+    )
+    np.testing.assert_allclose(out_1_no_aux[0], [2.0, 0.0, 0.0])
+    out_1_aux = align_rigid_with_roll(
+        np.array([[0.0, 0.0, 0.0]]),
+        np.array([[0.0, 0.0, 0.0]]),
+        pts,
+        ref_aux=np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]),
+        mov_aux=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+    )
+    np.testing.assert_allclose(out_1_aux[1], [0.0, 1.0, 0.0], atol=1e-12)
+    out_2_no_aux = align_rigid_with_roll(pts[:2], pts[:2], pts)
+    np.testing.assert_allclose(out_2_no_aux[:2], pts[:2], atol=1e-12)
+    out_2_collinear = align_rigid_with_roll(
+        pts[:2],
+        pts[:2],
+        pts,
+        ref_aux=np.array([[2.0, 0.0, 0.0]]),
+        mov_aux=np.array([[2.0, 0.0, 0.0]]),
+    )
+    np.testing.assert_allclose(out_2_collinear[:2], pts[:2], atol=1e-12)
+    out_2_roll = align_rigid_with_roll(
+        pts[:2],
+        pts[:2],
+        pts,
+        ref_aux=np.array([[0.0, 0.0, 1.0]]),
+        mov_aux=np.array([[0.0, 1.0, 0.0]]),
+    )
+    np.testing.assert_allclose(out_2_roll[2], [0.0, 0.0, 1.0], atol=1e-12)

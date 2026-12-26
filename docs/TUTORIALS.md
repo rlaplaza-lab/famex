@@ -1,6 +1,6 @@
 # Tutorials
 
-**Defaults:** CLI and `Explorer` use UMA (`uma-s-1p2`, task `omol`). Examples below often pass `--backend aimnet2`, which needs only `torch` for the default checkpoint (`famex[aimnet]` for `aimnet2-2025` / `nse` / `rxn`). Checkpoints and UMA tasks: [User Guide](USER_GUIDE.md#default-models). Target and strategy names: [Core Concepts](USER_GUIDE.md#core-concepts).
+**Defaults:** CLI and `Explorer` use UMA (`uma-s-1p2`, task `omol`). Examples below often pass `--backend aimnet2` (`pip install famex[aimnet]`). Checkpoints and UMA tasks: [User Guide](USER_GUIDE.md#default-models). Target and strategy names: [Core Concepts](USER_GUIDE.md#core-concepts).
 
 ## Basic Optimization
 
@@ -10,7 +10,7 @@
 
 ```bash
 famex minima --strategy local molecule.xyz --fmax 0.05
-# torch only:
+# or with AIMNet2 (pip install famex[aimnet]):
 famex minima --strategy local molecule.xyz --backend aimnet2 --fmax 0.05
 ```
 
@@ -59,7 +59,9 @@ famex minima --strategy local cid:2244 --backend aimnet2 --fmax 0.05
 import famex
 
 geom = famex.Geometry.from_pubchem("aspirin")
-explorer = famex.Explorer.from_pubchem("aspirin", backend="aimnet2", target="minima", strategy="local")
+explorer = famex.Explorer.from_pubchem(
+    "aspirin", backend="aimnet2", target="minima", strategy="local"
+)
 ```
 
 ### Optimizers
@@ -73,22 +75,22 @@ explorer = famex.Explorer.from_pubchem("aspirin", backend="aimnet2", target="min
   - Use when
 * - `default`
   - Auto-select
-  - `lbfgs` for minima/path, `rfo` for TS
+  - `lbfgs` for minima and IRC endpoint polishing, `rfo` for TS (ignored by `path` NEB/CI-NEB/interpolate)
 * - `lbfgs`
   - First-order
-  - Large systems, default for minima
+  - Large systems, default for minima (minima/IRC-only; rejected for TS)
 * - `bfgs`
   - First-order
-  - General purpose
+  - General purpose for minima/IRC (rejected for TS)
 * - `fire`
   - First-order
-  - Fast initial relaxation
+  - Fast initial relaxation (minima/IRC-only; rejected for TS)
 * - `sella`
   - Second-order
-  - Transition states, finite-difference Hessian
+  - Transition states (or minima), finite-difference Hessian
 * - `sella-analytical`
   - Second-order
-  - Transition states when the backend has an analytical Hessian
+  - Transition states (or minima) when the backend has an analytical Hessian
 * - `trust-krylov`
   - Second-order
   - When Hessians are cheap
@@ -100,10 +102,10 @@ explorer = famex.Explorer.from_pubchem("aspirin", backend="aimnet2", target="min
   - Trust-region with exact Hessian
 * - `newton-cg`
   - Second-order
-  - Newton–CG method (minima only)
+  - Newton–CG method (minima/IRC-only; rejected for TS)
 * - `rfo`
   - Second-order
-  - Restricted-step partitioned RFO for TS. The trust radius sets the step length
+  - Restricted-step partitioned RFO for TS (TS-only; rejected for minima/IRC). The trust radius sets the step length
 ```
 
 ### Convergence
@@ -240,9 +242,6 @@ famex path --strategy neb reactant.xyz product.xyz --npoints 11
 
 # IRC from TS
 famex path --strategy irc ts.xyz --direction both
-
-# Model cache
-famex cache info
 ```
 
 Python equivalents are in the sections above. More scripts: [`examples/README.md`](https://github.com/rlaplaza-lab/famex/tree/main/examples).

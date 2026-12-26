@@ -8,16 +8,22 @@ import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms
 
-from famex.utils.hessian_ops import optional_int
+from famex.utils.validation import optional_int
 
 
 def fixed_atom_indices(atoms: Atoms) -> np.ndarray:
     """Atom indices held fixed by any ``FixAtoms`` constraint on ``atoms``."""
-    indices: list[int] = []
-    for constraint in atoms.constraints:
-        if isinstance(constraint, FixAtoms):
-            indices.extend(int(index) for index in constraint.get_indices())
-    return np.array(sorted(set(indices)), dtype=int)
+    n_atoms = len(atoms)
+    chunks = [
+        np.asarray(c.get_indices(), dtype=int).ravel()
+        for c in atoms.constraints
+        if isinstance(c, FixAtoms)
+    ]
+    if not chunks:
+        return np.zeros(0, dtype=int)
+    raw = np.concatenate(chunks)
+    normalized = np.where(raw < 0, raw + n_atoms, raw)
+    return np.unique(normalized[(normalized >= 0) & (normalized < n_atoms)])
 
 
 def mode_atom_indices(

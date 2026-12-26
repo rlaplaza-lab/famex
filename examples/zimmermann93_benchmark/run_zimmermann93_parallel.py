@@ -48,10 +48,7 @@ DEFAULT_WORKERS = {
 
 
 def discover_reactions() -> list[str]:
-    reactions = []
-    for p in sorted(DATASET.glob("reaction_*_reactant.*")):
-        reactions.append(p.stem.replace("_reactant", ""))
-    return reactions
+    return [p.stem.replace("_reactant", "") for p in sorted(DATASET.glob("reaction_*_reactant.*"))]
 
 
 def load_done(backend: str) -> set[str]:
@@ -186,7 +183,7 @@ def run_backend(backend: str, workers: int, device: str) -> int:
             pool.submit(run_worker, backend, chunk, i, device): i for i, chunk in enumerate(chunks)
         }
         for fut in as_completed(futures):
-            backend_name, wid, rc, log_path = fut.result()
+            _backend_name, wid, rc, log_path = fut.result()
             status = "OK" if rc == 0 else f"FAIL({rc})"
             print(f"  worker {wid} {status}  log={log_path}")
             if rc != 0:
@@ -223,6 +220,9 @@ def main() -> int:
         if b not in ENV_MAP:
             print(f"Unknown backend {b}; known: {list(ENV_MAP)}", file=sys.stderr)
             return 1
+    if not DATASET.exists():
+        print(f"Dataset missing: {DATASET}", file=sys.stderr)
+        return 1
 
     workers = {
         "aimnet2": args.workers_aimnet2,

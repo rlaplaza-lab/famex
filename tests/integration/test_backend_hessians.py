@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -20,59 +21,36 @@ from famex.analysis.physics_constants import (
 from famex.analysis.utils import has_calculator_property
 from famex.backends.availability import is_backend_available
 from famex.backends.constants import DEFAULT_UMA_MODEL
-from famex.potentials import get_uma_calculator
-from famex.potentials.pet_potential import PETPotential
+from famex.backends.registry import create_calculator
 from tests.constants import (
     DEFAULT_DELTA,
     HESSIAN_SYMMETRY_TOL,
     LOOSE_DELTA,
     TIGHT_DELTA,
 )
-from tests.helpers import parametrize_backends, requires_backend
+from tests.helpers import requires_backend
 
 UMA_MACE_HESSIAN_TOL = (0.001, 0.01)
 UMA_MACE_FREQUENCY_TOL = (0.01, 5.0)
-FD_FORWARD_TOL = (0.05, 2.0)
+# Float32 autograd noise tolerance for PET / Orb analytical-vs-FD Hessian parity.
+PET_ORB_HESSIAN_TOL = (5e-2, 1e-1)
 FD_CENTRAL_TOL = (0.002, 0.02)
 FD_5POINT_TOL = (0.001, 0.01)
 FAIRCHEM_LOOP_REPRO_TOL = (1e-5, 1e-5)
 HESSIAN_NEAR_SYMMETRY_TOL = 0.01
 ADAPTIVE_HESSIAN_ASYMMETRY_TOL = 0.001
 
-_HESSIAN_CALC_CACHE: dict[str, object] = {}
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _release_hessian_calc_cache():
-    yield
-    _HESSIAN_CALC_CACHE.clear()
-    import gc
-
-    gc.collect()
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except ImportError:
-        pass
-
 
 def get_backend_calculator_with_hessian(backend_name: str, model_name: str | None = None):
-    """Get and cache a live backend calculator that supports analytical Hessians."""
-    cache_key = f"{backend_name}:{model_name or ''}"
-    if cache_key in _HESSIAN_CALC_CACHE:
-        return _HESSIAN_CALC_CACHE[cache_key]
-
+    """Get a live backend calculator (via FAMEX CalculatorCache) that supports analytical Hessians."""
     if not is_backend_available(backend_name):
         pytest.skip(f"{backend_name} backend not available")
 
     if backend_name == "mace":
-        calc = famex.get_mace_calculator(model_name=model_name or "mace-omol-0")
+        calc = create_calculator("mace", model_name=model_name or "mace-omol-0")
     elif backend_name == "uma":
-        calc = famex.get_uma_calculator(
-            model_name=model_name or DEFAULT_UMA_MODEL,
-            needs_hessian=True,
+        calc = create_calculator(
+            "uma", model_name=model_name or DEFAULT_UMA_MODEL, needs_hessian=True
         )
     else:
         pytest.skip(f"Unknown backend: {backend_name}")
@@ -80,8 +58,6 @@ def get_backend_calculator_with_hessian(backend_name: str, model_name: str | Non
     calc.ensure_loaded()
     if not has_calculator_property(calc, "hessian"):
         pytest.skip(f"{backend_name} does not support analytical Hessian")
-
-    _HESSIAN_CALC_CACHE[cache_key] = calc
     return calc
 
 
@@ -96,30 +72,16 @@ def uma_water_with_hessian(water_molecule):
 class TestBackendEnergyForceSmoke:
     """Lightweight non-slow single-point smoke tests on auto device for GPU smoke CI."""
 
-    @parametrize_backends(backends=["aimnet2", "mace", "orb", "pet", "uma"])
+    @pytest.mark.parametrize("backend", ["aimnet2", "mace", "orb", "pet", "uma"])
     def test_single_point_energy_and_forces_smoke(self, water_c2v: Atoms, backend: str) -> None:
         if not is_backend_available(backend):
             pytest.skip(f"{backend} backend not available")
 
-        from famex.core.exceptions import DownloadError
-
         atoms = water_c2v.copy()
-        if backend == "aimnet2":
-            atoms.calc = famex.get_aimnet2_calculator(model_name="aimnet2", device=None)
-        elif backend == "mace":
-            atoms.calc = famex.get_mace_calculator(model_name="mace-omol-0", device=None)
-        elif backend == "orb":
-            atoms.calc = famex.get_orb_calculator(device=None)
-        elif backend == "pet":
-            atoms.calc = PETPotential(model_name="pet-mad-s", device=None)
-        else:
-            atoms.calc = famex.get_uma_calculator(model_name=DEFAULT_UMA_MODEL, device=None)
+        atoms.calc = create_calculator(backend, device=None)
 
-        try:
-            energy = float(atoms.get_potential_energy())
-            forces = np.asarray(atoms.get_forces(), dtype=float)
-        except DownloadError as exc:
-            pytest.skip(f"{backend} checkpoint download unavailable offline: {exc}")
+        energy = float(atoms.get_potential_energy())
+        forces = np.asarray(atoms.get_forces(), dtype=float)
         assert np.isfinite(energy)
         assert forces.shape == (3, 3)
         assert np.all(np.isfinite(forces))
@@ -130,52 +92,30 @@ class TestBackendEnergyForceSmoke:
 class TestBackendHessianConsistency:
     """Unified tests for backend Hessian consistency across live MLIP backends."""
 
-    @parametrize_backends(backends=["mace", "uma"])
-    def test_backend_hessian_consistency(self, water_molecule, backend):
-        atoms = water_molecule.copy()
+    @pytest.mark.parametrize("backend", ["mace", "uma"])
+    @pytest.mark.parametrize(
+        ("fixture_name", "fd_method", "tol"),
+        [
+            ("water_molecule", "central", UMA_MACE_HESSIAN_TOL),
+            ("methane_molecule", "central", UMA_MACE_HESSIAN_TOL),
+            ("water_molecule", "5point", FD_5POINT_TOL),
+        ],
+    )
+    def test_backend_hessian_consistency(
+        self, request: pytest.FixtureRequest, backend: str, fixture_name: str, fd_method: str, tol
+    ):
+        atoms = request.getfixturevalue(fixture_name).copy()
         atoms.calc = get_backend_calculator_with_hessian(backend)
 
         hessian_analytical = atoms.calc.get_hessian(atoms)
-        hc_tight = HessianCalculator(atoms, atoms.calc, delta=TIGHT_DELTA, verbose=0)
-        hessian_fd_tight = hc_tight.calculate_numerical_hessian()
-
-        assert hessian_analytical.shape == hessian_fd_tight.shape
-        rtol, atol = UMA_MACE_HESSIAN_TOL
-        np.testing.assert_allclose(hessian_analytical, hessian_fd_tight, rtol=rtol, atol=atol)
-
-    @parametrize_backends(backends=["mace", "uma"])
-    def test_backend_hessian_methane(self, methane_molecule, backend):
-        atoms = methane_molecule.copy()
-        atoms.calc = get_backend_calculator_with_hessian(backend)
-
-        hessian_analytical = atoms.calc.get_hessian(atoms)
-        hc = HessianCalculator(atoms, atoms.calc, delta=TIGHT_DELTA, method="central", verbose=0)
-        hessian_fd = hc.calculate_numerical_hessian()
+        hessian_fd = HessianCalculator(
+            atoms, atoms.calc, delta=TIGHT_DELTA, method=fd_method, verbose=0
+        ).calculate_numerical_hessian()
 
         assert hessian_analytical.shape == hessian_fd.shape
-        rtol, atol = UMA_MACE_HESSIAN_TOL
-        np.testing.assert_allclose(hessian_analytical, hessian_fd, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(hessian_analytical, hessian_fd, rtol=tol[0], atol=tol[1])
 
-    @parametrize_backends(backends=["mace", "uma"])
-    @pytest.mark.parametrize("method", ["central", "5point"], ids=["central", "5point"])
-    def test_backend_fd_methods(self, water_molecule, backend, method):
-        atoms = water_molecule.copy()
-        atoms.calc = get_backend_calculator_with_hessian(backend)
-
-        hessian_analytical = atoms.calc.get_hessian(atoms)
-        delta = TIGHT_DELTA if method != "forward" else DEFAULT_DELTA
-        hc = HessianCalculator(atoms, atoms.calc, delta=delta, method=method, verbose=0)
-        hessian_fd = hc.calculate_numerical_hessian()
-
-        rtol, atol = (
-            FD_FORWARD_TOL
-            if method == "forward"
-            else (FD_CENTRAL_TOL if method == "central" else FD_5POINT_TOL)
-        )
-        assert hessian_analytical.shape == hessian_fd.shape
-        np.testing.assert_allclose(hessian_analytical, hessian_fd, rtol=rtol, atol=atol)
-
-    @parametrize_backends(backends=["mace", "uma"])
+    @pytest.mark.parametrize("backend", ["mace", "uma"])
     def test_backend_hessian_frequency_consistency(self, water_molecule, backend):
         atoms = water_molecule.copy()
         atoms.calc = get_backend_calculator_with_hessian(backend)
@@ -216,10 +156,12 @@ class TestBackendHessianConsistency:
 @pytest.mark.slow
 class TestUMAHessianMethodsAndReload:
     @pytest.mark.parametrize("symmetrize", [True, False], ids=["sym", "no_sym"])
-    def test_uma_auto_hessian_reproducible_and_matches_fd(self, uma_water_with_hessian, symmetrize):
+    def test_uma_auto_hessian_reproducible(self, uma_water_with_hessian, symmetrize):
         atoms = uma_water_with_hessian
-        hessian1 = atoms.calc.get_hessian(atoms, method="auto", symmetrize=symmetrize)
-        hessian2 = atoms.calc.get_hessian(atoms, method="auto", symmetrize=symmetrize)
+        atoms.calc.reset()
+        hessian1 = atoms.calc.get_hessian(atoms, symmetrize=symmetrize)
+        atoms.calc.reset()
+        hessian2 = atoms.calc.get_hessian(atoms, symmetrize=symmetrize)
 
         np.testing.assert_allclose(
             hessian1,
@@ -228,27 +170,12 @@ class TestUMAHessianMethodsAndReload:
             atol=FAIRCHEM_LOOP_REPRO_TOL[1],
         )
 
-        hc = HessianCalculator(atoms, atoms.calc, delta=TIGHT_DELTA, method="central", verbose=0)
-        hessian_fd = hc.calculate_numerical_hessian()
-        np.testing.assert_allclose(
-            hessian1,
-            hessian_fd,
-            rtol=UMA_MACE_HESSIAN_TOL[0],
-            atol=UMA_MACE_HESSIAN_TOL[1],
-        )
-
-    def test_uma_rejects_removed_legacy_methods(self, uma_water_with_hessian):
-        atoms = uma_water_with_hessian
-        for method in ("vmap", "double_backward", "fairchem", "fairchem_loop"):
-            with pytest.raises(ValueError, match="method='auto'"):
-                atoms.calc.get_hessian(atoms, method=method)
-
     def test_uma_symmetrization_and_richardson(self, water_molecule):
         atoms = water_molecule.copy()
         atoms.calc = get_backend_calculator_with_hessian("uma")
 
-        hessian_sym = atoms.calc.get_hessian(atoms, method="auto", symmetrize=True)
-        hessian_no_sym = atoms.calc.get_hessian(atoms, method="auto", symmetrize=False)
+        hessian_sym = atoms.calc.get_hessian(atoms, symmetrize=True)
+        hessian_no_sym = atoms.calc.get_hessian(atoms, symmetrize=False)
         assert np.max(np.abs(hessian_sym - hessian_sym.T)) < HESSIAN_SYMMETRY_TOL
         assert np.max(np.abs(hessian_no_sym - hessian_no_sym.T)) < HESSIAN_NEAR_SYMMETRY_TOL
 
@@ -296,7 +223,8 @@ class TestUMAHessianMethodsAndReload:
     @requires_backend("uma")
     def test_water_hessian_after_reload_and_autoselect(self, water_molecule):
         atoms = water_molecule.copy()
-        calc = get_uma_calculator(
+        calc = create_calculator(
+            "uma",
             model_name=DEFAULT_UMA_MODEL,
             needs_hessian=False,
             device="cpu",
@@ -324,7 +252,7 @@ class TestUMAHessianMethodsAndReload:
         assert ts_path.exists(), "BH28 dataset missing from checkout"
 
         atoms = read(str(ts_path))
-        atoms.calc = get_uma_calculator(model_name=DEFAULT_UMA_MODEL)
+        atoms.calc = create_calculator("uma", model_name=DEFAULT_UMA_MODEL)
         freq = FrequencyAnalysis(atoms=atoms, calculator=atoms.calc, verbose=0)
         freq.calculate_hessian(method="auto")
         freq.diagonalize_hessian()
@@ -342,52 +270,37 @@ class TestUMAHessianMethodsAndReload:
 
 @pytest.mark.integration
 @pytest.mark.slow
-@requires_backend("pet")
-class TestPETHessianIntegration:
-    def test_water_analytical_hessian(self, water_molecule, famex_caplog):
-        import logging
+@pytest.mark.parametrize(
+    ("backend", "calc_kwargs"),
+    [("pet", {}), ("orb", {"needs_hessian": True})],
+    ids=["pet", "orb"],
+)
+def test_pet_and_orb_water_analytical_hessian(
+    water_molecule: Atoms,
+    caplog: pytest.LogCaptureFixture,
+    backend: str,
+    calc_kwargs: dict[str, object],
+) -> None:
+    if not is_backend_available(backend):
+        pytest.skip(f"{backend} backend not available")
 
-        atoms = water_molecule.copy()
-        calc = PETPotential(model_name="pet-mad-s", device=None)
-        atoms.calc = calc
+    atoms = water_molecule.copy()
+    calc = create_calculator(backend, device=None, **calc_kwargs)
+    atoms.calc = calc
 
-        with famex_caplog.at_level(logging.WARNING, logger="famex.potentials"):
-            hessian = calc.get_hessian(atoms)
-        assert not any(
-            "falling back to finite differences" in rec.message.lower()
-            for rec in famex_caplog.records
-        )
-        assert hessian.shape == (3 * len(atoms), 3 * len(atoms))
-        assert np.all(np.isfinite(hessian))
-        hessian_fd = HessianCalculator(
-            atoms, calc, delta=TIGHT_DELTA, verbose=0
-        ).calculate_numerical_hessian()
-        np.testing.assert_allclose(hessian, hessian_fd, rtol=5e-2, atol=1e-1)
-
-
-@pytest.mark.integration
-@pytest.mark.slow
-@requires_backend("orb")
-class TestOrbHessianIntegration:
-    def test_water_conservative_analytical_hessian(self, water_molecule, famex_caplog):
-        import logging
-
-        atoms = water_molecule.copy()
-        calc = famex.get_orb_calculator(needs_hessian=True, device=None)
-        atoms.calc = calc
-
-        with famex_caplog.at_level(logging.WARNING, logger="famex.potentials"):
-            hessian = calc.get_hessian(atoms)
-        assert not any(
-            "falling back to finite differences" in rec.message.lower()
-            for rec in famex_caplog.records
-        )
-        assert hessian.shape == (3 * len(atoms), 3 * len(atoms))
-        assert np.all(np.isfinite(hessian))
-        hessian_fd = HessianCalculator(
-            atoms, calc, delta=TIGHT_DELTA, verbose=0
-        ).calculate_numerical_hessian()
-        np.testing.assert_allclose(hessian, hessian_fd, rtol=5e-2, atol=1e-1)
+    with caplog.at_level(logging.WARNING, logger="famex.potentials"):
+        hessian = calc.get_hessian(atoms)
+    assert not any(
+        "falling back to finite differences" in rec.message.lower() for rec in caplog.records
+    )
+    assert hessian.shape == (3 * len(atoms), 3 * len(atoms))
+    assert np.all(np.isfinite(hessian))
+    hessian_fd = HessianCalculator(
+        atoms, calc, delta=TIGHT_DELTA, verbose=0
+    ).calculate_numerical_hessian()
+    np.testing.assert_allclose(
+        hessian, hessian_fd, rtol=PET_ORB_HESSIAN_TOL[0], atol=PET_ORB_HESSIAN_TOL[1]
+    )
 
 
 @pytest.mark.integration
@@ -395,7 +308,7 @@ class TestOrbHessianIntegration:
 class TestTBLiteIntegration:
     def test_tblite_water_energy_forces_and_fd_hessian(self, water_c2v: Atoms) -> None:
         atoms = water_c2v.copy()
-        calc = famex.get_tblite_calculator(model_name="GFN2-xTB")
+        calc = create_calculator("tblite", model_name="GFN2-xTB")
         atoms.calc = calc
         energy = float(atoms.get_potential_energy())
         forces = np.asarray(atoms.get_forces(), dtype=float)
@@ -434,12 +347,8 @@ def test_mace_packed_and_capacity_serial_paths_match(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
     packed = tsb.calculate_batch_via_torchsim(pot, [atoms_a.copy(), atoms_b.copy()])
 
-    pot_serial = MACEPotential(model_name="mace-off-small", device="cpu")
-    pot_serial.ensure_loaded()
-    pot_serial._torchsim_model = model
-    pot_serial._supports_batch_evaluation = True
     monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: False)
-    serial = tsb.calculate_batch_via_torchsim(pot_serial, [atoms_a.copy(), atoms_b.copy()])
+    serial = tsb.calculate_batch_via_torchsim(pot, [atoms_a.copy(), atoms_b.copy()])
 
     atol = float(np.finfo(np.float32).eps) * 64
     for left, right in zip(packed, serial, strict=True):

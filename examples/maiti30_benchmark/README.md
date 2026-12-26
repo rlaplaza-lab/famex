@@ -31,6 +31,15 @@ From this directory, results go to `benchmark_results/maiti30_benchmark_results.
 
 ```bash
 conda run -n famex-uma python maiti30_benchmark.py --backends uma --device cuda
+conda run -n famex-uma python maiti30_benchmark.py --backends uma --quick --force-finite-diff-hessian
+```
+
+Useful flags include `--quick`, `--quicker`, `--reactions`, `--model-name`, `--shard-dir`, `--canonical-results`, `--shards-only`, `--merge-only`, `--skip-existing` / `--no-skip-existing`, and `--force-finite-diff-hessian`.
+
+To re-fetch the dataset geometries from ioChem-BD:
+
+```bash
+python fetch_maiti30_dataset.py
 ```
 
 From the repo root, the parallel runner writes `benchmark_runs/{subdir}/maiti30_benchmark_results.json` (`uma`, `mace`, `pet_omol_s`, `orbmol_v2`), shards under `benchmark_runs/maiti30_shards/`, and logs under `benchmark_runs/logs/maiti30_parallel/`:

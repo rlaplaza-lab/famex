@@ -5,15 +5,22 @@ from __future__ import annotations
 import logging
 import sys
 import threading
-
-from famex.utils.ml_warnings import install_runtime_ml_filters
+from typing import Any
 
 _quiet_context_local = threading.local()
 _FAMEX_DEFAULT_HANDLER_ATTR = "_is_famex_default_handler"
+_FAMEX_STREAM_TARGET_ATTR = "_famex_stream_target"
+
+
+class _BelowWarningFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno < logging.WARNING
+
 
 SEPARATOR_LINE = "─" * 40
 MARK_OK = "✓"
 MARK_FAIL = "✗"
+VERBOSE_DEBUG_LEVEL = 2
 
 
 class FAMEXFormatter(logging.Formatter):
@@ -30,45 +37,69 @@ class FAMEXFormatter(logging.Formatter):
         return message
 
 
-def _verbosity_to_log_level(verbosity: int) -> int:
+def setup_famex_logging(
+    verbosity: int = 1,
+    force: bool = False,
+    *,
+    install_ml_filters: bool = False,
+) -> None:
+    if install_ml_filters:
+        from famex.utils.ml_warnings import install_runtime_ml_filters
+
+        install_runtime_ml_filters(verbosity=verbosity)
+
     # <=0=WARNING, 1=INFO; anything higher (incl. CLI -vvv) → DEBUG
-    if verbosity <= 0:
-        return logging.WARNING
-    if verbosity == 1:
-        return logging.INFO
-    return logging.DEBUG
-
-
-def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
-    # Suppress FairChem/torch/triton noise at normal verbosity; show at >=2.
-    install_runtime_ml_filters(verbosity=verbosity)
-
-    log_level = _verbosity_to_log_level(verbosity)
+    log_level = (
+        logging.WARNING if verbosity <= 0 else (logging.INFO if verbosity == 1 else logging.DEBUG)
+    )
 
     famex_logger = logging.getLogger("famex")
     famex_logger.setLevel(log_level)
     famex_logger.propagate = False
 
-    ase_level = logging.DEBUG if verbosity >= 2 else logging.WARNING
+    ase_level = logging.DEBUG if verbosity >= VERBOSE_DEBUG_LEVEL else logging.WARNING
     logging.getLogger("ase").setLevel(ase_level)
 
     if force:
         famex_logger.handlers.clear()
 
+    def _stream_and_level(target_name: str) -> tuple[Any, int]:
+        if target_name == "stderr":
+            return getattr(sys.stderr, "original_stderr", sys.stderr), max(
+                log_level, logging.WARNING
+            )
+        return sys.stdout, log_level
+
     if not famex_logger.handlers:
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setLevel(log_level)
-        handler.setFormatter(FAMEXFormatter())
-        setattr(handler, _FAMEX_DEFAULT_HANDLER_ATTR, True)
-        famex_logger.addHandler(handler)
+        formatter = FAMEXFormatter()
+        for target_name in ("stdout", "stderr"):
+            stream, level = _stream_and_level(target_name)
+            handler = logging.StreamHandler(stream)
+            handler.setLevel(level)
+            if target_name == "stdout":
+                handler.addFilter(_BelowWarningFilter())
+            handler.setFormatter(formatter)
+            setattr(handler, _FAMEX_DEFAULT_HANDLER_ATTR, True)
+            setattr(handler, _FAMEX_STREAM_TARGET_ATTR, target_name)
+            famex_logger.addHandler(handler)
     else:
         for existing in famex_logger.handlers:
             if getattr(existing, _FAMEX_DEFAULT_HANDLER_ATTR, False):
-                existing.setLevel(log_level)
+                target_name = getattr(existing, _FAMEX_STREAM_TARGET_ATTR, "stdout")
+                target_stream, level = _stream_and_level(target_name)
+                existing.setLevel(level)
                 if isinstance(existing, logging.StreamHandler) and (
-                    getattr(existing.stream, "closed", False) or existing.stream is not sys.stdout
+                    getattr(existing.stream, "closed", False)
+                    or existing.stream is not target_stream
                 ):
-                    existing.setStream(sys.stdout)
+                    if getattr(existing.stream, "closed", False):
+                        existing.acquire()
+                        try:
+                            existing.stream = target_stream
+                        finally:
+                            existing.release()
+                    else:
+                        existing.setStream(target_stream)
 
 
 def get_famex_logger(name: str) -> logging.Logger:
@@ -76,11 +107,6 @@ def get_famex_logger(name: str) -> logging.Logger:
         name = "famex" if name == "__main__" else f"famex.{name}"
 
     return logging.getLogger(name)
-
-
-def get_famex_log_level() -> int:
-    level = logging.getLogger("famex").level
-    return logging.INFO if level == logging.NOTSET else level
 
 
 def is_in_quiet_context() -> bool:
@@ -122,14 +148,14 @@ def print_model_info(
 
     if device:
         logger.info("Device: %s", device)
-        if device == "cuda":
-            try:
-                from famex.utils.device import get_device_info
+        from famex.utils.device import get_device_info, is_cuda_device
 
-                device_info = get_device_info(device)
+        if is_cuda_device(device):
+            try:
+                device_info = get_device_info(device, backend=backend)
                 if device_info["gpu_name"]:
                     logger.info("GPU: %s", device_info["gpu_name"])
-            except (ImportError, RuntimeError, ValueError, KeyError, AttributeError) as exc:
+            except (ImportError, RuntimeError, ValueError, AttributeError) as exc:
                 # Don't let GPU info fail the whole process
                 logger.debug("Failed to get GPU info: %s", exc, exc_info=True)
 

@@ -65,7 +65,7 @@ Install commands are in the [README](https://github.com/rlaplaza-lab/famex#readm
 
 Python 3.11–3.14. UMA and MACE need separate environments ([Dependency Conflicts](#dependency-conflicts)).
 
-CLI and `Explorer` default to `uma`, checkpoint `uma-s-1p2`, task `omol`. `--backend aimnet2` needs only `torch` and loads `aimnet2_wb97m_0`; optional `aimnet2-2025` / `nse` / `rxn` need `famex[aimnet]` (see [AIMNet2 optional checkpoints](#aimnet2-optional-checkpoints)).
+CLI and `Explorer` default to `uma`, checkpoint `uma-s-1p2`, task `omol`. `--backend aimnet2` uses the official `aimnet[ase]` package (`pip install famex[aimnet]`) and loads `aimnet2` by default (plus `aimnet2-2025`, `aimnet2-nse`, and `aimnet2-rxn`; see [AIMNet2 checkpoints](#aimnet2-checkpoints)).
 
 ## CLI Reference
 
@@ -78,11 +78,11 @@ Bimolecular (and other multi-fragment) reactions can be given as:
 - A reaction SMILES with one `>>`, for example `C=C.C=C>>C1CCC1`
 - On `path` without `--product`, join several files for one endpoint with `::` (`r1.xyz::r2.xyz`)
 
-FAMEX assembles each side into one complex and aligns endpoints. For SMILES-embedded or `::`-joined geometries, FAMEX finds an atom correspondence (OpenSMILES `[C:1]` maps when present, otherwise a search that maximizes conserved bonds and hydrogen-count agreement), reorders the product to match, and transforms each intact covalent molecule strictly as one rigid body (never distorting covalent bond lengths): unimolecular (`1 -> 1`) rearrangements are globally Kabsch-aligned, while multi-molecule endpoints are oriented along reactive/backside vectors and backed off to pre-reactive van der Waals approach distances so substitution or bimolecular endpoints never collapse onto zero separation. Prepared 3D single-complex geometry files with matching element sequences preserve their input atom indexing by default; pass `--remap-atoms` (`remap=True`) to opt in to graph-based atom reordering. Explicit maps are optional for typical bimolecular reactions such as Diels–Alder. When `--default-charge` / `--default-spin` (or `default_charge` / `default_spin` in `Explorer.from_reaction` and `load_complex`) are omitted, multi-fragment formal charges (`sum(q_i)`) and unpaired electrons (`1 + sum(s_i - 1)`) are summed automatically across fragments; passing an explicit value overrides them.
+FAMEX assembles each side into one complex and aligns endpoints. For SMILES-embedded or `::`-joined geometries, FAMEX finds an atom correspondence (OpenSMILES `[C:1]` maps when present, otherwise a search that maximizes conserved bonds and hydrogen-count agreement), reorders the product to match, and transforms each intact covalent molecule strictly as one rigid body (never distorting covalent bond lengths): unimolecular (`1 -> 1`) rearrangements are globally Kabsch-aligned, while multi-molecule endpoints are oriented along reactive/backside vectors and backed off to pre-reactive van der Waals approach distances so substitution or bimolecular endpoints never collapse onto zero separation. Prepared 3D single-complex geometry files with matching element sequences preserve their input atom indexing by default; pass `--remap-atoms` (`remap=True`) to opt in to graph-based atom reordering. Explicit maps are optional for typical bimolecular reactions such as Diels–Alder. When `--default-charge` (or `default_charge` in `Explorer.from_reaction`, or `charge` with `overwrite_charge=True` in `load_complex`) is omitted, multi-fragment formal charges (`sum(q_i)`) are summed automatically across fragments; passing an explicit value overrides them. FAMEX never infers spin multiplicity (nor molecular charge from ASE `initial_charges`): systems default to neutral singlets (`charge=0`, `spin=1`) and raise `ValueError` if electron-count/spin parity is incompatible or if open-shell fragments are combined without an explicit `--default-spin` / `spin`.
 
 ### Global Options
 
-`minima`, `ts`, and `path` share these options. `famex cache` does not take them. `--freq`, `--temperature`, `--cleanup-frequencies`, and the vibrational-mode animation flags apply to `minima` and `ts` only; `--ts-kw` applies to `ts` only (see [Transition State Optimization](#transition-state-optimization)).
+`minima`, `ts`, and `path` share these options. `--freq`, `--temperature`, `--cleanup-frequencies`, and the vibrational-mode animation flags apply to `minima` and `ts` only; `--ts-kw` applies to `ts` only (see [Transition State Optimization](#transition-state-optimization)).
 
 ```{list-table}
 :class: options-table
@@ -99,10 +99,10 @@ FAMEX assembles each side into one complex and aligns endpoints. For SMILES-embe
   - Override model (see [Default models](#default-models) when omitted)
 * - `--model-path`
   - `None`
-  - Path to local model file (supported by `aimnet2` and `pet`; ignored with a warning for other backends; `aimnet2` requires a safe relative path under the working directory)
+  - Path to local model file (supported by `aimnet2` and `pet`; ignored with a warning for other backends; accepts safe relative or absolute paths, rejecting traversal components and symlinks)
 * - `--device`
   - `None`
-  - `cpu`, `cuda`, or `cuda:<index>`. Omitted: CUDA when PyTorch sees a GPU, otherwise CPU. `tblite` and `pyscf` stay on CPU and reject CUDA
+  - `cpu`, `cuda`, or `cuda:<index>`. Omitted: CUDA when PyTorch (or JAX for `so3lr`) sees a GPU, otherwise CPU. Explicit CUDA requests are validated eagerly against the selected backend (`ConfigurationError` if unavailable or out of range); `tblite` and `pyscf` stay on CPU and reject CUDA
 * - `--task-name`
   - `omol` (UMA)
   - UMA task head: `omol`, `omat`, `omc`, `oc20`, `oc25`, `odac`, `oc22` (ignored for other backends)
@@ -114,25 +114,28 @@ FAMEX assembles each side into one complex and aligns endpoints. For SMILES-embe
   - Default molecular charge when structure metadata is absent; multi-fragment charges are summed automatically unless `--default-charge` is explicitly passed on the CLI
 * - `--default-spin`
   - `1`
-  - Default spin multiplicity (`0` automatically for non-`omol` UMA tasks when unspecified); multi-fragment unpaired electrons are combined automatically unless `--default-spin` is explicitly passed on the CLI
+  - Default spin multiplicity (`>= 0`; `0` automatically for non-`omol` UMA tasks when unspecified). Spin is never inferred from SMILES, PubChem, or fragment coupling; open-shell systems require an explicit `--default-spin` (or structure spin metadata) or FAMEX raises `ValueError` on electron/spin parity mismatch.
 * - `--local-optimizer`
   - `default`
-  - Local optimizer: `default`, `lbfgs`, `bfgs`, `fire`, `sella`, `sella-analytical`, `trust-krylov`, `trust-ncg`, `trust-exact`, `newton-cg`, `rfo`. `default` selects `lbfgs` for minima and path, and `rfo` for TS. `newton-cg` is minima-only.
+  - Local optimizer: `default`, `lbfgs`, `bfgs`, `fire`, `sella`, `sella-analytical`, `trust-krylov`, `trust-ncg`, `trust-exact`, `newton-cg`, `rfo`. `default` selects `lbfgs` for minima and path, and `rfo` for TS. `lbfgs`, `bfgs`, `fire`, and `newton-cg` are minima/IRC-only (rejected for TS); `rfo` is TS-only (rejected for minima/IRC); ignored for `path` `neb`, `cineb`, and `interpolate`.
 * - `--optimizer-kw`
   - `None`
   - Optimizer kwargs as key=value, repeatable
 * - `--constraints`
   - `None`
-  - Constraints spec string; e.g., `'fix 0,1; harmonic_bond 2,3 k=5.0; fixinternals_bond 4,5 value=1.25'`. `harmonic_bond` is a symmetric two-sided harmonic restraint; multiple `fixinternals_*` specs are combined into one coupled `FixInternals`; `Explorer` constraints are applied idempotently
+  - Semicolon-separated constraints spec string; e.g., `'fix 0,1; harmonic_bond 2,3 k=5.0; fixinternals_bond 4,5 value=1.25'`. Supported types: `fix`, `harmonic_position`, `harmonic_bond` (symmetric two-sided harmonic restraint), `harmonic_angle` (supports linear `180°` angles), `fixinternals_bond` (Å), `fixinternals_angle` (degrees, `0 < value < 180`), and `fixinternals_dihedral` (degrees, `-360 <= value <= 360`). Multiple `fixinternals_*` specs are combined into one coupled `FixInternals`; `Explorer` constraints are applied idempotently
 * - `--verbose`, `-v`
   - `0` (quiet)
-  - `0` quiet / `1` normal / `2+` debug. Same scale as `Explorer(verbose=…)`; CLI default is `0`, Python default is `1`.
+  - `0` quiet / `1` normal / `2+` debug. Same scale as `Explorer(verbose=…)`; CLI default is `0`, Python default is `1`. Warnings and errors are routed to `stderr`; `-vv` disables ML warning suppression and re-raises unexpected internal exceptions with full tracebacks.
 * - `--temperature`
   - `298.15`
   - `minima` and `ts` only. Temperature in Kelvin for thermodynamic calculations
 * - `--dry-run`
   - `False`
   - Validate inputs and show strategy selection without running
+* - `--allow-unconverged`
+  - `False`
+  - Exit with status `0` even if optimization does not reach `--fmax` (by default the CLI saves outputs and exits with status `1` on non-convergence)
 * - `--no-symmetry`
   - off (symmetry on)
   - Disable point-group detection and force/Hessian symmetrization (libmolsymm)
@@ -153,13 +156,13 @@ FAMEX assembles each side into one complex and aligns endpoints. For SMILES-embe
   - `all` or `imaginary`. Which modes `--write-modes` animates. `imaginary` keeps frequencies below -50 cm⁻¹. Ignored when `--mode-index` is set
 * - `--mode-index`
   - `None`
-  - Vibrational mode index to write. Repeatable. Overrides `--modes`
+  - Vibrational mode index to write (`>= 0`). Repeatable. Overrides `--modes`
 * - `--mode-frames`
   - `20`
   - Frames in each mode animation (minimum 3)
 * - `--mode-amplitude`
   - `0.3`
-  - Largest atomic displacement in each animation, in angstroms
+  - Largest atomic displacement in each animation, in angstroms (must be `> 0`)
 * - `--cleanup-frequencies`
   - `False`
   - `minima` and `ts` only. After optimization, Hessian cleanup until there are 0 (minimum) or 1 (TS) relevant imaginary frequencies
@@ -290,13 +293,13 @@ Find and optimize transition state structures.
   - Also write the search path and the local TS optimizer history
 * - `--fmax`
   - `0.05`
-  - Convergence threshold for local TS refinement
+  - Convergence threshold for local TS refinement (for `growing_string`, controls string convergence and endpoint relaxation while local TS refinement uses `min(fmax, 0.01)`)
 * - `--steps`
   - strategy default
   - Max optimization steps. `1000` for local, interpolate, and cineb; `200` for growing_string and dhs
 * - `--npoints`
   - strategy default
-  - Images: `11` for interpolate and cineb; `15` for growing_string. Must be at least 2 when interpolating
+  - Images: `11` for interpolate and cineb; `15` for growing_string. Minimum `3` for all multi-structure `ts` strategies (`interpolate`, `cineb`, `growing_string`)
 * - `--interp`
   - `idpp`
   - Interpolation method (interpolate/cineb; default IDPP; same names as `INTERPOLATION_REGISTRY`)
@@ -305,7 +308,7 @@ Find and optimize transition state structures.
   - Upper spring constant for energy-weighted CI-NEB (`cineb`)
 * - `--max-images`
   - `None`
-  - Growing-string image count. Overrides `--npoints`. When both are omitted, growing string uses 15
+  - Growing-string image count (minimum `3`). Overrides `--npoints`. When both are omitted, growing string uses 15
 * - `--distance-threshold`
   - strategy default
   - growing_string: 0.05; dhs `dist_tol`: 0.5
@@ -323,7 +326,7 @@ Find and optimize transition state structures.
   - TS optimizer kwargs as `key=value`, repeatable (`famex ts` only)
 * - `--require-ts/--allow-ts`
   - `--allow-ts`
-  - For all `famex ts` strategies: raise unless the result is vibrationally a first-order saddle (exactly one imaginary mode). For growing string, whether the two sides formally met does not affect this check.
+  - For all `famex ts` strategies: fail (raise `TSValidationError` in Python) unless local TS optimization converged and the result is vibrationally a first-order saddle (exactly one imaginary mode). For growing string, whether the two sides formally met does not affect this check.
 ```
 
 #### Examples
@@ -429,7 +432,7 @@ Generate and optimize reaction pathways.
   - Max optimization steps. `1000` for neb and cineb; `100` for irc. interpolate does not optimize
 * - `--npoints`
   - `11`
-  - Number of images in path. Must be at least 2 when interpolating
+  - Number of images in path. Must be at least `2` for `interpolate` and at least `3` for `neb` / `cineb`
 * - `--interp`
   - `geodesic`
   - Initial interpolation method (same names as `INTERPOLATION_REGISTRY`)
@@ -477,17 +480,9 @@ The default file is the path from one end to the other. NEB, CI-NEB, and interpo
 
 `--history` also writes `{input}.path.neb_trajectory.xyz` or `{input}.path.cineb_trajectory.xyz` (one frame per image per iteration, with `iteration` and `image` in the XYZ comment), and `{input}.path.irc_forward.xyz` / `{input}.path.irc_reverse.xyz` for the IRC branches that were followed.
 
-### Cache Management
+### Calculator Caching
 
-Manages the on-disk model cache (downloaded checkpoints for any backend that uses it). Calculator instances are cached separately in memory for the session.
-
-```bash
-famex cache info              # Show cache directory, size, and cached models
-famex cache verify            # Checksum-verify cached model files (exits non-zero on corruption)
-famex cache clear             # Clear entire cache (prompts for confirmation)
-famex cache clear --model M   # Clear one model entry
-famex cache clear --yes       # Skip confirmation prompt
-```
+Calculator instances are cached in memory in a thread-safe LRU cache (default size `3`, configurable via `FAMEX_CALCULATOR_CACHE_SIZE`; set to `0` to disable in-memory calculator caching; `so3lr` is excluded due to JAX `vmap` shape state). Model checkpoint downloads are managed by each backend's native library (`fairchem`, `aimnet`, `mace-torch`, `orb-models`, `upet`, `so3lr`).
 
 ### Structure Inputs (File, SMILES, PubChem)
 
@@ -549,12 +544,12 @@ RDKit ETKDGv3 follows RDKit's own valence and UFF atom types. It can reject meta
 from famex import Explorer
 
 explorer = Explorer(
-    atoms,                     # Atoms or Sequence[Atoms]
-    backend="uma",             # Backend name
-    target="minima",           # Target: minima|ts|path
-    strategy="local",          # Strategy: local|neb|cineb|interpolate|growing_string|dhs|irc
-    device=None,               # Device: cpu|cuda (auto-detected if None)
-    local_optimizer="default", # Optimizer (auto-selects based on target)
+    atoms,  # Atoms or Sequence[Atoms]
+    backend="uma",  # Backend name
+    target="minima",  # Target: minima|ts|path
+    strategy="local",  # Strategy: local|neb|cineb|interpolate|growing_string|dhs|irc
+    device=None,  # Device: cpu|cuda|cuda:<index> (auto-detected if None)
+    local_optimizer="default",  # Optimizer (auto-selects based on target)
     default_charge=0,
     default_spin=1,
 )
@@ -562,7 +557,9 @@ explorer = Explorer(
 
 **Targets/Strategies:** see [Core Concepts](#core-concepts)
 
-**Optimizers:** `default` selects `lbfgs` for minima and path, and `rfo` for TS. First-order: `lbfgs`, `bfgs`, `fire`. Second-order: `sella`, `sella-analytical`, `trust-krylov`, `trust-ncg`, `trust-exact`, `newton-cg`, `rfo`. `newton-cg` is minima-only.
+**Optimizers:** `default` selects `lbfgs` for minima and `path:irc`, and `rfo` for TS (`path` `neb`/`cineb` use Band FIRE and ignore `local_optimizer`; `path:interpolate` does not optimize). First-order: `lbfgs`, `bfgs`, `fire`. Second-order: `sella`, `sella-analytical`, `trust-krylov`, `trust-ncg`, `trust-exact`, `newton-cg`, `rfo`. `lbfgs`, `bfgs`, `fire`, and `newton-cg` are minima/IRC-only (rejected for TS with `ConfigurationError`); `rfo` is TS-only (rejected for minima/IRC with `ConfigurationError`).
+
+**Exceptions & Inspection:** Top-level `famex` exports `FAMEXError`, `BackendError`, `ConfigurationError` (invalid device/optimizer/config), `DependencyError`, and `TSValidationError` (raised by `require_ts=True`). Inspect resolved configuration with `explorer.get_effective_optimizer()` and `explorer.explain_run()`, or attach configured constraints directly with `explorer.apply_constraints(atoms)`.
 
 ### Key Methods
 
@@ -577,7 +574,9 @@ result = explorer.run(record_history=True)
 # Load from file (multi-frame files select the last frame with a warning), SMILES, or reaction SMILES
 explorer = Explorer.from_file("molecule.xyz", backend="uma", target="minima")
 explorer = Explorer.from_smiles("CCO", backend="uma", target="minima", strategy="local")
-rxn_explorer = Explorer.from_reaction("C=CC=C.C=C>>C1CCC=CC1", backend="uma", target="ts", strategy="interpolate")
+rxn_explorer = Explorer.from_reaction(
+    "C=CC=C.C=C>>C1CCC=CC1", backend="uma", target="ts", strategy="interpolate"
+)
 
 # Calculate frequencies on the optimized structure (omitting atoms uses self.atoms_list[0])
 freq_result = explorer.calculate_frequencies(result["optimized_atoms"], delta=0.01, method="auto")
@@ -585,8 +584,8 @@ freq_result = explorer.calculate_frequencies(result["optimized_atoms"], delta=0.
 
 # Save results
 explorer.save_structure(result["optimized_atoms"], "output.xyz")
-path = result.get("trajectory", result["optimized_atoms"])
-explorer.save_trajectory(path, "path.xyz")
+if "trajectory" in result:
+    explorer.save_trajectory(result["trajectory"], "path.xyz")
 
 # One multi-frame XYZ per mode. which="imaginary" keeps frequencies below -50 cm⁻¹.
 # famex.io.write_vibrational_modes writes the same files without an Explorer.
@@ -622,7 +621,7 @@ Strategy results always include `optimized_atoms` and `strategy`. Common optiona
 * - `free_energy_correction`, `is_minimum` / `is_ts`
   - Attached alongside `frequency_analysis` when frequencies are computed
 * - `ts_validation`
-  - When `validate_ts=True` (soft check; does not raise). CLI `--require-ts` / `run(require_ts=True)` raises instead of only attaching this key
+  - When `validate_ts=True` (soft check; does not raise; enabled by default for `path:irc`). CLI `--require-ts` / `run(require_ts=True)` raises `TSValidationError` if local TS convergence or the single-imaginary-mode check fails
 * - `performance`
   - Profiling timing and resource summary when `Explorer(..., profile=True)`
 ```
@@ -631,7 +630,7 @@ Strategy results always include `optimized_atoms` and `strategy`. Common optiona
 
 `--freq` and `calculate_frequencies=True` attach `frequency_analysis`. For full-system Hessians, translational and rotational modes are projected out in mass-weighted Eckart coordinates before diagonalization; for partial-Hessian subspace analyses (`indices=[...]`), rigid-body projection is skipped (`nfree=0`) so all `3 * len(indices)` localized modes are preserved. Frequencies are in cm⁻¹, with imaginary modes negative; `FrequencyAnalysis.is_minima()` partitions negative modes into significant imaginary (`< -threshold`), moderate negative (`[-threshold, small_negative_cutoff]`), and small negative (`(small_negative_cutoff, 0)`). `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums.
 
-`FrequencyAnalysis.calculate_hessian(method=...)` returns a Cartesian Hessian, or `None` when `method="direct_frequencies"` (frequencies only). Use `require_hessian` when a matrix is required. `Explorer.calculate_frequencies(save_hessian=True)` raises if no Hessian was produced.
+`FrequencyAnalysis.calculate_hessian(method=...)` returns a Cartesian Hessian, or `None` when `method="direct_frequencies"` (frequencies only). Use `require_hessian` when a matrix is required, and pass `validate_conditioning=False` (or `validate_hessian(..., check_conditioning=False)`) to skip $O((3N)^3)$ conditioning eigendecompositions during repeated optimizer refreshes. Standalone `validate_hessian()` defaults to `DEFAULT_HESSIAN_SYMMETRY_TOLERANCE` (`1e-6` eV/Å²), while `FrequencyAnalysis` and `UMAPotential` warn above `HESSIAN_ASYMMETRY_WARN_THRESHOLD` (`1e-5` eV/Å²). `Explorer.calculate_frequencies(save_hessian=True)` logs an info message and omits `"hessian"` from the result if no Hessian was produced.
 
 ```python
 from famex.analysis import ThermodynamicProperties
@@ -649,7 +648,7 @@ props = thermo.calculate_complete_thermodynamics(energy=energy)
 
 `pressure` is in pascal (default 1 atm). `method` is `rrho`, `grimme`, or `truhlar`. `freq_scale_factor` (default 1) is applied before the zero-point energy, vibrational entropy, and heat capacity. `gibbs_free_energy` is the enthalpy minus temperature times entropy, in eV. `free_energy_correction` is that value minus the electronic energy.
 
-With `--freq`, the CLI prints a thermochemistry summary: ZPE, thermal corrections to U/H/G (so you can choose which correction to apply), and a G−E component breakdown (trans/rot/vib/elec + PV). The header labels the vibrational treatment as `RRHO`, `Grimme qRRHO (cutoff=…)`, or `Truhlar qRRHO (cutoff=…)`. For Grimme, the log notes that harmonic ZPE is folded into vibrational enthalpy; for Truhlar, that entropy uses the raised-cutoff treatment.
+With `--freq`, the CLI prints a thermochemistry summary: ZPE, thermal corrections to U/H/G (so you can choose which correction to apply), and a G−E component breakdown (`ZPE` + `U_trans` + `H_rot` + `H_vib` + `PV` − `T·S` in gas phase, or `ZPE` + `H_trans` + `H_rot` + `H_vib` − `T·S` without `PV` in solution phase; for Grimme qRRHO, harmonic ZPE is folded into `H_vib`). The header labels the vibrational treatment as `RRHO`, `Grimme qRRHO (cutoff=…)`, or `Truhlar qRRHO (cutoff=…)`. For Grimme, the log notes that harmonic ZPE is folded into vibrational enthalpy; for Truhlar, that entropy uses the raised-cutoff treatment.
 
 ```{list-table}
 :class: fit-table
@@ -669,16 +668,16 @@ Gas phase uses the ideal-gas concentration at `pressure`. Solution defaults to 1
 
 ### Point-group force and Hessian symmetrization
 
-By default, FAMEX uses [libmolsymm](https://github.com/rlaplaza-lab/libmolsymm/) 2.0 to detect the molecular point group and project forces and Hessians onto that group. Coordinates are left unchanged in auto mode.
+By default, FAMEX uses [libmolsymm](https://github.com/rlaplaza-lab/libmolsymm/) (3.3+) to detect the molecular point group and project forces and Hessians onto that group. Coordinates are left unchanged in auto mode.
 
 - Disable with `--no-symmetry` / `Explorer(..., symmetry=False)`.
 - Enforce a group with `--point-group C2v` / `point_group="C2v"`: the input must fit within `--symmetry-tolerance` (default `1e-3` Å); FAMEX then projects the geometry onto that group, or raises a clear error if it does not fit.
 - When point-group symmetry is active, finite-difference Hessians automatically use `libmolsymm` `DisplacementSet` to reduce the number of displaced force evaluations.
-- Path strategies (NEB, CI-NEB, GSM, DHS, IRC, interpolate) only keep projection active when the endpoints share the same point group and principal axis; otherwise path forces/Hessians are left alone.
+- Multi-endpoint path strategies (NEB, CI-NEB, GSM, DHS, interpolate) only keep projection active when the endpoints share the same point group and principal axis; otherwise path forces/Hessians are left alone (single-structure `IRC` keeps symmetry active).
 
-### Batched multi-structure evaluation (TorchSim & AIMNet2)
+### Batched multi-structure evaluation (TorchSim)
 
-When optional [`torch-sim`](https://github.com/TorchSim/torch-sim) is installed, UMA, MACE, Orb, and PET automatically use packed multi-structure evaluation and batched independent LBFGS (for unconstrained, non-symmetry-projected runs) across NEB, CI-NEB, GSM, DHS, IRC, minima interpolation, and `PathManager.path_energies`, with GPU memory gating and automatic serial fallback on OOM. AIMNet2 uses a native stacked TorchScript batch evaluator without requiring `torch-sim`.
+When optional [`torch-sim-atomistic`](https://github.com/TorchSim/torch-sim) (`pip install torch-sim-atomistic`) is installed, UMA (without `--dftd3-functional`), MACE (single-model checkpoints), Orb, and PET (with `metatomic-torchsim`) automatically use packed multi-structure evaluation and batched independent LBFGS (for unconstrained, non-symmetry-projected runs) across NEB, CI-NEB, GSM, DHS, IRC, minima interpolation, and `PathManager.path_energies`, with GPU memory gating and automatic serial fallback on OOM.
 
 ### Default Models
 
@@ -696,7 +695,7 @@ When `--model-name` / `model_name` is omitted, each backend keyword loads this c
   - fairchem UMA-S 1.2 (task head default `omol`)
 * - `aimnet2`
   - `aimnet2`
-  - `aimnet2_wb97m_0` (aliases: `aimnet2_wb97m`; also `aimnet2_b973c`, `aimnet2-qr`)
+  - `aimnet2` via `aimnet[ase]` (aliases: `aimnet2_wb97m`; also `aimnet2_b973c`, `aimnet2-2025`, `aimnet2-nse`, `aimnet2-rxn`)
 * - `mace`
   - `mace-omol-0`
   - MACE omol pretrained (molecules / TMs)
@@ -720,11 +719,11 @@ When `--model-name` / `model_name` is omitted, each backend keyword loads this c
   - Built-in harmonic mock (testing)
 ```
 
-OrbMol-v2 is selected with `--model-name orbmol-v2`. That checkpoint ships in `orb-models>=0.7.0`, which requires Python 3.12.
+OrbMol-v2 is selected with `--model-name orbmol-v2`. That checkpoint ships in `orb-models>=0.7.0`, which requires Python 3.12+.
 
-#### AIMNet2 optional checkpoints
+#### AIMNet2 Checkpoints
 
-Default AIMNet2 stays torch-only (`aimnet2` → TorchScript `aimnet2_wb97m_0`). Newer families need the official aimnet package: `pip install famex[aimnet]`.
+AIMNet2 uses the official `aimnet[ase]` package: `pip install famex[aimnet]`. Local checkpoints can also be passed via `--model-path`.
 
 ```{list-table}
 :class: fit-table nowrap-col2
@@ -733,20 +732,23 @@ Default AIMNet2 stays torch-only (`aimnet2` → TorchScript `aimnet2_wb97m_0`). 
 * - `--model-name`
   - Level / scope
   - Use when
+* - `aimnet2` (default)
+  - ωB97M-D3 closed-shell (`aimnet2_wb97m` alias)
+  - General closed-shell organic/main-group molecules
 * - `aimnet2-2025`
   - B97-3c; supersedes `aimnet2_b973c`
-  - Non-covalent / B97-3c screening (not a barrier-height upgrade over wb97m)
+  - Non-covalent / B97-3c screening (not a barrier-height upgrade over ωB97M)
 * - `aimnet2-nse`
-  - wB97M-D3 open-shell (NSE)
+  - ωB97M-D3 open-shell (NSE)
   - Radicals / `mult > 1`; also usable for closed-shell with `mult=1`
 * - `aimnet2-rxn`
-  - wB97M-D3 reactive HCNO
+  - ωB97M-D3 reactive HCNO
   - Closed-shell, net-neutral H/C/N/O TS / path / IRC work only
 ```
 
-Charge and multiplicity come from FAMEX / `Explorer` (`--default-charge` / `--default-spin`, or resolved atom metadata). For package models, FAMEX writes those values onto `atoms.info` before each evaluation so they stay aligned with the torch path. Use `aimnet2-nse` for open-shell work (`mult > 1`); closed-shell families ignore spin channels. `aimnet2-rxn` is limited to net-neutral H/C/N/O — FAMEX rejects other charges or elements up front.
+Charge and multiplicity come from FAMEX / `Explorer` (`--default-charge` / `--default-spin`, or resolved atom metadata). FAMEX writes those values onto `atoms.info` and updates the `aimnet[ase]` calculator before each evaluation. Use `aimnet2-nse` for open-shell work (`mult > 1`); closed-shell families ignore spin channels. `aimnet2-rxn` is limited to net-neutral H/C/N/O — FAMEX rejects other charges or elements up front.
 
-UMA and related backends also read `atoms.info["charge"]` and `atoms.info["spin"]` when set, overriding `--default-charge` / `--default-spin`. For non-`omol` UMA tasks, prefer `--default-spin 0`.
+In Python, UMA and related backends read `atoms.info["charge"]` and `atoms.info["spin"]` when set, overriding `default_charge` / `default_spin`; on the CLI, explicitly passing `--default-charge` / `--default-spin` overrides structure or SMILES metadata. For non-`omol` UMA tasks, prefer `--default-spin 0`.
 
 #### UMA Task Heads and Fine-Tunes
 
@@ -763,23 +765,23 @@ UMA routes through a Mixture-of-Linear-Experts head selected by `--task-name` / 
   - Molecules, organics, homogeneous catalysis
   - Needs charge/spin; FAMEX default
 * - `omat`
-  - Inorganic materials
-  - Prefer spin `0`; no dispersion in base labels
+  - Inorganic clusters / finite non-periodic motifs
+  - Prefer spin `0`; no dispersion in base labels; non-periodic (`pbc=False`) only
 * - `omc`
-  - Molecular crystals / organic electronics
-  - Prefer spin `0`
+  - Organic molecular clusters / complexes
+  - Prefer spin `0`; non-periodic (`pbc=False`) only
 * - `oc20`
-  - Heterogeneous catalysis
-  - Prefer spin `0`
+  - Finite cluster catalysis models
+  - Prefer spin `0`; non-periodic (`pbc=False`) only
 * - `oc25`
-  - (Electro)catalysis (UMA-1.2+)
-  - Prefer spin `0`
+  - Finite (electro)catalysis clusters (UMA-1.2+)
+  - Prefer spin `0`; non-periodic (`pbc=False`) only
 * - `oc22`
-  - Oxide catalysis (UMA-1.2+)
-  - Prefer spin `0`; validated by the checkpoint
+  - Finite oxide catalysis clusters (UMA-1.2+)
+  - Prefer spin `0`; validated by the checkpoint; non-periodic (`pbc=False`) only
 * - `odac`
-  - MOFs / direct air capture
-  - Prefer spin `0`
+  - Finite MOF / host-guest cluster models
+  - Prefer spin `0`; non-periodic (`pbc=False`) only
 ```
 
 Optional newer checkpoints (defaults stay `uma-s-1p2` + `omol`):
@@ -792,13 +794,13 @@ famex minima --strategy local mol.xyz --model-name uma-s-1p2p1 --task-name omol
 famex minima --strategy local mol.xyz \
   --model-name uma-s-1p2p1-ft-d4rev --task-name omol
 
-# Fine-tune: r²SCAN materials + recommended D3(BJ)
-famex minima --strategy local crystal.xyz \
+# Fine-tune: r²SCAN finite inorganic/molecular clusters + recommended D3(BJ)
+famex minima --strategy local cluster.xyz \
   --model-name uma-s-1p2p1-ft-r2scan --task-name omat \
   --dftd3-functional r2scan --default-spin 0
 ```
 
-Python equivalents: `Explorer(..., task_name="omat", dftd3_functional="r2scan", default_spin=0)` or `get_uma_calculator(task_name=..., dftd3_functional=...)`.
+Python equivalents: `Explorer(..., task_name="omat", dftd3_functional="r2scan", default_spin=0)` or `create_calculator("uma", task_name=..., dftd3_functional=...)`.
 
 ## Backend Guide
 
@@ -817,14 +819,14 @@ Install commands below track `famex.backends.constants.format_install_command`
   - Use when
   - Notes
 * - `aimnet2`
-  - `pip install torch`; `famex[aimnet]` for 2025/NSE/rxn
-  - `aimnet2` → `aimnet2_wb97m_0`
-  - Molecules; torch only for default
-  - No `e3nn` conflict; analytical Hessian; see [AIMNet2 optional checkpoints](#aimnet2-optional-checkpoints)
+  - `pip install famex[aimnet]`
+  - `aimnet2`
+  - Molecules (closed-shell, open-shell NSE, reactive HCNO)
+  - No `e3nn` conflict; analytical Hessian; see [AIMNet2 checkpoints](#aimnet2-checkpoints)
 * - `uma`
   - `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]`
   - `uma-s-1p2`
-  - Materials and molecules (CLI default; task `omol`)
+  - Molecules and finite clusters (CLI default; task `omol`; non-periodic only)
   - Conflicts with MACE; analytical Hessian; see [UMA task heads](#uma-task-heads-and-fine-tunes)
 * - `mace`
   - `pip install mace-torch` or `pip install famex[mace]`
@@ -834,7 +836,7 @@ Install commands below track `famex.backends.constants.format_install_command`
 * - `orb`
   - `pip install "orb-models>=0.7.0"` or `pip install famex[orb]`
   - `orb-v3-conservative-omol`
-  - Molecules (`orbmol-v2`) and materials
+  - Molecules (`orbmol-v2`) and finite clusters (non-periodic only)
   - Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise
 * - `so3lr`
   - `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .`
@@ -874,7 +876,7 @@ conda activate famex-uma && pip install famex[uma]
 
 # MACE environment
 conda create -n famex-mace python=3.12
-conda activate famex-mace && pip install famex mace-torch
+conda activate famex-mace && pip install famex[mace]
 ```
 
 ### Interpolation Methods

@@ -2,27 +2,86 @@
 
 from __future__ import annotations
 
-import json
+import contextlib
 import math
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any
 
 import click
 import numpy as np
-from ase import Atoms
 
-from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV, STANDARD_TEMPERATURE_K
-from famex.analysis.thermodynamics import read_free_energy_correction
+from famex.analysis.physics_constants import (
+    GAS_CONSTANT,
+    J_PER_MOL_TO_EV,
+    STANDARD_TEMPERATURE_K,
+    normalize_frequencies_cm1,
+)
 from famex.backends.constants import DEFAULT_EMBEDDER
-from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY, ensure_atoms_charge_spin
-from famex.io.reaction import align_endpoints, load_complex
-from famex.io.reaction import load_reaction_endpoints as _load_reaction_endpoints
-from famex.io.xyz_io import read_xyz_with_metadata
+from famex.core.exceptions import DownloadError
+from famex.core.file_io import atomic_write_json, to_json_safe
 from famex.utils.logging import MARK_FAIL, MARK_OK
-from famex.utils.path_security import PathSecurityError, atomic_write_text, validate_output_path
+from famex.utils.path_security import PathSecurityError, safe_is_file, validate_output_path
+from famex.utils.validation import is_finite_number
+
+if TYPE_CHECKING:
+    from ase import Atoms
+
+_MAX_SLUG_LEN = 48
+_NEAR_ZERO_FREQ_CM1 = 1e-6
+
+_THERMO_COMPONENT_KEYS = (
+    "enthalpy_trans",
+    "enthalpy_rot",
+    "enthalpy_vib",
+    "entropy_trans",
+    "entropy_rot",
+    "entropy_vib",
+    "entropy_elec",
+    "entropy_total",
+)
+_THERMO_METHOD_LABELS = {
+    "rrho": "RRHO",
+    "grimme": "Grimme qRRHO",
+    "truhlar": "Truhlar qRRHO",
+}
+_THERMO_LABEL_WIDTH = 40
+_THERMO_DIVIDER = "─" * (_THERMO_LABEL_WIDTH + 12)
+_SKIP_JSON_KEYS = frozenset(
+    {
+        "optimized_atoms",
+        "optimization_trajectory",
+        "search_path",
+        "trajectory",
+        "forward_path",
+        "backward_path",
+        "forward_string",
+        "backward_string",
+    }
+)
+
+
+@contextlib.contextmanager
+def _translate_load_errors() -> Iterator[None]:
+    try:
+        yield
+    except (ImportError, DownloadError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
+def iter_frequency_entries(
+    freq_analysis: Any,
+) -> tuple[bool, list[tuple[int | None, Any]]]:
+    """Normalize a single dict or list of frequency analyses into ``(valid, [(idx, item), ...])``."""
+    if isinstance(freq_analysis, dict):
+        return True, [(None, freq_analysis)]
+    if isinstance(freq_analysis, list):
+        return True, list(enumerate(freq_analysis))
+    return False, []
 
 
 def parse_kv_pairs(pairs: Sequence[str] | None) -> dict[str, object]:
@@ -31,9 +90,7 @@ def parse_kv_pairs(pairs: Sequence[str] | None) -> dict[str, object]:
     for item in pairs or ():
         if "=" not in item:
             raise click.BadParameter(f"Expected key=value pair, got {item!r}")
-        key, value = item.split("=", 1)
-        key = key.strip()
-        value = value.strip()
+        key, value = (part.strip() for part in item.split("=", 1))
         if not key:
             raise click.BadParameter(f"Empty key in pair {item!r}")
         if value.lower() in ("true", "false"):
@@ -56,22 +113,18 @@ def parse_kv_pairs(pairs: Sequence[str] | None) -> dict[str, object]:
     return result
 
 
-def _path_is_file(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-
 def input_stem(text: str) -> str:
     """File stem for an existing geometry, or a filesystem-safe SMILES slug."""
     path = Path(text)
-    if _path_is_file(path):
-        if ".." in path.parts:
-            return path.stem or "output"
-        return os.path.splitext(text)[0]
+    is_file = False
+    try:
+        is_file = safe_is_file(path)
+    except OSError:
+        is_file = False
+    if is_file:
+        return (path.stem or "output") if ".." in path.parts else os.path.splitext(text)[0]
     slug = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
-    return (slug or "smiles")[:48]
+    return (slug or "smiles")[:_MAX_SLUG_LEN]
 
 
 def load_path_structures(
@@ -83,19 +136,23 @@ def load_path_structures(
     overwrite_charge: bool = False,
     overwrite_spin: bool = False,
     remap: bool = False,
+    last_only: bool = False,
 ) -> list[Atoms]:
-    """Load path endpoints from files, PubChem IDs, or SMILES strings.
-
-    One existing XYZ may be a multi-frame trajectory. Exactly two inputs are
-    index-matched (and docked when embedded). Three or more inputs are left as
-    a path guess with no mapping. A token may join several fragments with ``::``.
-    """
+    """Load path endpoints from files, PubChem IDs, or SMILES strings."""
     if not structures:
         raise ValueError("At least one structure must be provided")
 
-    if len(structures) == 1 and structures[0].lower().endswith((".xyz", ".extxyz")):
-        path = Path(structures[0])
-        if _path_is_file(path):
+    from famex.io.reaction import align_endpoints, load_complex
+
+    with _translate_load_errors():
+        if (
+            len(structures) == 1
+            and structures[0].lower().endswith((".xyz", ".extxyz"))
+            and safe_is_file(structures[0])
+        ):
+            from famex.core.charge_spin import apply_charge_spin_override
+            from famex.io.xyz_io import read_xyz_with_metadata
+
             try:
                 geom_result = read_xyz_with_metadata(structures[0], frame="all")
             except (OSError, ValueError) as exc:
@@ -105,18 +162,27 @@ def load_path_structures(
             frames: list[Atoms] = (
                 list(geom_result) if isinstance(geom_result, list) else [geom_result]
             )
-            if overwrite_charge or overwrite_spin:
-                for frame in frames:
-                    ensure_atoms_charge_spin(
-                        frame,
-                        DEFAULT_CHARGE if charge is None else charge,
-                        DEFAULT_MULTIPLICITY if spin is None else spin,
-                        overwrite_charge=overwrite_charge,
-                        overwrite_spin=overwrite_spin,
+            if not frames:
+                raise click.BadParameter(f"XYZ path structure {structures[0]} contains no frames")
+            if last_only:
+                if len(frames) > 1:
+                    click.echo(
+                        f"Warning: Multi-frame input has {len(frames)} frames; "
+                        "IRC strategy uses the last frame",
+                        err=True,
                     )
-            return frames
+                frames = [frames[-1]]
+            for frame in frames:
+                apply_charge_spin_override(
+                    frame,
+                    charge=charge,
+                    spin=spin,
+                    overwrite_charge=overwrite_charge,
+                    overwrite_spin=overwrite_spin,
+                )
+            return align_endpoints(frames, remap=remap) if len(frames) >= 2 else frames
 
-    try:
+        selected = (structures[-1],) if (last_only and len(structures) > 1) else structures
         atoms_list = [
             load_complex(
                 (text,),
@@ -126,15 +192,9 @@ def load_path_structures(
                 overwrite_charge=overwrite_charge,
                 overwrite_spin=overwrite_spin,
             )
-            for text in structures
+            for text in selected
         ]
-        if len(atoms_list) == 2:
-            return align_endpoints(atoms_list, remap=remap)
-    except ImportError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from exc
-    return atoms_list
+        return align_endpoints(atoms_list, remap=remap) if len(atoms_list) >= 2 else atoms_list
 
 
 def load_reaction_endpoints(
@@ -149,7 +209,9 @@ def load_reaction_endpoints(
     remap: bool = False,
 ) -> list[Atoms]:
     """CLI wrapper around :func:`famex.io.reaction.load_reaction_endpoints`."""
-    try:
+    from famex.io.reaction import load_reaction_endpoints as _load_reaction_endpoints
+
+    with _translate_load_errors():
         return _load_reaction_endpoints(
             reactants,
             products,
@@ -160,41 +222,52 @@ def load_reaction_endpoints(
             overwrite_spin=overwrite_spin,
             remap=remap,
         )
-    except ImportError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from exc
+
+
+def _coerce_frequency_array(frequencies: Any) -> np.ndarray:
+    """Coerce a raw 1D frequency sequence to an ndarray, rejecting booleans and None."""
+    if isinstance(frequencies, (list, tuple)) and any(
+        x is None or isinstance(x, bool | np.bool_) for x in frequencies
+    ):
+        raise TypeError("Invalid frequency value")
+    freq_arr = np.asarray(frequencies)
+    if (
+        freq_arr.ndim != 1
+        or freq_arr.dtype == np.bool_
+        or (
+            freq_arr.dtype == object
+            and any(x is None or isinstance(x, bool | np.bool_) for x in freq_arr.flat)
+        )
+    ):
+        raise TypeError("Invalid frequency array")
+    return freq_arr
 
 
 def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
     """Validate frequency analysis result structure and return list of warnings."""
-    warnings = []
-
     if not isinstance(frequency_analysis, dict):
-        warnings.append(f"Frequency analysis is not a dictionary (got {type(frequency_analysis)})")
-        return warnings
+        return [f"Frequency analysis is not a dictionary (got {type(frequency_analysis)})"]
 
-    required_keys = ["frequencies", "zero_point_energy", "thermodynamic_properties"]
-    for key in required_keys:
-        if key not in frequency_analysis:
-            warnings.append(f"Missing required key: {key}")
+    warnings = [
+        f"Missing required key: {key}"
+        for key in ("frequencies", "zero_point_energy", "thermodynamic_properties")
+        if key not in frequency_analysis
+    ]
 
     frequencies = frequency_analysis.get("frequencies", [])
     if not isinstance(frequencies, (list, tuple, np.ndarray)):
         warnings.append(f"Frequencies should be a list/tuple/ndarray, got {type(frequencies)}")
-    elif len(frequencies) == 0:
-        warnings.append("Frequencies list is empty")
     else:
         try:
-            freq_array = np.asarray(frequencies)
-            if freq_array.dtype == np.bool_:
-                warnings.append("Frequencies contain invalid values")
+            freq_array = _coerce_frequency_array(frequencies)
+            if freq_array.size == 0:
+                warnings.append("Frequencies list is empty")
             else:
                 if np.any(np.isnan(freq_array)):
                     warnings.append("Frequencies contain NaN values")
                 if np.any(np.isinf(freq_array)):
                     warnings.append("Frequencies contain infinite values")
-                if np.all(np.abs(freq_array) < 1e-6):
+                if np.all(np.abs(freq_array) < _NEAR_ZERO_FREQ_CM1):
                     warnings.append(
                         "All frequencies are near zero (may indicate calculation error)"
                     )
@@ -204,56 +277,23 @@ def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
     zpe = frequency_analysis.get("zero_point_energy")
     if zpe is None:
         warnings.append("Zero-point energy is missing")
-    elif isinstance(zpe, bool | np.bool_) or not isinstance(
-        zpe, int | float | np.integer | np.floating
-    ):
-        warnings.append(f"Zero-point energy should be numeric, got {type(zpe)}")
-    elif not math.isfinite(float(zpe)):
-        warnings.append("Zero-point energy is NaN or infinite")
+    elif not is_finite_number(zpe):
+        if isinstance(zpe, (float, np.floating)):
+            warnings.append("Zero-point energy is NaN or infinite")
+        else:
+            warnings.append(f"Zero-point energy should be numeric, got {type(zpe)}")
 
     thermo = frequency_analysis.get("thermodynamic_properties", {})
     if not isinstance(thermo, dict):
         warnings.append(f"Thermodynamic properties should be a dict, got {type(thermo)}")
     elif "temperature" not in thermo:
         warnings.append("Temperature missing from thermodynamic properties")
-
     return warnings
 
 
-_THERMO_COMPONENT_KEYS = (
-    "enthalpy_trans",
-    "enthalpy_rot",
-    "enthalpy_vib",
-    "entropy_trans",
-    "entropy_rot",
-    "entropy_vib",
-    "entropy_elec",
-    "entropy_total",
-)
-
-_THERMO_METHOD_LABELS = {
-    "rrho": "RRHO",
-    "grimme": "Grimme qRRHO",
-    "truhlar": "Truhlar qRRHO",
-}
-
-
-_THERMO_LABEL_WIDTH = 40
-_THERMO_DIVIDER = "─" * (_THERMO_LABEL_WIDTH + 12)
-
-
-def _is_finite_number(value: Any) -> TypeGuard[int | float | np.integer | np.floating]:
-    if isinstance(value, bool | np.bool_):
-        return False
-    if not isinstance(value, int | float | np.integer | np.floating):
-        return False
-    return math.isfinite(float(value))
-
-
 def _format_thermo_method_label(method: str, freq_cutoff: Any = None) -> str:
-    """Human-readable vibrational thermochemistry method label."""
     label = _THERMO_METHOD_LABELS.get(method, method or "RRHO")
-    if method in {"grimme", "truhlar"} and _is_finite_number(freq_cutoff):
+    if method in {"grimme", "truhlar"} and is_finite_number(freq_cutoff):
         return f"{label} (cutoff={float(freq_cutoff):.0f} cm⁻¹)"
     return label
 
@@ -276,7 +316,7 @@ def _print_thermochemistry_summary(
     raw_temperature = thermo.get("temperature", STANDARD_TEMPERATURE_K)
     temperature = (
         float(raw_temperature)
-        if _is_finite_number(raw_temperature) and float(raw_temperature) > 0
+        if is_finite_number(raw_temperature) and float(raw_temperature) > 0
         else STANDARD_TEMPERATURE_K
     )
     method = str(thermo.get("method", "rrho") or "rrho")
@@ -294,19 +334,28 @@ def _print_thermochemistry_summary(
             "(low modes raised to the cutoff); energy/ZPE remain RRHO."
         )
 
-    zpe_text = f"{float(zpe):.4f} eV" if _is_finite_number(zpe) else "N/A"
-    _echo_aligned("Zero-point energy (ZPE):", zpe_text)
+    _echo_aligned(
+        "Zero-point energy (ZPE):",
+        f"{float(zpe):.4f} eV" if is_finite_number(zpe) else "N/A",
+    )
+
+    raw_pv = thermo.get("pv_term")
+    if is_finite_number(raw_pv):
+        pv = float(raw_pv)
+    elif str(thermo.get("phase", "gas") or "gas").lower() == "solution":
+        pv = 0.0
+    else:
+        pv = GAS_CONSTANT * temperature * J_PER_MOL_TO_EV
 
     g_corr = (
         float(free_energy_correction)
-        if free_energy_correction is not None and _is_finite_number(free_energy_correction)
+        if free_energy_correction is not None and is_finite_number(free_energy_correction)
         else None
     )
     entropy_total = thermo.get("entropy_total")
-    if g_corr is not None and _is_finite_number(entropy_total):
+    if g_corr is not None and is_finite_number(entropy_total):
         h_minus_e = g_corr + temperature * float(entropy_total)
-        u_minus_e = h_minus_e - GAS_CONSTANT * temperature * J_PER_MOL_TO_EV
-        _echo_aligned("Thermal correction to U (U − E):", f"{u_minus_e:.4f} eV")
+        _echo_aligned("Thermal correction to U (U − E):", f"{h_minus_e - pv:.4f} eV")
         _echo_aligned("Thermal correction to H (H − E):", f"{h_minus_e:.4f} eV")
     _echo_aligned(
         "Thermal correction to G (G − E):",
@@ -314,34 +363,36 @@ def _print_thermochemistry_summary(
     )
 
     if g_corr is None or not all(
-        _is_finite_number(thermo.get(key)) for key in _THERMO_COMPONENT_KEYS
+        is_finite_number(thermo.get(key)) for key in _THERMO_COMPONENT_KEYS
     ):
         return
 
     click.echo()
     click.echo(f"  G − E breakdown ({temperature:.2f} K, {method_label}):")
     h_trans = float(thermo["enthalpy_trans"])
-    h_rot = float(thermo["enthalpy_rot"])
-    h_vib = float(thermo["enthalpy_vib"])
-    pv = GAS_CONSTANT * temperature * J_PER_MOL_TO_EV
-
     if method == "grimme":
-        if _is_finite_number(zpe):
+        if is_finite_number(zpe):
             _echo_aligned("ZPE (harmonic, folded into H_vib)", f"{float(zpe):.4f} eV")
         h_vib_label = "H_vib (incl. ZPE, Grimme qRRHO)"
     else:
-        zpe_term = float(zpe) if _is_finite_number(zpe) else 0.0
-        _echo_aligned("ZPE", _format_signed_ev(zpe_term))
+        _echo_aligned("ZPE", _format_signed_ev(float(zpe) if is_finite_number(zpe) else 0.0))
         h_vib_label = "H_vib (thermal)"
 
-    _echo_aligned("H_trans", _format_signed_ev(h_trans))
-    _echo_aligned("H_rot", _format_signed_ev(h_rot))
-    _echo_aligned(h_vib_label, _format_signed_ev(h_vib))
-    _echo_aligned("PV (= kT)", _format_signed_ev(pv))
-    _echo_aligned("−T·S_trans", _format_signed_ev(-temperature * float(thermo["entropy_trans"])))
-    _echo_aligned("−T·S_rot", _format_signed_ev(-temperature * float(thermo["entropy_rot"])))
-    _echo_aligned("−T·S_vib", _format_signed_ev(-temperature * float(thermo["entropy_vib"])))
-    _echo_aligned("−T·S_elec", _format_signed_ev(-temperature * float(thermo["entropy_elec"])))
+    _echo_aligned(
+        "U_trans" if pv > 0.0 else "H_trans",
+        _format_signed_ev(h_trans - pv if pv > 0.0 else h_trans),
+    )
+    _echo_aligned("H_rot", _format_signed_ev(float(thermo["enthalpy_rot"])))
+    _echo_aligned(h_vib_label, _format_signed_ev(float(thermo["enthalpy_vib"])))
+    if pv > 0.0:
+        _echo_aligned("PV (= kT)", _format_signed_ev(pv))
+    for label, key in (
+        ("−T·S_trans", "entropy_trans"),
+        ("−T·S_rot", "entropy_rot"),
+        ("−T·S_vib", "entropy_vib"),
+        ("−T·S_elec", "entropy_elec"),
+    ):
+        _echo_aligned(label, _format_signed_ev(-temperature * float(thermo[key])))
     click.echo(f"    {_THERMO_DIVIDER}")
     _echo_aligned("G − E", _format_signed_ev(g_corr))
 
@@ -373,248 +424,148 @@ def print_frequency_summary(
         _echo_frequency_warnings(validate_frequency_analysis(frequency_analysis))
 
     frequencies = frequency_analysis.get("frequencies", [])
-    n_modes = len(frequencies) if isinstance(frequencies, (list, tuple, np.ndarray)) else 0
-    zpe = frequency_analysis.get("zero_point_energy", 0.0)
-
+    is_sized_freq = isinstance(frequencies, (list, tuple)) or (
+        isinstance(frequencies, np.ndarray) and frequencies.ndim > 0
+    )
+    n_modes = len(frequencies) if is_sized_freq else 0
     thermo = frequency_analysis.get("thermodynamic_properties", {})
     if not isinstance(thermo, dict):
         thermo = {}
-    free_energy_correction = read_free_energy_correction(frequency_analysis)
+    from famex.analysis.thermodynamics import read_free_energy_correction
 
     click.echo(f"Frequency analysis completed ({n_modes} modes):")
     _print_thermochemistry_summary(
-        zpe=zpe,
+        zpe=frequency_analysis.get("zero_point_energy"),
         thermo=thermo,
-        free_energy_correction=free_energy_correction,
+        free_energy_correction=read_free_energy_correction(frequency_analysis),
     )
 
-    if target == "ts":
-        is_ts = frequency_analysis.get("is_ts", False)
-        ts_analysis = frequency_analysis.get("ts_analysis", {})
-        if not isinstance(ts_analysis, dict):
-            ts_analysis = {}
-        n_imaginary = ts_analysis.get("n_imaginary_frequencies", 0)
-        if is_ts:
-            click.echo(
-                f"  Status: {MARK_OK} Valid transition state ({n_imaginary} imaginary frequency)"
-            )
-        else:
-            click.echo(
-                f"  Status: {MARK_FAIL} Invalid transition state ({n_imaginary} imaginary frequencies)",
-            )
-    elif target == "path":
-        is_minimum = frequency_analysis.get("is_minimum", False)
-        is_ts = frequency_analysis.get("is_ts", False)
-        if is_ts:
-            ts_analysis = frequency_analysis.get("ts_analysis", {})
-            if not isinstance(ts_analysis, dict):
-                ts_analysis = {}
-            n_imaginary = ts_analysis.get("n_imaginary_frequencies", 0)
-            click.echo(f"  Status: Transition state ({n_imaginary} imaginary frequency)")
-        elif is_minimum:
-            click.echo(f"  Status: {MARK_OK} Minimum")
-        else:
-            click.echo("  Status: Unknown (validation not performed)")
-    else:
-        is_minimum = frequency_analysis.get("is_minimum", False)
-        minima_analysis = frequency_analysis.get("minima_analysis", {})
-        if not isinstance(minima_analysis, dict):
-            minima_analysis = {}
-        n_imaginary = minima_analysis.get("n_significant_imaginary_frequencies", 0)
-        if is_minimum:
-            click.echo(f"  Status: {MARK_OK} Valid minimum ({n_imaginary} imaginary frequencies)")
-        else:
-            click.echo(
-                f"  Status: {MARK_FAIL} Invalid minimum ({n_imaginary} significant imaginary frequencies)",
-            )
+    click.echo(f"  Status: {_format_frequency_status(frequency_analysis, target)}")
 
-    if isinstance(frequencies, (list, tuple, np.ndarray)) and len(frequencies) > 0:
+    if is_sized_freq and len(frequencies) > 0:
         try:
-            real_freqs: list[float] = []
-            imaginary_freqs: list[float] = []
-            for freq in frequencies:
-                if isinstance(freq, bool | np.bool_):
-                    raise TypeError("Boolean frequency value")
-                imag = float(np.imag(freq))
-                real = float(np.real(freq))
-                if not (math.isfinite(real) and math.isfinite(imag)):
-                    continue
-                if imag != 0.0:
-                    imaginary_freqs.append(-abs(imag))
-                elif real > 0.0:
-                    real_freqs.append(real)
-                elif real < 0.0:
-                    imaginary_freqs.append(real)
-
-            real_freqs.sort()
-            imaginary_freqs.sort()
-
+            signed = normalize_frequencies_cm1(_coerce_frequency_array(frequencies))
+            finite = signed[np.isfinite(signed)]
+            real_freqs = [float(f) for f in finite if f > 0.0]
+            imaginary_freqs = [float(f) for f in finite if f < 0.0]
             if real_freqs:
-                lowest_real = real_freqs[:3]
-                freq_str = ", ".join(f"{f:.1f}" for f in lowest_real)
-                click.echo(f"  Lowest frequencies: {freq_str} cm⁻¹")
-
+                click.echo(
+                    f"  Lowest frequencies: {', '.join(f'{f:.1f}' for f in sorted(real_freqs)[:3])} cm⁻¹"
+                )
             if imaginary_freqs:
-                imag_str = ", ".join(f"{f:.1f}" for f in imaginary_freqs)
-                click.echo(f"  Imaginary frequencies: {imag_str} cm⁻¹")
-        except (ValueError, TypeError) as e:
-            click.echo(f"  Warning: Could not display frequencies: {e}", err=True)
+                click.echo(
+                    f"  Imaginary frequencies: {', '.join(f'{f:.1f}' for f in sorted(imaginary_freqs))} cm⁻¹"
+                )
+        except (ValueError, TypeError) as exc:
+            click.echo(f"  Warning: Could not display frequencies: {exc}", err=True)
 
 
-def _serialize_value(value: Any) -> Any:
-    """Recursively convert a value to a strict JSON-serializable type."""
-    if value is None or isinstance(value, bool | str):
-        return value
-    if isinstance(value, np.bool_):
-        return bool(value)
-    if isinstance(value, int | np.integer):
-        return int(value)
-    if isinstance(value, float | np.floating):
-        float_val = float(value)
-        return float_val if math.isfinite(float_val) else None
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, np.ndarray):
-        return _serialize_value(value.tolist())
-    if isinstance(value, dict):
-        return {str(k): _serialize_value(v) for k, v in value.items()}
-    if isinstance(value, list | tuple | set | frozenset):
-        return [_serialize_value(item) for item in value]
-    if hasattr(value, "tolist"):
-        try:
-            return _serialize_value(value.tolist())
-        except (AttributeError, ValueError, TypeError):
-            pass
-    return str(value)
+def _format_frequency_status(frequency_analysis: dict[str, Any], target: str) -> str:
+    def _count(section_key: str, count_key: str) -> int:
+        section = frequency_analysis.get(section_key)
+        return int(section.get(count_key, 0)) if isinstance(section, dict) else 0
+
+    if target == "ts":
+        n_imag = _count("ts_analysis", "n_imaginary_frequencies")
+        return (
+            f"{MARK_OK} Valid transition state ({n_imag} imaginary frequency)"
+            if frequency_analysis.get("is_ts", False)
+            else f"{MARK_FAIL} Invalid transition state ({n_imag} imaginary frequencies)"
+        )
+    if target == "path":
+        if frequency_analysis.get("is_ts", False):
+            n_imag = _count("ts_analysis", "n_imaginary_frequencies")
+            return f"Transition state ({n_imag} imaginary frequency)"
+        return (
+            f"{MARK_OK} Minimum"
+            if frequency_analysis.get("is_minimum", False)
+            else "Unknown (validation not performed)"
+        )
+    n_imag = _count("minima_analysis", "n_significant_imaginary_frequencies")
+    return (
+        f"{MARK_OK} Valid minimum ({n_imag} imaginary frequencies)"
+        if frequency_analysis.get("is_minimum", False)
+        else f"{MARK_FAIL} Invalid minimum ({n_imag} significant imaginary frequencies)"
+    )
 
 
 def _serialize_frequency_analysis(
     freq_analysis: Any,
     *,
-    frequency_warnings: list[str] | None = None,
     validate: bool = True,
 ) -> dict[str, Any] | list[Any] | None:
     """Serialize frequency analysis dict or list of dicts to JSON-compatible format."""
-    if isinstance(freq_analysis, dict):
-        if frequency_warnings is None and validate:
-            frequency_warnings = validate_frequency_analysis(freq_analysis)
-        if frequency_warnings:
-            _echo_frequency_warnings(
-                frequency_warnings,
-                header="Warning: Frequency analysis validation issues before saving JSON:",
-            )
-        return {str(k): _serialize_value(v) for k, v in freq_analysis.items()}
+    valid, entries = iter_frequency_entries(freq_analysis)
+    if not valid:
+        click.echo(
+            f"Warning: frequency_analysis is not a dict or list (got {type(freq_analysis)}), skipping",
+            err=True,
+        )
+        return None
 
-    if isinstance(freq_analysis, list):
-        serialized_items: list[Any] = []
-        for idx, item in enumerate(freq_analysis):
-            if item is None:
-                serialized_items.append(None)
-            elif isinstance(item, dict):
-                if frequency_warnings is None and validate:
-                    item_warnings = validate_frequency_analysis(item)
-                    if item_warnings:
-                        _echo_frequency_warnings(
-                            item_warnings,
-                            header=(
-                                f"Warning: Frequency analysis validation issues for image {idx} "
-                                "before saving JSON:"
-                            ),
-                        )
-                serialized_items.append({str(k): _serialize_value(v) for k, v in item.items()})
-            else:
-                serialized_items.append(_serialize_value(item))
-        return serialized_items
-
-    click.echo(
-        f"Warning: frequency_analysis is not a dict or list (got {type(freq_analysis)}), skipping",
-        err=True,
-    )
-    return None
-
-
-_SKIP_JSON_KEYS = frozenset({"optimized_atoms", "optimization_trajectory", "search_path"})
-
-
-def _is_atoms_payload(value: Any) -> bool:
-    if isinstance(value, Atoms):
-        return True
-    return (
-        isinstance(value, list | tuple)
-        and bool(value)
-        and all(isinstance(item, Atoms) for item in value)
-    )
+    serialized_items: list[Any] = []
+    for idx, item in entries:
+        if isinstance(item, dict) and validate:
+            warnings = validate_frequency_analysis(item)
+            if warnings:
+                suffix = f" for image {idx}" if idx is not None else ""
+                _echo_frequency_warnings(
+                    warnings,
+                    header=f"Warning: Frequency analysis validation issues{suffix} before saving JSON:",
+                )
+        serialized_items.append(to_json_safe(item))
+    return serialized_items[0] if isinstance(freq_analysis, dict) else serialized_items
 
 
 def save_results_json(
     results: Any,
     output_path: str | Path,
     *,
-    frequency_warnings: list[str] | None = None,
     validate_frequency: bool = True,
 ) -> None:
     """Save complete results dictionary to JSON file atomically."""
+    from famex.io.run_output import as_atoms_list, results_json_path
+
     validated_output = validate_output_path(output_path)
-    stem_str, ext_str = os.path.splitext(str(validated_output))
-    json_target = f"{stem_str}_results.json" if ext_str.lower() == ".json" else f"{stem_str}.json"
-    json_path = validate_output_path(json_target)
-    if json_path.is_symlink() or json_path.parent.is_symlink():
-        raise PathSecurityError(f"Refusing to overwrite symlink: {json_path}")
+    json_path = results_json_path(validated_output)
 
     if not isinstance(results, dict):
-        msg = f"Results must be a dictionary, got {type(results)}"
-        raise ValueError(msg)
-
-    results_dict: dict[str, Any] = results
+        raise ValueError(f"Results must be a dictionary, got {type(results)}")
 
     serializable_results: dict[str, Any] = {}
-    for key, value in results_dict.items():
-        if key in _SKIP_JSON_KEYS or _is_atoms_payload(value):
+    for key, value in results.items():
+        if key in _SKIP_JSON_KEYS or as_atoms_list(value) is not None:
             continue
-
         if key == "frequency_analysis":
             if value is None:
                 serializable_results[key] = None
             else:
-                freq_data = _serialize_frequency_analysis(
-                    value,
-                    frequency_warnings=frequency_warnings,
-                    validate=validate_frequency,
-                )
+                freq_data = _serialize_frequency_analysis(value, validate=validate_frequency)
                 if freq_data is not None:
                     serializable_results[key] = freq_data
         else:
-            serializable_results[key] = _serialize_value(value)
+            serializable_results[key] = to_json_safe(value)
 
-    if "frequency_analysis" in results_dict and "frequency_analysis" not in serializable_results:
+    if "frequency_analysis" in results and "frequency_analysis" not in serializable_results:
         click.echo(
             "Warning: frequency_analysis was present in results but could not be serialized",
             err=True,
         )
 
     try:
-        payload = json.dumps(serializable_results, indent=2, allow_nan=False)
-    except (TypeError, ValueError) as e:
-        msg = f"Failed to serialize results to JSON: {e}"
-        raise ValueError(msg) from e
-
-    try:
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(
-            json_path,
-            payload,
-            symlink_error_msg=f"Refusing to overwrite symlink: {json_path}",
-        )
-        click.echo(f"Results saved to: {json_path}")
+        written = atomic_write_json(json_path, serializable_results, already_safe=True)
+        click.echo(f"Results saved to: {written}")
     except PathSecurityError:
         raise
-    except OSError as e:
-        msg = f"Failed to write JSON file to {json_path}: {e}"
-        raise OSError(msg) from e
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Failed to serialize results to JSON: {exc}") from exc
+    except OSError as exc:
+        raise OSError(f"Failed to write JSON file to {json_path}: {exc}") from exc
 
 
 __all__ = [
     "input_stem",
+    "iter_frequency_entries",
     "load_path_structures",
     "load_reaction_endpoints",
     "parse_kv_pairs",

@@ -1,103 +1,48 @@
-"""NEB / CI-NEB optimizer with ASE improved-tangent forces.
-
-Force law matches ``ase.mep.NEB(..., method='improvedtangent')``.
-CI-NEB uses ORCA energy-weighted spring constants; interior images step with FIRE.
-"""
+"""NEB / CI-NEB optimizer with ASE improved-tangent forces and FIRE steps."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms, FixCartesian
 
-from famex.constraints import SOFT_CONSTRAINT_TYPES
+from famex.constraints import (
+    apply_holonomic_force_constraints,
+    has_nonlinear_holonomic_constraints,
+    linear_frozen_mask,
+    project_holonomic_tangent,
+)
 from famex.interpolation.band_fire import (
-    FIRE_BAND_DEFAULTS,
     _FIREBandStepper,
     compute_neb_forces,
     energy_weighted_spring_constants,
-    improved_tangent,
-    normalize_flat_tangent,
+    flatten_band_positions,
+    resolve_neb_spring_bounds,
     run_interior_fire_relaxation,
+    unflatten_band_positions,
 )
+from famex.io.geometry import copy_atoms_with_calc
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_NEB_SPRING_CONSTANT,
     DEFAULT_OPT_STEPS,
-    NEB_LOWER_SPRING_RATIO,
 )
-from famex.strategies.helpers import copy_labeled_frame, neb_method_name
-from famex.strategies.utils import StrategyUtils
+from famex.strategies.helpers import (
+    BatchBandEvaluator,
+    StrategyUtils,
+    copy_labeled_frame,
+    interpolate_and_preflight,
+    neb_method_name,
+    profiler_section,
+)
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import require_int_at_least, require_positive_float
 
 logger = get_famex_logger(__name__)
 
-__all__ = [
-    "NEBOptimizer",
-    "_FIREBandStepper",
-    "_is_additive_restraint",
-    "apply_holonomic_force_constraints",
-    "compute_neb_forces",
-    "energy_weighted_spring_constants",
-    "improved_tangent",
-    "normalize_flat_tangent",
-    "project_holonomic_tangent",
-    "run_interior_fire_relaxation",
-]
-
-
-def _is_additive_restraint(constraint: Any) -> bool:
-    """Return True for additive potential restraints whose forces add ``-dE/dr``.
-
-    Such restraints already contribute to ``true_forces`` during force
-    evaluation; re-applying ``adjust_forces`` after NEB projection would
-    double-count the restraint force and reintroduce tangential components.
-    """
-    if isinstance(constraint, SOFT_CONSTRAINT_TYPES):
-        return True
-    return callable(getattr(constraint, "adjust_potential_energy", None))
-
-
-def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
-    """Apply non-additive (holonomic) ``adjust_forces`` constraints in place."""
-    holonomic = [
-        constraint
-        for constraint in atoms.constraints
-        if not _is_additive_restraint(constraint)
-        and callable(getattr(constraint, "adjust_forces", None))
-    ]
-    if not holonomic:
-        return
-    if len(holonomic) == 1:
-        holonomic[0].adjust_forces(atoms, forces)
-        return
-    # Alternate projections when multiple holonomic constraints share atoms
-    # (e.g. FixAtoms + FixInternals), running linear coordinate masks last per pass.
-    ordered = sorted(
-        holonomic,
-        key=lambda c: isinstance(c, (FixAtoms, FixCartesian)),
-    )
-    for _ in range(48):
-        prev = forces.copy()
-        for constraint in ordered:
-            constraint.adjust_forces(atoms, forces)
-        if float(np.max(np.abs(forces - prev))) <= 1e-13:
-            break
-
-
-def project_holonomic_tangent(atoms: Atoms, tangent_flat: np.ndarray) -> np.ndarray:
-    """Project a flattened path tangent onto ``atoms``'s holonomic tangent space and renormalize."""
-    if not atoms.constraints:
-        return normalize_flat_tangent(tangent_flat)
-    active = np.asarray(tangent_flat, dtype=float).reshape(-1, 3).copy()
-    apply_holonomic_force_constraints(atoms, active)
-    norm = float(np.linalg.norm(active))
-    if norm <= 1e-10:
-        return np.zeros(active.size, dtype=float)
-    return np.asarray(active.ravel() / norm, dtype=float)
+__all__ = ["NEBOptimizer", "run_neb_band"]
 
 
 class NEBOptimizer:
@@ -111,49 +56,35 @@ class NEBOptimizer:
         fmax: float = DEFAULT_FMAX,
         steps: int = DEFAULT_OPT_STEPS,
         spring_constant_lower: float | None = None,
+        profiler: Any | None = None,
         **kwargs: Any,
     ) -> None:
         if len(images) < 3:
-            msg = "NEB requires at least 3 images"
-            raise ValueError(msg)
+            raise ValueError("NEB requires at least 3 images")
 
         self.images: list[Atoms] = []
         for atoms in images:
-            copied = atoms.copy()
-            if getattr(atoms, "calc", None) is not None:
-                copied.calc = atoms.calc
+            copied = copy_atoms_with_calc(atoms)
+            StrategyUtils.ensure_charge_spin_info(copied)
             self.images.append(copied)
 
-        self.spring_constant = float(spring_constant)
-        self.spring_constant_lower = (
-            float(spring_constant_lower)
-            if spring_constant_lower is not None
-            else NEB_LOWER_SPRING_RATIO * self.spring_constant
+        self.spring_constant, self.spring_constant_lower = resolve_neb_spring_bounds(
+            spring_constant,
+            spring_constant_lower,
+            upper_name="spring_constant",
+            lower_name="spring_constant_lower",
         )
         self.climb = climb
-        self.fmax = fmax
-        self.steps = steps
+        self.fmax = require_positive_float("fmax", fmax)
+        self.steps = require_int_at_least("steps", steps, 0)
         self.climbing_image: int | None = None
         self.steps_taken: int = 0
         self.record_history = bool(kwargs.pop("record_history", False))
         self.iteration_frames: list[Atoms] = []
 
-        for atoms in self.images:
-            StrategyUtils.ensure_charge_spin_info(atoms)
-
-        self.calculator = self.images[0].calc
-        self.supports_batch = StrategyUtils.check_batch_support(self.calculator)
-
-        self._fire = _FIREBandStepper(
-            dt=float(kwargs.pop("dt", FIRE_BAND_DEFAULTS["dt"])),
-            maxstep=float(kwargs.pop("maxstep", FIRE_BAND_DEFAULTS["maxstep"])),
-            dtmax=float(kwargs.pop("dtmax", FIRE_BAND_DEFAULTS["dtmax"])),
-            nmin=int(kwargs.pop("Nmin", FIRE_BAND_DEFAULTS["nmin"])),
-            finc=float(kwargs.pop("finc", FIRE_BAND_DEFAULTS["finc"])),
-            fdec=float(kwargs.pop("fdec", FIRE_BAND_DEFAULTS["fdec"])),
-            astart=float(kwargs.pop("astart", FIRE_BAND_DEFAULTS["astart"])),
-            fa=float(kwargs.pop("fa", FIRE_BAND_DEFAULTS["fa"])),
-        )
+        self._evaluator = BatchBandEvaluator.for_images(self.images, profiler=profiler)
+        self.calculator = self._evaluator.calculator
+        self._fire = _FIREBandStepper.from_kwargs(kwargs)
         if kwargs:
             raise TypeError(f"Unknown keyword arguments for NEBOptimizer: {sorted(kwargs)}")
 
@@ -167,12 +98,18 @@ class NEBOptimizer:
         else:
             logger.info("Starting %s optimization with %d images", method_name, len(self.images))
 
+    @property
+    def supports_batch(self) -> bool:
+        return self._evaluator.supports_batch
+
+    @supports_batch.setter
+    def supports_batch(self, value: bool) -> None:
+        self._evaluator.supports_batch = bool(value)
+
     def get_spring_constants(self, energies: Sequence[float]) -> np.ndarray:
         if self.climb:
             return energy_weighted_spring_constants(
-                energies,
-                k_u=self.spring_constant,
-                k_l=self.spring_constant_lower,
+                energies, k_u=self.spring_constant, k_l=self.spring_constant_lower
             )
         return np.full(len(self.images) - 1, self.spring_constant, dtype=float)
 
@@ -183,21 +120,15 @@ class NEBOptimizer:
     ) -> list[np.ndarray]:
         positions = [img.positions for img in self.images]
         active_true_forces: list[np.ndarray] = []
-        has_nonlinear_holonomic = False
+        has_holonomic = False
         for idx, (img, force) in enumerate(zip(self.images, true_forces, strict=True)):
             f_arr = np.asarray(force, dtype=float).copy()
-            if 0 < idx < len(self.images) - 1 and any(
-                not _is_additive_restraint(c)
-                and not isinstance(c, (FixAtoms, FixCartesian))
-                and callable(getattr(c, "adjust_forces", None))
-                for c in img.constraints
+            if 0 < idx < len(self.images) - 1 and (
+                has_nonlinear_holonomic_constraints(img) or bool(np.any(linear_frozen_mask(img)))
             ):
-                has_nonlinear_holonomic = True
+                has_holonomic = True
                 apply_holonomic_force_constraints(img, f_arr)
             active_true_forces.append(f_arr)
-
-        def _project_tangent(image_i: int, tau: np.ndarray) -> np.ndarray:
-            return project_holonomic_tangent(self.images[image_i], tau)
 
         neb_forces, climbing_image = compute_neb_forces(
             positions,
@@ -205,7 +136,11 @@ class NEBOptimizer:
             active_true_forces,
             k=self.get_spring_constants(energies),
             climb=self.climb,
-            tangent_projector=_project_tangent if has_nonlinear_holonomic else None,
+            tangent_projector=(
+                (lambda i, tau: project_holonomic_tangent(self.images[i], tau))
+                if has_holonomic
+                else None
+            ),
         )
         for i in range(1, len(self.images) - 1):
             apply_holonomic_force_constraints(self.images[i], neb_forces[i])
@@ -216,8 +151,9 @@ class NEBOptimizer:
         if not self.record_history:
             return
         for image_index, img in enumerate(self.images):
-            frame = copy_labeled_frame(img, iteration=iteration, image=image_index)
-            self.iteration_frames.append(frame)
+            self.iteration_frames.append(
+                copy_labeled_frame(img, iteration=iteration, image=image_index)
+            )
 
     def optimize(self) -> tuple[list[Atoms], bool]:
         method_name = neb_method_name(climb=self.climb)
@@ -232,25 +168,31 @@ class NEBOptimizer:
         def _interior_forces() -> list[np.ndarray]:
             nonlocal endpoint_energies, endpoint_forces
             if endpoint_energies is None or endpoint_forces is None:
-                energies, forces_list = self._calculate_energies_forces(self.images)
-                endpoint_energies = (float(energies[0]), float(energies[-1]))
-                endpoint_forces = (forces_list[0], forces_list[-1])
-            else:
-                int_energies, int_forces = self._calculate_energies_forces(self.images[1:-1])
-                energies = [endpoint_energies[0], *int_energies, endpoint_energies[1]]
-                forces_list = [endpoint_forces[0], *int_forces, endpoint_forces[1]]
-            neb_forces = self.compute_forces(energies, forces_list)
-            return list(neb_forces[1:-1])
+                zero_f0 = np.zeros_like(self.images[0].positions, dtype=float)
+                zero_f_end = np.zeros_like(self.images[-1].positions, dtype=float)
+                if self.supports_batch:
+                    all_energies, all_forces = self._calculate_energies_forces(self.images)
+                    endpoint_energies = (float(all_energies[0]), float(all_energies[-1]))
+                    endpoint_forces = (zero_f0, zero_f_end)
+                    return list(self.compute_forces(all_energies, all_forces)[1:-1])
+                endpoint_energies = (
+                    float(self.images[0].get_potential_energy()),
+                    float(self.images[-1].get_potential_energy()),
+                )
+                endpoint_forces = (zero_f0, zero_f_end)
+            int_energies, int_forces = self._calculate_energies_forces(self.images[1:-1])
+            energies = [endpoint_energies[0], *int_energies, endpoint_energies[1]]
+            forces_list = [endpoint_forces[0], *int_forces, endpoint_forces[1]]
+            return list(self.compute_forces(energies, forces_list)[1:-1])
 
-        def _interior_positions_flat() -> np.ndarray:
-            return np.concatenate([img.positions.ravel() for img in self.images[1:-1]])
-
-        def _apply_interior_positions_flat(new_flat: np.ndarray) -> None:
+        def _apply_interior(new_flat: np.ndarray) -> None:
             natoms = len(self.images[0])
-            ncoords = 3 * natoms
-            for idx, img in enumerate(self.images[1:-1]):
-                start = idx * ncoords
-                img.set_positions(new_flat[start : start + ncoords].reshape(natoms, 3))
+            for img, pos in zip(
+                self.images[1:-1],
+                unflatten_band_positions(new_flat, len(self.images) - 2, (natoms, 3)),
+                strict=True,
+            ):
+                img.set_positions(pos)
 
         def _on_iteration(step: int) -> None:
             nonlocal steps_taken
@@ -267,8 +209,10 @@ class NEBOptimizer:
             fmax=self.fmax,
             max_steps=self.steps,
             interior_forces=_interior_forces,
-            interior_positions_flat=_interior_positions_flat,
-            apply_interior_positions_flat=_apply_interior_positions_flat,
+            interior_positions_flat=lambda: flatten_band_positions(
+                [img.positions for img in self.images[1:-1]]
+            ),
+            apply_interior_positions_flat=_apply_interior,
             on_iteration=_on_iteration,
             on_converged=_on_converged,
         )
@@ -288,14 +232,45 @@ class NEBOptimizer:
         return self.images, converged
 
     def _calculate_energies_forces(
-        self,
-        images: list[Atoms] | None = None,
+        self, images: list[Atoms] | None = None
     ) -> tuple[list[float], list[np.ndarray]]:
-        target = self.images if images is None else images
-        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
-            target,
-            self.calculator,
-            self.supports_batch,
-        )
-        self.supports_batch = batch_ok
-        return energies, forces_list
+        return self._evaluator.evaluate(self.images if images is None else images)
+
+
+def run_neb_band(
+    atoms_list: Sequence[Atoms],
+    explorer: Any,
+    *,
+    npoints: int,
+    method: str,
+    spring_constant: float,
+    climb: bool,
+    fmax: float,
+    steps: int,
+    neb_kwargs: Mapping[str, Any] | None = None,
+    profiler: Any | None = None,
+) -> tuple[NEBOptimizer, list[Atoms], bool]:
+    """Interpolate endpoints, build ``NEBOptimizer``, and run band relaxation."""
+    path = interpolate_and_preflight(
+        atoms_list,
+        explorer,
+        npoints=npoints,
+        method=method,
+        method_name=neb_method_name(climb=climb),
+    )
+    if profiler is not None:
+        profiler.snapshot_memory()
+    neb_opt = NEBOptimizer(
+        images=path,
+        spring_constant=spring_constant,
+        climb=climb,
+        fmax=fmax,
+        steps=steps,
+        profiler=profiler,
+        **dict(neb_kwargs or {}),
+    )
+    with profiler_section(profiler, "neb_optimization"):
+        optimized_path, converged = neb_opt.optimize()
+    if profiler is not None:
+        profiler.increment_call("optimizer_steps", neb_opt.steps_taken)
+    return neb_opt, optimized_path, converged

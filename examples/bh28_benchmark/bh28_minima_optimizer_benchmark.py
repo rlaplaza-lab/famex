@@ -21,24 +21,67 @@ Examples
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
-import warnings
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from ase import Atoms
 from ase.io import read
 
-from famex.example_utils import (
-    FAMEXExampleInterface,
-    benchmark_optimization,
-    create_standard_epilog,
+from famex import Explorer
+from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA, STANDARD_TEMPERATURE_K
+from famex.backends.availability import (
+    filter_available_backends,
+    get_available_ml_backends,
+    is_backend_available,
+)
+from famex.core.file_io import atomic_write_json
+from famex.optimizers.constants import max_atomic_force
+from famex.utils.device import (
+    normalize_device,
+    resolve_backend_device,
+)
+from famex.utils.logging import get_famex_logger, setup_famex_logging
+
+logger = get_famex_logger(__name__)
+_PHASE_TIMING_KEYS = (
+    "initialization",
+    "structure_loading",
+    "single_energy_first",
+    "single_energy_second",
+    "single_forces",
+    "optimization",
+    "frequency_analysis",
 )
 
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
+
+def split_backend_spec(spec: str, fallback_model: str | None = None) -> tuple[str, str | None]:
+    backend, _, model = spec.strip().partition(":")
+    return backend.strip(), model.strip() or fallback_model
+
+
+def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[list[str], str | None]:
+    available = get_available_ml_backends()
+    if not available:
+        return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
+    if not requested:
+        return available, None
+    filtered = [
+        s.strip()
+        for s in requested
+        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+    ]
+    return (
+        (filtered, None)
+        if filtered
+        else ([], f"Requested backend(s) {requested} unavailable. Installed: {available}.")
+    )
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATASET_DIR = Path(__file__).resolve().parent / "bh28_dataset"
@@ -96,10 +139,11 @@ def _shard_path(shard_dir: Path, structure_id: str, optimizer: str) -> Path:
 
 
 def _backend_outdir(output_root: Path, backend: str, model_name: str | None) -> Path:
-    if backend == "pet" and model_name == "pet-omol-s":
-        return output_root / "pet_omol_s"
-    if backend == "orb" and model_name == "orbmol-v2":
-        return output_root / "orbmol_v2"
+    if model_name:
+        safe_model = model_name.replace("/", "_").replace("-", "_")
+        if safe_model.startswith(f"{backend}_"):
+            return output_root / safe_model
+        return output_root / f"{backend}_{safe_model}"
     return output_root / backend
 
 
@@ -114,12 +158,28 @@ def _merge_shards(shard_dir: Path) -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    interface = FAMEXExampleInterface(
-        name="BH28 Minima Optimizer Benchmark",
-        description="Minima optimizers on all unique BH28 reactant geometries",
-        epilog=create_standard_epilog("bh28_minima_optimizer_benchmark.py"),
+    parser = argparse.ArgumentParser(
+        description="BH28 Minima Optimizer Benchmark: Minima optimizers on all unique BH28 reactant geometries",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser = interface.create_parser()
+    parser.add_argument(
+        "--backends",
+        type=str,
+        help="Single backend to test (e.g. uma, aimnet2, mace); required when multiple ML backends are installed",
+    )
+    parser.add_argument(
+        "--device",
+        type=normalize_device,
+        default=None,
+        help="Device to use for calculations: cpu, cuda, or cuda:<index> (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--verbose",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="Verbosity level: 0=quiet, 1=normal (default), 2=verbose",
+    )
     parser.add_argument(
         "--optimizers",
         type=str,
@@ -172,26 +232,25 @@ def main() -> int:
         help="Only merge existing shards into the canonical JSON",
     )
     args = parser.parse_args()
+    start_time = time.time()
 
-    interface.print_header()
-    interface.setup_logging(args.verbose)
+    print("BH28 Minima Optimizer Benchmark")
+    print("=" * 60)
+    setup_famex_logging(verbosity=args.verbose)
 
     requested = [b.strip() for b in args.backends.split(",")] if args.backends else None
-    _, available_backends = interface.select_backend(
-        requested_backends=requested,
-        verbose=args.verbose,
-    )
+    available_backends, error_message = _select_backends(requested, verbose=args.verbose)
     if not available_backends:
-        interface.print_error("No available backends found")
+        print(f"ERROR: {error_message or 'No available backends found'}", file=sys.stderr)
         return 1
     if len(available_backends) != 1:
-        interface.print_error(
-            "Run one backend per process (use the parallel wrapper for multi-backend)"
+        print(
+            "ERROR: Run one backend per process (use the parallel wrapper for multi-backend)",
+            file=sys.stderr,
         )
         return 1
-    backend = available_backends[0]
-    model_name = args.model_name
-    device = interface.get_device_info(args.device)
+    backend, model_name = split_backend_spec(available_backends[0], args.model_name)
+    device = resolve_backend_device(backend, args.device)
 
     if args.optimizers:
         minima_optimizers = [
@@ -202,7 +261,7 @@ def main() -> int:
     else:
         minima_optimizers = list(VALID_OPTIMIZERS)
     if not minima_optimizers:
-        interface.print_error("No valid minima optimizers specified")
+        print("ERROR: No valid minima optimizers specified", file=sys.stderr)
         return 1
 
     all_structures = discover_unique_reactant_files()
@@ -211,7 +270,7 @@ def main() -> int:
         structures = [(sid, path) for sid, path in all_structures if sid in wanted]
         missing = wanted - {sid for sid, _ in structures}
         if missing:
-            interface.print_error(f"Unknown structure ids: {', '.join(sorted(missing))}")
+            print(f"ERROR: Unknown structure ids: {', '.join(sorted(missing))}", file=sys.stderr)
             return 1
     else:
         structures = all_structures
@@ -225,20 +284,15 @@ def main() -> int:
 
     if args.merge_only:
         rows = _merge_shards(shard_dir)
-        canon.write_text(json.dumps(rows, indent=2))
+        atomic_write_json(canon, rows)
         print(f"Merged {len(rows)} shards → {canon}")
         return 0
 
-    interface.print_backend_summary(available_backends, "Benchmarking Backends")
-    interface.print_configuration(
-        {
-            "Device": device,
-            "Structures": len(structures),
-            "Optimizers": ",".join(minima_optimizers),
-            "Frequencies": args.freq,
-            "Shard dir": str(shard_dir),
-            "Canonical": str(canon),
-        }
+    print(f"Benchmarking Backends ({len(available_backends)}): {', '.join(available_backends)}")
+    print(
+        f"Configuration: Device={device}, Structures={len(structures)}, "
+        f"Optimizers={','.join(minima_optimizers)}, Frequencies={args.freq}, "
+        f"Shard dir={shard_dir}, Canonical={canon}"
     )
 
     total = len(structures) * len(minima_optimizers)
@@ -274,9 +328,9 @@ def main() -> int:
             except KeyboardInterrupt:
                 print("\nInterrupted by user", flush=True)
                 rows = _merge_shards(shard_dir)
-                canon.write_text(json.dumps(rows, indent=2))
+                atomic_write_json(canon, rows)
                 return 130
-            except Exception as exc:  # noqa: BLE001 - keep suite running
+            except Exception as exc:
                 result = {
                     "backend": backend,
                     "optimizer": optimizer,
@@ -291,14 +345,14 @@ def main() -> int:
                     "optimization_results": {},
                     "frequency_results": {},
                 }
-            shard.write_text(json.dumps(result, indent=2))
+            atomic_write_json(shard, result)
             status = "ok" if result.get("available") and not result.get("error") else "fail"
             print(f"  → {status}", flush=True)
 
     rows = _merge_shards(shard_dir)
-    canon.write_text(json.dumps(rows, indent=2))
+    atomic_write_json(canon, rows)
     print(f"Wrote {len(rows)} rows ({skipped} skipped) → {canon}")
-    interface.print_success()
+    print(f"\nBH28 Minima Optimizer Benchmark completed in {time.time() - start_time:.2f}s.")
     return 0
 
 
@@ -314,22 +368,157 @@ def benchmark_minima_row(
     structure_id: str,
 ) -> dict[str, Any]:
     """One backend×optimizer×structure minimization."""
-    result = benchmark_optimization(
-        backend=backend,
-        optimizer=optimizer,
-        device=device,
-        model_name=model_name,
-        verbose=verbose,
-        test_ts=False,
-        create_structure_func=create_structure_func,
-        suitable_optimizers=list(VALID_OPTIMIZERS),
-        calculate_frequencies=calculate_frequencies,
-        structure_label=f"{structure_id}_{optimizer}",
-        # famex-uma's site-packages molsymm lacks symmetrize; keep suite robust.
-        symmetry=False,
-    )
-    result["structure_id"] = structure_id
-    return result
+    base_backend, resolved_model = split_backend_spec(backend, model_name)
+    resolved_device = resolve_backend_device(base_backend, device)
+    if verbose:
+        logger.info("Using device: %s", resolved_device)
+
+    results: dict[str, Any] = {
+        "backend": backend,
+        "optimizer": optimizer,
+        "device": resolved_device,
+        "model_name": resolved_model,
+        "structure_id": structure_id,
+        "test_ts": False,
+        "available": False,
+        "error": None,
+        "timings": {},
+        "optimization_results": {},
+        "frequency_results": {},
+    }
+    try:
+        if not is_backend_available(base_backend):
+            results["error"] = f"Backend '{base_backend}' is not available (dependencies missing)"
+            return results
+        if optimizer.lower() not in VALID_OPTIMIZERS:
+            results["error"] = (
+                f"Optimizer {optimizer} not suitable for minima optimization. "
+                f"Suitable: {', '.join(VALID_OPTIMIZERS)}"
+            )
+            return results
+        results["available"] = True
+        structure = create_structure_func()
+
+        t0 = time.perf_counter()
+        explorer = Explorer(
+            atoms=structure,
+            backend=base_backend,
+            model_name=resolved_model,
+            device=resolved_device,
+            default_charge=0,
+            default_spin=1,
+            local_optimizer=optimizer,
+            target="minima",
+            strategy="local",
+            # Disable point-group projection for timing comparability across optimizers.
+            symmetry=False,
+            profile=True,
+            verbose=verbose,
+        )
+        results["timings"]["initialization"] = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        explorer._create_and_attach_calculator(
+            explorer.atoms_list[0],
+            needs_hessian=explorer._needs_hessian(
+                calculate_frequencies=bool(calculate_frequencies)
+            ),
+        )
+        results["timings"]["structure_loading"] = time.perf_counter() - t1
+
+        atoms = explorer.atoms_list[0]
+        ts0 = time.perf_counter()
+        atoms.get_potential_energy()
+        results["timings"]["single_energy_first"] = time.perf_counter() - ts0
+        if atoms.calc is not None and hasattr(atoms.calc, "reset"):
+            atoms.calc.reset()
+        ts1 = time.perf_counter()
+        atoms.get_potential_energy()
+        results["timings"]["single_energy_second"] = results["timings"]["single_energy"] = (
+            time.perf_counter() - ts1
+        )
+        ts2 = time.perf_counter()
+        forces = atoms.get_forces()
+        results["timings"]["single_forces"] = time.perf_counter() - ts2
+        results["single_point_max_force"] = max_atomic_force(forces)
+
+        t2 = time.perf_counter()
+        run_results = explorer.run(fmax=0.01, steps=1000)
+        opt_time = time.perf_counter() - t2
+        steps_taken = run_results.get("steps_taken", 0)
+        optimized_atoms = run_results.get("optimized_atoms", explorer.atoms_list[0])
+        results["timings"]["optimization"] = opt_time
+        results["timings"]["avg_time_per_step"] = (
+            opt_time / steps_taken
+            if isinstance(steps_taken, int | float) and steps_taken > 0
+            else None
+        )
+        results["optimization_results"] = {
+            "converged": bool(run_results.get("converged", False)),
+            "final_energy": float(optimized_atoms.get_potential_energy()),
+            "max_force": max_atomic_force(np.asarray(optimized_atoms.get_forces())),
+            "steps_taken": steps_taken,
+        }
+        if isinstance(run_results, dict) and "performance" in run_results:
+            results["performance"] = run_results["performance"]
+
+        t3 = time.perf_counter()
+        freq_results: dict[str, Any] = {}
+        if calculate_frequencies:
+            try:
+                freq_results = explorer.calculate_frequencies(
+                    atoms=optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
+                    delta=DEFAULT_FD_HESSIAN_DELTA,
+                    method="auto",
+                    temperature=STANDARD_TEMPERATURE_K,
+                    save_hessian=False,
+                )
+            except Exception as exc:
+                if verbose >= 1:
+                    logger.warning("Frequency analysis failed: %s", exc)
+        results["timings"]["frequency_analysis"] = (
+            time.perf_counter() - t3 if calculate_frequencies else 0.0
+        )
+        raw_freqs = freq_results.get("frequencies", []) if freq_results else []
+        freqs_list = (
+            raw_freqs.tolist() if isinstance(raw_freqs, np.ndarray) else list(raw_freqs or [])
+        )
+        min_analysis = freq_results.get("minima_analysis", {}) if freq_results else {}
+        is_min = (
+            bool(freq_results.get("is_minimum", False))
+            if (calculate_frequencies and freq_results)
+            else False
+        )
+        results["frequency_results"] = {
+            "n_frequencies": len(freqs_list),
+            "frequencies": freqs_list[:10],
+            "zero_point_energy": freq_results.get("zero_point_energy", 0.0)
+            if freq_results
+            else 0.0,
+            "method_used": freq_results.get("method_used", "unknown")
+            if freq_results
+            else "not_calculated",
+            "is_minimum": is_min,
+            "is_valid_result": is_min,
+            "n_significant_imaginary_frequencies": (
+                min_analysis.get("n_significant_imaginary_frequencies", 0)
+                if isinstance(min_analysis, dict)
+                else 0
+            ),
+            "minima_analysis": min_analysis,
+            "result_type": "minima",
+        }
+        results["timings"]["total"] = sum(
+            results["timings"][k]
+            for k in _PHASE_TIMING_KEYS
+            if results["timings"].get(k) is not None
+        )
+    except Exception as exc:
+        logger.exception(
+            "benchmark_minima_row failed for %s/%s/%s", backend, optimizer, structure_id
+        )
+        results["error"] = str(exc)
+    return results
 
 
 if __name__ == "__main__":

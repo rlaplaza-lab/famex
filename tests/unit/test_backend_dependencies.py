@@ -1,106 +1,68 @@
-"""Tests for dependency manager."""
+"""Tests for lazy dependency management."""
 
 from __future__ import annotations
 
+import sys
+from unittest.mock import patch
+
 import pytest
 
+from famex.backends import dependencies as deps_mod
+from famex.backends.constants import (
+    BACKEND_AIMNET2,
+    BACKEND_FULL_INSTALL_COMMANDS,
+    BACKEND_PET,
+    BACKEND_SO3LR,
+    format_install_command,
+    install_package_spec,
+)
 from famex.backends.dependencies import PACKAGE_NAME_MAP, DependencyManager
+from famex.core.exceptions import DependencyError
 
 
 @pytest.fixture
-def manager():
+def manager() -> DependencyManager:
     return DependencyManager()
 
 
 class TestDependencyManager:
-    """Tests for DependencyManager."""
-
-    def test_initialization(self, manager):
-        """Test DependencyManager initialization."""
-        assert manager._cache == {}
-        assert manager._availability_cache == {}
-
-    def test_package_name_map_contains_pyscf_dispersion(self):
+    def test_package_map_and_install_specs(self) -> None:
         assert PACKAGE_NAME_MAP["pyscf_dispersion"] == "pyscf.dispersion.dftd3"
         assert PACKAGE_NAME_MAP["fairchem"] == "fairchem.core"
         assert PACKAGE_NAME_MAP["orb"] == "orb_models.forcefield.inference.calculator"
-
-    def test_has_sella(self, manager):
-        """Test checking for sella dependency."""
-        # sella is a core dependency, should be available
-        assert manager.has("sella") is True
-
-    def test_get_sella(self, manager):
-        """Test getting sella dependency."""
-        sella = manager.get("sella")
-        assert sella is not None
-        # Should be cached
-        assert "sella" in manager._cache
-
-    def test_has_nonexistent_package(self, manager):
-        """Test checking for non-existent package."""
-        assert manager.has("nonexistent_package_xyz123") is False
-
-    def test_get_nonexistent_package(self, manager):
-        """Test getting non-existent package returns None."""
-        result = manager.get("nonexistent_package_xyz123", default=None)
-        assert result is None
-
-    def test_get_with_default(self, manager):
-        """Test get() with custom default value."""
-        default_value = "default"
-        result = manager.get("nonexistent_package_xyz123", default=default_value)
-        assert result == default_value
-
-    def test_install_package_spec_sella(self):
-        from famex.backends.constants import install_package_spec
-
-        assert install_package_spec("sella") == "sella"
-
-    def test_install_package_spec_torch(self):
-        from famex.backends.constants import install_package_spec
-
-        assert install_package_spec("torch") == "torch"
-
-    def test_install_package_spec_backends(self):
-        from famex.backends.constants import (
-            BACKEND_AIMNET2,
-            BACKEND_MACE,
-            install_package_spec,
-        )
-
-        cmd_aimnet2 = install_package_spec(BACKEND_AIMNET2)
-        assert "torch" in cmd_aimnet2
-
-        cmd_mace = install_package_spec(BACKEND_MACE)
-        assert "mace" in cmd_mace.lower()
-        assert isinstance(cmd_aimnet2, str)
-        assert isinstance(cmd_mace, str)
-
-    def test_install_package_spec_unknown(self):
-        from famex.backends.constants import install_package_spec
-
+        assert PACKAGE_NAME_MAP["torch_sim"] == "torch_sim"
+        assert install_package_spec(BACKEND_PET) == "upet"
+        assert install_package_spec("upet") == "upet"
         assert install_package_spec("unknown_package") == "unknown_package"
+        assert format_install_command("SO3LR") == BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR]
 
-    def test_require_sella(self, manager):
-        """Test require() for sella (core dependency)."""
-        sella = manager.require("sella", purpose="testing")
-        assert sella is not None
+    def test_has_get_require_and_case_insensitivity(self, manager: DependencyManager) -> None:
+        import json
 
-    def test_require_nonexistent(self, manager):
-        """Test require() for non-existent package raises ImportError."""
-        from famex.core.exceptions import DependencyError
+        assert manager._cache == {} and manager._availability_cache == {}
+        assert manager.has("json") is True
+        mod = manager.get("json")
+        assert mod is json
+        assert manager.get("json") is mod
+        assert manager.require("json", purpose="testing") is mod
 
-        with pytest.raises(ImportError, match="Missing dependency"):
-            manager.require("nonexistent_package_xyz123", purpose="testing")
+        manager._cache.clear()
+        with patch("importlib.import_module", return_value=mod) as mock_import:
+            assert manager.get("TORCH") is mod
+        mock_import.assert_called_once_with("torch")
+
+    def test_missing_package_sentinel_and_require_errors(self, manager: DependencyManager) -> None:
+        missing = "nonexistent_package_xyz123"
+        assert manager.has(missing) is False
+        assert manager.has(missing) is False
+        assert missing in manager._availability_cache
+
+        assert manager.get(missing, default="first") == "first"
+        assert manager.get(missing, default="second") == "second"
+        assert manager.get(missing) is None
+
         with pytest.raises(DependencyError, match="Missing dependency"):
-            manager.require("nonexistent_package_xyz123", purpose="testing")
-
-    def test_require_raises_when_get_returns_none(self, manager):
-        """require() must not return None when has() is True but import fails."""
-        from unittest.mock import patch
-
-        from famex.core.exceptions import DependencyError
+            manager.require(missing, purpose="testing")
 
         with (
             patch.object(manager, "_check_availability_lazy", return_value=True),
@@ -109,124 +71,79 @@ class TestDependencyManager:
         ):
             manager.require("broken_dep", purpose="testing")
 
-    def test_require_uses_package_name_map(self, manager):
-        """require() must load via PACKAGE_NAME_MAP, not the alias name."""
-        from famex.backends.constants import BACKEND_AIMNET2
-
-        mapped = PACKAGE_NAME_MAP[BACKEND_AIMNET2]
-        if not manager.has(BACKEND_AIMNET2):
-            pytest.skip(f"{mapped} not installed")
-
-        value = manager.require(BACKEND_AIMNET2, purpose="testing")
-        assert value is not None
-        assert manager.get(BACKEND_AIMNET2) is value
-
-    def test_require_so3lr_uses_full_install_command(self, manager):
-        from famex.backends.constants import BACKEND_FULL_INSTALL_COMMANDS, BACKEND_SO3LR
-
         manager._availability_cache["so3lr"] = False
-        with pytest.raises(ImportError) as exc_info:
+        with pytest.raises(DependencyError) as exc_info:
             manager.require(BACKEND_SO3LR, purpose="testing")
         assert BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR] in str(exc_info.value)
 
-    def test_cache_behavior(self, manager):
-        """Test that dependencies are cached after loading."""
-        # Get sella twice
-        sella1 = manager.get("sella")
-        sella2 = manager.get("sella")
-        # Should be same object (cached)
-        assert sella1 is sella2
-        assert "sella" in manager._cache
+    def test_mapping_aliases_and_fairchem_non_poisoning(
+        self, manager: DependencyManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mapped = PACKAGE_NAME_MAP[BACKEND_AIMNET2]
+        sentinel = object()
+        with (
+            patch.object(manager, "_check_availability_lazy", return_value=True) as mock_avail,
+            patch("importlib.import_module", return_value=sentinel) as mock_import,
+        ):
+            assert manager.require(BACKEND_AIMNET2, purpose="testing") is sentinel
+        mock_avail.assert_called_once_with(mapped)
+        mock_import.assert_called_once_with(mapped)
+        assert manager.get(BACKEND_AIMNET2) is sentinel
 
-    def test_availability_cache_behavior(self, manager):
-        """Test that availability checks are cached."""
-        # Check availability twice
-        result1 = manager.has("nonexistent_package_xyz123")
-        result2 = manager.has("nonexistent_package_xyz123")
-        # Should be same (cached)
-        assert result1 == result2
-        assert "nonexistent_package_xyz123" in manager._availability_cache
+        with patch.object(manager, "_check_availability_lazy", return_value=True) as mock_check:
+            assert manager.has(BACKEND_AIMNET2) is True
+            assert manager.has(BACKEND_PET) is True
+        assert [c.args[0] for c in mock_check.call_args_list] == [
+            PACKAGE_NAME_MAP[BACKEND_AIMNET2],
+            PACKAGE_NAME_MAP[BACKEND_PET],
+        ]
 
-
-class TestDependencyManagerErrorHandling:
-    """Tests for error handling in DependencyManager."""
-
-    def test_load_dependency_import_error(self, manager):
-        """Test _load_dependency handles ImportError gracefully."""
-        # Try to load non-existent package
-        result = manager._load_dependency("nonexistent_package_xyz123", fallback_value="fallback")
-        assert result == "fallback"
-
-    def test_load_dependency_generic_import(self, manager):
-        """Test _load_dependency with generic import."""
-        # Try to import a standard library module
-
-        result = manager._load_dependency("sys")
-        assert result is not None
-
-    def test_check_availability_lazy_handles_errors(self, manager):
-        """Test _check_availability_lazy handles various errors."""
-        # Should handle invalid package names gracefully
-        result = manager._check_availability_lazy("")
-        assert isinstance(result, bool)
-
-        # Should handle special characters
-        result = manager._check_availability_lazy("package.with.dots")
-        assert isinstance(result, bool)
-
-    def test_has_with_backend_mapping(self, manager):
-        """Test has() with backend name mapping."""
-        from famex.backends.constants import BACKEND_AIMNET2, BACKEND_PET
-
-        # Should map backend name to package name
-        result = manager.has(BACKEND_AIMNET2)
-        assert isinstance(result, bool)
-
-        pet_result = manager.has(BACKEND_PET)
-        assert isinstance(pet_result, bool)
-
-    def test_install_package_spec_pet(self):
-        from famex.backends.constants import BACKEND_PET, install_package_spec
-
-        assert install_package_spec(BACKEND_PET) == "upet"
-        assert install_package_spec("upet") == "upet"
-
-    def test_get_with_lowercase(self, manager):
-        """get() resolves package names case-insensitively via PACKAGE_NAME_MAP."""
-        sella1 = manager.get("sella")
-        assert sella1 is not None
-
-        manager._cache.clear()
-        sella2 = manager.get("SELLA", default=None)
-        assert sella2 is not None
-        assert sella1 is sella2
-
-        manager._cache.clear()
-        sella3 = manager.get("sella")
-        assert sella3 is not None
-        assert sella1 == sella3
-
-    def test_get_missing_uses_sentinel_not_first_default(self, manager):
-        """Missing imports cache internal sentinel so subsequent defaults work."""
-        first = manager.get("nonexistent_pkg_sentinel_test", default="first_default")
-        second = manager.get("nonexistent_pkg_sentinel_test", default="second_default")
-        third = manager.get("nonexistent_pkg_sentinel_test")
-        assert first == "first_default"
-        assert second == "second_default"
-        assert third is None
-
-    def test_fairchem_aliases_map_to_fairchem_core_in_has(self, manager):
-        """Special FairChem loader aliases check fairchem.core availability."""
         manager._availability_cache["fairchem.core"] = True
-        assert manager.has("fairchem_pretrained_mlip") is True
-        assert manager.has("fairchem_calculator") is True
-        assert manager.has("fairchem_dftd3_calculator") is True
-        assert manager.has("fairchem_inference_settings") is True
+        for alias in (
+            "fairchem_pretrained_mlip",
+            "fairchem_calculator",
+            "fairchem_dftd3_calculator",
+            "fairchem_inference_settings",
+        ):
+            assert manager.has(alias) is True
+
+        monkeypatch.setattr(
+            deps_mod.importlib,
+            "import_module",
+            lambda name: (_ for _ in ()).throw(ImportError(name)),
+        )
+        assert manager.get("fairchem_dftd3_calculator") is None
+        assert manager._availability_cache.get("fairchem.core") is True
 
         manager._availability_cache["fairchem.core"] = False
         assert manager.has("fairchem_pretrained_mlip") is False
 
-    def test_format_install_command_case_insensitive_so3lr(self):
-        from famex.backends.constants import BACKEND_FULL_INSTALL_COMMANDS, format_install_command
+        seen: list[str] = []
+        monkeypatch.setattr(
+            deps_mod.importlib.util, "find_spec", lambda pkg: seen.append(pkg) or None
+        )
+        assert manager.has("MixedCasePkg") is False and seen == ["MixedCasePkg"]
 
-        assert format_install_command("SO3LR") == BACKEND_FULL_INSTALL_COMMANDS["so3lr"]
+    def test_generic_load_invalid_names_and_namespace_subpackage(
+        self, manager: DependencyManager, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert manager._load_dependency("sys") is sys
+        assert manager._check_availability_lazy("") is False
+        assert manager._check_availability_lazy("package..dots") is False
+        assert manager._check_availability_lazy("package.with.dots") is False
+
+        ns_dir = tmp_path / "_famex_ns_pkg" / "sub" / "inference"
+        ns_dir.mkdir(parents=True)
+        (tmp_path / "_famex_ns_pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (tmp_path / "_famex_ns_pkg" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+        (ns_dir / "calculator.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        gen_before = manager.env_generation
+        monkeypatch.syspath_prepend(str(tmp_path))
+        assert manager.env_generation == gen_before + 1
+        assert manager._check_availability_lazy("_famex_ns_pkg.sub.inference.calculator") is True
+        assert manager._check_availability_lazy("_famex_ns_pkg.sub.inference.missing") is False
+        assert "_famex_ns_pkg" not in sys.modules
+        assert "_famex_ns_pkg.sub" not in sys.modules
+        assert format_install_command(" so3lr ") == BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR]
+        assert install_package_spec(" upet ") == "upet"

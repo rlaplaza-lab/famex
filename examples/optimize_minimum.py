@@ -10,8 +10,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ase.io import read
-
 import famex
 
 HERE = Path(__file__).resolve().parent
@@ -26,15 +24,17 @@ def _require_frequencies(frequency_analysis: Any) -> None:
     usable = (
         isinstance(frequencies, list)
         and len(frequencies) > 0
-        and all(isinstance(value, int | float) and math.isfinite(value) for value in frequencies)
+        and all(
+            not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+            for value in frequencies
+        )
     )
     if not usable:
         raise SystemExit("Frequency analysis did not return finite frequencies")
 
 
 def main() -> None:
-    atoms = read(REACTANT)
-    explorer = famex.Explorer(atoms=atoms, target="minima", strategy="local")
+    explorer = famex.Explorer.from_file(REACTANT, target="minima", strategy="local")
     result = explorer.run(fmax=0.05, steps=500, calculate_frequencies=True)
     optimized = result["optimized_atoms"]
     explorer.save_structure(optimized, str(OUTPUT))
