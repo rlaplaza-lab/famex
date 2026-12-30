@@ -162,14 +162,13 @@ class TestAimnet2PackageEvaluation:
         pot._load_calculator()
         assert captured == [(str(local_ckpt.resolve()), "cpu")]
 
-    def test_base_calc_hessian_when_get_hessian_not_callable(self) -> None:
+    def test_base_calc_hessian_and_rxn_pre_load_validation(self) -> None:
         pot = _make_aimnet_potential()
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-        pot._calc.get_hessian = None
         raw_h = np.eye(6, dtype=np.float64).reshape(1, 2, 3, 2, 3)
         pot._calc.base_calc = MagicMock(return_value={"hessian": raw_h})
 
-        assert pot._should_compute_hessian_first() is True
+        assert pot._calculate_hessian_first is True
         np.testing.assert_allclose(pot.get_hessian(atoms), np.eye(6))
 
         # Regression: aimnet2-rxn validates system before loading checkpoint.
@@ -259,12 +258,14 @@ class TestAimnet2NativeBatching:
 
         # Non-energy/forces properties delegate to serial, and zero-atom systems return empty shapes
         pot_hess = _make_aimnet_potential()
-        pot_hess._calc.base_calc = MagicMock()
-        pot_hess._calc.get_hessian = MagicMock(return_value=np.eye(6))
-        pot_hess._calc.results = {"energy": -2.0, "forces": np.zeros((2, 3)), "hessian": np.eye(6)}
-        hess_res = pot_hess.calculate_batch([pair[0]], properties=["energy", "hessian"])
+        pot_hess._calc.base_calc = MagicMock(
+            return_value={"energy": -2.0, "forces": np.zeros((2, 3)), "hessian": np.eye(6)}
+        )
+        with patch.object(pot_hess, "_run_dense_batch_chunk") as mock_chunk:
+            hess_res = pot_hess.calculate_batch([pair[0]], properties=["energy", "hessian"])
         assert hess_res[0]["energy"] == pytest.approx(-2.0)
-        pot_hess._calc.base_calc.assert_not_called()
+        assert hess_res[0]["hessian"].shape == (6, 6)
+        mock_chunk.assert_not_called()
 
         zero_res = pot_hess.calculate_batch([Atoms()], properties=["energy", "forces"])
         assert zero_res[0]["energy"] == 0.0

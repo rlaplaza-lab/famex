@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from functools import partial
 from typing import Any
 
@@ -13,10 +13,7 @@ from ase import Atoms
 from famex.backends.constants import BACKEND_AIMNET2, DEFAULT_AIMNET2_MODEL
 from famex.backends.dependencies import deps
 from famex.backends.model_names import canonicalize_aimnet_model_name
-from famex.potentials._load_utils import (
-    run_with_oom_release,
-    unpack_batch_energy_forces,
-)
+from famex.potentials._load_utils import run_with_oom_release, unpack_batch_energy_forces
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import clear_calculator_state, serial_calculate_batch
 from famex.utils.device import tensor_to_numpy
@@ -70,7 +67,7 @@ class AIMNet2Potential(BasePotential):
     implemented_properties = ["energy", "forces", "hessian"]
     _default_backend = BACKEND_AIMNET2
     _default_model_name = DEFAULT_AIMNET2_MODEL
-    _use_delegated_calculate = True
+    _calculate_hessian_first = True
 
     def __init__(
         self,
@@ -80,14 +77,7 @@ class AIMNet2Potential(BasePotential):
     ) -> None:
         validate_optional_model_path(model_path, must_exist=False)
         self.model_path: str | None = model_path
-
         super().__init__(model_name=canonicalize_aimnet_model_name(model_name), **kwargs)
-
-    def _should_compute_hessian_first(self) -> bool:
-        return self._calc is None or (
-            not callable(getattr(self._calc, "get_hessian", None))
-            and callable(getattr(self._calc, "base_calc", None))
-        )
 
     def _validate_system_for_model(
         self,
@@ -120,13 +110,7 @@ class AIMNet2Potential(BasePotential):
             or len(calc_atoms) != len(target)
             or not np.array_equal(calc_atoms.numbers, target.numbers)
         ):
-            set_atoms = getattr(calc, "set_atoms", None)
-            if callable(set_atoms):
-                set_atoms(target.copy())
-            else:
-                calc.atoms = target.copy()
-                if isinstance(getattr(calc, "results", None), dict):
-                    calc.results = {}
+            calc.set_atoms(target.copy())
         if getattr(calc, "charge", None) != charge:
             calc.set_charge(charge)
         if getattr(calc, "mult", None) != mult:
@@ -138,15 +122,11 @@ class AIMNet2Potential(BasePotential):
         return super()._backend_for_property(target)
 
     def _prepare_evaluation_atoms(
-        self,
-        target: Atoms,
-        *,
-        charge_mult: tuple[int, int] | None = None,
+        self, target: Atoms, *, charge_mult: tuple[int, int] | None = None
     ) -> Atoms:
         self.atoms = target
         charge, mult = self._validate_system_for_model(target, charge_mult=charge_mult)
-        calc = self._require_calc()
-        self._sync_calc_state(calc, target, charge, mult)
+        self._sync_calc_state(self._require_calc(), target, charge, mult)
         return target
 
     def _load_calculator(self) -> None:
@@ -182,20 +162,19 @@ class AIMNet2Potential(BasePotential):
         want_forces: bool,
     ) -> list[dict[str, Any]]:
         """Evaluate a same-atom-count chunk through ``base_calc``."""
-        batch_size = len(chunk_atoms)
-        n_atoms = len(chunk_atoms[0])
-        coords = np.stack([a.positions for a in chunk_atoms], axis=0).astype(np.float32, copy=False)
-        numbers = np.stack([a.numbers for a in chunk_atoms], axis=0).astype(np.int64, copy=False)
         payload: dict[str, Any] = {
-            "coord": coords,
-            "numbers": numbers,
+            "coord": np.stack([a.positions for a in chunk_atoms], axis=0).astype(
+                np.float32, copy=False
+            ),
+            "numbers": np.stack([a.numbers for a in chunk_atoms], axis=0).astype(
+                np.int64, copy=False
+            ),
             "charge": np.asarray(chunk_charges, dtype=np.float32),
             "mult": np.asarray(chunk_mults, dtype=np.float32),
         }
-        out = base_calc(payload, forces=want_forces)
         return unpack_batch_energy_forces(
-            out,
-            [n_atoms] * batch_size,
+            base_calc(payload, forces=want_forces),
+            [len(chunk_atoms[0])] * len(chunk_atoms),
             want_energy=want_energy,
             want_forces=want_forces,
             label="AIMNet2 batch",
@@ -226,15 +205,12 @@ class AIMNet2Potential(BasePotential):
 
         if not props:
             return [{} for _ in items]
-
-        calc = self._require_calc()
-        base_calc = getattr(calc, "base_calc", None)
+        base_calc = getattr(self._require_calc(), "base_calc", None)
         if not callable(base_calc):
             return serial_calculate_batch(self, items, props)
 
-        want_energy = "energy" in props
-        want_forces = "forces" in props
-        results: list[dict[str, Any] | None] = [None] * len(items)
+        want_energy, want_forces = "energy" in props, "forces" in props
+        results: list[dict[str, Any]] = [{} for _ in items]
 
         for n_atoms, group_indices in groups.items():
             if n_atoms == 0:
@@ -247,19 +223,17 @@ class AIMNet2Potential(BasePotential):
                     results[orig_idx] = entry
                 continue
 
-            chunk_size = min(
-                len(group_indices), max(1, _AIMNET2_MAX_BATCH_ATOMS // max(n_atoms, 1))
-            )
+            chunk_size = min(len(group_indices), max(1, _AIMNET2_MAX_BATCH_ATOMS // n_atoms))
             pos = 0
             while pos < len(group_indices):
-                sub_indices = group_indices[pos : pos + chunk_size]
+                sub = group_indices[pos : pos + chunk_size]
                 chunk_out, oom, _ = run_with_oom_release(
                     partial(
                         self._run_dense_batch_chunk,
                         base_calc,
-                        [items[i] for i in sub_indices],
-                        [charges[i] for i in sub_indices],
-                        [mults[i] for i in sub_indices],
+                        [items[i] for i in sub],
+                        [charges[i] for i in sub],
+                        [mults[i] for i in sub],
                         want_energy=want_energy,
                         want_forces=want_forces,
                     ),
@@ -267,27 +241,23 @@ class AIMNet2Potential(BasePotential):
                     reraise_non_oom=True,
                 )
                 if oom or chunk_out is None:
-                    if len(sub_indices) > 1:
-                        chunk_size = max(1, len(sub_indices) // 2)
+                    if len(sub) > 1:
+                        chunk_size = max(1, len(sub) // 2)
                         logger.warning("AIMNet2 batch OOM; reducing chunk size to %d.", chunk_size)
                         continue
                     logger.warning(
                         "AIMNet2 batch OOM at chunk size 1; falling back to serial evaluation for item %d.",
-                        sub_indices[0],
+                        sub[0],
                     )
-                    results[sub_indices[0]] = serial_calculate_batch(
-                        self, [items[sub_indices[0]]], props
-                    )[0]
+                    results[sub[0]] = serial_calculate_batch(self, [items[sub[0]]], props)[0]
                     pos += 1
                     continue
-                for orig_idx, entry_out in zip(sub_indices, chunk_out, strict=True):
+                for orig_idx, entry_out in zip(sub, chunk_out, strict=True):
                     results[orig_idx] = entry_out
-                pos += len(sub_indices)
+                pos += len(sub)
 
         clear_calculator_state(self)
-        if any(entry is None for entry in results):
-            raise RuntimeError("AIMNet2 batch evaluation produced incomplete results")
-        return [entry for entry in results if entry is not None]
+        return results
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical Hessian (3N x 3N, eV/Å²), with FD fallback if unavailable."""
@@ -296,35 +266,33 @@ class AIMNet2Potential(BasePotential):
         )
         if cached is not None:
             return cached
-
         calc = self._require_calc()
         self._sync_calc_state(calc, target, charge, mult)
-        compute_fn: Callable[[], np.ndarray]
-        if callable(getattr(calc, "get_hessian", None)):
-
-            def compute_fn() -> np.ndarray:
-                return tensor_to_numpy(calc.get_hessian(target))
-        elif callable(base_calc := getattr(calc, "base_calc", None)):
-
-            def compute_fn() -> np.ndarray:
-                out = base_calc(
-                    {
-                        "coord": np.asarray(target.positions, dtype=np.float32),
-                        "numbers": np.asarray(target.numbers, dtype=np.int64),
-                        "charge": float(charge),
-                        "mult": float(mult),
-                    },
-                    forces=True,
-                    hessian=True,
-                )
-                if not isinstance(out, dict) or out.get("hessian") is None:
-                    raise RuntimeError("aimnet base_calc did not return a hessian")
-                self._record_optional_energy_forces(target, out.get("energy"), out.get("forces"))
-                return tensor_to_numpy(out["hessian"])
-        else:
+        base_calc = getattr(calc, "base_calc", None)
+        if not callable(base_calc):
             return self._finalize_hessian(self._hessian_via_finite_differences())
 
-        return self._compute_hessian_with_fd_fallback(target, compute_fn, backend_label="AIMNet2")
+        def _compute_hessian() -> np.ndarray:
+            out = base_calc(
+                {
+                    "coord": np.asarray(target.positions, dtype=np.float32),
+                    "numbers": np.asarray(target.numbers, dtype=np.int64),
+                    "charge": float(charge),
+                    "mult": float(mult),
+                },
+                forces=True,
+                hessian=True,
+            )
+            if not isinstance(out, dict) or out.get("hessian") is None:
+                raise RuntimeError("aimnet base_calc did not return a hessian")
+            self._record_requested_results(
+                target, out, ("energy", "forces"), charge_mult=(charge, mult)
+            )
+            return tensor_to_numpy(out["hessian"])
+
+        return self._compute_hessian_with_fd_fallback(
+            target, _compute_hessian, backend_label="AIMNet2"
+        )
 
 
 __all__ = [

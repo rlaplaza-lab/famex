@@ -15,9 +15,8 @@ from famex.embed.conformers import ConformerConfig, generate_conformers
 from famex.optimizers.constants import DEFAULT_FMAX
 from famex.strategies.helpers import (
     profiler_section,
-    resolve_cleanup_frequencies,
-    resolve_temperature,
     run_single_point_frequencies_no_cleanup,
+    warn_if_constraints_ignored,
 )
 from famex.strategies.kwargs_policy import GLOBAL_MINIMA_RUN_KEYS, take_allowed_kwargs
 from famex.utils.logging import get_famex_logger
@@ -70,50 +69,49 @@ class GlobalMinimaStrategy(BaseStrategy):
             kwargs, _GLOBAL_MINIMA_ALLOWED_KEYS, context="minima:global"
         )
         record_history = bool(run_extra.pop("record_history", False))
-        temperature = resolve_temperature(run_extra, default=STANDARD_TEMPERATURE_K)
-        effective_cleanup = resolve_cleanup_frequencies(cleanup_frequencies, self.explorer)
-
-        if getattr(self.explorer, "constraints", None) or any(
-            getattr(a, "constraints", None) for a in atoms_seq
-        ):
-            logger.warning(
-                "Constraints are not enforced during minima:global conformer search and will be ignored."
-            )
+        temp_raw = run_extra.get("temperature")
+        temperature = (
+            STANDARD_TEMPERATURE_K
+            if temp_raw is None
+            else require_positive_float("temperature", temp_raw)
+        )
+        effective_cleanup = bool(
+            getattr(self.explorer, "cleanup_frequencies", False)
+            if cleanup_frequencies is None
+            else cleanup_frequencies
+        )
+        warn_if_constraints_ignored(self.explorer, atoms_seq, "minima:global conformer search")
 
         source = atoms_seq[0].copy()
-        run_freq = bool(calculate_frequencies or effective_cleanup)
         with profiler_section(self.profiler, "calculator_setup"):
             calc = self.explorer._create_and_attach_calculator(
                 source,
-                needs_hessian=run_freq,
+                needs_hessian=bool(calculate_frequencies or effective_cleanup),
                 use_manager_symmetry=False,
             )
 
-        cfg_kwargs: dict[str, Any] = {
-            k: run_extra[k]
-            for k in _CONFORMER_CONFIG_FIELDS
-            if k in run_extra and run_extra[k] is not None
-        }
-        cfg_kwargs.setdefault("tight_fmax", fmax)
-        cfg_kwargs.setdefault("tight_steps", steps_val)
-        cfg_kwargs.setdefault("coarse_fmax", max(ConformerConfig.coarse_fmax, fmax))
-        cfg_kwargs.setdefault("coarse_steps", min(ConformerConfig.coarse_steps, steps_val))
         config = ConformerConfig(
             temperature=temperature,
-            **cfg_kwargs,
+            **{
+                "tight_fmax": fmax,
+                "tight_steps": steps_val,
+                "coarse_fmax": max(ConformerConfig.coarse_fmax, fmax),
+                "coarse_steps": min(ConformerConfig.coarse_steps, steps_val),
+                **{
+                    k: run_extra[k]
+                    for k in _CONFORMER_CONFIG_FIELDS
+                    if run_extra.get(k) is not None
+                },
+            },
         )
-        embed_config = run_extra.get("embed_config")
 
-        reseed_from_smiles = False
-        if run_extra.get("seed_method") is not None:
-            raw_smiles = source.info.get("smiles")
-            if isinstance(raw_smiles, str) and raw_smiles.strip():
-                reseed_from_smiles = True
-            else:
-                logger.warning(
-                    "seed_method=%r is ignored for non-SMILES 3D inputs.",
-                    run_extra["seed_method"],
-                )
+        raw_smiles = source.info.get("smiles")
+        has_smiles = isinstance(raw_smiles, str) and bool(raw_smiles.strip())
+        reseed_from_smiles = run_extra.get("seed_method") is not None and has_smiles
+        if run_extra.get("seed_method") is not None and not has_smiles:
+            logger.warning(
+                "seed_method=%r is ignored for non-SMILES 3D inputs.", run_extra["seed_method"]
+            )
 
         with profiler_section(self.profiler, "conformer_search"):
             ensemble = generate_conformers(
@@ -121,19 +119,17 @@ class GlobalMinimaStrategy(BaseStrategy):
                 calculator=calc,
                 config=config,
                 reseed_from_smiles=reseed_from_smiles,
-                embed_config=embed_config,
+                embed_config=run_extra.get("embed_config"),
             )
 
         if self.profiler is not None and ensemble.n_opt_steps:
             self.profiler.increment_call("optimizer_steps", ensemble.n_opt_steps)
-
         if not ensemble.conformers:
             raise RuntimeError("Global conformer search produced no valid conformers")
 
         best = ensemble.conformers[0].copy()
         best.calc = calc
         trajectory = list(ensemble.conformers)
-
         extra: dict[str, Any] = {
             "conformers": list(ensemble.conformers),
             "energies": [float(e) for e in ensemble.energies],

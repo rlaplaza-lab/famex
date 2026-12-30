@@ -11,54 +11,28 @@ from famex.io.geometry import Geometry, read_gaussian_input, read_geometry, writ
 
 
 class TestGeometryInitialization:
-    @pytest.mark.parametrize(
-        ("kwargs", "expected_symbols", "expected_pos", "expected_cm"),
-        [
-            (
-                {"atoms": ["H", "H"], "positions": [[0, 0, 0], [0.74, 0, 0]]},
-                ["H", "H"],
-                [[0, 0, 0], [0.74, 0, 0]],
-                (0, 1),
-            ),
-            (
-                {"atoms": "HH", "positions": [[0, 0, 0], [0.74, 0, 0]]},
-                ["H", "H"],
-                [[0, 0, 0], [0.74, 0, 0]],
-                (0, 1),
-            ),
+    def test_geometry_init_variants(self):
+        h2_pos = [[0, 0, 0], [0.74, 0, 0]]
+        h2o_pos = [[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]]
+        for kwargs, expected_symbols, expected_pos, expected_cm in (
+            ({"atoms": ["H", "H"], "positions": h2_pos}, ["H", "H"], h2_pos, (0, 1)),
+            ({"atoms": "HH", "positions": h2_pos}, ["H", "H"], h2_pos, (0, 1)),
             ({"atoms": "He", "positions": [[0, 0, 0]]}, ["He"], [[0, 0, 0]], (0, 1)),
+            ({"atoms": "H2O", "positions": h2o_pos}, ["H", "H", "O"], h2o_pos, (0, 1)),
+            ({"atoms": ["H", "H"], "coords": [0, 0, 0, 0.74, 0, 0]}, ["H", "H"], h2_pos, (0, 1)),
             (
-                {"atoms": "H2O", "positions": [[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]]},
-                ["H", "H", "O"],
-                [[0, 0, 0], [0.95, 0, 0], [-0.24, 0.93, 0]],
-                (0, 1),
-            ),
-            (
-                {"atoms": ["H", "H"], "coords": [0, 0, 0, 0.74, 0, 0]},
+                {"atoms": ["H", "H"], "positions": h2_pos, "charge": 1, "mult": 2},
                 ["H", "H"],
-                [[0, 0, 0], [0.74, 0, 0]],
-                (0, 1),
-            ),
-            (
-                {
-                    "atoms": ["H", "H"],
-                    "positions": [[0, 0, 0], [0.74, 0, 0]],
-                    "charge": 1,
-                    "mult": 2,
-                },
-                ["H", "H"],
-                [[0, 0, 0], [0.74, 0, 0]],
+                h2_pos,
                 (1, 2),
             ),
             ({}, [], None, (0, 1)),
-        ],
-    )
-    def test_geometry_init_variants(self, kwargs, expected_symbols, expected_pos, expected_cm):
-        geom = Geometry(**kwargs)
-        assert list(geom.get_chemical_symbols()) == expected_symbols
-        assert (geom.charge, geom.mult) == expected_cm
-        if expected_pos is not None:
-            np.testing.assert_allclose(geom.get_positions(), expected_pos)
+        ):
+            geom = Geometry(**kwargs)
+            assert list(geom.get_chemical_symbols()) == expected_symbols
+            assert (geom.charge, geom.mult) == expected_cm
+            if expected_pos is not None:
+                np.testing.assert_allclose(geom.get_positions(), expected_pos)
 
     def test_geometry_from_ase_atoms_override_and_missing_coords(self):
         atoms = Atoms("H2")
@@ -482,68 +456,53 @@ def test_read_gaussian_input_symbols_freeze_flags_title_and_higher_saddle(tmp_pa
     assert isinstance(loaded_geom, Geometry) and len(loaded_geom) == len(parsed_geom) == 3
 
 
-def test_remap_constraints_for_order_fallback_paths() -> None:
-    """Cover FixCom, scalar/array fallback remapping, and empty-index IndexError skipping (#54)."""
+def test_remap_constraints_fallback_paths() -> None:
+    """Cover FixCom, scalar/array fallback remapping, and empty-index IndexError skipping."""
     from ase.constraints import FixCartesian, FixCom
 
-    from famex.io.geometry import _remap_constraints_for_order
+    from famex.constraints import remap_constraints
 
-    class _ScalarIndexNoShuffle:
-        def __init__(self, idx: int) -> None:
-            self.index = idx
+    class _StubConstraint:
+        def __init__(self, attr: str, value: object, shuffle_err: Exception | None = None) -> None:
+            setattr(self, attr, value.copy() if isinstance(value, np.ndarray) else value)
+            self._attr, self._shuffle_err = attr, shuffle_err
+            if shuffle_err is not None:
+                self.index_shuffle = self._do_shuffle  # type: ignore[method-assign]
 
-        def index_shuffle(self, _atoms: Atoms, _ind: list[int]) -> None:
-            raise NotImplementedError
+        def _do_shuffle(self, _atoms: Atoms, _ind: list[int]) -> None:
+            assert self._shuffle_err is not None
+            raise self._shuffle_err
 
-        def copy(self) -> _ScalarIndexNoShuffle:
-            return _ScalarIndexNoShuffle(self.index)
-
-    class _ArrayIndicesNoShuffle:
-        def __init__(self, indices: np.ndarray) -> None:
-            self.indices = indices.copy()
-
-        def copy(self) -> _ArrayIndicesNoShuffle:
-            return _ArrayIndicesNoShuffle(self.indices)
-
-    class _EmptyIndexRaises:
-        def __init__(self) -> None:
-            self.index = np.array([], dtype=int)
-
-        def index_shuffle(self, _atoms: Atoms, _ind: list[int]) -> None:
-            raise IndexError("empty")
-
-        def copy(self) -> _EmptyIndexRaises:
-            return _EmptyIndexRaises()
-
-    class _ScalarIndexRaises:
-        def __init__(self) -> None:
-            self.index = 0
-
-        def index_shuffle(self, _atoms: Atoms, _ind: list[int]) -> None:
-            raise IndexError("bad scalar")
-
-        def copy(self) -> _ScalarIndexRaises:
-            return _ScalarIndexRaises()
+        def copy(self) -> _StubConstraint:
+            return _StubConstraint(self._attr, getattr(self, self._attr), self._shuffle_err)
 
     # order=[2, 0, 1] -> inverse: old 0->1, old 1->2, old 2->0
-    inverse = [1, 2, 0]
+    order, inverse = [2, 0, 1], [1, 2, 0]
     atoms = Atoms("OHH", positions=[[0, 0, 0], [0.96, 0, 0], [0, 0.96, 0]])
-    remapped = _remap_constraints_for_order(
+    remapped, skipped = remap_constraints(
         [
             FixCom(),
             FixCartesian(0, mask=[True, False, True]),
-            _ScalarIndexNoShuffle(2),
-            _ArrayIndicesNoShuffle(np.array([0, 2])),
-            _EmptyIndexRaises(),
+            _StubConstraint("index", 2, NotImplementedError()),
+            _StubConstraint("indices", np.array([0, 2])),
+            _StubConstraint("index", np.array([], dtype=int), IndexError("empty")),
         ],
-        inverse,
+        lambda i: inverse[i],
+        order_list=order,
         atoms=atoms,
+        allow_fix_com=True,
     )
-    assert len(remapped) == 4
+    assert skipped == [] and len(remapped) == 4
     assert isinstance(remapped[0], FixCom)
     assert isinstance(remapped[1], FixCartesian) and list(remapped[1].get_indices()) == [1]
     assert remapped[2].index == 0
     assert isinstance(remapped[3].indices, np.ndarray) and remapped[3].indices.tolist() == [1, 0]
 
     with pytest.raises(ValueError, match="Cannot remap constraint"):
-        _remap_constraints_for_order([_ScalarIndexRaises()], inverse, atoms=atoms)
+        remap_constraints(
+            [_StubConstraint("index", 0, IndexError("bad scalar"))],
+            lambda i: inverse[i],
+            order_list=order,
+            atoms=atoms,
+            allow_fix_com=True,
+        )

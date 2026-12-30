@@ -156,8 +156,6 @@ class TestBatchedOptCore:
         assert calc.batch_calls > 0
 
         # Star-graph trial 0 for H2O / NH3 must not start on a linear/coplanar saddle.
-        from famex.embed.mlip_embed import embed_with_mlip_dry_run
-
         h2o_seed = embed_with_mlip_dry_run("O", seed=0)[0]
         s_h2o = np.linalg.svd(
             h2o_seed.positions - h2o_seed.positions.mean(axis=0), compute_uv=False
@@ -318,10 +316,10 @@ class TestMLIPDGFreeEmbedding:
         )
         assert np.linalg.norm(res.coords[0]) == pytest.approx(0.1, abs=1e-12)
 
-    def test_dg_init_mode_spectral_fallback_and_restraint_helpers(
+    def test_dg_init_mode_errors_and_restraint_helpers(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Cover init_mode='dg', spectral fallback, resolve_ideal_bonds, make_restrained_eval_fn (#56, #65)."""
+        """Cover init_mode='dg', DG error propagation, resolve_ideal_bonds, make_restrained_eval_fn."""
         from famex.embed.restraints import make_restrained_eval_fn
         from famex.embed.typing import assign_parameters, resolve_ideal_bonds
 
@@ -336,13 +334,13 @@ class TestMLIPDGFreeEmbedding:
         geoms = embed_with_mlip("CCO", calculator=calc, n_conf=1, seed=0, config=cfg)
         assert len(geoms) == 1 and np.all(np.isfinite(geoms[0].get_positions()))
 
-        # Trigger spectral fallback inside init_mode="dg" when embed_coordinates fails
+        # DG embedding failure propagates directly without silent spectral fallback.
         monkeypatch.setattr(
             "famex.embed.dgeom.embed_coordinates",
             lambda *_a, **_k: (_ for _ in ()).throw(ValueError("dg failed")),
         )
-        geoms_fb = embed_with_mlip("CCO", calculator=calc, n_conf=1, seed=0, config=cfg)
-        assert len(geoms_fb) == 1 and np.all(np.isfinite(geoms_fb[0].get_positions()))
+        with pytest.raises(ValueError, match="dg failed"):
+            embed_with_mlip("CCO", calculator=calc, n_conf=1, seed=0, config=cfg)
 
         g_co = parse_smiles("CO")
         ideal = resolve_ideal_bonds(g_co, assign_parameters(g_co))

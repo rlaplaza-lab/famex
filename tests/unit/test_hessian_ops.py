@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -286,7 +288,7 @@ class TestMolecularGeometryProperties:
         assert determine_degrees_of_freedom(atoms, indices) == expected_dof
 
     def test_near_linear_matches_inertia_floor(self):
-        from famex.analysis.statistical_thermo import (
+        from famex.analysis.thermodynamics import (
             calculate_rotational_entropy,
             rotational_temperatures_from_atoms,
         )
@@ -338,14 +340,14 @@ def test_linear_tr_basis_and_noisy_co2_frequencies() -> None:
     assert len(vib_from_spring) == 4 and np.all(vib_from_spring > 400.0)
     assert vib_from_spring[0] == pytest.approx(vib_from_spring[1], abs=1e-4)
 
-    class _DirectHessCalc:
-        implemented_properties = ["hessian"]
+    direct_calc = SimpleNamespace(
+        implemented_properties=["hessian"],
+        get_property=lambda name, atoms=None: (
+            spring_h.copy() if name == "hessian" else (_ for _ in ()).throw(AssertionError(name))
+        ),
+    )
 
-        def get_property(self, name: str, atoms=None):
-            assert name == "hessian"
-            return spring_h.copy()
-
-    fa = FrequencyAnalysis(co2_noisy, _DirectHessCalc(), verbose=0)
+    fa = FrequencyAnalysis(co2_noisy, direct_calc, verbose=0)
     assert fa.nfree == 5
     fa_freqs = np.sort(fa.get_frequencies())
     assert len(fa_freqs) == 4 and np.all(fa_freqs > 400.0)

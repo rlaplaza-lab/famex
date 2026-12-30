@@ -341,6 +341,19 @@ class ConstantForceCalculator(Calculator):
         self.results = {"energy": self._energy, "forces": self._forces.copy()}
 
 
+def _build_batch_entry(
+    props: set[str],
+    energy: float | None = None,
+    forces: np.ndarray | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {}
+    if "energy" in props and energy is not None:
+        entry["energy"] = float(energy)
+    if "forces" in props and forces is not None:
+        entry["forces"] = np.asarray(forces, dtype=np.float64)
+    return entry
+
+
 class CountingBatchCalculator(Calculator):
     """Harmonic ASE calculator with ``calculate_batch`` and serial/batch call counters."""
 
@@ -382,15 +395,7 @@ class CountingBatchCalculator(Calculator):
         self.batch_calls += 1
         self.eval_count += len(atoms_list)
         props = set(properties or ("energy", "forces"))
-        out: list[dict[str, Any]] = []
-        for atoms in atoms_list:
-            energy, forces = self._eval(atoms)
-            entry: dict[str, Any] = {}
-            if "energy" in props:
-                entry["energy"] = energy
-            if "forces" in props:
-                entry["forces"] = forces
-            out.append(entry)
+        out = [_build_batch_entry(props, *self._eval(atoms)) for atoms in atoms_list]
         self.atoms = None
         self.results = {}
         return out
@@ -401,23 +406,33 @@ class BatchEMTCalculator(EMT):
 
     supports_batch_evaluation = True
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.batch_calls = 0
+        self.batch_sizes: list[int] = []
+        self.seen_properties: list[tuple[str, ...]] = []
+
     def calculate_batch(
         self,
         atoms_list: Sequence[Atoms],
         properties: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
+        self.batch_calls += 1
+        self.batch_sizes.append(len(atoms_list))
+        self.seen_properties.append(tuple(properties or ("energy", "forces")))
         props = set(properties or ("energy", "forces"))
         out: list[dict[str, Any]] = []
         for at in atoms_list:
             clone = at.copy()
             clone.set_constraint([])
             clone.calc = EMT()
-            entry: dict[str, Any] = {}
-            if "energy" in props:
-                entry["energy"] = float(clone.get_potential_energy())
-            if "forces" in props:
-                entry["forces"] = np.asarray(clone.get_forces(), dtype=np.float64)
-            out.append(entry)
+            out.append(
+                _build_batch_entry(
+                    props,
+                    clone.get_potential_energy() if "energy" in props else None,
+                    clone.get_forces() if "forces" in props else None,
+                )
+            )
         return out
 
 
@@ -529,11 +544,10 @@ class StatefulDummyBasePotential(BasePotential):
         properties: list[str] | None = None,
         system_changes: list[str] | None = None,
     ) -> None:
-        super().calculate(
-            atoms, properties, all_changes if system_changes is None else system_changes
-        )
+        del system_changes
+        cm = self._begin_calculate(atoms)
         target = self._require_atoms()
-        cm = self._prepare_atoms_charge_spin(target)
+        assert cm is not None
         self.observed_charge_spin.append(cm)
         props = set(properties or self.implemented_properties)
         x_vec = target.get_positions().ravel()
@@ -551,9 +565,7 @@ class StatefulDummyBasePotential(BasePotential):
         self._record_results(target, **updates)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
-        target = self.atoms if atoms is None else atoms
-        assert target is not None
-        cached = self._get_cached_hessian(target)
+        target, cached, _cm = self._prepare_hessian_request(atoms)
         if cached is not None:
             return cached
         self.calculate(target, properties=["hessian"])
@@ -591,16 +603,20 @@ class BatchedMockCalculator(Calculator):
         properties: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         self.batch_calls += 1
-        props = list(properties) if properties is not None else ["energy", "forces"]
+        props_list = list(properties) if properties is not None else ["energy", "forces"]
+        props = set(props_list)
         out: list[dict[str, Any]] = []
         for atoms in atoms_list:
-            self._inner.calculate(atoms.copy(), properties=props)
-            entry: dict[str, Any] = {}
-            if "energy" in props:
-                entry["energy"] = float(self._inner.results["energy"])
-            if "forces" in props:
-                entry["forces"] = np.asarray(self._inner.results["forces"], dtype=np.float64).copy()
-            out.append(entry)
+            self._inner.calculate(atoms.copy(), properties=props_list)
+            out.append(
+                _build_batch_entry(
+                    props,
+                    self._inner.results.get("energy"),
+                    self._inner.results.get("forces").copy()
+                    if "forces" in self._inner.results
+                    else None,
+                )
+            )
         return out
 
 

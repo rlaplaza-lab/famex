@@ -10,7 +10,7 @@ from ase.io import read
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.backends.constants import DEFAULT_UMA_MODEL
 from famex.backends.registry import create_calculator
-from famex.optimizers import RFOTransitionState
+from famex.optimizers import HessianOptimizerBase
 from famex.optimizers.constants import max_atomic_force
 from tests.constants import DEFAULT_FMAX
 from tests.helpers import requires_backend
@@ -47,8 +47,9 @@ class TestRFOTSOptimizer:
         initial_energy = float(atoms_rfo.get_potential_energy())
         assert initial_force > 1e-6, "Baseline geometry should not be stationary"
 
-        rfo_opt = RFOTransitionState(
+        rfo_opt = HessianOptimizerBase(
             atoms_rfo,
+            method="rfo",
             hessian_update_freq=10,
             hessian_method="auto",
             trust_radius=0.02,
@@ -85,8 +86,9 @@ class TestRFOTSOptimizer:
             atoms = _load_bh28_ts(reaction)
             initial_force = _max_force(atoms)
 
-            optimizer = RFOTransitionState(
+            optimizer = HessianOptimizerBase(
                 atoms,
+                method="rfo",
                 hessian_update_freq=5,
                 hessian_method="auto",
                 trust_radius=0.02,

@@ -1,47 +1,80 @@
-"""Thermodynamic property and solvation calculations from vibrational frequencies."""
+"""Thermodynamic property, quasi-harmonic, statistical, and solvation calculations."""
 
 from __future__ import annotations
 
+import math
 from typing import Any, TypedDict
 
 import numpy as np
-from ase import Atoms
+from ase import Atoms, units
 
 from famex.analysis.physics_constants import (
+    AMU_ANGSTROM2_TO_KG_M2,
+    AMU_TO_KG,
     ATMOS_PA,
     AVOGADRO_CONSTANT,
+    BOLTZMANN_CONSTANT,
     DEFAULT_FREQ_CUTOFF,
     DEFAULT_SYMMETRY_TOLERANCE,
     GAS_CONSTANT,
+    GHZ_TO_CM1,
+    GRIMME_AVERAGE_MOMENT_OF_INERTIA,
+    GRIMME_DAMPING_ALPHA,
+    HBAR,
+    HC_OVER_KB,
     J_PER_MOL_TO_EV,
+    LITERS_PER_M3,
+    PLANCK_CONSTANT,
+    QUASIHARMONIC_EXP_CUTOFF,
+    QUASIHARMONIC_LOG_CLIP,
+    ROTATIONAL_TEMPERATURE_FLOOR,
+    SPEED_OF_LIGHT,
     STANDARD_MOLAR_VOLUME_ML_PER_L,
     STANDARD_SOLUTION_CONCENTRATION_M,
     STANDARD_TEMPERATURE_K,
+    filter_positive_frequencies,
     ideal_gas_concentration,
     normalize_frequencies_cm1,
 )
-from famex.analysis.quasiharmonic import (
-    QuasiHarmonicHandler,
-    harmonic_zero_point_energy_ev,
+from famex.analysis.symmetry import resolve_symmetry
+from famex.utils.hessian_ops import (
+    LINEARITY_MOMENT_THRESHOLD_AMU_ANG2,
+    RELATIVE_INERTIA_TOL,
+    is_linear_molecule,
+    linearity_moment_tol,
+    principal_moments_and_axes,
 )
-from famex.analysis.statistical_thermo import StatisticalThermodynamics
-from famex.analysis.symmetry import SymmetryHandler
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
     is_finite_number,
     require_non_empty_molecular_atoms,
+    require_non_negative_float,
     require_positive_float,
+    require_positive_int,
 )
 
 logger = get_famex_logger(__name__)
 
 __all__ = [
     "SUPPORTED_SOLVENTS",
-    "SolvationHandler",
     "ThermochemistryOptions",
     "ThermodynamicProperties",
+    "calculate_damping_function",
+    "calculate_electronic_entropy",
+    "calculate_free_rotor_entropy",
+    "calculate_qRRHO_entropy",
+    "calculate_rotational_energy",
+    "calculate_rotational_entropy",
+    "calculate_translational_energy",
+    "calculate_translational_entropy",
     "get_free_space",
+    "harmonic_heat_capacity_factor",
+    "harmonic_zero_point_energy_ev",
     "read_free_energy_correction",
+    "rotational_temperatures_from_atoms",
+    "vibrational_energy",
+    "vibrational_entropy",
+    "vibrational_heat_capacity",
 ]
 
 
@@ -72,6 +105,7 @@ class ThermochemistryOptions(TypedDict, total=False):
 
 
 _ANGSTROM3_PER_LITER = 1e27
+_QUASIHARMONIC_METHODS = frozenset({"rrho", "grimme", "truhlar"})
 
 # Based on Shakhnovich & Whitesides, J. Org. Chem. 1998, 63, 3821-3830
 # molarity in mol/L, molecular volume in Angstrom^3
@@ -83,6 +117,11 @@ SUPPORTED_SOLVENTS: dict[str, dict[str, float]] = {
     "AcOH": {"molarity": 17.4, "molecular_vol": 86.10},
     "chloroform": {"molarity": 12.5, "molecular_vol": 97.0},
 }
+
+
+# ---------------------------------------------------------------------------
+# Solvation helpers
+# ---------------------------------------------------------------------------
 
 
 def get_free_space(solvent: str) -> float:
@@ -115,37 +154,405 @@ def get_free_space(solvent: str) -> float:
     )
 
 
-class SolvationHandler:
-    """Handles solvation corrections for solution-phase thermochemistry."""
+def _resolve_solvation(
+    solvent: str,
+    temperature: float,
+    pressure: float,
+    concentration: float | None,
+    use_free_volume: bool,
+) -> tuple[float, float]:
+    """Validate solvation inputs and return ``(concentration_M, free_space_ml_per_l)``."""
+    require_positive_float("temperature", temperature)
+    require_positive_float("pressure", pressure)
+    if concentration is not None:
+        eff_conc = require_positive_float("concentration", concentration)
+    elif solvent == "none":
+        eff_conc = ideal_gas_concentration(temperature, pressure)
+    else:
+        eff_conc = STANDARD_SOLUTION_CONCENTRATION_M
+    free_space = get_free_space(solvent)
+    return eff_conc, (free_space if use_free_volume else STANDARD_MOLAR_VOLUME_ML_PER_L)
 
-    def __init__(
-        self,
-        solvent: str = "none",
-        concentration: float | None = None,
-        temperature: float = STANDARD_TEMPERATURE_K,
-        pressure: float = ATMOS_PA,
-        use_free_volume: bool = False,
-    ) -> None:
-        require_positive_float("temperature", temperature)
-        require_positive_float("pressure", pressure)
-        if concentration is not None:
-            require_positive_float("concentration", concentration)
-        free_space = get_free_space(solvent)
-        self.solvent = solvent
-        self.use_free_volume = bool(use_free_volume)
-        if concentration is not None:
-            self.concentration = float(concentration)
-        elif solvent == "none":
-            self.concentration = ideal_gas_concentration(temperature, pressure)
-        else:
-            self.concentration = STANDARD_SOLUTION_CONCENTRATION_M
-        self.free_space_ml_per_l = (
-            free_space if self.use_free_volume else STANDARD_MOLAR_VOLUME_ML_PER_L
+
+# ---------------------------------------------------------------------------
+# Statistical thermodynamics (translational, rotational, electronic)
+# ---------------------------------------------------------------------------
+
+
+def _require_non_negative_array(
+    name: str, values: np.ndarray | list[float], *, flatten: bool = False
+) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64)
+    if flatten:
+        arr = arr.reshape(-1)
+    if np.any(~np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError(f"{name} must be finite and non-negative, got {values!r}")
+    return arr
+
+
+def _require_valid_masses(atoms: Atoms) -> np.ndarray:
+    masses = np.asarray(atoms.get_masses(), dtype=np.float64)
+    if not np.all(np.isfinite(masses)) or np.any(masses < 0.0) or float(np.sum(masses)) <= 0.0:
+        raise ValueError("Atoms must have finite non-negative masses with positive total mass")
+    return masses
+
+
+def rotational_temperatures_from_atoms(atoms: Atoms, linear: bool) -> np.ndarray:
+    """Compute rotational temperatures (K) from principal moments of inertia."""
+    require_non_empty_molecular_atoms(atoms, context="rotational_temperatures_from_atoms")
+    masses = _require_valid_masses(atoms)
+    if len(atoms) == 1:
+        return np.zeros(1 if linear else 3, dtype=np.float64)
+
+    _, moments_amu_ang2, _ = principal_moments_and_axes(
+        np.asarray(atoms.get_positions(), dtype=np.float64), masses
+    )
+    tol_amu_ang2 = linearity_moment_tol(float(moments_amu_ang2[-1]))
+    candidates_amu = moments_amu_ang2[1:] if linear else moments_amu_ang2
+    valid_kg_m2 = candidates_amu[candidates_amu > tol_amu_ang2] * AMU_ANGSTROM2_TO_KG_M2
+    if valid_kg_m2.size == 0:
+        return np.zeros(1 if linear else 3, dtype=np.float64)
+    thetas = (HBAR**2) / (2.0 * valid_kg_m2 * BOLTZMANN_CONSTANT)
+    return (
+        np.array([float(np.mean(thetas))], dtype=np.float64)
+        if linear
+        else np.asarray(thetas, dtype=np.float64)
+    )
+
+
+def calculate_translational_energy(temperature: float) -> float:
+    """Calculate translational energy contribution (J/mol)."""
+    require_positive_float("temperature", temperature)
+    return 1.5 * GAS_CONSTANT * temperature
+
+
+def calculate_translational_entropy(
+    molecular_mass: float,
+    temperature: float,
+    concentration: float = STANDARD_SOLUTION_CONCENTRATION_M,
+    free_space_ml_per_l: float = STANDARD_MOLAR_VOLUME_ML_PER_L,
+) -> float:
+    """Calculate Sackur-Tetrode translational entropy contribution in J/(mol·K)."""
+    require_positive_float("molecular_mass", molecular_mass)
+    require_positive_float("temperature", temperature)
+    require_positive_float("concentration", concentration)
+    require_positive_float("free_space_ml_per_l", free_space_ml_per_l)
+    inverse_thermal_wavelength = (
+        math.sqrt(2.0 * math.pi * molecular_mass * AMU_TO_KG * BOLTZMANN_CONSTANT * temperature)
+        / PLANCK_CONSTANT
+    )
+    number_density = (
+        concentration
+        * LITERS_PER_M3
+        * AVOGADRO_CONSTANT
+        / (free_space_ml_per_l / STANDARD_MOLAR_VOLUME_ML_PER_L)
+    )
+    return GAS_CONSTANT * (2.5 + math.log(inverse_thermal_wavelength**3 / number_density))
+
+
+def calculate_rotational_energy(
+    temperature: float,
+    linear: bool = False,
+    is_atom: bool = False,
+) -> float:
+    """Calculate rotational energy contribution in J/mol."""
+    require_positive_float("temperature", temperature)
+    if is_atom:
+        return 0.0
+    return (1.0 if linear else 1.5) * GAS_CONSTANT * temperature
+
+
+def _linear_rotational_temperature(positive: np.ndarray) -> float:
+    """Return the unique linear-rotor temperature in Kelvin from positive values."""
+    if positive.size > 3:
+        raise ValueError(
+            f"Linear rotational entropy expects at most 3 rotational temperatures, got {positive.size} positive values"
+        )
+    if positive.size == 3:
+        sorted_vals = np.sort(positive)
+        positive = (
+            sorted_vals[:2]
+            if (sorted_vals[1] - sorted_vals[0]) <= (sorted_vals[2] - sorted_vals[1])
+            else sorted_vals[1:]
+        )
+    return float(np.mean(positive))
+
+
+def calculate_rotational_entropy(
+    rotational_temperatures: np.ndarray | list[float],
+    symmetry_number: int,
+    temperature: float,
+    linear: bool = False,
+    is_atom: bool = False,
+) -> float:
+    """Calculate rotational entropy contribution in J/(mol·K)."""
+    require_positive_float("temperature", temperature)
+    require_positive_int("symmetry_number", symmetry_number)
+    rotational_temps = _require_non_negative_array(
+        "rotational_temperatures", rotational_temperatures, flatten=True
+    )
+    positive = rotational_temps[rotational_temps > ROTATIONAL_TEMPERATURE_FLOOR]
+    if is_atom or positive.size == 0:
+        return 0.0
+
+    if linear:
+        theta = _linear_rotational_temperature(positive)
+        q_rot = float(temperature) / theta
+        return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.0)
+
+    if positive.size != 3:
+        extra = ""
+        if positive.size == 2:
+            extra = (
+                " (only 2 axes exceeded the "
+                f"{LINEARITY_MOMENT_THRESHOLD_AMU_ANG2:g} amu·Å² / "
+                f"{RELATIVE_INERTIA_TOL:g}·I_max inertia "
+                "linearity tolerance; pass linear=True, or linear=None to "
+                "ThermodynamicProperties, for linear/near-linear geometries)"
+            )
+        raise ValueError(
+            "Non-linear rotational entropy expects 3 positive rotational temperatures "
+            f"(> {ROTATIONAL_TEMPERATURE_FLOOR:g} K), got {positive.size}{extra}"
+        )
+    q_rot = math.sqrt(math.pi * float(temperature) ** 3 / float(np.prod(positive)))
+    return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.5)
+
+
+def calculate_electronic_entropy(multiplicity: int) -> float:
+    """Calculate electronic entropy contribution ``R ln(2S + 1)`` in J/(mol·K)."""
+    require_positive_int("multiplicity", multiplicity)
+    return 0.0 if multiplicity == 1 else GAS_CONSTANT * math.log(int(multiplicity))
+
+
+# ---------------------------------------------------------------------------
+# Quasi-harmonic (RRHO, Grimme, Truhlar) vibrational thermodynamics
+# ---------------------------------------------------------------------------
+
+
+def _nan_preserving_zeros(values: np.ndarray) -> np.ndarray:
+    return np.asarray(np.where(np.isnan(values), np.nan, 0.0), dtype=np.float64)
+
+
+def _as_frequency_array(frequencies: np.ndarray) -> np.ndarray:
+    return np.atleast_1d(normalize_frequencies_cm1(frequencies))
+
+
+def _scale_frequencies(frequencies: np.ndarray, freq_scale_factor: float = 1.0) -> np.ndarray:
+    scale = require_positive_float("freq_scale_factor", freq_scale_factor)
+    return np.asarray(_as_frequency_array(frequencies) * scale, dtype=np.float64)
+
+
+def _validate_qh_method(method: str) -> str:
+    if method not in _QUASIHARMONIC_METHODS:
+        raise ValueError(f"Unknown method: {method}. Must be 'rrho', 'grimme', or 'truhlar'")
+    return method
+
+
+def _positive_scaled_frequencies(
+    frequencies: np.ndarray, freq_scale_factor: float = 1.0
+) -> np.ndarray:
+    scale = require_positive_float("freq_scale_factor", freq_scale_factor)
+    return np.asarray(filter_positive_frequencies(frequencies) * scale, dtype=np.float64)
+
+
+def calculate_damping_function(
+    frequencies: np.ndarray,
+    freq_cutoff: float,
+    alpha: float = GRIMME_DAMPING_ALPHA,
+) -> np.ndarray:
+    """Head-Gordon / Grimme damping weight ``1 / (1 + (freq_cutoff / freq)^alpha)``."""
+    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
+    alpha_val = require_positive_float("alpha", alpha)
+    signed_freqs = _as_frequency_array(frequencies)
+    if cutoff == 0.0:
+        return np.asarray(
+            np.where(np.isnan(signed_freqs), np.nan, np.where(signed_freqs > 0.0, 1.0, 0.0)),
+            dtype=np.float64,
         )
 
-    def __repr__(self) -> str:
-        phase = "gas" if self.solvent == "none" else f"solution ({self.solvent})"
-        return f"SolvationHandler({phase}, {self.concentration} M)"
+    damp = _nan_preserving_zeros(signed_freqs)
+    positive = signed_freqs > 0.0
+    if np.any(positive):
+        log_ratio = alpha_val * (math.log(cutoff) - np.log(signed_freqs[positive]))
+        damp[positive] = 1.0 / (
+            1.0 + np.exp(np.clip(log_ratio, -QUASIHARMONIC_LOG_CLIP, QUASIHARMONIC_LOG_CLIP))
+        )
+    return damp
+
+
+def _thermal_factor_from_real(freqs_f64: np.ndarray, temperature: float) -> np.ndarray:
+    return np.asarray(
+        HC_OVER_KB * freqs_f64 / require_positive_float("temperature", temperature),
+        dtype=np.float64,
+    )
+
+
+def _rrho_entropy_from_x(x: np.ndarray) -> np.ndarray:
+    """RRHO entropy in J/(mol·K). Non-positive and high-frequency limits are 0; NaN propagates."""
+    entropy = _nan_preserving_zeros(x)
+    stable = (x > 0.0) & (x < QUASIHARMONIC_EXP_CUTOFF)
+    if np.any(stable):
+        xs = x[stable]
+        entropy[stable] = GAS_CONSTANT * (xs / np.expm1(xs) - np.log(-np.expm1(-xs)))
+    return entropy
+
+
+def _rrho_energy_from_x(x: np.ndarray, temperature: float) -> np.ndarray:
+    """RRHO energy in J/mol including zero-point energy."""
+    energy = _nan_preserving_zeros(x)
+    positive = x > 0.0
+    if np.any(positive):
+        xp = x[positive]
+        thermal = np.zeros(xp.shape, dtype=np.float64)
+        stable = xp < QUASIHARMONIC_EXP_CUTOFF
+        if np.any(stable):
+            thermal[stable] = xp[stable] / np.expm1(xp[stable])
+        energy[positive] = GAS_CONSTANT * temperature * (0.5 * xp + thermal)
+    return energy
+
+
+def harmonic_heat_capacity_factor(x: np.ndarray) -> np.ndarray:
+    """Return ``x² e^x / (e^x − 1)²``; non-positive and high-frequency limits are 0."""
+    values = np.asarray(x, dtype=np.float64)
+    factor = _nan_preserving_zeros(values)
+    stable = (values > 0.0) & (values < QUASIHARMONIC_EXP_CUTOFF)
+    if np.any(stable):
+        xs = values[stable]
+        factor[stable] = (xs / np.expm1(xs)) ** 2 * np.exp(xs)
+    return factor
+
+
+def harmonic_zero_point_energy_ev(frequencies_cm1: np.ndarray) -> float:
+    """Harmonic zero-point energy in eV from positive vibrational frequencies."""
+    freqs = filter_positive_frequencies(frequencies_cm1)
+    return float(0.5 * float(np.sum(freqs)) * units.invcm)
+
+
+def calculate_free_rotor_entropy(
+    frequencies: np.ndarray,
+    temperature: float,
+    freq_scale_factor: float = 1.0,
+    average_moment_of_inertia: float = GRIMME_AVERAGE_MOMENT_OF_INERTIA,
+) -> np.ndarray:
+    """Calculate Grimme free-rotor entropy per mode in J/(mol·K)."""
+    temp = require_positive_float("temperature", temperature)
+    avg_moi = require_positive_float("average_moment_of_inertia", average_moment_of_inertia)
+    frequencies_scaled = _scale_frequencies(frequencies, freq_scale_factor)
+    entropy = _nan_preserving_zeros(frequencies_scaled)
+    positive = (frequencies_scaled > 0.0) & np.isfinite(frequencies_scaled)
+    if np.any(positive):
+        fp = frequencies_scaled[positive]
+        mu = PLANCK_CONSTANT / (8.0 * math.pi**2 * fp * SPEED_OF_LIGHT)
+        mu_primed = mu * avg_moi / (mu + avg_moi)
+        factor = 8.0 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temp / PLANCK_CONSTANT**2
+        entropy[positive] = (0.5 + 0.5 * np.log(factor)) * GAS_CONSTANT
+    return entropy
+
+
+def calculate_qRRHO_entropy(  # noqa: N802
+    frequencies: np.ndarray,
+    temperature: float,
+    freq_cutoff: float,
+    freq_scale_factor: float = 1.0,
+) -> np.ndarray:
+    """Calculate Truhlar quasi-RRHO entropy per mode in J/(mol·K)."""
+    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
+    scaled = _scale_frequencies(frequencies, freq_scale_factor)
+    entropy_full = _rrho_entropy_from_x(_thermal_factor_from_real(scaled, temperature))
+    if cutoff == 0.0:
+        return entropy_full
+    x_cutoff = np.array([HC_OVER_KB * cutoff / float(temperature)], dtype=np.float64)
+    entropy_cutoff = float(_rrho_entropy_from_x(x_cutoff)[0])
+    return np.asarray(
+        np.where(
+            np.isnan(scaled),
+            np.nan,
+            np.where(scaled <= 0.0, 0.0, np.where(scaled > cutoff, entropy_full, entropy_cutoff)),
+        ),
+        dtype=np.float64,
+    )
+
+
+def vibrational_entropy(
+    frequencies: np.ndarray,
+    temperature: float,
+    *,
+    method: str = "rrho",
+    freq_cutoff: float = DEFAULT_FREQ_CUTOFF,
+    freq_scale_factor: float = 1.0,
+    alpha: float = GRIMME_DAMPING_ALPHA,
+    average_moment_of_inertia: float = GRIMME_AVERAGE_MOMENT_OF_INERTIA,
+) -> tuple[float, np.ndarray]:
+    """Return ``(total_entropy, per_mode_entropies)`` in J/(mol·K)."""
+    _validate_qh_method(method)
+    temp = require_positive_float("temperature", temperature)
+    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
+    alpha_val = require_positive_float("alpha", alpha)
+    avg_moi = require_positive_float("average_moment_of_inertia", average_moment_of_inertia)
+    real_freqs = _positive_scaled_frequencies(frequencies, freq_scale_factor)
+
+    if method == "truhlar":
+        per_mode = calculate_qRRHO_entropy(real_freqs, temp, cutoff)
+    else:
+        per_mode = _rrho_entropy_from_x(_thermal_factor_from_real(real_freqs, temp))
+        if method == "grimme":
+            s_free_rot = calculate_free_rotor_entropy(
+                real_freqs, temp, average_moment_of_inertia=avg_moi
+            )
+            damp = calculate_damping_function(real_freqs, cutoff, alpha_val)
+            per_mode = per_mode * damp + (1.0 - damp) * s_free_rot
+    return float(np.sum(per_mode)), per_mode
+
+
+def vibrational_energy(
+    frequencies: np.ndarray,
+    temperature: float,
+    *,
+    method: str = "rrho",
+    freq_cutoff: float = DEFAULT_FREQ_CUTOFF,
+    freq_scale_factor: float = 1.0,
+    alpha: float = GRIMME_DAMPING_ALPHA,
+) -> tuple[float, np.ndarray]:
+    """Return ``(total_energy, per_mode_energies)`` in J/mol."""
+    _validate_qh_method(method)
+    temp = require_positive_float("temperature", temperature)
+    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
+    alpha_val = require_positive_float("alpha", alpha)
+    real_freqs = _positive_scaled_frequencies(frequencies, freq_scale_factor)
+    per_mode = _rrho_energy_from_x(_thermal_factor_from_real(real_freqs, temp), temp)
+    if method == "grimme":
+        damp = calculate_damping_function(real_freqs, cutoff, alpha_val)
+        per_mode = per_mode * damp + (1.0 - damp) * 0.5 * GAS_CONSTANT * temp
+    return float(np.sum(per_mode)), per_mode
+
+
+def vibrational_heat_capacity(
+    frequencies: np.ndarray,
+    temperature: float,
+    *,
+    method: str = "rrho",
+    freq_cutoff: float = DEFAULT_FREQ_CUTOFF,
+    freq_scale_factor: float = 1.0,
+    alpha: float = GRIMME_DAMPING_ALPHA,
+) -> tuple[float, np.ndarray]:
+    """Return ``(total_cv, per_mode_cv)`` in J/(mol·K), matching ``dU_vib/dT``."""
+    _validate_qh_method(method)
+    temp = require_positive_float("temperature", temperature)
+    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
+    alpha_val = require_positive_float("alpha", alpha)
+    real_freqs = _positive_scaled_frequencies(frequencies, freq_scale_factor)
+    per_mode = GAS_CONSTANT * harmonic_heat_capacity_factor(
+        _thermal_factor_from_real(real_freqs, temp)
+    )
+    if method == "grimme":
+        damp = calculate_damping_function(real_freqs, cutoff, alpha_val)
+        per_mode = per_mode * damp + (1.0 - damp) * 0.5 * GAS_CONSTANT
+    return float(np.sum(per_mode)), per_mode
+
+
+# ---------------------------------------------------------------------------
+# Complete thermochemistry aggregator
+# ---------------------------------------------------------------------------
 
 
 def _to_ev(value_j_per_mol: float) -> float:
@@ -215,43 +622,61 @@ class ThermodynamicProperties:
         self.include_translation = bool(include_translation)
         self.include_rotation = bool(include_rotation)
 
-        self.qh_handler = QuasiHarmonicHandler(method, freq_cutoff, freq_scale_factor)
-        self.solvation_handler = SolvationHandler(
-            solvent,
-            concentration=concentration,
-            temperature=self.temperature,
-            pressure=press,
-            use_free_volume=use_free_volume,
+        self.method = _validate_qh_method(method)
+        self.freq_cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
+        self.freq_scale_factor = require_positive_float("freq_scale_factor", freq_scale_factor)
+        self.multiplicity = require_positive_int("multiplicity", multiplicity)
+        self.molecular_mass = float(np.sum(_require_valid_masses(atoms)))
+        self.is_atom = len(atoms) == 1
+
+        self.solvent = solvent
+        self.use_free_volume = bool(use_free_volume)
+        self.concentration, self.free_space_ml_per_l = _resolve_solvation(
+            solvent, temp, press, concentration, self.use_free_volume
         )
-        self.symmetry_handler = SymmetryHandler(
+        self.symmetry_number, self.point_group = resolve_symmetry(
             symmetry_number=symmetry_number,
             point_group=point_group,
             atoms=atoms if self.include_rotation else None,
-            warn_on_assumptions=self.include_rotation,
             symmetry_tolerance=symmetry_tolerance,
+            warn_on_assumptions=self.include_rotation,
         )
         effective_linear = (
-            True
-            if (linear is None and self.symmetry_handler.point_group in {"Cinfv", "Dinfh"})
-            else linear
+            True if (linear is None and self.point_group in {"Cinfv", "Dinfh"}) else linear
         )
-        self.stat_thermo = StatisticalThermodynamics(
-            atoms,
-            rotational_temperatures,
-            rotational_constants_ghz,
-            self.symmetry_handler.symmetry_number,
-            effective_linear,
-            multiplicity,
-            include_rotation=self.include_rotation,
+        self.linear = (
+            is_linear_molecule(atoms, list(range(len(atoms))))
+            if effective_linear is None
+            else bool(effective_linear)
         )
-
-    def _scaled_frequencies(self) -> np.ndarray:
-        return self.frequencies * self.qh_handler.freq_scale_factor
+        if rotational_temperatures is not None and rotational_constants_ghz is not None:
+            raise ValueError(
+                "Specify at most one of rotational_temperatures and rotational_constants_ghz"
+            )
+        if not self.include_rotation:
+            self.rotational_temperatures = np.zeros(0, dtype=np.float64)
+        elif rotational_temperatures is not None:
+            self.rotational_temperatures = _require_non_negative_array(
+                "rotational_temperatures", rotational_temperatures
+            )
+        elif rotational_constants_ghz is not None:
+            constants = _require_non_negative_array(
+                "rotational_constants_ghz", rotational_constants_ghz
+            )
+            self.rotational_temperatures = np.asarray(
+                HC_OVER_KB * constants * GHZ_TO_CM1, dtype=np.float64
+            )
+        else:
+            self.rotational_temperatures = rotational_temperatures_from_atoms(atoms, self.linear)
 
     def heat_capacity_vibrational(self) -> float:
         """Calculate vibrational heat capacity in eV/K (consistent with the active qRRHO method)."""
-        cv_j_per_mol_k, _ = self.qh_handler.vibrational_heat_capacity(
-            self.frequencies, self.temperature
+        cv_j_per_mol_k, _ = vibrational_heat_capacity(
+            self.frequencies,
+            self.temperature,
+            method=self.method,
+            freq_cutoff=self.freq_cutoff,
+            freq_scale_factor=self.freq_scale_factor,
         )
         return _to_ev(cv_j_per_mol_k)
 
@@ -282,42 +707,65 @@ class ThermodynamicProperties:
         zpe_harmonic = self.calculate_zero_point_energy()
         zpe_harmonic_j = zpe_harmonic / J_PER_MOL_TO_EV
 
-        u_vib, _ = self.qh_handler.vibrational_energy(self.frequencies, self.temperature)
-        s_vib_actual, _ = self.qh_handler.vibrational_entropy(self.frequencies, self.temperature)
+        u_vib, _ = vibrational_energy(
+            self.frequencies,
+            self.temperature,
+            method=self.method,
+            freq_cutoff=self.freq_cutoff,
+            freq_scale_factor=self.freq_scale_factor,
+        )
+        s_vib_actual, _ = vibrational_entropy(
+            self.frequencies,
+            self.temperature,
+            method=self.method,
+            freq_cutoff=self.freq_cutoff,
+            freq_scale_factor=self.freq_scale_factor,
+        )
 
         # For Grimme/Head-Gordon, total U_vib is damped directly toward 0.5 RT so ZPE is folded
         # into enthalpy_vib (zpe = 0.0); for RRHO and Truhlar, split harmonic ZPE into zpe.
-        if self.qh_handler.method == "grimme":
+        if self.method == "grimme":
             enthalpy_vib, zpe = u_vib, 0.0
         else:
             enthalpy_vib, zpe = u_vib - zpe_harmonic_j, zpe_harmonic
 
         pv_term = (
             GAS_CONSTANT * self.temperature
-            if (self.include_translation and self.solvation_handler.solvent == "none")
+            if (self.include_translation and self.solvent == "none")
             else 0.0
         )
         enthalpy_trans = (
-            self.stat_thermo.translational_energy(self.temperature) + pv_term
+            calculate_translational_energy(self.temperature) + pv_term
             if self.include_translation
             else 0.0
         )
         enthalpy_rot = (
-            self.stat_thermo.rotational_energy(self.temperature) if self.include_rotation else 0.0
+            calculate_rotational_energy(self.temperature, self.linear, self.is_atom)
+            if self.include_rotation
+            else 0.0
         )
         entropy_trans = (
-            self.stat_thermo.translational_entropy(
+            calculate_translational_entropy(
+                self.molecular_mass,
                 self.temperature,
-                self.solvation_handler.concentration,
-                self.solvation_handler.free_space_ml_per_l,
+                self.concentration,
+                self.free_space_ml_per_l,
             )
             if self.include_translation
             else 0.0
         )
         entropy_rot = (
-            self.stat_thermo.rotational_entropy(self.temperature) if self.include_rotation else 0.0
+            calculate_rotational_entropy(
+                self.rotational_temperatures,
+                self.symmetry_number,
+                self.temperature,
+                self.linear,
+                self.is_atom,
+            )
+            if self.include_rotation
+            else 0.0
         )
-        entropy_elec = self.stat_thermo.electronic_entropy()
+        entropy_elec = calculate_electronic_entropy(self.multiplicity)
 
         h_corr = _to_ev(enthalpy_trans + enthalpy_rot + u_vib)
         entropy_total = _to_ev(entropy_trans + entropy_rot + s_vib_actual + entropy_elec)
@@ -354,15 +802,15 @@ class ThermodynamicProperties:
             "gibbs_free_energy": gibbs_free_energy,
             "free_energy_correction": g_corr,
             "temperature": self.temperature,
-            "method": self.qh_handler.method,
-            "freq_cutoff": self.qh_handler.freq_cutoff,
-            "freq_scale_factor": self.qh_handler.freq_scale_factor,
-            "symmetry_number": self.symmetry_handler.symmetry_number,
-            "point_group": self.symmetry_handler.point_group,
-            "solvent": self.solvation_handler.solvent,
-            "use_free_volume": self.solvation_handler.use_free_volume,
-            "free_space_ml_per_l": self.solvation_handler.free_space_ml_per_l,
-            "concentration": self.solvation_handler.concentration,
+            "method": self.method,
+            "freq_cutoff": self.freq_cutoff,
+            "freq_scale_factor": self.freq_scale_factor,
+            "symmetry_number": self.symmetry_number,
+            "point_group": self.point_group,
+            "solvent": self.solvent,
+            "use_free_volume": self.use_free_volume,
+            "free_space_ml_per_l": self.free_space_ml_per_l,
+            "concentration": self.concentration,
             "n_imaginary_frequencies": self.n_imaginary_frequencies,
             "contributions": {
                 "translational": {"enthalpy": h_trans, "entropy": s_trans},
@@ -375,4 +823,4 @@ class ThermodynamicProperties:
 
     def calculate_zero_point_energy(self) -> float:
         """Calculate scaled harmonic zero-point energy in eV."""
-        return harmonic_zero_point_energy_ev(self._scaled_frequencies())
+        return harmonic_zero_point_energy_ev(self.frequencies * self.freq_scale_factor)

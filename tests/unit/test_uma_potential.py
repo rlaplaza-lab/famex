@@ -33,22 +33,28 @@ def _patch_uma_deps(
     settings_cls: Any = None,
     dftd3_cls: Any = None,
 ) -> Iterator[dict[str, Any]]:
-    mapping = {
-        "uma": MagicMock(),
-        "fairchem.core": MagicMock(),
-        "fairchem_pretrained_mlip": pretrained or MagicMock(),
-        "fairchem_calculator": fairchem_cls or MagicMock(),
-        "fairchem_inference_settings": settings_cls or MagicMock(return_value="sp_settings"),
-        "fairchem_dftd3_calculator": dftd3_cls,
+    inf_mod = SimpleNamespace(
+        InferenceSettings=settings_cls or MagicMock(return_value="sp_settings")
+    )
+    core_mod = SimpleNamespace(
+        pretrained_mlip=pretrained or MagicMock(),
+        FAIRChemCalculator=fairchem_cls or MagicMock(),
+        DFTD3Calculator=dftd3_cls or MagicMock(),
+        units=SimpleNamespace(mlip_unit=SimpleNamespace(api=SimpleNamespace(inference=inf_mod))),
+    )
+    modules = {
+        "fairchem": SimpleNamespace(core=core_mod),
+        "fairchem.core": core_mod,
+        "fairchem.core.units": core_mod.units,
+        "fairchem.core.units.mlip_unit": core_mod.units.mlip_unit,
+        "fairchem.core.units.mlip_unit.api": core_mod.units.mlip_unit.api,
+        "fairchem.core.units.mlip_unit.api.inference": inf_mod,
     }
     with (
-        patch("famex.potentials.uma_potential.deps._check_availability_lazy", return_value=True),
-        patch(
-            "famex.potentials.uma_potential.deps.get",
-            side_effect=lambda name, default=None: mapping.get(name, default),
-        ),
+        patch("famex.potentials.uma_potential.deps.require", return_value=core_mod),
+        patch.dict(sys.modules, modules),
     ):
-        yield mapping
+        yield {"core": core_mod, "inference": inf_mod}
 
 
 class TestUMATaskNameDefaults:
@@ -88,28 +94,23 @@ class TestUMATaskNameLoad:
         mock_settings_cls = MagicMock(return_value=MagicMock(name="settings"))
 
         pot = UMAPotential(task_name="omat", needs_hessian=True, device="cpu")
-        with (
-            _patch_uma_deps(
-                pretrained=mock_pretrained,
-                fairchem_cls=mock_fairchem_cls,
-                settings_cls=mock_settings_cls,
-            ),
-            patch.object(pot, "_set_model_precision"),
+        with _patch_uma_deps(
+            pretrained=mock_pretrained,
+            fairchem_cls=mock_fairchem_cls,
+            settings_cls=mock_settings_cls,
         ):
             pot._load_calculator()
         assert mock_settings_cls.call_args.kwargs["predict_untrained_hessian"] == {"omat"}
         mock_fairchem_cls.assert_called_once_with(mock_predictor, task_name="omat")
+        mock_predictor.model.float.assert_called_once()
 
         mock_dftd3_calc = MagicMock(name="dftd3_calc")
         mock_dftd3_cls = MagicMock(return_value=mock_dftd3_calc)
         pot_d3 = UMAPotential(task_name="omat", dftd3_functional="r2scan", device="cpu")
-        with (
-            _patch_uma_deps(
-                pretrained=mock_pretrained,
-                fairchem_cls=mock_fairchem_cls,
-                dftd3_cls=mock_dftd3_cls,
-            ),
-            patch.object(pot_d3, "_set_model_precision"),
+        with _patch_uma_deps(
+            pretrained=mock_pretrained,
+            fairchem_cls=mock_fairchem_cls,
+            dftd3_cls=mock_dftd3_cls,
         ):
             pot_d3._load_calculator()
         mock_dftd3_cls.assert_called_once_with(
@@ -124,7 +125,7 @@ class TestUMATaskNameLoad:
     def test_inference_settings_non_hessian_uses_single_point_dataclass(self) -> None:
         pot = UMAPotential(needs_hessian=False, device="cpu")
         mock_settings_cls = MagicMock(return_value=MagicMock(name="single_point_settings"))
-        with patch("famex.potentials.uma_potential.deps.require", return_value=mock_settings_cls):
+        with _patch_uma_deps(settings_cls=mock_settings_cls):
             settings = pot._inference_settings_for_load(hessian_capable=False)
         assert settings is mock_settings_cls.return_value
         mock_settings_cls.assert_called_once_with(
@@ -199,23 +200,18 @@ class TestCreateCalculatorAndManagerUMATask:
         # UMA cache key preserves default_spin=1 vs default_spin=0 without collapsing.
         from famex.backends.model_names import normalize_backend_cache_kwargs
 
-        _, _, kw_spin1 = normalize_backend_cache_kwargs(
-            "uma",
-            DEFAULT_UMA_MODEL,
-            model_path=None,
-            default_spin=1,
-            verbose=0,
-            factory_kwargs={"task_name": "omat"},
-        )
-        _, _, kw_spin0 = normalize_backend_cache_kwargs(
-            "uma",
-            DEFAULT_UMA_MODEL,
-            model_path=None,
-            default_spin=0,
-            verbose=0,
-            factory_kwargs={"task_name": "omat"},
-        )
-        assert kw_spin1["default_spin"] == 1 and kw_spin0["default_spin"] == 0
+        kw_spin1, kw_spin0 = [
+            normalize_backend_cache_kwargs(
+                "uma",
+                DEFAULT_UMA_MODEL,
+                model_path=None,
+                default_spin=spin,
+                verbose=0,
+                factory_kwargs={"task_name": "omat"},
+            )[2]
+            for spin in (1, 0)
+        ]
+        assert (kw_spin1["default_spin"], kw_spin0["default_spin"]) == (1, 0)
         assert cache._generate_key("uma", DEFAULT_UMA_MODEL, "cpu", **kw_spin1) != (
             cache._generate_key("uma", DEFAULT_UMA_MODEL, "cpu", **kw_spin0)
         )
@@ -416,7 +412,7 @@ class TestUMAPotentialReloadAndBehavior:
         pot_cuda = UMAPotential(dftd3_functional="pbe", device="cpu")
         pot_cuda.device = "cuda:0"
         mock_dftd3_cls = MagicMock()
-        with patch("famex.potentials.uma_potential.deps.require", return_value=mock_dftd3_cls):
+        with _patch_uma_deps(dftd3_cls=mock_dftd3_cls):
             pot_cuda._wrap_dftd3(MagicMock())
         assert mock_dftd3_cls.call_args.kwargs["device"] == "cuda"
 
@@ -449,10 +445,10 @@ class TestUMAPotentialReloadAndBehavior:
             mgr.validate_electronic_state(h2)
 
 
-def test_zero_calc_d3_hessian_and_dtype_fallback_resets_torchsim(
+def test_zero_calc_d3_hessian_and_batch_sanitization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cover _ZeroASECalculator, D3 Hessian addition/mismatch, and precision-switch TorchSim reset."""
+    """Cover _ZeroASECalculator, D3 Hessian addition/mismatch, and batch info validation."""
     h2 = h2_atoms()
     zcalc = _ZeroASECalculator()
     zcalc.calculate(h2)
@@ -464,44 +460,26 @@ def test_zero_calc_d3_hessian_and_dtype_fallback_resets_torchsim(
     uma.predictor = SimpleNamespace(model=MagicMock())
     uma._torchsim_probe_failed = True
 
-    monkeypatch.setattr(
-        "famex.potentials.uma_potential.deps.require",
-        MagicMock(side_effect=DependencyError("fairchem", "UMA DFT-D3 dispersion", "pip install")),
-    )
-    with pytest.raises(DependencyError, match="DFT-D3"):
+    with (
+        patch(
+            "famex.potentials.uma_potential.deps.require",
+            side_effect=DependencyError("fairchem", "UMA DFT-D3 dispersion", "pip install"),
+        ),
+        pytest.raises(DependencyError, match="DFT-D3"),
+    ):
         uma._wrap_dftd3(zcalc)
 
-    monkeypatch.setattr(
-        "famex.potentials.uma_potential.deps.require",
-        lambda _n, **_kw: lambda base, functional, device: QuadraticCalculator(k=3.0),
-    )
-    d3_h = uma._d3_dispersion_hessian(h2)
-    assert d3_h is not None
-    np.testing.assert_allclose(d3_h, 3.0 * np.eye(6), atol=1e-5)
+    with _patch_uma_deps(dftd3_cls=lambda _base, **_kw: QuadraticCalculator(k=3.0)):
+        d3_h = uma._d3_dispersion_hessian(h2)
+        assert d3_h is not None
+        np.testing.assert_allclose(d3_h, 3.0 * np.eye(6), atol=1e-5)
 
-    for err_msg, method_name in (
-        ("expected scalar type Double but found Float", "double"),
-        ("mat1 and mat2 must have the same dtype, but got Double and Float", "float"),
-    ):
-        uma._torchsim_model = MagicMock()
-        attempts = {"n": 0}
-
-        def _flaky(msg: str = err_msg, counter: dict[str, int] = attempts) -> str:
-            counter["n"] += 1
-            if counter["n"] == 1:
-                raise RuntimeError(msg)
-            return "ok"
-
-        assert uma._run_with_dtype_fallback(_flaky) == "ok"
-        getattr(uma.predictor.model, method_name).assert_called_once()
-        assert uma._torchsim_model is None
-
-    uma._hessian_capable = True
-    uma._calc = object()
-    monkeypatch.setattr(uma, "_hessian_via_fairchem_task", lambda **_kw: 2.0 * np.eye(6))
-    with patch.object(uma, "_finalize_hessian", wraps=uma._finalize_hessian) as spy_fin:
-        np.testing.assert_allclose(uma.get_hessian(h2), 5.0 * np.eye(6), atol=1e-5)
-    assert spy_fin.call_count == 1
+        uma._hessian_capable = True
+        uma._calc = object()
+        monkeypatch.setattr(uma, "_hessian_via_fairchem_task", lambda **_kw: 2.0 * np.eye(6))
+        with patch.object(uma, "_finalize_hessian", wraps=uma._finalize_hessian) as spy_fin:
+            np.testing.assert_allclose(uma.get_hessian(h2), 5.0 * np.eye(6), atol=1e-5)
+        assert spy_fin.call_count == 1
 
     uma.results = {}
     monkeypatch.setattr(uma, "_d3_dispersion_hessian", lambda _t: np.eye(3))

@@ -5,14 +5,20 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy.linalg import eigh as scipy_eigh
 from scipy.spatial import cKDTree
 
 from famex.embed.bounds import distance_bounds
-from famex.embed.cleanup import UFFModel, relax_coordinates, signed_tetrahedral_volume
-from famex.embed.parse import MolGraph
+from famex.embed.cleanup import (
+    UFFModel,
+    accumulate_pair_flat_bottom,
+    relax_coordinates,
+    signed_tetrahedral_volume,
+)
+from famex.embed.parse import ChiralCenter, MolGraph
 from famex.embed.typing import AtomParams, preferred_angle, resolve_ideal_bonds
 from famex.io.reaction import fragment_vdw_gap
 from famex.utils.kabsch import AXIS_NORM_TOL, rodrigues_rotation_matrix
@@ -123,19 +129,12 @@ def _polish(coords: np.ndarray, targets: list[tuple[int, int, float]]) -> np.nda
     idx_j = np.asarray([t[1] for t in targets], dtype=np.intp)
     r0 = np.asarray([t[2] for t in targets], dtype=float)
     for _ in range(_POLISH_STEPS):
-        vec = coords[idx_j] - coords[idx_i]
-        dist = np.linalg.norm(vec, axis=1)
-        valid = dist >= AXIS_NORM_TOL
-        if not np.any(valid):
+        grad = np.zeros_like(coords)
+        if accumulate_pair_flat_bottom(coords, idx_i, idx_j, r0, r0, 1.0, grad) == 0.0:
             break
-        forces = np.zeros_like(coords)
-        shift = ((r0[valid] - dist[valid]) / dist[valid])[:, None] * vec[valid]
-        np.add.at(forces, idx_i[valid], -shift)
-        np.add.at(forces, idx_j[valid], shift)
-        disp = _POLISH_STEP_SCALE * forces
+        disp = -_POLISH_STEP_SCALE * grad
         atom_norms = np.linalg.norm(disp, axis=1, keepdims=True)
-        disp *= np.minimum(1.0, _POLISH_MAX_DISP / np.maximum(atom_norms, 1e-12))
-        coords += disp
+        coords += disp * np.minimum(1.0, _POLISH_MAX_DISP / np.maximum(atom_norms, 1e-12))
     return coords
 
 
@@ -289,10 +288,26 @@ def _spec_volume(coords: np.ndarray, neighbors: tuple[int, ...]) -> float:
     )
 
 
+def _count_violations(coords: np.ndarray, specs: Sequence[ChiralCenter]) -> int:
+    return sum(1 for spec in specs if _spec_volume(coords, spec.neighbors) <= _MIN_CHIRAL_VOLUME)
+
+
 def count_chiral_violations(coords: np.ndarray, graph: MolGraph) -> int:
-    return sum(
-        1 for spec in graph.chiral if _spec_volume(coords, spec.neighbors) <= _MIN_CHIRAL_VOLUME
-    )
+    return _count_violations(coords, graph.chiral)
+
+
+def _try_flip_x(
+    coords: np.ndarray,
+    indices: Any,
+    specs: Sequence[ChiralCenter],
+    max_allowed: int,
+) -> bool:
+    saved = coords[indices, 0].copy()
+    coords[indices, 0] = -saved if isinstance(indices, slice) else 2.0 * float(saved.mean()) - saved
+    if _count_violations(coords, specs) <= max_allowed:
+        return True
+    coords[indices, 0] = saved
+    return False
 
 
 def _reflect_across_origin_normal(
@@ -332,6 +347,18 @@ def _reflect_one_center(
     )
 
     center_pos = coords[center].copy()
+
+    def _try_reflect(subset: Sequence[int], normal: np.ndarray) -> bool:
+        saved = coords[subset].copy()
+        if (
+            _reflect_across_origin_normal(coords, subset, center_pos, normal)
+            and _spec_volume(coords, neighbors) > _MIN_CHIRAL_VOLUME
+            and count_chiral_violations(coords, graph) < before_violations
+        ):
+            return True
+        coords[subset] = saved
+        return False
+
     free_branches = [item for item in ranked if not item[1]]
     for idx_a in range(len(free_branches)):
         nb_a, branch_a = free_branches[idx_a][3], free_branches[idx_a][4]
@@ -346,20 +373,12 @@ def _reflect_one_center(
                 continue
             vec_b = coords[nb_b] - center_pos
             norm_b = float(np.linalg.norm(vec_b))
-            if norm_b < AXIS_NORM_TOL:
-                continue
-            combined = branch_a + branch_b
-            saved = np.array(coords[combined], copy=True)
-            if (
-                _reflect_across_origin_normal(coords, combined, center_pos, unit_a - vec_b / norm_b)
-                and _spec_volume(coords, neighbors) > _MIN_CHIRAL_VOLUME
-                and count_chiral_violations(coords, graph) < before_violations
+            if norm_b >= AXIS_NORM_TOL and _try_reflect(
+                branch_a + branch_b, unit_a - vec_b / norm_b
             ):
                 return True
-            coords[combined] = saved
 
     for _contains, _ring, _size, neighbor, branch in ranked:
-        saved = np.array(coords[branch], copy=True)
         other_coords = [coords[atom] for atom in neighbors if atom not in {neighbor, center}]
         ref_point = (
             np.mean(np.asarray(other_coords, dtype=float), axis=0) if other_coords else center_pos
@@ -367,13 +386,8 @@ def _reflect_one_center(
         normal = coords[neighbor] - ref_point
         if float(np.linalg.norm(normal)) < AXIS_NORM_TOL:
             normal = coords[neighbor] - center_pos
-        if (
-            _reflect_across_origin_normal(coords, branch, center_pos, normal)
-            and _spec_volume(coords, neighbors) > _MIN_CHIRAL_VOLUME
-            and count_chiral_violations(coords, graph) < before_violations
-        ):
+        if _try_reflect(branch, normal):
             return True
-        coords[branch] = saved
     return False
 
 
@@ -381,33 +395,15 @@ def fix_chirality(coords: np.ndarray, graph: MolGraph) -> bool:
     """Return True when a substituent reflection needs a recovery minimization."""
     if not graph.chiral or count_chiral_violations(coords, graph) == 0:
         return False
-    flipped = np.array(coords, copy=True)
-    flipped[:, 0] *= -1.0
-    if count_chiral_violations(flipped, graph) == 0:
-        coords[:, 0] *= -1.0
+    if _try_flip_x(coords, slice(None), graph.chiral, 0):
         return False
     components = graph.connected_components()
     if len(components) > 1:
         for comp in components:
             comp_set = set(comp)
             comp_chiral = [s for s in graph.chiral if s.center in comp_set]
-            bad_before = sum(
-                1 for s in comp_chiral if _spec_volume(coords, s.neighbors) <= _MIN_CHIRAL_VOLUME
-            )
-            if bad_before == 0:
-                continue
-            idx = np.asarray(comp, dtype=int)
-            saved_x = coords[idx, 0].copy()
-            coords[idx, 0] = 2.0 * float(saved_x.mean()) - saved_x
-            if (
-                sum(
-                    1
-                    for s in comp_chiral
-                    if _spec_volume(coords, s.neighbors) <= _MIN_CHIRAL_VOLUME
-                )
-                >= bad_before
-            ):
-                coords[idx, 0] = saved_x
+            if (bad := _count_violations(coords, comp_chiral)) > 0:
+                _try_flip_x(coords, np.asarray(comp, dtype=np.intp), comp_chiral, bad - 1)
         if count_chiral_violations(coords, graph) == 0:
             return False
     centers = {spec.center for spec in graph.chiral}

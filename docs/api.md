@@ -95,10 +95,10 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
    :members: BatchedMLIPEvaluator, run_batched_fire, relax_batch_unrestrained
 
 .. automodule:: famex.optimizers.ase_wrappers
-   :members: VerboseBFGS, VerboseFIRE, VerboseLBFGS, VerboseOptimizerWrapper, VerboseSella, VerboseSellaAnalytical, ProfilerCalculatorWrapper, SymmetryCalculatorWrapper, make_analytical_hessian_function
+   :members: create_ase_optimizer, VerboseOptimizerWrapper, ProfilerCalculatorWrapper, SymmetryCalculatorWrapper, make_analytical_hessian_function
 
 .. automodule:: famex.optimizers.hessian_optimizer_base
-   :members: HessianOptimizerBase, NewtonCG, RFOTransitionState, TrustExact, TrustKrylov, TrustNCG
+   :members: HessianOptimizerBase
 
 .. automodule:: famex.optimizers.constants
    :members: is_sella_optimizer, is_sella_analytical_optimizer
@@ -259,10 +259,10 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
    :members: HessianCalculator, EnergyBasedHessianCalculator
 
 .. automodule:: famex.analysis.noise_estimation
-   :members: RICHARDSON_ORDERS, AdaptiveDeltaResult, estimate_force_noise, estimate_optimal_delta, estimate_richardson_noise, search_optimal_delta
+   :members: RICHARDSON_ORDERS, AdaptiveDeltaResult, estimate_force_noise, estimate_optimal_delta, search_optimal_delta
 
 .. automodule:: famex.analysis.utils
-   :members: validate_hessian, validate_adaptive_delta_params, evaluate_batch_forces
+   :members: validate_hessian, validate_adaptive_delta_params
 
 .. automodule:: famex.analysis.physics_constants
    :members: DEFAULT_FD_HESSIAN_DELTA, HESSIAN_ASYMMETRY_WARN_THRESHOLD, isotope_mass_amu
@@ -277,19 +277,13 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
 
 ```{eval-rst}
 .. automodule:: famex.analysis.symmetry
-   :members: MolecularSymmetry, MolecularSymmetryPolicy, SymmetryHandler
+   :members: MolecularSymmetry, MolecularSymmetryPolicy, resolve_symmetry
 ```
 
 ### Thermochemistry
 
 ```{eval-rst}
 .. automodule:: famex.analysis.thermodynamics
-   :members:
-
-.. automodule:: famex.analysis.quasiharmonic
-   :members:
-
-.. automodule:: famex.analysis.statistical_thermo
    :members:
 ```
 

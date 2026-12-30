@@ -13,7 +13,7 @@ from famex.core.exceptions import BackendError, StrategyNotFoundError
 from famex.core.explorer import Explorer, compute_needs_hessian
 from famex.core.registry import REGISTRY
 from famex.io.reaction import load_atoms_from_path
-from famex.strategies.helpers import build_optimizer_kwargs
+from famex.strategies.local import build_optimizer_kwargs
 from tests.constants import (
     LOOSE_FMAX,
     QUICK_STEPS,
@@ -30,66 +30,36 @@ from tests.helpers import (
 
 
 class TestExplorerInitialization:
-    @pytest.mark.parametrize(
-        ("atoms_input", "expected_length", "expected_index"),
-        [
-            ("single", 1, 0),
-            ("list", 2, None),
-        ],
-    )
-    def test_init_with_atoms(self, water_molecule, atoms_input, expected_length, expected_index):
-        input_atoms = (
-            water_molecule if atoms_input == "single" else [water_molecule, water_molecule.copy()]
+    def test_init_atoms_targets_defaults_and_profile(self, water_molecule):
+        single = Explorer(water_molecule, backend="mock")
+        assert len(single.atoms_list) == 1 and single.atoms_list[0] == water_molecule
+        assert (
+            len(Explorer([water_molecule, water_molecule.copy()], backend="mock").atoms_list) == 2
         )
-        explorer = Explorer(input_atoms, backend="mock")
 
-        assert len(explorer.atoms_list) == expected_length
-        assert explorer.backend == "mock"
-        if expected_index is not None:
-            assert explorer.atoms_list[expected_index] == water_molecule
-
-    @pytest.mark.parametrize(
-        ("target", "strategy", "expected_target", "expected_strategy", "expected_key"),
-        [
+        for target, strategy, exp_t, exp_s, exp_key in (
             ("", "", "", "", "minima:local"),
             ("minima", "local", "minima", "local", "minima:local"),
             ("ts", "local", "ts", "local", "ts:local"),
             ("  minima  ", "  local  ", "minima", "local", "minima:local"),
-        ],
-    )
-    def test_init_with_target_strategy(
-        self,
-        water_molecule,
-        target,
-        strategy,
-        expected_target,
-        expected_strategy,
-        expected_key,
-    ):
-        explorer = Explorer(water_molecule, backend="mock", target=target, strategy=strategy)
+        ):
+            exp = Explorer(water_molecule, backend="mock", target=target, strategy=strategy)
+            assert (exp.target, exp.strategy) == (exp_t, exp_s)
+            assert exp.explain_run()["strategy_key"] == exp_key
 
-        assert explorer.target == expected_target
-        assert explorer.strategy == expected_strategy
-        assert explorer.explain_run()["strategy_key"] == expected_key
+        for inc_t, inc_s in (("minima", ""), ("", "local")):
+            exp = Explorer(water_molecule.copy(), backend="mock", target=inc_t, strategy=inc_s)
+            with pytest.raises(ValueError, match="Incomplete strategy selection"):
+                exp.explain_run()
 
-    @pytest.mark.parametrize(
-        ("incomplete_target", "incomplete_strategy"),
-        [("minima", ""), ("", "local")],
-    )
-    def test_init_with_incomplete_target_strategy_raises_on_resolve(
-        self,
-        water_molecule,
-        incomplete_target,
-        incomplete_strategy,
-    ):
-        explorer = Explorer(
-            water_molecule.copy(),
-            backend="mock",
-            target=incomplete_target,
-            strategy=incomplete_strategy,
-        )
-        with pytest.raises(ValueError, match="Incomplete strategy selection"):
-            explorer.explain_run()
+        for profile in (False, True):
+            exp = Explorer(water_molecule, backend="  mock  ", profile=profile)
+            assert exp.backend == "mock" and exp.calculator_manager.backend == "mock"
+            assert (exp.target, exp.strategy) == ("minima", "local")
+            assert (exp.default_charge, exp.default_spin, exp.verbose) == (0, 1, 1)
+            assert (exp.profiler is not None) is profile
+            exp.backend = "  mock  "
+            assert exp.backend == "mock"
 
     def test_point_group_projection_does_not_mutate_caller_atoms(self, water_c2v):
         caller_atoms = water_c2v.copy()
@@ -97,33 +67,13 @@ class TestExplorerInitialization:
         caller_before = caller_atoms.positions.copy()
 
         explorer = Explorer(
-            caller_atoms,
-            backend="mock",
-            point_group="C2v",
-            symmetry_tolerance=0.05,
+            caller_atoms, backend="mock", point_group="C2v", symmetry_tolerance=0.05
         )
-
         np.testing.assert_array_equal(caller_atoms.positions, caller_before)
         assert explorer.atoms_list[0] is not caller_atoms
         assert not np.allclose(explorer.atoms_list[0].positions, caller_before, atol=1e-6)
 
-    @pytest.mark.parametrize("profile", [False, True])
-    def test_init_defaults_and_profile(self, water_molecule, profile):
-        explorer = Explorer(water_molecule, backend="  mock  ", profile=profile)
-
-        assert explorer.backend == "mock"
-        assert explorer.calculator_manager.backend == "mock"
-        assert explorer.target == "minima"
-        assert explorer.strategy == "local"
-        assert explorer.default_charge == 0
-        assert explorer.default_spin == 1
-        assert explorer.verbose == 1
-        assert (explorer.profiler is not None) is profile
-
-        explorer.backend = "  mock  "
-        assert explorer.backend == "mock"
-
-    def test_init_with_constraints_and_optimizer_kwargs(self, water_molecule):
+    def test_init_with_constraints_strategies_and_effective_optimizer(self, water_molecule):
         optimizer_kwargs = {"maxstep": 0.1}
         explorer = Explorer(
             water_molecule,
@@ -164,46 +114,40 @@ class TestExplorerInitialization:
 
 class TestExplorerExplainRun:
     def test_explain_run_invalid_backend_holonomic_and_dock_notes(self, water_molecule):
-        explorer = Explorer(water_molecule.copy(), backend="nonexistent_backend")
-        bad_backend_info = explorer.explain_run()
+        bad_backend_info = Explorer(
+            water_molecule.copy(), backend="nonexistent_backend"
+        ).explain_run()
         assert bad_backend_info["valid"] is False
         assert "Unknown backend" in str(bad_backend_info["notes"])
 
-        # Nonlinear holonomic constraints are rejected for Hessian optimizers.
-        exp_holo = Explorer(
+        holo_info = Explorer(
             water_molecule.copy(),
             backend="mock",
             local_optimizer="trust-krylov",
             constraints=["fixinternals_bond 0,1"],
-        )
-        holo_info = exp_holo.explain_run()
+        ).explain_run()
         assert holo_info["valid"] is False and "fixinternals" in str(holo_info["notes"]).lower()
 
-        # Invalid constraint string must be rejected as invalid constraints (not holonomic).
-        exp_bad_str = Explorer(
+        bad_str_info = Explorer(
             water_molecule.copy(),
             backend="mock",
             local_optimizer="trust-krylov",
             constraints="fixbondlength 0,1",
-        )
-        bad_str_info = exp_bad_str.explain_run()
+        ).explain_run()
         assert bad_str_info["valid"] is False
         assert "invalid constraints" in str(bad_str_info["notes"]).lower()
         assert "holonomic" not in str(bad_str_info["notes"]).lower()
 
-        # minima:dock omits the redundant MLIP-dock pre-run note.
-        exp_dock = Explorer(
+        dock_info = Explorer(
             [water_molecule.copy(), water_molecule.copy()],
             backend="mock",
             target="minima",
             strategy="dock",
             dock_mode="mlip",
-        )
-        dock_info = exp_dock.explain_run()
+        ).explain_run()
         assert dock_info["valid"] is True and "MLIP-dock" not in str(dock_info["notes"])
 
-        # Regression: explain_run() must not mutate ConstraintManager or strip user FixAtoms
-        # when exp.constraints = None is set afterwards.
+        # explain_run() must not mutate ConstraintManager or strip user FixAtoms afterwards.
         user_atoms = water_molecule.copy()
         user_fix = FixAtoms(indices=[0])
         user_atoms.set_constraint([user_fix])
@@ -242,7 +186,6 @@ class TestExplorerErrorHandling:
         with pytest.raises(ValueError, match="Invalid constraint specification"):
             explorer.run(steps=QUICK_STEPS)
 
-        # Setter rolls back both constraints_spec and atoms.constraints on invalid spec.
         good = Explorer(water_molecule.copy(), backend="mock", symmetry=False)
         good.constraints = "fix 0"
         prev_constraints = list(good.atoms_list[0].constraints)
@@ -269,7 +212,6 @@ class TestExplorerRun:
 
     def test_run_with_custom_runner(self, water_molecule):
         explorer = Explorer(water_molecule, backend="mock")
-
         result_dict = explorer.run(
             runner=lambda atoms_list, **_kw: {
                 "optimized_atoms": atoms_list[0],
@@ -305,23 +247,6 @@ class TestExplorerRun:
             freq_analysis["thermodynamic_properties"]["free_energy_correction"]
         )
 
-    def test_profiler_wrapped_calculator_stays_managed_for_hessian_upgrade(self, h2_molecule):
-        from famex.analysis.symmetry import unwrap_symmetry_calculator
-        from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
-        from famex.utils.profiler import PerformanceProfiler
-
-        explorer = Explorer(h2_molecule.copy(), backend="mock", profile=True)
-        atoms = h2_molecule.copy()
-        raw = explorer._create_and_attach_calculator(atoms, needs_hessian=False)
-        inner = unwrap_symmetry_calculator(raw)
-        inner.needs_hessian = False
-        atoms.calc = ProfilerCalculatorWrapper(atoms.calc, PerformanceProfiler())
-        assert explorer.calculator_manager.is_managed_calculator(atoms.calc) is True
-        with patch("famex.backends.cache.evict_cached_calculator") as mock_evict:
-            explorer._ensure_calculator_for_hessian(atoms, want_hessian_calc=True)
-        mock_evict.assert_called_once()
-        assert mock_evict.call_args.args[0] is inner
-
     def test_run_with_frequency_calculation_failure_and_profiler(self, h2_molecule):
         explorer = Explorer(h2_molecule, backend="mock", target="minima", strategy="local")
         with patch("famex.analysis.frequency.FrequencyAnalysis") as mock_freq:
@@ -342,46 +267,40 @@ class TestExplorerRun:
         assert len(result["performance"]["timings"]) > 0
 
 
-class TestExplorerFromFileAndLoadStructure:
-    def test_from_file_defaults_options_and_missing(self, water_molecule, tmp_path):
-        temp_path = tmp_path / "mol.xyz"
-        water_molecule.copy().write(str(temp_path))
+def test_from_file_and_load_structure(water_molecule, h2_molecule, tmp_path):
+    temp_path = tmp_path / "mol.xyz"
+    water_molecule.copy().write(str(temp_path))
 
-        basic = Explorer.from_file(temp_path, backend="mock")
-        assert len(basic.atoms_list) == 1 and len(basic.atoms_list[0]) == 3
+    basic = Explorer.from_file(temp_path, backend="mock")
+    assert len(basic.atoms_list) == 1 and len(basic.atoms_list[0]) == 3
 
-        configured = Explorer.from_file(
-            temp_path,
-            backend="mock",
-            model_name="test_model",
-            device="cpu",
-            default_charge=1,
-            default_spin=2,
-            verbose=2,
-            profile=True,
-            target="ts",
-        )
-        assert configured.backend == "mock"
-        assert configured.model_name == "test_model"
-        assert configured.device == "cpu"
-        assert (configured.default_charge, configured.default_spin) == (1, 2)
-        assert configured.verbose == 2
-        assert configured.profiler is not None
-        assert configured.target == "ts"
+    configured = Explorer.from_file(
+        temp_path,
+        backend="mock",
+        model_name="test_model",
+        device="cpu",
+        default_charge=1,
+        default_spin=2,
+        verbose=2,
+        profile=True,
+        target="ts",
+    )
+    assert (configured.backend, configured.model_name, configured.device, configured.target) == (
+        "mock",
+        "test_model",
+        "cpu",
+        "ts",
+    )
+    assert (configured.default_charge, configured.default_spin, configured.verbose) == (1, 2, 2)
+    assert configured.profiler is not None
 
-        with pytest.raises(FileNotFoundError, match="nonexistent_file.xyz|No such file|not found"):
-            Explorer.from_file("nonexistent_file.xyz", backend="mock")
+    with pytest.raises(FileNotFoundError, match="nonexistent_file.xyz|No such file|not found"):
+        Explorer.from_file("nonexistent_file.xyz", backend="mock")
 
-    def test_load_structure_from_file_and_atoms(self, water_molecule, h2_molecule, tmp_path):
-        temp_path = tmp_path / "mol.xyz"
-        water_molecule.copy().write(str(temp_path))
-        explorer = Explorer(water_molecule.copy(), backend="mock")
-
-        loaded_file = explorer.load_structure(temp_path)
-        assert len(loaded_file) == 3 and explorer.atoms_list == [loaded_file]
-
-        loaded_atoms = explorer.load_structure(h2_molecule.copy())
-        assert loaded_atoms == h2_molecule and explorer.atoms_list == [loaded_atoms]
+    loaded_file = basic.load_structure(temp_path)
+    assert len(loaded_file) == 3 and basic.atoms_list == [loaded_file]
+    loaded_atoms = basic.load_structure(h2_molecule.copy())
+    assert loaded_atoms == h2_molecule and basic.atoms_list == [loaded_atoms]
 
 
 class TestExplorerCalculateFrequencies:
@@ -426,14 +345,11 @@ class TestExplorerCalculateFrequencies:
             expected_elec_s, rel=1e-5
         )
 
-        # Applies Explorer constraints on an internal clone without mutating caller-owned Atoms,
-        # and treats every structure in atoms_list identically.
-        c_water0 = water_molecule.copy()
-        c_water1 = water_molecule.copy()
+        # Applies Explorer constraints on an internal clone without mutating caller-owned Atoms.
+        c_water0, c_water1 = water_molecule.copy(), water_molecule.copy()
         c_exp = Explorer([c_water0, c_water1], backend="mock", constraints="fix 0", symmetry=False)
         assert not c_water0.constraints and not c_water1.constraints
-        res0 = c_exp.calculate_frequencies(c_water0)
-        res1 = c_exp.calculate_frequencies(c_water1)
+        res0, res1 = c_exp.calculate_frequencies(c_water0), c_exp.calculate_frequencies(c_water1)
         assert not c_water0.constraints and not c_water1.constraints
         assert res0["indices"] == [1, 2] and res1["indices"] == [1, 2]
         assert np.asarray(res0["hessian"]).shape == (6, 6)
@@ -526,10 +442,8 @@ def test_explorer_save_methods_and_vibrational_modes(water_molecule, tmp_path):
 
 
 def test_strategy_rejects_conflicting_explicit_endpoint_charges() -> None:
-    a1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
-    a2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]])
-    a1.info = {"charge": 0, "spin": 1}
-    a2.info = {"charge": -1, "spin": 1}
+    a1, a2 = h2_atoms(0.74), h2_atoms(1.10)
+    a1.info, a2.info = {"charge": 0, "spin": 1}, {"charge": -1, "spin": 1}
     exp = Explorer([a1, a2], backend="mock", target="path", strategy="interpolate")
     with pytest.raises(ValueError, match="Inconsistent explicit charges"):
         exp.run(npoints=5)
@@ -560,48 +474,38 @@ class TestComputeAndExplorerNeedsHessian:
     def test_compute_needs_hessian_matrix(self, target, optimizer, freqs, cleanup, expected):
         assert (
             compute_needs_hessian(
-                target,
-                optimizer,
-                calculate_frequencies=freqs,
-                cleanup_frequencies=cleanup,
+                target, optimizer, calculate_frequencies=freqs, cleanup_frequencies=cleanup
             )
             is expected
         )
 
     def test_explorer_needs_hessian_and_forwarding(self, h2_molecule):
+        for target, init_opt, override_opt, expected in (
+            ("minima", "trust-krylov", None, True),
+            ("ts", "trust-krylov", None, False),
+            ("ts", "default", None, True),
+            ("minima", "lbfgs", None, False),
+            ("minima", "lbfgs", "trust-krylov", True),
+            ("ts", "sella", "trust-krylov", False),
+            ("ts", "sella", "rfo", True),
+            ("ts", "sella", "default", True),
+        ):
+            exp = Explorer(
+                h2_molecule.copy(), backend="mock", target=target, local_optimizer=init_opt
+            )
+            kw = {"local_optimizer_name": override_opt} if override_opt is not None else {}
+            assert exp._needs_hessian(**kw) is expected
+
         exp_tk = Explorer(
             h2_molecule.copy(), backend="mock", target="minima", local_optimizer="trust-krylov"
         )
-        assert exp_tk._needs_hessian() is True
-        assert (
-            Explorer(
-                h2_molecule.copy(), backend="mock", target="ts", local_optimizer="trust-krylov"
-            )._needs_hessian()
-            is False
-        )
-        assert Explorer(h2_molecule.copy(), backend="mock", target="ts")._needs_hessian() is True
-        exp_min = Explorer(
-            h2_molecule.copy(), backend="mock", target="minima", local_optimizer="lbfgs"
-        )
-        assert exp_min._needs_hessian() is False
-        assert exp_min._needs_hessian(local_optimizer_name="trust-krylov") is True
-        exp_ts = Explorer(h2_molecule.copy(), backend="mock", target="ts", local_optimizer="sella")
-        assert exp_ts._needs_hessian(local_optimizer_name="trust-krylov") is False
-        assert exp_ts._needs_hessian(local_optimizer_name="rfo") is True
-        assert exp_ts._needs_hessian(local_optimizer_name="default") is True
-
         atoms = h2_molecule.copy()
         with patch.object(
-            exp_tk.calculator_manager,
-            "create_and_attach_calculator",
-            return_value=MagicMock(),
+            exp_tk.calculator_manager, "create_and_attach_calculator", return_value=MagicMock()
         ) as mock_create:
             exp_tk._create_and_attach_calculator(atoms, needs_hessian=True)
             mock_create.assert_called_once_with(
-                atoms,
-                needs_hessian=True,
-                molecular_symmetry=None,
-                use_manager_symmetry=True,
+                atoms, needs_hessian=True, molecular_symmetry=None, use_manager_symmetry=True
             )
 
     def test_force_finite_diff_hessian_and_non_mutation_of_caller_kwargs(self, h2_molecule) -> None:
@@ -616,8 +520,9 @@ class TestComputeAndExplorerNeedsHessian:
             optimizer_kwargs=opt_kwargs,
             force_finite_diff_hessian=True,
         )
-        prepared = build_optimizer_kwargs("rfo", exp, target="ts")
-        assert prepared["hessian_method"] == "finite_differences"
+        assert build_optimizer_kwargs("rfo", exp, target="ts")["hessian_method"] == (
+            "finite_differences"
+        )
         assert "hessian_method" not in build_optimizer_kwargs("sella", exp, target="ts")
         assert "hessian_method" not in ts_kwargs
         exp.ts_kwargs["trust_radius"] = 0.05
@@ -627,9 +532,10 @@ class TestComputeAndExplorerNeedsHessian:
 
 
 class TestExplorerStrategySelectionAndLoadingRegressions:
-    @pytest.mark.parametrize(
-        ("strategy_name", "expected_target", "expected_strategy", "expected_requires_multiple"),
-        [
+    def test_registered_strategy_metadata_and_aliases(self):
+        import famex.strategies  # noqa: F401
+
+        for strategy_name, exp_t, exp_s, exp_multi in (
             ("minima:local", "minima", "local", False),
             ("minima:interpolate", "minima", "interpolate", True),
             ("ts:local", "ts", "local", False),
@@ -641,55 +547,40 @@ class TestExplorerStrategySelectionAndLoadingRegressions:
             ("path:cineb", "path", "cineb", True),
             ("path:interpolate", "path", "interpolate", True),
             ("path:irc", "path", "irc", False),
-        ],
-    )
-    def test_registered_strategy_metadata(
-        self,
-        strategy_name,
-        expected_target,
-        expected_strategy,
-        expected_requires_multiple,
-    ):
-        import famex.strategies  # noqa: F401
+        ):
+            metadata = REGISTRY.get(strategy_name).metadata
+            assert metadata.name == strategy_name == f"{exp_t}:{exp_s}"
+            assert (metadata.target, metadata.strategy) == (exp_t, exp_s)
+            assert metadata.requires_multiple_structures == exp_multi
 
-        metadata = REGISTRY.get(strategy_name).metadata
-        assert metadata.name == strategy_name == f"{expected_target}:{expected_strategy}"
-        assert metadata.target == expected_target
-        assert metadata.strategy == expected_strategy
-        assert metadata.requires_multiple_structures == expected_requires_multiple
-
-    @pytest.mark.parametrize(
-        ("alias", "expected_target", "expected_strategy"),
-        [
+        for alias, exp_t, exp_s in (
             ("neb", "path", "neb"),
             ("cineb", "path", "cineb"),
             ("minima", "minima", "local"),
             ("growing_string", "ts", "growing_string"),
             ("gsm", "ts", "growing_string"),
             ("dhs", "ts", "dhs"),
-        ],
-    )
-    def test_strategy_aliases_and_explain_run(self, alias, expected_target, expected_strategy):
-        import famex.strategies  # noqa: F401
-
-        assert REGISTRY.get(alias).metadata.name == f"{expected_target}:{expected_strategy}"
-        structures = (
-            [Atoms("H2"), Atoms("H2")]
-            if expected_strategy in {"neb", "cineb", "growing_string", "dhs"}
-            else Atoms("H2")
-        )
-        backend = "aimnet2" if expected_target == "ts" else "mock"
-        exp = Explorer(
-            structures, backend=backend, target=expected_target, strategy=expected_strategy
-        )
-        explanation = exp.explain_run()
-        assert explanation["valid"] is True
-        assert explanation["strategy_key"] == f"{expected_target}:{expected_strategy}"
-        if expected_target == "ts":
-            mock_exp = Explorer(
-                structures, backend="mock", target=expected_target, strategy=expected_strategy
+        ):
+            assert REGISTRY.get(alias).metadata.name == f"{exp_t}:{exp_s}"
+            structures = (
+                [Atoms("H2"), Atoms("H2")]
+                if exp_s in {"neb", "cineb", "growing_string", "dhs"}
+                else Atoms("H2")
             )
-            assert mock_exp.explain_run()["valid"] is False
+            backend = "aimnet2" if exp_t == "ts" else "mock"
+            explanation = Explorer(
+                structures, backend=backend, target=exp_t, strategy=exp_s
+            ).explain_run()
+            assert (
+                explanation["valid"] is True and explanation["strategy_key"] == f"{exp_t}:{exp_s}"
+            )
+            if exp_t == "ts":
+                assert (
+                    Explorer(
+                        structures, backend="mock", target=exp_t, strategy=exp_s
+                    ).explain_run()["valid"]
+                    is False
+                )
 
     def test_invalid_strategy_and_ts_mock_rejection(self, water_dissociation_ts_guess):
         exp_invalid = Explorer(
@@ -707,8 +598,7 @@ class TestExplorerStrategySelectionAndLoadingRegressions:
             ts_exp.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
 
     def test_multi_frame_loader_uses_last_frame_and_warns(self, tmp_path, caplog):
-        a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
-        b = Atoms("He", positions=[[1.0, 0.0, 0.0]])
+        a, b = Atoms("H", positions=[[0.0, 0.0, 0.0]]), Atoms("He", positions=[[1.0, 0.0, 0.0]])
         path = tmp_path / "traj.xyz"
         ase_write(path, [a, b])
 
@@ -732,15 +622,12 @@ def test_calculate_frequencies_uses_local_symmetry_not_explorer_symmetry() -> No
     class _StopAfterInitError(Exception):
         pass
 
-    h2_primary = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
-    h2_other = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]])
+    h2_primary, h2_other = h2_atoms(0.74), h2_atoms(1.10)
     exp = Explorer(h2_primary, backend="mock", symmetry=False)
-
     fake_local_sym = MagicMock(
         name="local_sym", should_project=True, active=False, point_group="D*h"
     )
     exp.molecular_symmetry = MagicMock(name="explorer_sym", should_project=True)
-
     seen_calcs: list[object] = []
 
     def _spy_freq_init(_self, atoms: Atoms, calculator=None, **_kwargs):
@@ -756,14 +643,32 @@ def test_calculate_frequencies_uses_local_symmetry_not_explorer_symmetry() -> No
         exp.calculate_frequencies(h2_other)
 
     mock_ms.assert_called_once()
-    assert len(seen_calcs) == 1
-    assert getattr(seen_calcs[0], "molecular_symmetry", None) is fake_local_sym
+    assert (
+        len(seen_calcs) == 1
+        and getattr(seen_calcs[0], "molecular_symmetry", None) is fake_local_sym
+    )
     assert h2_other.calc is None
 
 
-def test_ensure_calculator_for_hessian_evicts_before_attaching() -> None:
+def test_ensure_calculator_for_hessian_evicts_and_handles_wrappers() -> None:
+    from famex.analysis.symmetry import unwrap_symmetry_calculator
+    from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
     from famex.potentials.mock_potential import MockCalculator
+    from famex.utils.profiler import PerformanceProfiler
 
+    # Profiler-wrapped managed calculator stays recognized and upgrades cleanly.
+    h2_prof = h2_atoms()
+    exp_prof = Explorer(h2_prof.copy(), backend="mock", profile=True)
+    raw = exp_prof._create_and_attach_calculator(h2_prof, needs_hessian=False)
+    inner = unwrap_symmetry_calculator(raw)
+    inner.needs_hessian = False
+    h2_prof.calc = ProfilerCalculatorWrapper(h2_prof.calc, PerformanceProfiler())
+    assert exp_prof.calculator_manager.is_managed_calculator(h2_prof.calc) is True
+    with patch("famex.backends.cache.evict_cached_calculator") as mock_evict_prof:
+        exp_prof._ensure_calculator_for_hessian(h2_prof, want_hessian_calc=True)
+    mock_evict_prof.assert_called_once_with(inner, release_cuda=False)
+
+    # Ordering: BasePotential calls _release_for_reload() (evict + CUDA release) before attach.
     h2 = h2_atoms()
     exp = Explorer(h2, backend="mock")
     old_calc = MockCalculator()
@@ -772,7 +677,7 @@ def test_ensure_calculator_for_hessian_evicts_before_attaching() -> None:
     h2.calc = old_calc
     events: list[str] = []
 
-    def _evict(c) -> int:
+    def _evict(c, **_kw) -> int:
         events.append("evict")
         assert c is old_calc
         return 1
@@ -805,7 +710,7 @@ def test_ensure_calculator_for_hessian_evicts_before_attaching() -> None:
         exp._ensure_calculator_for_hessian(h2)
     mock_bp_release.assert_called_once()
 
-    # Non-BasePotential CUDA calculator (no _release_for_reload) uses device.release_cuda_cache.
+    # Non-BasePotential CUDA calculator (no _release_for_reload) passes release_cuda=True to evict.
     class _PlainCudaCalc:
         needs_hessian = False
         device = "cuda:0"
@@ -814,17 +719,15 @@ def test_ensure_calculator_for_hessian_evicts_before_attaching() -> None:
     exp.calculator_manager._created_calculators.add(plain_calc)
     h2.calc = plain_calc  # type: ignore[assignment]
     with (
-        patch("famex.backends.cache.evict_cached_calculator", return_value=0),
-        patch("famex.utils.device.release_cuda_cache") as mock_release,
+        patch("famex.backends.cache.evict_cached_calculator", return_value=0) as mock_plain_evict,
         patch.object(exp, "_create_and_attach_calculator", side_effect=_attach),
     ):
         exp._ensure_calculator_for_hessian(h2)
-    mock_release.assert_called_once()
+    mock_plain_evict.assert_called_once_with(plain_calc, release_cuda=True)
 
 
 def test_explorer_setters_preserve_or_recreate_profiler() -> None:
-    h2 = h2_atoms()
-    exp = Explorer(h2, backend="mock", profile=True)
+    exp = Explorer(h2_atoms(), backend="mock", profile=True)
     orig_profiler = exp.profiler
     assert orig_profiler is not None
 
@@ -848,34 +751,28 @@ def test_calculator_manager_reuse_and_explorer_default_charge_spin_updates(
     monkeypatch.setitem(calculator_registry._registry, "dummy_bp", StatefulDummyBasePotential)
     mgr = CalculatorManager(backend="dummy_bp", device="cpu", verbose=0)
 
-    neutral = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
-    cation = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    neutral, cation = h2_atoms(), h2_atoms()
     cation.info.update({"charge": 1, "spin": 2})
 
     calc_neutral = mgr.create_and_attach_calculator(neutral)
     assert calc_neutral.charge is None and calc_neutral.mult is None
     e_neutral = neutral.get_potential_energy()
-    calc_cation = mgr.create_and_attach_calculator(cation)
-    assert calc_cation is calc_neutral
-    e_cation = cation.get_potential_energy()
-    assert e_cation - e_neutral == pytest.approx(0.25)
+    assert mgr.create_and_attach_calculator(cation) is calc_neutral
+    assert cation.get_potential_energy() - e_neutral == pytest.approx(0.25)
     assert calc_neutral.observed_charge_spin == [(0, 1), (1, 2)]
 
-    h2 = h2_atoms()
-    exp = Explorer(h2, backend="dummy_bp", device="cpu", symmetry=False, verbose=0)
+    exp = Explorer(h2_atoms(), backend="dummy_bp", device="cpu", symmetry=False, verbose=0)
     managed = exp.atoms_list[0]
     exp._create_and_attach_calculator(managed)
     e0 = managed.get_potential_energy()
-    exp.default_charge = 1
-    exp.default_spin = 2
+    exp.default_charge, exp.default_spin = 1, 2
     assert managed.calc is None
     calc2 = exp._create_and_attach_calculator(managed)
-    e1 = managed.get_potential_energy()
     assert (calc2.default_charge, calc2.default_spin) == (1, 2)
     assert (managed.info["charge"], managed.info["spin"]) == (1, 2)
-    assert e1 - e0 == pytest.approx(0.25)
+    assert managed.get_potential_energy() - e0 == pytest.approx(0.25)
 
-    smiles_like = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    smiles_like = h2_atoms()
     smiles_like.info["charge"] = 0
     uma_omat_mgr = CalculatorManager(
         backend="uma", device="cpu", default_charge=0, default_spin=0, task_name="omat", verbose=0
@@ -890,15 +787,14 @@ def test_calculator_manager_reuse_and_explorer_default_charge_spin_updates(
 
 
 def test_explorer_validation_setters_and_batch_frequencies() -> None:
-    # default_charge / default_spin reject bool, float, and negative spin.
-    with pytest.raises(ValueError, match="default_charge"):
-        Explorer(h2_atoms(), backend="mock", default_charge=True)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="default_spin"):
-        Explorer(h2_atoms(), backend="mock", default_spin=False)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="default_spin"):
-        Explorer(h2_atoms(), backend="mock", default_spin=-1)
+    for kw, match in (
+        ({"default_charge": True}, "default_charge"),
+        ({"default_spin": False}, "default_spin"),
+        ({"default_spin": -1}, "default_spin"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            Explorer(h2_atoms(), backend="mock", **kw)  # type: ignore[arg-type]
 
-    # Descriptor setters invalidate managed calculators; verbose validates before mutating.
     exp = Explorer(h2_atoms(), backend="mock", symmetry=False, verbose=1)
     managed = exp.atoms_list[0]
     for attr, value in (
@@ -908,8 +804,7 @@ def test_explorer_validation_setters_and_batch_frequencies() -> None:
     ):
         exp._create_and_attach_calculator(managed)
         setattr(exp, attr, value)
-        assert getattr(exp, attr) == value
-        assert managed.calc is None
+        assert getattr(exp, attr) == value and managed.calc is None
     exp.model_path = None
     assert exp.model_path is None
     with pytest.raises(ValueError, match="verbose"):
@@ -918,7 +813,6 @@ def test_explorer_validation_setters_and_batch_frequencies() -> None:
     exp.verbose = 0
     assert exp.verbose == 0
 
-    # calculate_frequencies(method="batch") does not evict a needs_hessian=False calculator.
     exp_batch = Explorer(h2_atoms(), backend="mock", symmetry=False)
     atoms_b = exp_batch.atoms_list[0]
     raw_b = exp_batch._create_and_attach_calculator(atoms_b, needs_hessian=False)
@@ -930,6 +824,5 @@ def test_explorer_validation_setters_and_batch_frequencies() -> None:
             return_value=np.eye(6),
         ),
     ):
-        freq_res = exp_batch.calculate_frequencies(atoms_b, method="batch")
-    assert "frequencies" in freq_res
+        assert "frequencies" in exp_batch.calculate_frequencies(atoms_b, method="batch")
     mock_evict.assert_not_called()

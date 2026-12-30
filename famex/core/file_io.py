@@ -25,7 +25,6 @@ logger = get_famex_logger(__name__)
 
 __all__ = [
     "atomic_write_json",
-    "is_xyz_target",
     "to_json_safe",
     "write_atoms_safely",
     "write_trajectory_safely",
@@ -33,6 +32,7 @@ __all__ = [
 
 _ASE_WRITE_ERRORS = (ValueError, TypeError, KeyError)
 _ASE_CLEAN_RETRY_ERRORS = (OSError, ValueError, TypeError, KeyError)
+_COMPRESSED_SUFFIXES: tuple[str, ...] = (".gz", ".bz2", ".xz")
 
 
 def to_json_safe(value: Any) -> Any:
@@ -85,23 +85,11 @@ def atomic_write_json(
 ) -> Path:
     """Validate ``output_file`` and atomically write strict (NaN-free) JSON."""
     prepared = prepare_output_file(output_file)
-    safe_data = data if already_safe else to_json_safe(data)
-    payload = json.dumps(safe_data, indent=indent, allow_nan=False)
+    payload = json.dumps(
+        data if already_safe else to_json_safe(data), indent=indent, allow_nan=False
+    )
     atomic_write_text(prepared, payload)
     return prepared
-
-
-_COMPRESSED_SUFFIXES: tuple[str, ...] = (".gz", ".bz2", ".xz")
-
-
-def is_xyz_target(path: str | Path, fmt: str | None = None) -> bool:
-    """Return True when ``path`` / ``fmt`` targets uncompressed XYZ or extended-XYZ output."""
-    path_lower = str(path).lower()
-    if path_lower.endswith(_COMPRESSED_SUFFIXES):
-        return False
-    if fmt is None:
-        return path_lower.endswith((".xyz", ".extxyz"))
-    return fmt.strip().lower() in {"xyz", "extxyz"}
 
 
 def _sanitize_atoms_for_write(atoms: Atoms) -> Atoms:
@@ -113,14 +101,15 @@ def _sanitize_atoms_for_write(atoms: Atoms) -> Atoms:
     )
     copy_extra_arrays(atoms, sanitized)
     raw_info = getattr(atoms, "info", None)
-    if isinstance(raw_info, dict) and raw_info:
-        sanitized.info = {
+    sanitized.info = (
+        {
             key: parsed
             for key in ("charge", "spin")
             if key in raw_info and (parsed := optional_int(raw_info[key])) is not None
         }
-    else:
-        sanitized.info = {}
+        if isinstance(raw_info, dict) and raw_info
+        else {}
+    )
     return sanitized
 
 
@@ -132,22 +121,28 @@ def _write_safely(
     entity_label: str,
     write_kwargs: dict[str, Any],
 ) -> None:
-    frames = [payload] if isinstance(payload, Atoms) else payload
+    frames: list[Atoms] = [payload] if isinstance(payload, Atoms) else payload
     pbc_context = "write_atoms_safely" if isinstance(payload, Atoms) else "write_trajectory_safely"
     for frame in frames:
         require_non_periodic(frame, context=pbc_context)
     prepared = prepare_output_file(output_file)
 
-    if is_xyz_target(output_file, format):
+    path_lower = str(output_file).lower()
+    is_xyz = not path_lower.endswith(_COMPRESSED_SUFFIXES) and (
+        path_lower.endswith((".xyz", ".extxyz"))
+        if format is None
+        else format.strip().lower() in {"xyz", "extxyz"}
+    )
+    if is_xyz:
         try:
             write_xyz_with_metadata(payload, prepared, _validated=True, **write_kwargs)
             return
         except PathSecurityError:
             raise
-        except (OSError, ValueError, TypeError) as e:
-            raise RuntimeError(f"Failed to save XYZ {entity_label} to {output_file}: {e}") from e
-
-    append_mode = bool(write_kwargs.get("append", False))
+        except (OSError, ValueError, TypeError) as exc:
+            raise RuntimeError(
+                f"Failed to save XYZ {entity_label} to {output_file}: {exc}"
+            ) from exc
 
     from ase.io.formats import UnknownFileTypeError, filetype, get_compression
 
@@ -159,19 +154,17 @@ def _write_safely(
             resolved_format = None
 
     _, compression = get_compression(str(prepared))
-    if compression:
-        tmp_suffix = f".tmp.{compression}"
-    elif resolved_format is None and prepared.suffix:
-        tmp_suffix = f".tmp{prepared.suffix}"
-    else:
-        tmp_suffix = ".tmp"
+    tmp_suffix = (
+        f".tmp.{compression}"
+        if compression
+        else (f".tmp{prepared.suffix}" if resolved_format is None and prepared.suffix else ".tmp")
+    )
+    append_mode = bool(write_kwargs.get("append", False))
+    ase_kwargs = {**write_kwargs, **({"format": resolved_format} if resolved_format else {})}
 
     def do_write(data: Atoms | list[Atoms]) -> None:
         with write_output_target(prepared, append=append_mode, suffix=tmp_suffix) as dest_path:
-            if resolved_format is not None:
-                write(str(dest_path), data, format=resolved_format, **write_kwargs)
-            else:
-                write(str(dest_path), data, **write_kwargs)
+            write(str(dest_path), data, **ase_kwargs)
 
     try:
         do_write(payload)
@@ -196,7 +189,7 @@ def _write_safely(
             prepared,
             first_exc,
         )
-        sanitized = (
+        sanitized: Atoms | list[Atoms] = (
             _sanitize_atoms_for_write(payload)
             if isinstance(payload, Atoms)
             else [_sanitize_atoms_for_write(a) for a in payload]
@@ -210,8 +203,8 @@ def _write_safely(
                 f"Failed to save {entity_label} to {prepared}: {first_exc}. "
                 f"Clean attempt also failed: {retry_exc}"
             ) from retry_exc
-    except OSError as e:
-        raise RuntimeError(f"Failed to save {entity_label} to {prepared}: {e}") from e
+    except OSError as exc:
+        raise RuntimeError(f"Failed to save {entity_label} to {prepared}: {exc}") from exc
 
 
 def write_atoms_safely(

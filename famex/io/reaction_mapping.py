@@ -11,7 +11,7 @@ from ase import Atoms
 from scipy.optimize import linear_sum_assignment
 
 from famex.io.geometry import Geometry, serialize_bonds
-from famex.io.reaction import formula, get_atom_map, get_bonds
+from famex.io.reaction import formula, get_atom_map, get_bonds, normalize_bonds
 from famex.utils.kabsch import AXIS_NORM_TOL, align_rigid_with_roll, kabsch_transform
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import bond_key, validate_unique_index_list
@@ -68,18 +68,6 @@ def _rmsd_tie_break_better(
     return False, abs(cand - best) <= tol
 
 
-def _rmsd_not_worse(lhs: float, rhs: float, *, tol: float = _RMSD_TIE_TOL) -> bool:
-    """Return True when ``lhs`` is at least as good as ``rhs`` (NaN = no evidence)."""
-    lhs_nan, rhs_nan = math.isnan(lhs), math.isnan(rhs)
-    if lhs_nan and rhs_nan:
-        return True
-    if lhs_nan:
-        return False
-    if rhs_nan:
-        return True
-    return lhs <= rhs + tol
-
-
 def bond_changes(
     mapping: Sequence[int],
     reactant_bonds: Sequence[tuple[int, int]],
@@ -88,16 +76,12 @@ def bond_changes(
     """Return ``(formed, broken)`` bonds in reactant-index space."""
     perm = validate_unique_index_list(mapping, len(mapping), name="mapping", allow_empty=True)
     n = len(perm)
-    for label, bonds in (("reactant_bonds", reactant_bonds), ("product_bonds", product_bonds)):
-        for i, j in bonds:
-            if not (0 <= i < n and 0 <= j < n):
-                raise ValueError(f"Bond {(i, j)!r} in {label} has atom index outside 0..{n - 1}")
+    r_set = set(normalize_bonds(reactant_bonds, n_atoms=n))
+    p_set = set(normalize_bonds(product_bonds, n_atoms=n))
     inv = [0] * n
     for r_idx, p_idx in enumerate(perm):
         inv[p_idx] = r_idx
-    r_set = {bond_key(i, j) for i, j in reactant_bonds}
     mapped_r = {bond_key(perm[i], perm[j]) for i, j in r_set}
-    p_set = {bond_key(i, j) for i, j in product_bonds}
     formed = sorted(bond_key(inv[i], inv[j]) for i, j in p_set - mapped_r)
     broken = sorted(bond_key(i, j) for i, j in r_set if bond_key(perm[i], perm[j]) not in p_set)
     return formed, broken
@@ -220,15 +204,12 @@ def _aligned_product_positions_per_component(
     aligned = np.asarray(p_pos, dtype=float) @ glob_rot + glob_trans
     p_neigh = adjacency_lists(n, p_bonds)
     r_neigh = adjacency_lists(n, r_bonds)
-    p_heavy_set = {mapping[r_i] for r_i in heavy_r}
 
     for comp in conserved_components(n, mapping, r_bonds, p_bonds, atom_indices=heavy_r):
         p_heavy = [mapping[i] for i in comp]
         affected_p = set(p_heavy)
         for ph in p_heavy:
-            affected_p.update(
-                nb for nb in p_neigh[ph] if nb not in p_heavy_set and p_symbols[nb] == "H"
-            )
+            affected_p.update(nb for nb in p_neigh[ph] if p_symbols[nb] == "H")
         affected_idx = sorted(affected_p)
 
         if len(comp) >= 3:
@@ -411,8 +392,6 @@ def mapping_from_atom_maps(
         mapping, r_symbols, p_symbols, r_bonds, p_bonds, r_pos, p_pos
     )
     assign_hydrogens(mapping, used_p, r_symbols, p_symbols, r_bonds, p_bonds, r_pos, aligned_p)
-    if any(m < 0 for m in mapping):
-        raise ValueError("Incomplete atom-map assignment between reactant and product")
     return mapping
 
 
@@ -670,8 +649,6 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     assign_hydrogens(
         mapping, set(best_heavy), r_symbols, p_symbols, r_bonds, p_bonds, r_pos, aligned_p
     )
-    if any(m < 0 for m in mapping):
-        raise ValueError("Could not finish hydrogen assignment in the atom map")
 
     if identity_score >= 0:
         complete_score = conserved_bonds(mapping, r_bonds, p_bond_set)
@@ -683,14 +660,16 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
         if (
             identity_score == complete_score
             and identity_hmatch == complete_hmatch
-            and _rmsd_not_worse(_frag_rmsd(identity), _frag_rmsd(mapping))
-            and _rmsd_not_worse(
-                subfragment_rmsd(
-                    identity, r_bonds, p_bonds, r_pos, p_pos, product_bond_set=p_bond_set
-                ),
-                subfragment_rmsd(
-                    mapping, r_bonds, p_bonds, r_pos, p_pos, product_bond_set=p_bond_set
-                ),
+            and any(_rmsd_tie_break_better(_frag_rmsd(identity), _frag_rmsd(mapping)))
+            and any(
+                _rmsd_tie_break_better(
+                    subfragment_rmsd(
+                        identity, r_bonds, p_bonds, r_pos, p_pos, product_bond_set=p_bond_set
+                    ),
+                    subfragment_rmsd(
+                        mapping, r_bonds, p_bonds, r_pos, p_pos, product_bond_set=p_bond_set
+                    ),
+                )
             )
         ):
             return identity

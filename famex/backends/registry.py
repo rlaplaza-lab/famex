@@ -45,20 +45,15 @@ def unavailable_backend_error(
         for b in get_available_backends(include_mock=False)
         if normalize_backend_name(b) != backend_key
     ]
-    if load_err is not None:
-        return BackendError(
-            backend,
-            available,
-            f"{context} (load failed: {type(load_err).__name__}: {load_err})",
-        )
-    return BackendError(backend, available, context)
+    detail = (
+        f"{context} (load failed: {type(load_err).__name__}: {load_err})"
+        if load_err is not None
+        else context
+    )
+    return BackendError(backend, available, detail)
 
 
-def _warn_if_model_path_unsupported(
-    backend: str,
-    backend_key: str,
-    model_path: str | None,
-) -> bool:
+def _warn_if_model_path_unsupported(backend: str, backend_key: str, model_path: str | None) -> bool:
     """Return True when ``model_path`` applies to ``backend_key``; warn otherwise."""
     if model_path is None:
         return False
@@ -99,13 +94,11 @@ class CalculatorRegistry:
 
         try:
             logger.debug("Loading backend '%s' from %s.%s", backend_key, module_name, class_name)
-            module = importlib.import_module(module_name)
-            calculator_cls = getattr(module, class_name)
+            calculator_cls = getattr(importlib.import_module(module_name), class_name)
             if not callable(calculator_cls):
                 raise TypeError(f"Expected callable, got {type(calculator_cls)}")
             with self._lock:
-                if backend_key not in self._registry:
-                    self._registry[backend_key] = calculator_cls
+                self._registry.setdefault(backend_key, calculator_cls)
                 self._load_errors.pop(backend_key, None)
         except (ImportError, AttributeError, TypeError, OSError, RuntimeError) as exc:
             with self._lock:
@@ -154,8 +147,6 @@ class CalculatorRegistry:
         model_name: str | None = None,
         model_path: str | None = None,
         device: str | None = None,
-        *,
-        _prevalidated: bool = False,
         **kwargs: Any,
     ) -> Any:
         """Create a calculator for a registered backend."""
@@ -171,19 +162,11 @@ class CalculatorRegistry:
             raise err
 
         factory_kwargs = kwargs.copy()
-        clean_model = clean_optional_str(model_name)
-        if clean_model is not None:
+        if (clean_model := clean_optional_str(model_name)) is not None:
             factory_kwargs["model_name"] = clean_model
-
-        if _prevalidated:
-            if model_path is not None:
-                factory_kwargs["model_path"] = model_path
-            factory_kwargs["device"] = device
-        else:
-            if _warn_if_model_path_unsupported(backend, backend_key, model_path):
-                factory_kwargs["model_path"] = model_path
-            factory_kwargs["device"] = resolve_backend_device(backend_key, device)
-
+        if _warn_if_model_path_unsupported(backend, backend_key, model_path):
+            factory_kwargs["model_path"] = model_path
+        factory_kwargs["device"] = resolve_backend_device(backend_key, device)
         return calculator_cls(**factory_kwargs)
 
 
@@ -249,7 +232,6 @@ def create_calculator(
             model_name=model_name,
             model_path=effective_model_path,
             device=resolved_device,
-            _prevalidated=True,
             **build_kwargs,
         )
 

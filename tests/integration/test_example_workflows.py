@@ -18,7 +18,7 @@ from click.testing import CliRunner
 import famex
 from famex.analysis import ThermodynamicProperties
 from famex.analysis.physics_constants import filter_positive_frequencies, ideal_gas_concentration
-from famex.analysis.quasiharmonic import harmonic_zero_point_energy_ev
+from famex.analysis.thermodynamics import harmonic_zero_point_energy_ev
 from famex.cli import main
 from tests.helpers import requires_backend
 

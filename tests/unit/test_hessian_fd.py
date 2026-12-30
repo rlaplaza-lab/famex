@@ -64,20 +64,12 @@ class TestNumericalHessianAndRichardson:
         class _AnharmonicCalculator:
             """E(x) = sum_i (0.5*k*x_i^2 + (gamma/24)*x_i^4 + (beta/720)*x_i^6)."""
 
-            def __init__(
-                self,
-                k: float = 2.0,
-                gamma: float = 24.0,
-                beta: float = 720.0,
-            ) -> None:
-                self.k = k
-                self.gamma = gamma
-                self.beta = beta
+            def __init__(self, k: float = 2.0, gamma: float = 24.0, beta: float = 720.0) -> None:
+                self.k, self.gamma, self.beta = k, gamma, beta
 
             def get_potential_energy(
                 self, atoms: Atoms | None = None, force_consistent: bool = False
             ) -> float:
-                _ = force_consistent
                 assert atoms is not None
                 x = atoms.get_positions().ravel()
                 return float(
@@ -98,8 +90,7 @@ class TestNumericalHessianAndRichardson:
 
             def exact_hessian(self, atoms: Atoms) -> np.ndarray:
                 x = atoms.get_positions().ravel()
-                diag = self.k + 0.5 * self.gamma * x**2 + (self.beta / 24.0) * x**4
-                return np.diag(diag)
+                return np.diag(self.k + 0.5 * self.gamma * x**2 + (self.beta / 24.0) * x**4)
 
         atoms = Atoms("CH", positions=[[0.30, -0.20, 0.15], [-0.25, 0.35, -0.10]])
         calc = _AnharmonicCalculator(k=2.0, gamma=24.0, beta=720.0)
@@ -325,16 +316,8 @@ class TestEnergyBasedAndConstrainedFDHessians:
 
 def test_batch_hessian_does_not_transpose_asymmetric_columns() -> None:
     """Verify calculate_batch_hessian fills columns, not rows."""
-    jacobian = np.array(
-        [
-            [2.0, 0.5, 0.0, 0.0, 0.0, 0.0],
-            [0.1, 3.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 4.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 5.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 6.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 7.0],
-        ]
-    )
+    jacobian = np.diag([2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    jacobian[0, 1], jacobian[1, 0] = 0.5, 0.1
 
     class _AsymBatchCalc(Calculator):
         implemented_properties = ["energy", "forces"]
@@ -402,31 +385,20 @@ def test_force_fd_retry_deterministic_failure_and_adaptive_richardson(harmonic_a
 
 def test_batch_5point_fd_stencil_matches_serial(water_c2v: Atoms) -> None:
     """Batched 5-point FD stencil (with and without Richardson) matches serial FD."""
-    batch_sizes: list[int] = []
-
-    class _RecordingBatchEMT(BatchEMTCalculator):
-        def calculate_batch(self, atoms_list, properties=None):
-            batch_sizes.append(len(atoms_list))
-            return super().calculate_batch(atoms_list, properties=properties)
-
-    calc = _RecordingBatchEMT()
-    h_batch = HessianCalculator(
-        water_c2v.copy(), calc, delta=0.005, method="5point", verbose=0
-    ).calculate_batch_hessian()
-    h_serial = HessianCalculator(
-        water_c2v.copy(), EMT(), delta=0.005, method="5point", verbose=0
-    ).calculate_numerical_hessian(allow_batch=False)
-    np.testing.assert_allclose(h_batch, h_serial, atol=1e-10, rtol=1e-10)
-    assert batch_sizes == [4 * 9]
-
-    batch_sizes.clear()
-    hc_rich = HessianCalculator(
-        water_c2v.copy(), calc, delta=0.01, method="5point", richardson=True, verbose=0
-    )
-    h_batch_r = hc_rich.calculate_batch_hessian()
-    h_serial_r = HessianCalculator(
-        water_c2v.copy(), EMT(), delta=0.01, method="5point", richardson=True, verbose=0
-    ).calculate_numerical_hessian(allow_batch=False)
-    np.testing.assert_allclose(h_batch_r, h_serial_r, atol=1e-10, rtol=1e-10)
-    assert batch_sizes == [4 * 9, 4 * 9]
-    assert hc_rich.last_estimated_noise is not None and np.isfinite(hc_rich.last_estimated_noise)
+    for richardson, delta, expected_sizes in (
+        (False, 0.005, [4 * 9]),
+        (True, 0.01, [4 * 9, 4 * 9]),
+    ):
+        calc = BatchEMTCalculator()
+        hc_batch = HessianCalculator(
+            water_c2v.copy(), calc, delta=delta, method="5point", richardson=richardson, verbose=0
+        )
+        h_batch = hc_batch.calculate_batch_hessian()
+        h_serial = HessianCalculator(
+            water_c2v.copy(), EMT(), delta=delta, method="5point", richardson=richardson, verbose=0
+        ).calculate_numerical_hessian(allow_batch=False)
+        np.testing.assert_allclose(h_batch, h_serial, atol=1e-10, rtol=1e-10)
+        assert calc.batch_sizes == expected_sizes
+        if richardson:
+            assert hc_batch.last_estimated_noise is not None
+            assert np.isfinite(hc_batch.last_estimated_noise)

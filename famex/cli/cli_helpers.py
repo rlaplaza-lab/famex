@@ -14,9 +14,7 @@ import click
 import numpy as np
 
 from famex.analysis.physics_constants import (
-    GAS_CONSTANT,
     IMAGINARY_MODE_THRESHOLD_CM,
-    J_PER_MOL_TO_EV,
     NEAR_ZERO_FREQ_CM1,
     STANDARD_TEMPERATURE_K,
     normalize_frequencies_cm1,
@@ -49,6 +47,16 @@ _THERMO_METHOD_LABELS = {
     "grimme": "Grimme qRRHO",
     "truhlar": "Truhlar qRRHO",
 }
+_THERMO_METHOD_NOTES = {
+    "grimme": (
+        "Note: G − E uses Grimme qRRHO; harmonic ZPE is folded into "
+        "the vibrational enthalpy term (not added again)."
+    ),
+    "truhlar": (
+        "Note: vibrational entropy uses Truhlar qRRHO "
+        "(low modes raised to the cutoff); energy/ZPE remain RRHO."
+    ),
+}
 _THERMO_LABEL_WIDTH = 40
 _THERMO_DIVIDER = "─" * (_THERMO_LABEL_WIDTH + 12)
 _SKIP_JSON_KEYS = frozenset(
@@ -66,7 +74,8 @@ _SKIP_JSON_KEYS = frozenset(
 
 
 @contextlib.contextmanager
-def _translate_load_errors() -> Iterator[None]:
+def translate_load_errors() -> Iterator[None]:
+    """Translate structure-loading exceptions into Click CLI exceptions."""
     try:
         yield
     except (ImportError, DownloadError, OSError, RuntimeError) as exc:
@@ -144,8 +153,9 @@ def load_path_structures(
 
     from famex.io.reaction import load_complex
     from famex.io.reaction_align import align_endpoints
+    from famex.io.run_output import as_atoms_list
 
-    with _translate_load_errors():
+    with translate_load_errors():
         if (
             len(structures) == 1
             and structures[0].lower().endswith((".xyz", ".extxyz"))
@@ -160,20 +170,18 @@ def load_path_structures(
                 raise click.BadParameter(
                     f"Failed to read XYZ path structure {structures[0]}: {exc}"
                 ) from exc
-            frames: list[Atoms] = (
-                list(geom_result) if isinstance(geom_result, list) else [geom_result]
-            )
-            if not frames:
+            atoms_list = as_atoms_list(geom_result)
+            if atoms_list is None:
                 raise click.BadParameter(f"XYZ path structure {structures[0]} contains no frames")
             if last_only:
-                if len(frames) > 1:
+                if len(atoms_list) > 1:
                     click.echo(
-                        f"Warning: Multi-frame input has {len(frames)} frames; "
+                        f"Warning: Multi-frame input has {len(atoms_list)} frames; "
                         "IRC strategy uses the last frame",
                         err=True,
                     )
-                frames = [frames[-1]]
-            for frame in frames:
+                atoms_list = [atoms_list[-1]]
+            for frame in atoms_list:
                 apply_charge_spin_override(
                     frame,
                     charge=charge,
@@ -181,50 +189,42 @@ def load_path_structures(
                     overwrite_charge=overwrite_charge,
                     overwrite_spin=overwrite_spin,
                 )
-            return align_endpoints(frames, remap=remap) if len(frames) >= 2 else frames
-
-        atoms_list = [
-            load_complex(
-                (text,),
-                embedder=embedder,
-                charge=charge,
-                spin=spin,
-                overwrite_charge=overwrite_charge,
-                overwrite_spin=overwrite_spin,
-                embed_kwargs=embed_kwargs,
-            )
-            for text in structures
-        ]
+        else:
+            atoms_list = [
+                load_complex(
+                    (text,),
+                    embedder=embedder,
+                    charge=charge,
+                    spin=spin,
+                    overwrite_charge=overwrite_charge,
+                    overwrite_spin=overwrite_spin,
+                    embed_kwargs=embed_kwargs,
+                )
+                for text in structures
+            ]
         return align_endpoints(atoms_list, remap=remap) if len(atoms_list) >= 2 else atoms_list
-
-
-def load_reaction_endpoints(*args: Any, **kwargs: Any) -> list[Atoms]:
-    """CLI wrapper around :func:`famex.io.reaction.load_reaction_endpoints`."""
-    from famex.io.reaction import load_reaction_endpoints as _load_reaction_endpoints
-
-    with _translate_load_errors():
-        return _load_reaction_endpoints(*args, **kwargs)
-
-
-def _has_invalid_freq_element(seq: Any) -> bool:
-    return any(x is None or isinstance(x, bool | np.bool_) for x in seq)
 
 
 def _coerce_frequency_array(frequencies: Any) -> np.ndarray:
     """Coerce a raw 1D frequency sequence to a float/complex ndarray, rejecting bool/None."""
-    if isinstance(frequencies, (list, tuple)) and _has_invalid_freq_element(frequencies):
-        raise TypeError("Invalid frequency value")
-    freq_arr = np.asarray(frequencies)
-    if freq_arr.ndim != 1 or freq_arr.dtype == np.bool_:
+    arr = np.asarray(frequencies)
+    items = (
+        frequencies
+        if isinstance(frequencies, (list, tuple))
+        else (arr.flat if arr.dtype == object else ())
+    )
+    if (
+        arr.ndim != 1
+        or arr.dtype == np.bool_
+        or any(x is None or isinstance(x, bool | np.bool_) for x in items)
+    ):
         raise TypeError("Invalid frequency array")
-    if freq_arr.dtype == object:
-        if _has_invalid_freq_element(freq_arr.flat):
-            raise TypeError("Invalid frequency array")
-        try:
-            return np.asarray(freq_arr, dtype=float)
-        except (ValueError, TypeError):
-            return np.asarray(freq_arr, dtype=complex)
-    return freq_arr
+    if arr.dtype != object:
+        return arr
+    try:
+        return np.asarray(arr, dtype=float)
+    except (ValueError, TypeError):
+        return np.asarray(arr, dtype=complex)
 
 
 def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
@@ -282,14 +282,6 @@ def _format_thermo_method_label(method: str, freq_cutoff: Any = None) -> str:
     return label
 
 
-def _format_signed_ev(value: float) -> str:
-    return f"{value:+.4f} eV"
-
-
-def _echo_aligned(label: str, value: str) -> None:
-    click.echo(f"    {label:<{_THERMO_LABEL_WIDTH}}{value}")
-
-
 def _print_thermochemistry_summary(
     *,
     zpe: Any,
@@ -307,77 +299,60 @@ def _print_thermochemistry_summary(
     method_label = _format_thermo_method_label(method, thermo.get("freq_cutoff"))
     click.echo(f"  Thermochemistry ({temperature:.2f} K, {method_label}):")
 
-    if method == "grimme":
-        click.echo(
-            "    Note: G − E uses Grimme qRRHO; harmonic ZPE is folded into "
-            "the vibrational enthalpy term (not added again)."
-        )
-    elif method == "truhlar":
-        click.echo(
-            "    Note: vibrational entropy uses Truhlar qRRHO "
-            "(low modes raised to the cutoff); energy/ZPE remain RRHO."
-        )
-
-    _echo_aligned(
-        "Zero-point energy (ZPE):",
-        f"{float(zpe):.4f} eV" if is_finite_number(zpe) else "N/A",
-    )
+    if note := _THERMO_METHOD_NOTES.get(method):
+        click.echo(f"    {note}")
 
     raw_pv = thermo.get("pv_term")
-    if is_finite_number(raw_pv):
-        pv = float(raw_pv)
-    elif str(thermo.get("phase", "gas") or "gas").lower() == "solution":
-        pv = 0.0
-    else:
-        pv = GAS_CONSTANT * temperature * J_PER_MOL_TO_EV
-
+    pv = float(raw_pv) if is_finite_number(raw_pv) else 0.0
     g_corr = (
         float(free_energy_correction)
         if free_energy_correction is not None and is_finite_number(free_energy_correction)
         else None
     )
     entropy_total = thermo.get("entropy_total")
+
+    summary_rows: list[tuple[str, str]] = [
+        ("Zero-point energy (ZPE):", f"{float(zpe):.4f} eV" if is_finite_number(zpe) else "N/A")
+    ]
     if g_corr is not None and is_finite_number(entropy_total):
         h_minus_e = g_corr + temperature * float(entropy_total)
-        _echo_aligned("Thermal correction to U (U − E):", f"{h_minus_e - pv:.4f} eV")
-        _echo_aligned("Thermal correction to H (H − E):", f"{h_minus_e:.4f} eV")
-    _echo_aligned(
-        "Thermal correction to G (G − E):",
-        f"{g_corr:.4f} eV" if g_corr is not None else "N/A",
+        summary_rows.extend(
+            (
+                ("Thermal correction to U (U − E):", f"{h_minus_e - pv:.4f} eV"),
+                ("Thermal correction to H (H − E):", f"{h_minus_e:.4f} eV"),
+            )
+        )
+    summary_rows.append(
+        ("Thermal correction to G (G − E):", f"{g_corr:.4f} eV" if g_corr is not None else "N/A")
     )
+    for label, value in summary_rows:
+        click.echo(f"    {label:<{_THERMO_LABEL_WIDTH}}{value}")
 
     if g_corr is None or not all(
         is_finite_number(thermo.get(key)) for key in _THERMO_COMPONENT_KEYS
     ):
         return
 
-    click.echo()
-    click.echo(f"  G − E breakdown ({temperature:.2f} K, {method_label}):")
+    click.echo(f"\n  G − E breakdown ({temperature:.2f} K, {method_label}):")
     h_trans = float(thermo["enthalpy_trans"])
-    if method == "grimme":
-        h_vib_label = "H_vib (incl. ZPE, Grimme qRRHO)"
-    else:
-        if is_finite_number(zpe):
-            _echo_aligned("ZPE", _format_signed_ev(float(zpe)))
-        h_vib_label = "H_vib (thermal)"
-
-    _echo_aligned(
-        "U_trans" if pv > 0.0 else "H_trans",
-        _format_signed_ev(h_trans - pv if pv > 0.0 else h_trans),
-    )
-    _echo_aligned("H_rot", _format_signed_ev(float(thermo["enthalpy_rot"])))
-    _echo_aligned(h_vib_label, _format_signed_ev(float(thermo["enthalpy_vib"])))
-    if pv > 0.0:
-        _echo_aligned("PV (= kT)", _format_signed_ev(pv))
-    for label, key in (
-        ("−T·S_trans", "entropy_trans"),
-        ("−T·S_rot", "entropy_rot"),
-        ("−T·S_vib", "entropy_vib"),
-        ("−T·S_elec", "entropy_elec"),
-    ):
-        _echo_aligned(label, _format_signed_ev(-temperature * float(thermo[key])))
+    breakdown: list[tuple[str, float]] = [
+        *(("ZPE", float(zpe)) for _ in (1,) if method != "grimme" and is_finite_number(zpe)),
+        ("U_trans" if pv > 0.0 else "H_trans", h_trans - pv if pv > 0.0 else h_trans),
+        ("H_rot", float(thermo["enthalpy_rot"])),
+        (
+            "H_vib (incl. ZPE, Grimme qRRHO)" if method == "grimme" else "H_vib (thermal)",
+            float(thermo["enthalpy_vib"]),
+        ),
+        *(("PV (= kT)", pv) for _ in (1,) if pv > 0.0),
+        ("−T·S_trans", -temperature * float(thermo["entropy_trans"])),
+        ("−T·S_rot", -temperature * float(thermo["entropy_rot"])),
+        ("−T·S_vib", -temperature * float(thermo["entropy_vib"])),
+        ("−T·S_elec", -temperature * float(thermo["entropy_elec"])),
+    ]
+    for label, val in breakdown:
+        click.echo(f"    {label:<{_THERMO_LABEL_WIDTH}}{val:+.4f} eV")
     click.echo(f"    {_THERMO_DIVIDER}")
-    _echo_aligned("G − E", _format_signed_ev(g_corr))
+    click.echo(f"    {'G − E':<{_THERMO_LABEL_WIDTH}}{g_corr:+.4f} eV")
 
 
 def _echo_frequency_warnings(
@@ -448,56 +423,26 @@ def _format_frequency_status(frequency_analysis: dict[str, Any], target: str) ->
         section = frequency_analysis.get(section_key)
         return int(section.get(count_key, 0)) if isinstance(section, dict) else 0
 
+    is_ts = bool(frequency_analysis.get("is_ts", False))
+    is_min = bool(frequency_analysis.get("is_minimum", False))
     if target == "ts":
-        n_imag = _count("ts_analysis", "n_imaginary_frequencies")
+        n = _count("ts_analysis", "n_imaginary_frequencies")
         return (
-            f"{MARK_OK} Valid transition state ({n_imag} imaginary frequency)"
-            if frequency_analysis.get("is_ts", False)
-            else f"{MARK_FAIL} Invalid transition state ({n_imag} imaginary frequencies)"
+            f"{MARK_OK} Valid transition state ({n} imaginary frequency)"
+            if is_ts
+            else f"{MARK_FAIL} Invalid transition state ({n} imaginary frequencies)"
         )
     if target == "path":
-        if frequency_analysis.get("is_ts", False):
-            n_imag = _count("ts_analysis", "n_imaginary_frequencies")
-            return f"Transition state ({n_imag} imaginary frequency)"
-        return (
-            f"{MARK_OK} Minimum"
-            if frequency_analysis.get("is_minimum", False)
-            else "Unknown (validation not performed)"
-        )
-    n_imag = _count("minima_analysis", "n_significant_imaginary_frequencies")
+        if is_ts:
+            n = _count("ts_analysis", "n_imaginary_frequencies")
+            return f"Transition state ({n} imaginary frequency)"
+        return f"{MARK_OK} Minimum" if is_min else "Unknown (validation not performed)"
+    n = _count("minima_analysis", "n_significant_imaginary_frequencies")
     return (
-        f"{MARK_OK} Valid minimum ({n_imag} imaginary frequencies)"
-        if frequency_analysis.get("is_minimum", False)
-        else f"{MARK_FAIL} Invalid minimum ({n_imag} significant imaginary frequencies)"
+        f"{MARK_OK} Valid minimum ({n} imaginary frequencies)"
+        if is_min
+        else f"{MARK_FAIL} Invalid minimum ({n} significant imaginary frequencies)"
     )
-
-
-def _serialize_frequency_analysis(
-    freq_analysis: Any,
-    *,
-    validate: bool = True,
-) -> dict[str, Any] | list[Any] | None:
-    """Serialize frequency analysis dict or list of dicts to JSON-compatible format."""
-    valid, entries = iter_frequency_entries(freq_analysis)
-    if not valid:
-        click.echo(
-            f"Warning: frequency_analysis is not a dict or list (got {type(freq_analysis)}), skipping",
-            err=True,
-        )
-        return None
-
-    serialized_items: list[Any] = []
-    for idx, item in entries:
-        if isinstance(item, dict) and validate:
-            warnings = validate_frequency_analysis(item)
-            if warnings:
-                suffix = f" for image {idx}" if idx is not None else ""
-                _echo_frequency_warnings(
-                    warnings,
-                    header=f"Warning: Frequency analysis validation issues{suffix} before saving JSON:",
-                )
-        serialized_items.append(to_json_safe(item))
-    return serialized_items[0] if isinstance(freq_analysis, dict) else serialized_items
 
 
 def save_results_json(
@@ -519,15 +464,23 @@ def save_results_json(
     for key, value in results.items():
         if key in _SKIP_JSON_KEYS or as_atoms_list(value) is not None:
             continue
-        if key == "frequency_analysis":
-            if value is None:
-                serializable_results[key] = None
-            else:
-                freq_data = _serialize_frequency_analysis(value, validate=validate_frequency)
-                if freq_data is not None:
-                    serializable_results[key] = freq_data
-        else:
-            serializable_results[key] = to_json_safe(value)
+        if key == "frequency_analysis" and value is not None:
+            valid, entries = iter_frequency_entries(value)
+            if not valid:
+                click.echo(
+                    f"Warning: frequency_analysis is not a dict or list (got {type(value)}), skipping",
+                    err=True,
+                )
+                continue
+            if validate_frequency:
+                for idx, item in entries:
+                    if isinstance(item, dict):
+                        suffix = f" for image {idx}" if idx is not None else ""
+                        _echo_frequency_warnings(
+                            validate_frequency_analysis(item),
+                            header=f"Warning: Frequency analysis validation issues{suffix} before saving JSON:",
+                        )
+        serializable_results[key] = to_json_safe(value)
 
     if "frequency_analysis" in results and "frequency_analysis" not in serializable_results:
         click.echo(
@@ -548,9 +501,9 @@ __all__ = [
     "input_stem",
     "iter_frequency_entries",
     "load_path_structures",
-    "load_reaction_endpoints",
     "parse_kv_pairs",
     "print_frequency_summary",
     "save_results_json",
+    "translate_load_errors",
     "validate_frequency_analysis",
 ]

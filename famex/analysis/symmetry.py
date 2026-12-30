@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import re
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -13,13 +12,16 @@ import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
 
-from famex.analysis.physics_constants import DEFAULT_SYMMETRY_TOLERANCE
+from famex.analysis.physics_constants import (
+    DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
+    DEFAULT_SYMMETRY_TOLERANCE,
+)
 from famex.analysis.utils import (
     atom_indices_to_dofs,
-    evaluate_batch_forces,
     unconstrained_atoms_copy,
 )
-from famex.utils.hessian_ops import center_of_mass, max_hessian_asymmetry, symmetrize_hessian
+from famex.optimizers.batched_opt import BatchedMLIPEvaluator
+from famex.utils.hessian_ops import center_of_mass, symmetrize_hessian
 from famex.utils.kabsch import proper_rotation_about_origin
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
@@ -32,19 +34,17 @@ from famex.utils.validation import (
 __all__ = [
     "MolecularSymmetry",
     "MolecularSymmetryPolicy",
-    "SymmetryHandler",
-    "analyze_symmetry_for_fd",
     "build_symmetry_displacement_set",
     "detect_symmetry_from_atoms",
     "endpoints_share_point_group_axis",
+    "evaluate_symmetry_reduced_hessian",
     "finalize_assembled_hessian",
     "get_point_group_symmetry_number",
     "is_path_workflow",
     "iter_unwrapped_calculators",
     "molecular_symmetry_from_calculator",
+    "resolve_symmetry",
     "strip_calculator_wrapper",
-    "try_symmetry_reduced_fd_hessian",
-    "unique_displaced_atoms",
     "unwrap_symmetry_calculator",
 ]
 
@@ -557,36 +557,15 @@ def strip_calculator_wrapper(
     chain = list(iter_unwrapped_calculators(calculator))
     if not chain or not any(predicate(layer) for layer in chain):
         return calculator
-
     kept = [layer for layer in chain if not predicate(layer)]
     if not kept:
-        last = chain[-1]
-        own_dict = getattr(last, "__dict__", {})
-        return own_dict.get("calculator", calculator) if "calculator" in own_dict else calculator
-
+        return getattr(chain[-1], "calculator", calculator)
     result = kept[-1]
     for wrapper in reversed(kept[:-1]):
-        own_dict = getattr(wrapper, "__dict__", {})
-        if own_dict.get("calculator") is result:
+        if getattr(wrapper, "calculator", None) is result:
             result = wrapper
-            continue
-        rewrapped = False
-        for attr_name in ("profiler", "molecular_symmetry"):
-            if attr_name in own_dict:
-                try:
-                    result = type(wrapper)(result, own_dict[attr_name])
-                    rewrapped = True
-                    break
-                except TypeError:
-                    pass
-        if rewrapped:
-            continue
-        try:
-            cloned = copy.copy(wrapper)
-            cloned.calculator = result
-            result = cloned
-        except (AttributeError, TypeError):
-            pass
+        elif callable(getattr(wrapper, "rewrap", None)):
+            result = wrapper.rewrap(result)
     return result
 
 
@@ -634,59 +613,37 @@ def finalize_assembled_hessian(
     return symmetry.project_hessian(atoms, hessian_arr)
 
 
-class SymmetryHandler:
-    """Handles symmetry corrections for thermodynamic calculations."""
-
-    def __init__(
-        self,
-        symmetry_number: int | None = None,
-        point_group: str | None = None,
-        atoms: Atoms | None = None,
-        warn_on_assumptions: bool = True,
-        symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
-    ) -> None:
-        """Resolve σ: explicit number, then point group, then molsymm, then C1."""
-        symmetry_tolerance = require_positive_float("symmetry_tolerance", symmetry_tolerance)
-        self._symmetry_number = 1
-        self._point_group = "C1"
-
-        if symmetry_number is not None:
-            self._symmetry_number = require_positive_int("symmetry_number", symmetry_number)
-            if point_group is not None and point_group.strip():
-                normalized_pg = _normalize_point_group_symbol(point_group)
-                get_point_group_symmetry_number(normalized_pg)
-                self._point_group = normalized_pg
-            elif atoms is not None and len(atoms) > 0:
-                _, self._point_group = detect_symmetry_from_atoms(atoms, primary=symmetry_tolerance)
-            else:
-                self._point_group = "C1" if self._symmetry_number == 1 else "custom"
-        elif point_group is not None:
-            normalized_pg = _normalize_point_group_symbol(point_group)
-            self._symmetry_number = get_point_group_symmetry_number(normalized_pg)
-            self._point_group = normalized_pg
-        elif atoms is not None:
-            self._symmetry_number, self._point_group = detect_symmetry_from_atoms(
-                atoms, primary=symmetry_tolerance
-            )
-        elif warn_on_assumptions:
-            _warn_assumption(
-                "No symmetry number, point group, or atoms provided. "
-                "Assuming C1 symmetry (symmetry_number=1)."
-            )
-
-    @property
-    def symmetry_number(self) -> int:
-        return self._symmetry_number
-
-    @property
-    def point_group(self) -> str:
-        return self._point_group
-
-    def __repr__(self) -> str:
-        return (
-            f"SymmetryHandler(symmetry_number={self.symmetry_number}, "
-            f"point_group='{self.point_group}')"
+def resolve_symmetry(
+    symmetry_number: int | None = None,
+    point_group: str | None = None,
+    atoms: Atoms | None = None,
+    *,
+    symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
+    warn_on_assumptions: bool = True,
+) -> tuple[int, str]:
+    """Resolve ``(symmetry_number, point_group)``: explicit σ, point group, molsymm, or C1."""
+    tol = require_positive_float("symmetry_tolerance", symmetry_tolerance)
+    if symmetry_number is not None:
+        sigma = require_positive_int("symmetry_number", symmetry_number)
+        if point_group is not None and point_group.strip():
+            pg = _normalize_point_group_symbol(point_group)
+            get_point_group_symmetry_number(pg)
+            return sigma, pg
+        if atoms is not None and len(atoms) > 0:
+            _, pg = detect_symmetry_from_atoms(atoms, primary=tol)
+            return sigma, pg
+        return sigma, ("C1" if sigma == 1 else "custom")
+    if point_group is not None:
+        pg = _normalize_point_group_symbol(point_group)
+        return get_point_group_symmetry_number(pg), pg
+    if atoms is not None:
+        return detect_symmetry_from_atoms(atoms, primary=tol)
+    if warn_on_assumptions:
+        _warn_assumption(
+            "No symmetry number, point group, or atoms provided. "
+            "Assuming C1 symmetry (symmetry_number=1)."
         )
+    return 1, "C1"
 
 
 # ---------------------------------------------------------------------------
@@ -697,9 +654,10 @@ class SymmetryHandler:
 class _LabFrameDisplacementSet:
     """Wrap a COM-centered ``molsymm.DisplacementSet`` to return lab-frame coordinates."""
 
-    def __init__(self, inner: Any, com_offset: NDArray[np.float64]) -> None:
+    def __init__(self, inner: Any, com_offset: NDArray[np.float64], analysis: Any) -> None:
         self._inner = inner
         self._offset = np.asarray(com_offset, dtype=np.float64).reshape(1, 3)
+        self._analysis = analysis
 
     @property
     def n(self) -> int:
@@ -716,67 +674,26 @@ class _LabFrameDisplacementSet:
     def minus(self) -> list[NDArray[np.float64]]:
         return self._shift(self._inner.minus)
 
+    def at_step(self, step: float) -> _LabFrameDisplacementSet | None:
+        """Build a paired displacement set at ``step`` reusing the validated molsymm analysis."""
+        validated_step = require_positive_float("delta", step)
+        try:
+            displacement_set = self._analysis.displacements(step=validated_step)
+        except (RuntimeError, ValueError) as exc:
+            logger.debug("libmolsymm DisplacementSet unavailable: %s", exc)
+            return None
+        return (
+            _LabFrameDisplacementSet(displacement_set, self._offset, self._analysis)
+            if int(displacement_set.n) > 0
+            else None
+        )
+
     def hessian_from_gradients(
         self,
         g_plus: Sequence[NDArray[np.float64]],
         g_minus: Sequence[NDArray[np.float64]],
     ) -> Any:
         return self._inner.hessian_from_gradients(g_plus, g_minus)
-
-
-def unique_displaced_atoms(
-    atoms: Atoms,
-    displacement_set: Any,
-    *,
-    calculator: Any | None = None,
-) -> tuple[list[Atoms], list[Atoms]]:
-    """Build ASE Atoms for each plus/minus unique displacement geometry."""
-    calc_source = calculator if calculator is not None else atoms.calc
-    raw_calc = unwrap_symmetry_calculator(calc_source) if calc_source is not None else None
-    return (
-        [
-            unconstrained_atoms_copy(atoms, positions=geom, calc=raw_calc)
-            for geom in displacement_set.plus
-        ],
-        [
-            unconstrained_atoms_copy(atoms, positions=geom, calc=raw_calc)
-            for geom in displacement_set.minus
-        ],
-    )
-
-
-def analyze_symmetry_for_fd(
-    atoms: Atoms,
-    *,
-    molecular_symmetry: MolecularSymmetry | None = None,
-    calculator: Any | None = None,
-    indices: list[int] | None = None,
-) -> tuple[Any, NDArray[np.float64]] | None:
-    """Run validated molsymm analysis once for symmetry-reduced FD if applicable."""
-    require_non_periodic(atoms, "build_symmetry_displacement_set")
-    symmetry = molecular_symmetry or molecular_symmetry_from_calculator(calculator)
-    if symmetry is None or not symmetry.should_project:
-        return None
-    if indices is not None and list(indices) != list(range(len(atoms))):
-        return None
-
-    primary = float(symmetry.policy.primary)
-    try:
-        validated = _analyze_validated(
-            atoms,
-            primary=primary,
-            distinguish_isotopes=False,
-            target_subgroup=symmetry.resolved_point_group,
-        )
-        if validated is None:
-            return None
-        analysis, com = validated
-        if str(analysis.point_group) == "C1" or int(analysis.order) <= 1:
-            return None
-        return analysis, com
-    except (RuntimeError, ValueError) as exc:
-        logger.debug("libmolsymm DisplacementSet unavailable: %s", exc)
-        return None
 
 
 def build_symmetry_displacement_set(
@@ -786,35 +703,40 @@ def build_symmetry_displacement_set(
     molecular_symmetry: MolecularSymmetry | None = None,
     calculator: Any | None = None,
     indices: list[int] | None = None,
-    analyzed: tuple[Any, NDArray[np.float64]] | None = None,
 ) -> Any | None:
     """Return a libmolsymm ``DisplacementSet`` when symmetry-reduced FD applies."""
     require_non_periodic(atoms, "build_symmetry_displacement_set")
     step = require_positive_float("delta", delta)
-    resolved = (
-        analyzed
-        if analyzed is not None
-        else analyze_symmetry_for_fd(
-            atoms,
-            molecular_symmetry=molecular_symmetry,
-            calculator=calculator,
-            indices=indices,
-        )
-    )
-    if resolved is None:
+    symmetry = molecular_symmetry or molecular_symmetry_from_calculator(calculator)
+    if symmetry is None or not symmetry.should_project:
         return None
-    analysis, com = resolved
+    if indices is not None and list(indices) != list(range(len(atoms))):
+        return None
+
     try:
+        validated = _analyze_validated(
+            atoms,
+            primary=float(symmetry.policy.primary),
+            distinguish_isotopes=False,
+            target_subgroup=symmetry.resolved_point_group,
+        )
+        if validated is None:
+            return None
+        analysis, com = validated
+        if str(analysis.point_group) == "C1" or int(analysis.order) <= 1:
+            return None
         displacement_set = analysis.displacements(step=step)
         return (
-            _LabFrameDisplacementSet(displacement_set, com) if int(displacement_set.n) > 0 else None
+            _LabFrameDisplacementSet(displacement_set, com, analysis)
+            if int(displacement_set.n) > 0
+            else None
         )
     except (RuntimeError, ValueError) as exc:
         logger.debug("libmolsymm DisplacementSet unavailable: %s", exc)
         return None
 
 
-def _evaluate_symmetry_reduced_hessian_with_asymmetry(
+def evaluate_symmetry_reduced_hessian(
     atoms: Atoms,
     displacement_set: Any,
     *,
@@ -822,60 +744,27 @@ def _evaluate_symmetry_reduced_hessian_with_asymmetry(
     batch: bool = False,
     molecular_symmetry: MolecularSymmetry | None = None,
     finalize: bool = True,
-) -> tuple[NDArray[np.float64], float | None]:
-    """Evaluate unique ± displacements and return ``(hessian, raw_asymmetry)``."""
+) -> NDArray[np.float64]:
+    """Evaluate unique ± displacements and return the assembled (optionally finalized) Hessian."""
     raw_calculator = unwrap_symmetry_calculator(calculator)
-    plus_atoms, minus_atoms = unique_displaced_atoms(
-        atoms, displacement_set, calculator=None if batch else raw_calculator
-    )
+    plus_atoms = [unconstrained_atoms_copy(atoms, positions=g) for g in displacement_set.plus]
+    minus_atoms = [unconstrained_atoms_copy(atoms, positions=g) for g in displacement_set.minus]
     n_unique = len(plus_atoms)
-
-    if batch:
-        forces_all = evaluate_batch_forces(plus_atoms + minus_atoms, raw_calculator)
-    else:
-        forces_all = []
-        for displaced in (*plus_atoms, *minus_atoms):
-            forces = np.asarray(displaced.get_forces(), dtype=np.float64)
-            if not np.all(np.isfinite(forces)):
-                raise RuntimeError("Calculator returned non-finite forces at symmetry displacement")
-            forces_all.append(forces)
-    forces_plus, forces_minus = forces_all[:n_unique], forces_all[n_unique:]
-
-    g_plus = [-f.reshape(-1) for f in forces_plus]
-    g_minus = [-f.reshape(-1) for f in forces_minus]
+    forces_all = BatchedMLIPEvaluator(
+        raw_calculator,
+        allow_batch=batch,
+        chunk_size=DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
+    ).evaluate_forces([*plus_atoms, *minus_atoms], allow_batch=batch)
+    g_plus = [-f.reshape(-1) for f in forces_all[:n_unique]]
+    g_minus = [-f.reshape(-1) for f in forces_all[n_unique:]]
     raw_hessian = np.asarray(
         displacement_set.hessian_from_gradients(g_plus, g_minus), dtype=np.float64
     )
-    raw_asymmetry = max_hessian_asymmetry(raw_hessian)
     if not finalize:
-        return raw_hessian, raw_asymmetry
-    hessian = finalize_assembled_hessian(
+        return raw_hessian
+    return finalize_assembled_hessian(
         atoms,
         raw_hessian,
         calculator=calculator,
         molecular_symmetry=molecular_symmetry,
-    )
-    return hessian, raw_asymmetry
-
-
-def try_symmetry_reduced_fd_hessian(
-    atoms: Atoms,
-    *,
-    delta: float,
-    calculator: Any,
-    indices: list[int] | None = None,
-    batch: bool = False,
-    label: str = "Symmetry-reduced FD Hessian",
-    finalize: bool = True,
-    analyzed: tuple[Any, NDArray[np.float64]] | None = None,
-) -> tuple[NDArray[np.float64], float | None] | None:
-    """Build and evaluate a symmetry-reduced FD Hessian if applicable; else ``None``."""
-    displacement_set = build_symmetry_displacement_set(
-        atoms, delta=delta, calculator=calculator, indices=indices, analyzed=analyzed
-    )
-    if displacement_set is None:
-        return None
-    logger.info("%s: %d unique ± displacements", label, int(displacement_set.n))
-    return _evaluate_symmetry_reduced_hessian_with_asymmetry(
-        atoms, displacement_set, calculator=calculator, batch=batch, finalize=finalize
     )

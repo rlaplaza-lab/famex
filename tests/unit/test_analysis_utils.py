@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -118,39 +119,27 @@ class TestHasCalculatorProperty:
         ],
     )
     def test_property_detection(self, setup: dict[str, object], expected: dict[str, bool]):
-        calculator = MagicMock(spec=[])
-        for attr, val in setup.items():
-            setattr(calculator, attr, val)
+        calculator = SimpleNamespace(**setup)
         for prop, flag in expected.items():
             assert has_calculator_property(calculator, prop) is flag
 
     def test_non_callable_and_non_iterable_guards(self):
-        class _BrokenCalc:
-            implemented_properties = None
-            get_property = "not_callable"
-            get_hessian = 42
-
-        calc = _BrokenCalc()
-        assert has_calculator_property(calc, "hessian") is False
-        assert get_calculator_property(calc, "hessian", default="fallback") == "fallback"
+        broken = SimpleNamespace(
+            implemented_properties=None, get_property="not_callable", get_hessian=42
+        )
+        assert has_calculator_property(broken, "hessian") is False
+        assert get_calculator_property(broken, "hessian", default="fallback") == "fallback"
         with pytest.raises(AttributeError, match="does not support property"):
-            get_calculator_property(calc, "hessian")
+            get_calculator_property(broken, "hessian")
 
-        class _StringImplCalc:
-            implemented_properties = "hessian"
-
-            def get_property(self, name, atoms=None):
-                return name
-
-        str_calc = _StringImplCalc()
+        str_calc = SimpleNamespace(
+            implemented_properties="hessian", get_property=lambda name, atoms=None: name
+        )
         assert has_calculator_property(str_calc, "hessian") is False
         assert has_calculator_property(str_calc, "h") is False
 
-        class _NonCallableGetProperty:
-            implemented_properties = ["hessian"]
-            get_property = None
-
-        assert has_calculator_property(_NonCallableGetProperty(), "hessian") is False
+        no_gp = SimpleNamespace(implemented_properties=["hessian"], get_property=None)
+        assert has_calculator_property(no_gp, "hessian") is False
 
 
 class TestValidateHessian:
@@ -158,20 +147,14 @@ class TestValidateHessian:
 
     def test_validate_hessian_valid_and_slightly_asymmetric(self):
         hessian = np.eye(9) * 2.0
-        results = validate_hessian(hessian)
-        assert (
-            results["is_valid"],
-            results["is_symmetric"],
-            results["has_nan"],
-            results["has_inf"],
-        ) == (
+        res = validate_hessian(hessian)
+        assert (res["is_valid"], res["is_symmetric"], res["has_nan"], res["has_inf"]) == (
             True,
             True,
             False,
             False,
         )
-        assert results["shape"] == (9, 9)
-        assert results["condition_number"] == pytest.approx(1.0, abs=1e-12)
+        assert res["shape"] == (9, 9) and res["condition_number"] == pytest.approx(1.0, abs=1e-12)
 
         within_tol = hessian.copy()
         within_tol[0, 1] = 5e-6
@@ -184,8 +167,11 @@ class TestValidateHessian:
 
         # check_conditioning=False skips eigendecomposition but still catches asymmetry
         no_cond = validate_hessian(slightly_asym, warn_on_issues=False, check_conditioning=False)
-        assert no_cond["is_symmetric"] is False and no_cond["is_valid"] is False
-        assert no_cond["is_well_conditioned"] is True
+        assert (no_cond["is_symmetric"], no_cond["is_valid"], no_cond["is_well_conditioned"]) == (
+            False,
+            False,
+            True,
+        )
 
     @pytest.mark.parametrize(
         "bad",
@@ -210,102 +196,78 @@ class TestValidateHessian:
         assert res["has_nan"] is expected_nan
         assert res["has_inf"] is expected_inf
 
-    def test_validate_hessian_asymmetric_and_ill_conditioned(self):
+    def test_validate_hessian_asymmetric_ill_conditioned_and_zero_eig(self):
         h_asym = np.eye(9) * 2.0
         h_asym[0, 1] = 0.1
         res_asym = validate_hessian(h_asym, tolerance_symmetry=1e-3, warn_on_issues=False)
-        assert bool(res_asym["is_symmetric"]) is False
+        assert (bool(res_asym["is_symmetric"]), bool(res_asym["is_valid"])) == (False, False)
         assert res_asym["max_asymmetry"] == pytest.approx(0.1, abs=1e-12)
-        assert bool(res_asym["is_valid"]) is False
 
         h_ill = np.eye(9)
-        h_ill[0, 0] = 1e20
-        h_ill[1, 1] = 1e-20
+        h_ill[0, 0], h_ill[1, 1] = 1e20, 1e-20
         res_ill = validate_hessian(h_ill, max_condition_number=1e18, warn_on_issues=False)
         assert res_ill["condition_number"] > 1e18
-        assert res_ill["is_well_conditioned"] is False
-        assert res_ill["is_valid"] is False
+        assert (res_ill["is_well_conditioned"], res_ill["is_valid"]) == (False, False)
 
-    def test_validate_hessian_no_finite_eigenvalues(self):
         with patch("famex.analysis.utils.logger") as mock_logger:
-            results = validate_hessian(np.zeros((9, 9)), warn_on_issues=True)
-            assert mock_logger.warning.called
+            res_z = validate_hessian(np.zeros((9, 9)), warn_on_issues=True)
             assert "no non-zero vibrational eigenvalues" in str(mock_logger.warning.call_args[0][0])
-        assert results["is_valid"] is False
-        assert results["has_nan"] is False
-        assert results["has_inf"] is False
-        assert results["condition_number"] == float("inf")
+        assert (res_z["is_valid"], res_z["has_nan"], res_z["has_inf"]) == (False, False, False)
+        assert res_z["condition_number"] == float("inf")
 
     def test_validate_hessian_noise_and_warnings(self):
         hessian = np.eye(9) * 2.0
-        results = validate_hessian(
+        res = validate_hessian(
             hessian, estimated_noise=0.02, force_noise_estimate=0.002, warn_on_issues=False
         )
-        assert bool(results["is_valid"]) is True
-        assert results["estimated_noise"] == 0.02
-        assert results["force_noise_estimate"] == 0.002
+        assert (bool(res["is_valid"]), res["estimated_noise"], res["force_noise_estimate"]) == (
+            True,
+            0.02,
+            0.002,
+        )
 
         h_asym = np.eye(9)
         h_asym[0, 1] = 0.1
         with patch("famex.analysis.utils.logger") as mock_logger:
-            res = validate_hessian(h_asym, tolerance_symmetry=1e-3, warn_on_issues=True)
+            assert bool(validate_hessian(h_asym, tolerance_symmetry=1e-3)["is_symmetric"]) is False
             assert mock_logger.warning.called
-            assert bool(res["is_symmetric"]) is False
-
-        with patch("famex.analysis.utils.logger") as mock_logger:
+            mock_logger.reset_mock()
             validate_hessian(hessian, warn_on_issues=False)
             mock_logger.warning.assert_not_called()
 
-    @pytest.mark.parametrize(
-        ("kwargs", "expected_substr"),
-        [
+        for kwargs, expected_substr in (
             ({"estimated_noise": 0.02}, "noise"),
             ({"force_noise_estimate": 0.002}, "force noise"),
-        ],
-    )
-    def test_validate_hessian_noise_warnings(self, kwargs, expected_substr):
-        with patch("famex.analysis.utils.logger") as mock_logger:
-            validate_hessian(np.eye(9) * 2.0, warn_on_issues=True, **kwargs)
-            assert mock_logger.warning.called
-            logged = " ".join(
-                str(call.args[0]).lower() for call in mock_logger.warning.call_args_list
-            )
-            assert expected_substr in logged
+        ):
+            with patch("famex.analysis.utils.logger") as mock_logger:
+                validate_hessian(hessian, warn_on_issues=True, **kwargs)
+                logged = " ".join(
+                    str(c.args[0]).lower() for c in mock_logger.warning.call_args_list
+                )
+                assert expected_substr in logged
 
-    def test_projected_condition_number_with_geometry(self):
-        positions = np.array(
-            [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
-            dtype=np.float64,
-        )
-        masses = np.array([16.0, 1.0, 1.0], dtype=np.float64)
+    def test_projected_condition_number_and_empty_vibrational_subspace(self):
+        positions = np.array([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+        masses = np.array([16.0, 1.0, 1.0])
         hessian = project_hessian(
             np.eye(9) * 2.0, build_translation_rotation_basis(positions, masses)
         )
-
-        results_raw = validate_hessian(hessian, warn_on_issues=False)
-        assert results_raw["condition_number"] > 1e10
+        assert validate_hessian(hessian, warn_on_issues=False)["condition_number"] > 1e10
 
         with patch("famex.analysis.utils.logger") as mock_logger:
-            results_proj = validate_hessian(
+            res_proj = validate_hessian(
                 hessian, positions=positions, masses=masses, warn_on_issues=True
             )
-            mock_logger.warning.assert_not_called()
-
-        assert results_proj["condition_number"] == pytest.approx(1.0, abs=1e-10)
-        assert bool(results_proj["is_valid"]) is True
-
-    def test_empty_vibrational_subspace_no_warning(self):
-        with patch("famex.analysis.utils.logger") as mock_logger:
-            results = validate_hessian(
+            res_atom = validate_hessian(
                 np.zeros((3, 3)),
-                positions=np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
-                masses=np.array([1.0], dtype=np.float64),
+                positions=np.zeros((1, 3)),
+                masses=np.ones(1),
                 warn_on_issues=True,
             )
             mock_logger.warning.assert_not_called()
-
-        assert results["condition_number"] == 0.0
-        assert bool(results["is_valid"]) is True
+        assert res_proj["condition_number"] == pytest.approx(1.0, abs=1e-10)
+        assert bool(res_proj["is_valid"]) is True
+        assert res_atom["condition_number"] == 0.0 and bool(res_atom["is_valid"]) is True
 
 
 def test_embed_sub_hessian_and_compute_soft_constraint_hessian() -> None:
@@ -342,6 +304,7 @@ def test_analysis_utils_public_helpers_and_exports() -> None:
 
     import famex.analysis.utils as au
     from famex.constraints import HarmonicBondASEConstraint
+    from famex.optimizers.batched_opt import BatchedMLIPEvaluator
 
     for name in (
         "CopyableCalculator",
@@ -349,7 +312,6 @@ def test_analysis_utils_public_helpers_and_exports() -> None:
         "unconstrained_atoms_copy",
         "displaced_atoms",
         "validate_adaptive_delta_params",
-        "evaluate_batch_forces",
         "assemble_hessian_with_soft_constraints",
     ):
         assert name in au.__all__
@@ -373,32 +335,31 @@ def test_analysis_utils_public_helpers_and_exports() -> None:
     with pytest.raises(ValueError, match="Richardson pairing"):
         au.validate_adaptive_delta_params((1e-2, 1.5e-2), 1e-3, 5)
 
-    assert au.evaluate_batch_forces([], MagicMock()) == []
-    batch_calc = MagicMock()
+    assert BatchedMLIPEvaluator(MagicMock()).evaluate_forces([]) == []
+    batch_calc = MagicMock(supports_batch_evaluation=True)
     batch_calc.calculate_batch.side_effect = lambda imgs, properties: [
         {"forces": np.ones((len(a), 3))} for a in imgs
     ]
-    forces = au.evaluate_batch_forces([water, water], batch_calc, chunk_size=1)
+    forces = BatchedMLIPEvaluator(batch_calc, chunk_size=1).evaluate_forces([free, water])
     assert len(forces) == 2 and batch_calc.calculate_batch.call_count == 2
     np.testing.assert_allclose(forces[0], np.ones((3, 3)))
+    np.testing.assert_allclose(
+        forces[1], np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
+    )
 
     bad_calc = MagicMock(
-        calculate_batch=MagicMock(return_value=[{"forces": np.full((3, 3), np.nan)}])
+        supports_batch_evaluation=True,
+        calculate_batch=MagicMock(return_value=[{"forces": np.full((3, 3), np.nan)}]),
     )
     with pytest.raises(RuntimeError, match="non-finite"):
-        au.evaluate_batch_forces([water], bad_calc)
+        BatchedMLIPEvaluator(bad_calc).evaluate_forces([water])
 
-    class _CopyCalc:
-        def get_forces(self, atoms=None):
-            return np.zeros((1, 3))
-
-        def get_potential_energy(self, atoms=None, force_consistent=False):
-            return 0.0
-
-        def copy(self):
-            return _CopyCalc()
-
-    assert isinstance(_CopyCalc(), au.CopyableCalculator)
+    copy_calc = SimpleNamespace(
+        get_forces=lambda atoms=None: np.zeros((1, 3)),
+        get_potential_energy=lambda atoms=None, force_consistent=False: 0.0,
+        copy=lambda: copy_calc,
+    )
+    assert isinstance(copy_calc, au.CopyableCalculator)
 
     # assemble_hessian_with_soft_constraints symmetrizes last after adding soft constraint Hessian
     h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])

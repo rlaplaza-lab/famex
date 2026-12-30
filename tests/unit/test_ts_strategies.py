@@ -13,8 +13,7 @@ from ase.constraints import FixAtoms, FixInternals
 
 from famex.core.explorer import Explorer
 from famex.strategies.interpolate import MultiStructureTSGuessStrategy
-from famex.strategies.neb import MultiStructureTSCINEBStrategy
-from famex.strategies.neb_optimizer import NEBOptimizer
+from famex.strategies.neb import MultiStructureTSCINEBStrategy, NEBOptimizer
 from famex.strategies.ts_dhs import (
     MultiStructureTSDHSStrategy,
     _distance_constrained_minimize_with_steps,
@@ -53,7 +52,12 @@ class TestMultiStructureTSGuessAndCINEB:
 
         def _fake_ts_run(_self, atoms_list, **kwargs):
             captured_ts_kwargs.update(kwargs)
-            return {"optimized_atoms": atoms_list[0].copy(), "steps_taken": 1, "converged": True}
+            return {
+                "optimized_atoms": atoms_list[0].copy(),
+                "steps_taken": kwargs.get("steps", 1),
+                "converged": True,
+                "strategy": "ts:local",
+            }
 
         with (
             patch("famex.strategies.helpers.validate_ts_optimization_setup"),
@@ -67,8 +71,17 @@ class TestMultiStructureTSGuessAndCINEB:
                 ts_refinement_steps=37,
                 ts_refinement_fmax=0.012,
             )
-        assert captured_ts_kwargs["steps"] == 37
-        assert captured_ts_kwargs["fmax"] == pytest.approx(0.012)
+            assert captured_ts_kwargs["steps"] == 37
+            assert captured_ts_kwargs["fmax"] == pytest.approx(0.012)
+
+            prof = PerformanceProfiler(device="cpu")
+            r_h2, p_h2 = h2_atoms(0.75), h2_atoms(1.25)
+            interp_res = MultiStructureTSGuessStrategy(
+                Explorer([r_h2, p_h2], backend="mock", target="ts", strategy="interpolate"),
+                profiler=prof,
+            ).run([r_h2, p_h2], npoints=5, steps=2)
+        assert interp_res["steps_taken"] == 5 + 2
+        assert {"interpolation", "ts_guess_selection"} <= prof.get_summary()["timings"].keys()
 
     def test_ts_cineb_metadata_validation_and_history_routing(self, reactant_product_pair):
         assert MultiStructureTSCINEBStrategy.metadata.name == "ts:cineb"
@@ -122,32 +135,6 @@ class TestMultiStructureTSGuessAndCINEB:
         assert result.get("climb") is True and result.get("ts_guess_index") is not None
         assert neb_record_flags == [False] and ts_record_flags == [True]
         assert "search_path" in result and "optimization_trajectory" in result
-
-    def test_ts_interpolate_counts_initial_steps_and_threads_profiler(self) -> None:
-        reactant = h2_atoms(0.75)
-        product = h2_atoms(1.25)
-
-        def _fake_ts_run(_self, atoms_list, **kwargs):
-            return {
-                "optimized_atoms": atoms_list[0].copy(),
-                "converged": True,
-                "steps_taken": kwargs.get("steps", 1),
-                "strategy": "ts:local",
-            }
-
-        prof = PerformanceProfiler(device="cpu")
-        interp_strat = MultiStructureTSGuessStrategy(
-            Explorer([reactant, product], backend="mock", target="ts", strategy="interpolate"),
-            profiler=prof,
-        )
-        with (
-            patch("famex.strategies.helpers.validate_ts_optimization_setup"),
-            patch("famex.strategies.local.LocalTSStrategy.run", _fake_ts_run),
-        ):
-            interp_res = interp_strat.run([reactant, product], npoints=5, steps=2)
-        assert interp_res["steps_taken"] == 5 + 2
-        assert "interpolation" in prof.get_summary()["timings"]
-        assert "ts_guess_selection" in prof.get_summary()["timings"]
 
 
 class TestMultiStructureTSDHSStrategy:
@@ -450,21 +437,23 @@ class TestMultiStructureTSDHSStrategy:
             is False
         )
 
-    def test_dhs_steps_fallback_interpolate_ts_guess_index_and_gsm_flags(
+    def test_dhs_steps_fallback_stall_revert_interpolate_and_gsm_flags(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify #4 (ts:dhs falls back to user steps), #78 (ts_guess_index), and #30 (GSM flags)."""
+        """Verify #4 (ts:dhs falls back to user steps), DHS stall revert, #78 (ts_guess_index), and #30 (GSM flags)."""
         from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
-        from famex.strategies.interpolate import MultiStructureTSGuessStrategy
+        from famex.utils.validation import ZERO_NORM_TOL
 
         r, p = h2_atoms(0.74), h2_atoms(1.5)
         captured_steps: list[int] = []
+        captured_guesses: list[Atoms] = []
 
         def _fake_refine(strategy, setup, candidates, **kwargs):
             captured_steps.append(int(setup.refinement_steps))
             cand = candidates[0] if isinstance(candidates, list) else candidates
+            captured_guesses.append(cand.copy())
             return {
-                "optimized_atoms": cand,
+                "optimized_atoms": cand.copy(),
                 "converged": True,
                 "steps_taken": 1,
                 **(kwargs.get("prepare_result_kwargs") or {}),
@@ -479,6 +468,30 @@ class TestMultiStructureTSDHSStrategy:
         monkeypatch.setattr("famex.strategies.interpolate.run_ts_refinement", _fake_refine)
         MultiStructureTSDHSStrategy(exp_dhs).run([r, p], steps=17)
         assert captured_steps == [17]
+
+        # DHS reverts moving positions when dist - tol <= dist_after <= dist
+        orig_dist = _euclidean_distance(r, p)
+        eq_calc = ConstantForceCalculator(np.zeros((2, 3)), energy=-1.0)
+        monkeypatch.setattr(
+            exp_dhs,
+            "_create_and_attach_calculator",
+            lambda atoms, **_kw: setattr(atoms, "calc", eq_calc) or eq_calc,
+        )
+
+        def _stall_minimize(moving, pivot, **_kw):
+            stalled_pos = pivot.positions.copy()
+            stalled_pos[1, 1] += orig_dist - 0.5 * ZERO_NORM_TOL
+            moving.set_positions(stalled_pos)
+            return True, 1, -1.0, np.zeros((2, 3))
+
+        captured_guesses.clear()
+        monkeypatch.setattr(
+            "famex.strategies.ts_dhs._distance_constrained_minimize_with_steps", _stall_minimize
+        )
+        res_stall = MultiStructureTSDHSStrategy(exp_dhs).run([r, p], steps=3, dist_tol=0.05)
+        assert res_stall["dhs_converged"] is False
+        assert res_stall["dhs_distance"] == pytest.approx(orig_dist, abs=1e-12)
+        np.testing.assert_allclose(captured_guesses[0].positions, r.positions, atol=1e-12)
 
         # #78: ts:interpolate publishes ts_guess_index
         exp_interp = Explorer(
@@ -496,51 +509,3 @@ class TestMultiStructureTSDHSStrategy:
         )
         assert "perp_converged" in res_gsm and isinstance(res_gsm["perp_converged"], bool)
         assert "string_converged" in res_gsm and isinstance(res_gsm["string_converged"], bool)
-
-    def test_dhs_reverts_moving_positions_on_stall_within_tol(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """DHS reverts moving positions when dist - tol <= dist_after <= dist."""
-        from famex.utils.validation import ZERO_NORM_TOL
-
-        left, right = h2_atoms(0.74), h2_atoms(1.50)
-        orig_dist = _euclidean_distance(left, right)
-        eq_calc = ConstantForceCalculator(np.zeros((2, 3)), energy=-1.0)
-        exp = Explorer([left, right], backend="mock", target="ts", strategy="dhs", symmetry=False)
-        monkeypatch.setattr(
-            exp,
-            "_create_and_attach_calculator",
-            lambda atoms, **_kw: setattr(atoms, "calc", eq_calc) or eq_calc,
-        )
-        monkeypatch.setattr(
-            "famex.strategies.helpers.validate_ts_optimization_setup", lambda *a, **k: None
-        )
-
-        def _stall_minimize(moving, pivot, **_kw):
-            # Displace sideways to a distinct point whose distance is in [dist - ZERO_NORM_TOL, dist].
-            target_r = orig_dist - 0.5 * ZERO_NORM_TOL
-            stalled_pos = pivot.positions.copy()
-            stalled_pos[1, 1] += target_r
-            moving.set_positions(stalled_pos)
-            return True, 1, -1.0, np.zeros((2, 3))
-
-        captured_guess: list[Atoms] = []
-
-        def _capture_refine(strategy, setup, ts_guess, **kwargs):
-            captured_guess.append(ts_guess.copy())
-            return {
-                "optimized_atoms": ts_guess.copy(),
-                "converged": True,
-                "steps_taken": 1,
-                **(kwargs.get("prepare_result_kwargs") or {}),
-            }
-
-        monkeypatch.setattr(
-            "famex.strategies.ts_dhs._distance_constrained_minimize_with_steps", _stall_minimize
-        )
-        monkeypatch.setattr("famex.strategies.ts_dhs.run_ts_refinement", _capture_refine)
-
-        res = MultiStructureTSDHSStrategy(exp).run([left, right], steps=3, dist_tol=0.05)
-        assert res["dhs_converged"] is False
-        assert res["dhs_distance"] == pytest.approx(orig_dist, abs=1e-12)
-        np.testing.assert_allclose(captured_guess[0].positions, left.positions, atol=1e-12)

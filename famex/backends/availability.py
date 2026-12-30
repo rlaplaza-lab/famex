@@ -27,12 +27,6 @@ class BackendAvailabilityChecker:
         self._deps_env_generation: int = deps.env_generation
         self._lock = threading.RLock()
 
-    def _check_import_compatibility(self, backend: str) -> str | None:
-        from famex.backends.registry import calculator_registry
-
-        load_err = calculator_registry.get_load_error(backend)
-        return f"{type(load_err).__name__}: {load_err}" if load_err is not None else None
-
     def _unavailable_reason(self, backend: str) -> str | None:
         """Return an unavailability reason, or ``None`` when the backend is usable."""
         backend_key = normalize_backend_name(backend)
@@ -64,8 +58,8 @@ class BackendAvailabilityChecker:
                 ]
                 if missing:
                     reason = f"Missing dependencies: {', '.join(missing)}"
-                elif import_error := self._check_import_compatibility(backend_key):
-                    reason = f"Import issue: {import_error}"
+                elif (load_err := calculator_registry.get_load_error(backend_key)) is not None:
+                    reason = f"Import issue: {type(load_err).__name__}: {load_err}"
 
         with self._lock:
             if self._generation == gen:
@@ -73,26 +67,28 @@ class BackendAvailabilityChecker:
         return reason
 
     def is_backend_available(self, backend: str) -> bool:
+        """Check whether a backend can be used in this environment."""
         return self._unavailable_reason(backend) is None
 
     def get_availability_reason(self, backend: str) -> str:
+        """Explain why a backend is or isn't available."""
         if normalize_backend_name(backend) == BACKEND_MOCK:
             return "Always available"
         reason = self._unavailable_reason(backend)
         return "Available" if reason is None else reason
 
     def get_available_backends(self, include_mock: bool = True) -> list[str]:
+        """List the backends that can be used in this environment."""
         from famex.backends.registry import calculator_registry
 
-        candidates = (
-            list(ALL_BACKENDS) if include_mock else [b for b in ALL_BACKENDS if b != BACKEND_MOCK]
-        )
+        candidates = [b for b in ALL_BACKENDS if include_mock or b != BACKEND_MOCK]
         for custom in calculator_registry.registered_backends():
             if custom not in candidates and (include_mock or custom != BACKEND_MOCK):
                 candidates.append(custom)
         return [b for b in candidates if self.is_backend_available(b)]
 
     def clear_cache(self) -> None:
+        """Invalidate the backend availability reason cache."""
         with self._lock:
             self._generation += 1
             self._deps_env_generation = deps.env_generation
@@ -100,26 +96,10 @@ class BackendAvailabilityChecker:
 
 
 _checker = BackendAvailabilityChecker()
-
-
-def is_backend_available(backend: str) -> bool:
-    """Check whether a backend can be used in this environment."""
-    return _checker.is_backend_available(backend)
-
-
-def get_availability_reason(backend: str) -> str:
-    """Explain why a backend is or isn't available."""
-    return _checker.get_availability_reason(backend)
-
-
-def get_available_backends(include_mock: bool = True) -> list[str]:
-    """List the backends that can be used in this environment."""
-    return _checker.get_available_backends(include_mock)
-
-
-def clear_reason_cache() -> None:
-    """Invalidate only the backend availability reason cache (preserving deps/CUDA probes)."""
-    _checker.clear_cache()
+is_backend_available = _checker.is_backend_available
+get_availability_reason = _checker.get_availability_reason
+get_available_backends = _checker.get_available_backends
+clear_reason_cache = _checker.clear_cache
 
 
 def clear_availability_cache(*, clear_load_errors: bool = True) -> None:
@@ -149,9 +129,9 @@ def get_available_ml_backends(verbose: bool = False) -> list[str]:
 def filter_available_backends(requested_backends: list[str], verbose: bool = False) -> list[str]:
     """Filter a list of requested backends to only include those that are available."""
     available = [b for b in requested_backends if is_backend_available(b)]
-    unavailable = [b for b in requested_backends if b not in available]
-    if verbose and unavailable:
-        logger.info("Unavailable backends (skipped): %s", unavailable)
-    if verbose and available:
-        logger.info("Available backends: %s", available)
+    if verbose:
+        if unavailable := [b for b in requested_backends if b not in available]:
+            logger.info("Unavailable backends (skipped): %s", unavailable)
+        if available:
+            logger.info("Available backends: %s", available)
     return available

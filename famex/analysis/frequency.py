@@ -28,9 +28,12 @@ from famex.analysis.physics_constants import (
     STANDARD_TEMPERATURE_K,
     normalize_frequencies_cm1,
 )
-from famex.analysis.quasiharmonic import harmonic_zero_point_energy_ev
 from famex.analysis.symmetry import finalize_assembled_hessian, unwrap_symmetry_calculator
-from famex.analysis.thermodynamics import ThermochemistryOptions, ThermodynamicProperties
+from famex.analysis.thermodynamics import (
+    ThermochemistryOptions,
+    ThermodynamicProperties,
+    harmonic_zero_point_energy_ev,
+)
 from famex.analysis.utils import (
     assemble_hessian_with_soft_constraints,
     atom_indices_to_dofs,
@@ -644,29 +647,6 @@ class FrequencyAnalysis:
         )
         return self._normal_modes[:, keep_idx]
 
-    def _stationary_point_summary(self, threshold: float) -> tuple[np.ndarray, np.ndarray, int]:
-        frequencies = self.get_frequencies(imag_threshold=threshold)
-        imaginary = frequencies[frequencies < -threshold]
-        n_near_zero = int(np.sum(np.abs(frequencies) < threshold))
-        return frequencies, imaginary, n_near_zero
-
-    def _classify_negative_frequencies(
-        self,
-        threshold: float,
-        small_negative_cutoff: float,
-    ) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-        thresh = require_non_negative_float("threshold", threshold)
-        if not is_finite_number(small_negative_cutoff) or float(small_negative_cutoff) > 0.0:
-            raise ValueError(
-                f"small_negative_cutoff must be finite and <= 0, got {small_negative_cutoff!r}"
-            )
-        cutoff = float(small_negative_cutoff)
-        frequencies, significant_imaginary, n_near_zero = self._stationary_point_summary(thresh)
-        below_thresh = (frequencies < 0) & (frequencies >= -thresh)
-        moderate = frequencies[below_thresh & (frequencies <= cutoff)]
-        small = frequencies[below_thresh & (frequencies > cutoff)]
-        return thresh, cutoff, frequencies, significant_imaginary, moderate, small, n_near_zero
-
     def _build_stationary_point_report(
         self,
         *,
@@ -678,15 +658,18 @@ class FrequencyAnalysis:
         freqs_key: str,
         significant_label: bool = False,
     ) -> dict[str, bool | int | float | list[float] | str]:
-        (
-            thresh,
-            cutoff,
-            frequencies,
-            imaginary_freqs,
-            moderate,
-            small,
-            n_near_zero,
-        ) = self._classify_negative_frequencies(threshold, small_negative_cutoff)
+        thresh = require_non_negative_float("threshold", threshold)
+        if not is_finite_number(small_negative_cutoff) or float(small_negative_cutoff) > 0.0:
+            raise ValueError(
+                f"small_negative_cutoff must be finite and <= 0, got {small_negative_cutoff!r}"
+            )
+        cutoff = float(small_negative_cutoff)
+        frequencies = self.get_frequencies(imag_threshold=thresh)
+        imaginary_freqs = frequencies[frequencies < -thresh]
+        n_near_zero = int(np.sum(np.abs(frequencies) < thresh))
+        below_thresh = (frequencies < 0) & (frequencies >= -thresh)
+        moderate = frequencies[below_thresh & (frequencies <= cutoff)]
+        small = frequencies[below_thresh & (frequencies > cutoff)]
         n_imaginary = len(imaginary_freqs)
         return {
             flag_key: n_imaginary == expected_n_imaginary,

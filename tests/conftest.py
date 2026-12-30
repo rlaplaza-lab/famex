@@ -196,7 +196,7 @@ def _isolate_global_caches(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     saved_propagate = famex_logger.propagate
     famex_logger.propagate = True
 
-    monkeypatch.setattr(cache_mod, "_calculator_cache", cache_mod.CalculatorCache())
+    cache_mod.clear_all_caches()
     monkeypatch.setattr(tsb_mod, "_SINGLE_FORWARD_BYTES_CACHE", tsb_mod.weakref.WeakKeyDictionary())
     monkeypatch.setattr(deps_mod.deps, "_availability_cache", {})
     deps_mod.deps.clear_failed_cache()
@@ -204,6 +204,7 @@ def _isolate_global_caches(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     try:
         yield
     finally:
+        cache_mod.clear_all_caches()
         famex_logger.handlers[:] = saved_handlers
         famex_logger.level = saved_level
         famex_logger.propagate = saved_propagate

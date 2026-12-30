@@ -38,9 +38,8 @@ class TestParseXYZComment:
 
 
 class TestFormatXYZComment:
-    @pytest.mark.parametrize(
-        ("obj_type", "info", "charge_attr", "mult_attr", "energy", "expected"),
-        [
+    def test_format_variations(self):
+        cases = [
             ("atoms", {"charge": 0, "spin": 1}, None, None, None, "charge=0 spin=1"),
             (
                 "atoms",
@@ -52,43 +51,26 @@ class TestFormatXYZComment:
             ),
             ("geometry", None, 0, 1, None, "charge=0 spin=1"),
             ("atoms", {}, None, None, None, "FAMEX structure"),
-            (
-                "atoms",
-                {"charge": 0, "spin": 1},
-                2,
-                3,
-                None,
-                "charge=2 spin=3",
-            ),  # Attributes override
-        ],
-        ids=[
-            "atoms_basic",
-            "atoms_with_energy",
-            "geometry",
-            "atoms_no_metadata",
-            "atoms_attr_override",
-        ],
-    )
-    def test_format_variations(self, obj_type, info, charge_attr, mult_attr, energy, expected):
-        if obj_type == "atoms":
-            obj = Atoms("H2")
-            if info:
-                obj.info = info
-            if charge_attr is not None:
-                obj.charge = charge_attr
-            if mult_attr is not None:
-                obj.mult = mult_attr
-        else:
-            obj = Geometry(
-                ["H", "H"],
-                positions=[[0, 0, 0], [0, 0, 0.74]],
-                charge=charge_attr or 0,
-                mult=mult_attr or 1,
-            )
-
-        kwargs = {"energy": energy} if energy is not None else {}
-        result = format_xyz_comment(obj, **kwargs)
-        assert result == expected
+            ("atoms", {"charge": 0, "spin": 1}, 2, 3, None, "charge=2 spin=3"),
+        ]
+        for obj_type, info, charge_attr, mult_attr, energy, expected in cases:
+            if obj_type == "atoms":
+                obj: Atoms = Atoms("H2")
+                if info:
+                    obj.info = info
+                if charge_attr is not None:
+                    obj.charge = charge_attr  # type: ignore[attr-defined]
+                if mult_attr is not None:
+                    obj.mult = mult_attr  # type: ignore[attr-defined]
+            else:
+                obj = Geometry(
+                    ["H", "H"],
+                    positions=[[0, 0, 0], [0, 0, 0.74]],
+                    charge=charge_attr or 0,
+                    mult=mult_attr or 1,
+                )
+            kwargs = {"energy": energy} if energy is not None else {}
+            assert format_xyz_comment(obj, **kwargs) == expected
 
 
 class TestValidateXYZStructure:
@@ -297,59 +279,39 @@ class TestXYZRoundTrip:
 
         from famex.core.charge_spin import extract_charge_spin_from_atoms
 
-        # Structured extxyz charge/spin headers must not be clobbered by comment="...".
-        xyz_path = tmp_path / "header_wins.xyz"
-        xyz_path.write_text(
-            '2\nProperties=species:S:1:pos:R:3 charge=0 spin=1 comment="charge=-1 spin=2"\n'
-            "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
-            encoding="utf-8",
-        )
-        loaded = read_xyz_with_metadata(xyz_path)
-        assert isinstance(loaded, Geometry)
-        assert (loaded.charge, loaded.mult) == (0, 1)
-        assert (loaded.info["charge"], loaded.info["spin"]) == (0, 1)
-
-        # When extxyz omits charge/spin headers, comment="..." is parsed (including spin=0).
-        fallback_path = tmp_path / "comment_fallback.xyz"
-        fallback_path.write_text(
-            '2\nProperties=species:S:1:pos:R:3 comment="charge=-1 spin=2"\n'
-            "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
-            encoding="utf-8",
-        )
-        loaded_fb = read_xyz_with_metadata(fallback_path)
-        assert isinstance(loaded_fb, Geometry)
-        assert (loaded_fb.charge, loaded_fb.mult) == (-1, 2)
-
-        spin0_path = tmp_path / "comment_spin0.xyz"
-        spin0_path.write_text(
-            '2\nProperties=species:S:1:pos:R:3 charge=0 comment="spin=0"\n'
-            "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
-            encoding="utf-8",
-        )
-        loaded_zero = read_xyz_with_metadata(spin0_path)
-        assert isinstance(loaded_zero, Geometry)
-        assert loaded_zero._mult_explicit is False
-        assert extract_charge_spin_from_atoms(loaded_zero) == (0, 0)
+        # Extxyz header precedence vs comment="..." fallback (including spin=0).
+        for name, header, expected_cm, check_spin0 in (
+            ("header_wins.xyz", 'charge=0 spin=1 comment="charge=-1 spin=2"', (0, 1), False),
+            ("comment_fallback.xyz", 'comment="charge=-1 spin=2"', (-1, 2), False),
+            ("comment_spin0.xyz", 'charge=0 comment="spin=0"', (0, 0), True),
+        ):
+            p = tmp_path / name
+            p.write_text(
+                f"2\nProperties=species:S:1:pos:R:3 {header}\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+                encoding="utf-8",
+            )
+            loaded = read_xyz_with_metadata(p)
+            assert isinstance(loaded, Geometry)
+            if check_spin0:
+                assert loaded._mult_explicit is False
+                assert extract_charge_spin_from_atoms(loaded) == expected_cm
+            else:
+                assert (loaded.charge, loaded.mult) == expected_cm
+                assert (loaded.info["charge"], loaded.info["spin"]) == expected_cm
 
         # write_xyz_with_metadata refreshes stale arrays["forces"] from _forces / cached calc.
-        geom = Geometry(["H", "H"], positions=[[0, 0, 0], [0, 0, 0.74]])
-        geom.arrays["forces"] = np.full((2, 3), 9.0)
         fresh = np.array([[0.1, -0.2, 0.3], [-0.1, 0.2, -0.3]])
+        geom = Geometry(["H", "H"], positions=[[0, 0, 0], [0, 0, 0.74]])
         geom._forces = fresh.copy()
-        out_f = tmp_path / "refreshed_forces.xyz"
-        write_xyz_with_metadata(geom, out_f)
-        reloaded = read_xyz_with_metadata(out_f)
-        assert isinstance(reloaded, Geometry) and reloaded._forces is not None
-        np.testing.assert_allclose(reloaded._forces, fresh, atol=1e-8)
-
         atoms_spc = h2_atoms(axis="z")
-        atoms_spc.arrays["forces"] = np.full((2, 3), 9.0)
         atoms_spc.calc = SinglePointCalculator(atoms_spc, energy=-1.0, forces=fresh)
-        out_spc = tmp_path / "refreshed_spc_forces.xyz"
-        write_xyz_with_metadata(atoms_spc, out_spc)
-        reloaded_spc = read_xyz_with_metadata(out_spc)
-        assert isinstance(reloaded_spc, Geometry) and reloaded_spc._forces is not None
-        np.testing.assert_allclose(reloaded_spc._forces, fresh, atol=1e-8)
+        for name, obj in (("refreshed_forces.xyz", geom), ("refreshed_spc_forces.xyz", atoms_spc)):
+            obj.arrays["forces"] = np.full((2, 3), 9.0)
+            out_f = tmp_path / name
+            write_xyz_with_metadata(obj, out_f)
+            reloaded = read_xyz_with_metadata(out_f)
+            assert isinstance(reloaded, Geometry) and reloaded._forces is not None
+            np.testing.assert_allclose(reloaded._forces, fresh, atol=1e-8)
 
 
 def test_xyz_write_never_triggers_live_calculator_evaluation(tmp_path: Path) -> None:

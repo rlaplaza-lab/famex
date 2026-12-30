@@ -8,7 +8,11 @@ from typing import Any, cast
 
 from ase import Atoms
 
-from famex.analysis.symmetry import unwrap_symmetry_calculator
+from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
+from famex.analysis.symmetry import (
+    molecular_symmetry_from_calculator,
+    unwrap_symmetry_calculator,
+)
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.charge_spin import copy_atoms_preserving_charge_spin
@@ -17,34 +21,151 @@ from famex.io.path_manager import PathManager
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_OPT_STEPS,
+    HESSIAN_OPTIMIZERS,
+    TRUST_MINIMA_HESSIAN_OPTIMIZERS,
+    TRUST_REGION_TS_OPTIMIZERS,
     canonicalize_optimizer_name,
+    is_sella_optimizer,
+    resolve_trust_mode,
+    resolve_trust_radii,
 )
 from famex.strategies.helpers import (
     StationaryPointTarget,
     attach_frequency_fields,
     attach_step_recorder,
-    build_optimizer_kwargs,
-    can_use_batched_lbfgs,
+    create_local_optimizer,
     finalize_ts_frequency_result,
     get_convergence_status,
-    get_local_optimizer_class,
     get_step_count,
     optimizer_context,
     profiler_section,
     resolve_and_validate_minima_optimizer,
     resolve_and_validate_ts_setup,
-    resolve_cleanup_frequencies,
-    resolve_require_ts,
-    resolve_temperature,
-    resolve_verbose,
     run_frequency_analysis_for_atoms,
     validate_ts_structure,
 )
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import require_int_at_least, require_positive_float
+from famex.utils.validation import (
+    require_int_at_least,
+    require_positive_float,
+    resolve_optional_param,
+)
 
 logger = get_famex_logger(__name__)
+
+_CLEANUP_FREQUENCY_CONFIG_KEYS: tuple[str, ...] = (
+    "cleanup_frequency_optimizer",
+    "cleanup_frequency_max_attempts",
+    "cleanup_frequency_steps",
+)
+
+
+def build_optimizer_kwargs(
+    optimizer_name: str,
+    explorer: Any,
+    *,
+    target: StationaryPointTarget = "minima",
+    initial_hessian: Any = None,
+    include_explorer_hessian: bool = True,
+) -> dict[str, Any]:
+    """Build default keyword arguments for local minima or TS optimizers."""
+    is_ts = target == "ts"
+    raw_kwargs = (
+        getattr(explorer, "ts_kwargs", {}) if is_ts else getattr(explorer, "optimizer_kwargs", {})
+    )
+    opt_kwargs = dict(raw_kwargs or {})
+    if is_ts:
+        opt_kwargs.pop("require_ts", None)
+    for key in _CLEANUP_FREQUENCY_CONFIG_KEYS:
+        opt_kwargs.pop(key, None)
+
+    canon = canonicalize_optimizer_name(optimizer_name)
+    if is_sella_optimizer(canon):
+        opt_kwargs.setdefault("order", 1 if is_ts else 0)
+        opt_kwargs.pop("hessian_method", None)
+    elif (is_ts and canon in TRUST_REGION_TS_OPTIMIZERS) or (
+        not is_ts and canon in TRUST_MINIMA_HESSIAN_OPTIMIZERS
+    ):
+        opt_kwargs.setdefault("hessian_method", "auto")
+        opt_kwargs.setdefault("hessian_update_freq", 1)
+        if canon == "rfo":
+            opt_kwargs.pop("ts_search", None)
+        else:
+            opt_kwargs.setdefault("use_bfgs_update", False)
+            opt_kwargs["ts_search"] = is_ts
+        if is_ts or canon in {"trust-krylov", "trust-ncg", "trust-exact"}:
+            mode = resolve_trust_mode(canon, ts_search=is_ts)
+            trust, max_trust = resolve_trust_radii(
+                mode,
+                opt_kwargs.get("trust_radius"),
+                opt_kwargs.get("max_trust_radius"),
+                min_trust_radius=opt_kwargs.get("min_trust_radius"),
+            )
+            opt_kwargs["trust_radius"] = trust
+            opt_kwargs["max_trust_radius"] = max_trust
+
+    hessian_set = TRUST_REGION_TS_OPTIMIZERS if is_ts else TRUST_MINIMA_HESSIAN_OPTIMIZERS
+    if getattr(explorer, "force_finite_diff_hessian", False) and canon in hessian_set:
+        opt_kwargs["hessian_method"] = "finite_differences"
+
+    if canon in HESSIAN_OPTIMIZERS:
+        if initial_hessian is not None:
+            opt_kwargs["initial_hessian"] = initial_hessian
+        elif include_explorer_hessian:
+            explorer_h = getattr(explorer, "initial_hessian", None)
+            if explorer_h is not None:
+                opt_kwargs.setdefault("initial_hessian", explorer_h)
+        else:
+            opt_kwargs.pop("initial_hessian", None)
+    else:
+        dropped = opt_kwargs.pop("initial_hessian", None)
+        if (
+            dropped is not None
+            or initial_hessian is not None
+            or (include_explorer_hessian and getattr(explorer, "initial_hessian", None) is not None)
+        ):
+            logger.warning(
+                "Ignoring initial_hessian: optimizer '%s' does not support an initial Hessian.",
+                canon,
+            )
+
+    return opt_kwargs
+
+
+def can_use_batched_lbfgs(
+    explorer: Any,
+    atoms_seq: Sequence[Atoms],
+    *,
+    local_optimizer_name: str = "lbfgs",
+    record_history: bool = False,
+    cleanup_frequencies: bool = False,
+    initial_hessian: Any = None,
+    use_manager_symmetry: bool = True,
+    use_explorer_optimizer_kwargs: bool = True,
+) -> bool:
+    """Return True only when TorchSim batched LBFGS matches serial semantics."""
+    resolved_opt = canonicalize_optimizer_name(local_optimizer_name, target="minima")
+    if resolved_opt != "lbfgs" or record_history or cleanup_frequencies:
+        return False
+    if use_manager_symmetry:
+        explorer_sym = getattr(explorer, "molecular_symmetry", None)
+        if explorer_sym is not None and getattr(explorer_sym, "should_project", False):
+            return False
+    if any(
+        (sym := molecular_symmetry_from_calculator(a.calc)) is not None and sym.should_project
+        for a in atoms_seq
+        if a.calc is not None
+    ):
+        return False
+    if any(atoms.constraints for atoms in atoms_seq) or getattr(explorer, "constraints", None):
+        return False
+    if not use_explorer_optimizer_kwargs:
+        return True
+    opt_kwargs = build_optimizer_kwargs(
+        resolved_opt, explorer, target="minima", initial_hessian=initial_hessian
+    )
+    return not (set(opt_kwargs) - {"verbose", "profiler"})
 
 
 @dataclass(frozen=True)
@@ -92,6 +213,12 @@ def run_local_optimization_pass(
         stationary_point_target=config.stationary_point_target,
     ) or (is_ts and config.validate_ts)
 
+    def _copy_reusing_calc(atoms: Atoms) -> Atoms:
+        copied = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
+        if not config.use_manager_symmetry and copied.calc is not None:
+            copied.calc = unwrap_symmetry_calculator(copied.calc)
+        return copied
+
     prepared: list[Atoms] | None = None
     if (
         not is_ts
@@ -107,27 +234,21 @@ def run_local_optimization_pass(
             use_explorer_optimizer_kwargs=config.use_explorer_optimizer_kwargs,
         )
     ):
-        if config.reuse_existing_calculator:
-            prepared = [copy_atoms_preserving_charge_spin(a, copy_calc=True) for a in atoms_list]
-            if not config.use_manager_symmetry:
-                for img in prepared:
-                    if img.calc is not None:
-                        img.calc = unwrap_symmetry_calculator(img.calc)
-            missing = [img for img in prepared if img.calc is None]
-            if missing:
-                with profiler_section(strategy.profiler, "calculator_setup"):
-                    PathManager.attach_calculators(
-                        strategy.explorer,
-                        missing,
-                        needs_hessian=needs_hessian,
-                        use_manager_symmetry=config.use_manager_symmetry,
-                    )
-        else:
-            prepared = [a.copy() for a in atoms_list]
+        prepared = (
+            [_copy_reusing_calc(a) for a in atoms_list]
+            if config.reuse_existing_calculator
+            else [a.copy() for a in atoms_list]
+        )
+        missing = (
+            [img for img in prepared if img.calc is None]
+            if config.reuse_existing_calculator
+            else prepared
+        )
+        if missing:
             with profiler_section(strategy.profiler, "calculator_setup"):
                 PathManager.attach_calculators(
                     strategy.explorer,
-                    prepared,
+                    missing,
                     needs_hessian=needs_hessian,
                     use_manager_symmetry=config.use_manager_symmetry,
                 )
@@ -147,20 +268,24 @@ def run_local_optimization_pass(
                 strategy.profiler.increment_call("optimizer_steps", sum(step_counts_b))
             return list(batched_atoms), list(step_counts_b), conv_flags, []
 
-    opt_class = get_local_optimizer_class(resolved_optimizer)
-    if not config.use_explorer_optimizer_kwargs:
-        opt_kwargs_base: dict[str, Any] = {}
-    else:
-        opt_kwargs_base = build_optimizer_kwargs(
+    opt_kwargs_base = (
+        build_optimizer_kwargs(
             resolved_optimizer,
             strategy.explorer,
-            target=("ts" if is_ts else "minima"),
+            target=config.stationary_point_target,
             initial_hessian=(config.initial_hessian if len(atoms_list) == 1 else None),
             include_explorer_hessian=(config.include_explorer_hessian and len(atoms_list) == 1),
         )
-    opt_kwargs_base.setdefault("verbose", config.verbose)
-    if strategy.profiler is not None:
-        opt_kwargs_base["profiler"] = strategy.profiler
+        if config.use_explorer_optimizer_kwargs
+        else {}
+    )
+    opt_verbose = opt_kwargs_base.pop("verbose", config.verbose)
+    opt_profiler = (
+        strategy.profiler
+        if strategy.profiler is not None
+        else opt_kwargs_base.pop("profiler", None)
+    )
+    opt_kwargs_base.pop("profiler", None)
 
     results: list[Atoms] = []
     step_counts: list[int | None] = []
@@ -171,25 +296,25 @@ def run_local_optimization_pass(
         if prepared is not None:
             atoms_copy = prepared[image_index]
         elif config.reuse_existing_calculator and atoms.calc is not None:
-            atoms_copy = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
-            if not config.use_manager_symmetry and atoms_copy.calc is not None:
-                atoms_copy.calc = unwrap_symmetry_calculator(atoms_copy.calc)
+            atoms_copy = _copy_reusing_calc(atoms)
             strategy.explorer.apply_constraints(atoms_copy)
         else:
             atoms_copy = atoms.copy()
             with profiler_section(strategy.profiler, "calculator_setup"):
-                if config.use_manager_symmetry:
-                    strategy.explorer._create_and_attach_calculator(
-                        atoms_copy, needs_hessian=needs_hessian
-                    )
-                else:
-                    strategy.explorer._create_and_attach_calculator(
-                        atoms_copy, needs_hessian=needs_hessian, use_manager_symmetry=False
-                    )
+                calc_kw = {} if config.use_manager_symmetry else {"use_manager_symmetry": False}
+                strategy.explorer._create_and_attach_calculator(
+                    atoms_copy, needs_hessian=needs_hessian, **calc_kw
+                )
                 strategy.explorer.apply_constraints(atoms_copy)
 
-        opt_kwargs = dict(opt_kwargs_base)
-        opt = opt_class(atoms_copy, **opt_kwargs)
+        opt = create_local_optimizer(
+            resolved_optimizer,
+            atoms_copy,
+            target=config.stationary_point_target,
+            verbose=opt_verbose,
+            profiler=opt_profiler,
+            **dict(opt_kwargs_base),
+        )
         if config.record_history:
             attach_step_recorder(
                 opt,
@@ -208,7 +333,7 @@ def run_local_optimization_pass(
                 "Hessian computed %s time(s) over %s steps (update_freq=%s)",
                 opt.hessian_calls,
                 steps_taken,
-                opt_kwargs.get("hessian_update_freq", "default"),
+                opt_kwargs_base.get("hessian_update_freq", "default"),
             )
         if strategy.profiler is not None and steps_taken is not None:
             strategy.profiler.increment_call("optimizer_steps", steps_taken)
@@ -265,17 +390,16 @@ def _run_post_optimization_frequencies(
         return frequency_results, cleanup_summaries
 
     if config.calculate_frequencies:
-        frequency_results = []
         with profiler_section(strategy.profiler, "frequency_analysis"):
-            for atoms_item in results:
-                frequency_results.append(
-                    run_frequency_analysis_for_atoms(
-                        atoms_item,
-                        strategy.explorer,
-                        temperature=config.temperature,
-                        save_hessian=False,
-                    )
+            frequency_results = [
+                run_frequency_analysis_for_atoms(
+                    atoms_item,
+                    strategy.explorer,
+                    temperature=config.temperature,
+                    save_hessian=False,
                 )
+                for atoms_item in results
+            ]
         return frequency_results, [None] * len(results)
 
     return [None] * len(results), [None] * len(results)
@@ -294,10 +418,9 @@ def _assemble_local_optimization_result(
     cleanup_summaries: list[dict[str, Any] | None],
     result_key_name: str,
 ) -> dict[str, Any]:
-    recorded: dict[str, list[Atoms]] = {}
-    if optimization_trajectory:
-        recorded["optimization_trajectory"] = optimization_trajectory
-
+    recorded = (
+        {"optimization_trajectory": optimization_trajectory} if optimization_trajectory else {}
+    )
     collapse = single_input and bool(results)
 
     def _pack(values: list[Any]) -> Any:
@@ -375,7 +498,7 @@ def run_local_optimization_common(
     )
 
     validation_results: list[dict[str, Any] | None] = [None] * len(results)
-    if config.stationary_point_target == "ts":
+    if config.stationary_point_target == "ts" and (config.validate_ts or config.require_ts):
         validate_direct = config.validate_ts and not (
             config.calculate_frequencies or config.cleanup_frequencies or config.require_ts
         )
@@ -443,6 +566,25 @@ def _run_local_strategy(
             run_extra.get("local_optimizer_name"), context="minima optimization"
         )
     )
+    resolved_verbose = int(
+        getattr(strategy.explorer, "verbose", 1)
+        if run_extra.get("verbose") is None
+        else run_extra["verbose"]
+    )
+    resolved_cleanup = bool(
+        getattr(strategy.explorer, "cleanup_frequencies", False)
+        if cleanup_frequencies is None
+        else cleanup_frequencies
+    )
+    resolved_require_ts = (
+        bool(
+            (getattr(strategy.explorer, "ts_kwargs", None) or {}).get("require_ts", False)
+            if require_ts is None
+            else require_ts
+        )
+        if is_ts
+        else False
+    )
     return run_local_optimization_common(
         strategy,
         atoms_list,
@@ -450,14 +592,19 @@ def _run_local_strategy(
             fmax=require_positive_float("fmax", fmax),
             steps=require_int_at_least("steps", steps, 0),
             local_optimizer_name=local_opt,
-            verbose=resolve_verbose(run_extra, strategy.explorer),
+            verbose=resolved_verbose,
             calculate_frequencies=calculate_frequencies,
-            temperature=resolve_temperature(run_extra),
-            stationary_point_target="ts" if is_ts else "minima",
-            cleanup_frequencies=resolve_cleanup_frequencies(cleanup_frequencies, strategy.explorer),
+            temperature=resolve_optional_param(
+                run_extra.get("temperature"),
+                STANDARD_TEMPERATURE_K,
+                require_positive_float,
+                "temperature",
+            ),
+            stationary_point_target=target,
+            cleanup_frequencies=resolved_cleanup,
             record_history=bool(run_extra.get("record_history", False)),
             validate_ts=validate_ts if is_ts else False,
-            require_ts=resolve_require_ts(require_ts, strategy.explorer) if is_ts else False,
+            require_ts=resolved_require_ts,
             initial_hessian=run_extra.get("initial_hessian"),
             use_explorer_optimizer_kwargs=use_explorer_optimizer_kwargs,
             include_explorer_hessian=include_explorer_hessian,
@@ -548,6 +695,8 @@ __all__ = [
     "LocalMinimaStrategy",
     "LocalOptimizationConfig",
     "LocalTSStrategy",
+    "build_optimizer_kwargs",
+    "can_use_batched_lbfgs",
     "run_local_optimization_common",
     "run_local_optimization_pass",
 ]

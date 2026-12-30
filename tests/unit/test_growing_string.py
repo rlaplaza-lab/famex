@@ -143,12 +143,13 @@ class TestGrowingStringGeometry:
         gsm.left_string, gsm.right_string = [left], [right, mid]
         gsm._set_images_from_strings()
 
-        stale_rf = gsm.rf_ind
-        gsm.left_string.append(gsm.get_new_image(gsm.lf_ind))
+        stale_rf = len(gsm.left_string)
+        gsm.left_string.append(gsm.get_new_image(len(gsm.left_string) - 1))
         gsm._set_images_from_strings()
-        assert gsm.rf_ind == stale_rf + 1
+        rf_ind = len(gsm.left_string)
+        assert rf_ind == stale_rf + 1
         assert float(gsm.get_new_image(stale_rf).positions[0, 0]) < float(
-            gsm.get_new_image(gsm.rf_ind).positions[0, 0]
+            gsm.get_new_image(rf_ind).positions[0, 0]
         )
 
         # Right frontier moves away from product toward left frontier
@@ -159,9 +160,9 @@ class TestGrowingStringGeometry:
         gsm2._set_images_from_strings()
         for side in ("left", "right", "right"):
             if side == "left":
-                gsm2.left_string.append(gsm2.get_new_image(gsm2.lf_ind))
+                gsm2.left_string.append(gsm2.get_new_image(len(gsm2.left_string) - 1))
             else:
-                gsm2.right_string.append(gsm2.get_new_image(gsm2.rf_ind))
+                gsm2.right_string.append(gsm2.get_new_image(len(gsm2.left_string)))
             gsm2._set_images_from_strings()
         first_right, newest, prod_node = (
             gsm2.right_string[1],
@@ -171,7 +172,7 @@ class TestGrowingStringGeometry:
         assert np.linalg.norm(newest.positions - prod_node.positions) > np.linalg.norm(
             first_right.positions - prod_node.positions
         )
-        assert gsm2.images[gsm2.rf_ind] is newest
+        assert gsm2.images[len(gsm2.left_string)] is newest
 
     def test_interior_tangent_blends_chords_and_reparam_anchors_product(self):
         gsm = _bare_string()
@@ -265,7 +266,7 @@ class TestGrowingStringGeometry:
             np.array([[0.0, 0.0, 0.0]]),
         ]
         gsm.reparametrize(perp_thresh=0.05, reparam_every=10, reparam_every_full=10)
-        assert gsm.left_size == 3 and gsm.right_size == 2
+        assert len(gsm.left_string) == 3 and len(gsm.right_string) == 2
 
     def test_perpendicular_deactivates_node_when_step_shrinks_below_min(self):
         class _AlwaysIncreasingEnergyCalc(Calculator):
@@ -311,7 +312,7 @@ class TestGrowingStringGeometry:
                 strategy,
                 "optimize_perpendicular",
                 side_effect=lambda fmax, max_steps=20: (
-                    perp_full.append(strategy.fully_grown),
+                    perp_full.append(len(strategy.images) >= strategy.max_nodes),
                     orig_opt(fmax, max_steps=max_steps),
                 )[1],
             ),
@@ -319,7 +320,7 @@ class TestGrowingStringGeometry:
                 strategy,
                 "reparam_cart",
                 side_effect=lambda desired: (
-                    reparam_full.append(strategy.fully_grown),
+                    reparam_full.append(len(strategy.images) >= strategy.max_nodes),
                     orig_rep(desired),
                 )[1],
             ),
@@ -376,7 +377,7 @@ class TestGrowingStringGeometry:
             imgs[idx].calc = QuadraticCalculator(k=e_val + 0.1)
         gs.left_string, gs.right_string = [imgs[0], imgs[1], imgs[2]], [imgs[4], imgs[3]]
         gs._set_images_from_strings()
-        assert gs.fully_grown is True
+        assert len(gs.images) >= gs.max_nodes
 
         t2 = gs.get_tangent(2)
         assert (

@@ -22,11 +22,7 @@ from famex.optimizers.constants import (
 )
 from famex.utils.hessian_ops import mode_atom_indices
 from famex.utils.logging import get_famex_logger
-from famex.utils.path_security import (
-    PathSecurityError,
-    validate_filename_token,
-    validate_output_path,
-)
+from famex.utils.path_security import validate_filename_token, validate_output_path
 from famex.utils.validation import (
     require_int_at_least,
     require_positive_float,
@@ -47,11 +43,6 @@ __all__ = [
 class PreparedVibrationalModes(NamedTuple):
     """Validated vibrational mode metadata and precomputed scaled displacements."""
 
-    frequencies: np.ndarray
-    normal_modes: np.ndarray
-    selected: list[int]
-    atom_indices: list[int]
-    amplitude: float
     nframes: int
     filename_prefix: str
     modes: list[tuple[int, float, np.ndarray | None]]
@@ -64,17 +55,6 @@ def modes_output_dir(output_path: str | Path) -> Path:
     """
     path = Path(output_path)
     return path.with_name(f"{path.stem}_modes")
-
-
-def _validate_filename_prefix(filename_prefix: str) -> str:
-    if not isinstance(filename_prefix, str):
-        raise ValueError("filename_prefix must be a string")
-    if not filename_prefix:
-        return ""
-    try:
-        return validate_filename_token(filename_prefix, name="filename_prefix", allow_dots=True)
-    except PathSecurityError as exc:
-        raise ValueError(f"Unsafe filename_prefix: {filename_prefix!r}") from exc
 
 
 def prepare_vibrational_modes(
@@ -93,7 +73,9 @@ def prepare_vibrational_modes(
     if which not in ("all", "imaginary"):
         msg = f"which must be 'all' or 'imaginary', got {which!r}"
         raise ValueError(msg)
-    resolved_prefix = _validate_filename_prefix(filename_prefix)
+    resolved_prefix = validate_filename_token(
+        filename_prefix, name="filename_prefix", allow_empty=True, allow_dots=True
+    )
 
     frequencies, normal_modes = _frequencies_and_modes(frequency_result)
     selected = _select_mode_indices(frequencies, which, mode_indices)
@@ -116,15 +98,9 @@ def prepare_vibrational_modes(
             resolved_amplitude,
             column,
             frozen_mask=frozen_mask,
-            validate_indices=False,
         )
         prepared_modes.append((column, frequency, direction))
     return PreparedVibrationalModes(
-        frequencies=frequencies,
-        normal_modes=normal_modes,
-        selected=selected,
-        atom_indices=atom_indices,
-        amplitude=resolved_amplitude,
         nframes=resolved_nframes,
         filename_prefix=resolved_prefix,
         modes=prepared_modes,
@@ -133,7 +109,7 @@ def prepare_vibrational_modes(
 
 def write_vibrational_modes(
     atoms: Atoms,
-    frequency_result: dict[str, Any],
+    frequency_result: dict[str, Any] | None,
     output_dir: str | Path,
     *,
     which: str = "all",
@@ -144,10 +120,12 @@ def write_vibrational_modes(
     prepared: PreparedVibrationalModes | None = None,
 ) -> list[str]:
     """Write one multi-frame XYZ animation per selected vibrational mode."""
-    resolved = (
-        prepared
-        if prepared is not None
-        else prepare_vibrational_modes(
+    if prepared is not None:
+        resolved = prepared
+    else:
+        if frequency_result is None:
+            raise ValueError("frequency_result is required when prepared is not provided")
+        resolved = prepare_vibrational_modes(
             atoms,
             frequency_result,
             which=which,
@@ -156,7 +134,6 @@ def write_vibrational_modes(
             nframes=nframes,
             filename_prefix=filename_prefix,
         )
-    )
 
     destination = validate_output_path(Path(output_dir))
     written: list[str] = []
@@ -242,13 +219,10 @@ def _scaled_mode(
     amplitude: float,
     mode_index: int,
     *,
-    fixed: np.ndarray | None = None,
     frozen_mask: np.ndarray | None = None,
-    validate_indices: bool = True,
 ) -> np.ndarray | None:
     """Return an ``(n_atoms, 3)`` displacement scaled to ``amplitude``, or ``None`` if frozen-only."""
-    if validate_indices:
-        atom_indices = validate_unique_index_list(atom_indices, n_atoms, name="atom_indices")
+    atom_indices = validate_unique_index_list(atom_indices, n_atoms, name="atom_indices")
     local = np.asarray(mode_column, dtype=float).reshape(len(atom_indices), 3)
     if not np.all(np.isfinite(local)):
         msg = f"Mode {mode_index} contains non-finite displacements"
@@ -264,8 +238,6 @@ def _scaled_mode(
 
     if frozen_mask is not None and frozen_mask.size:
         displacement[frozen_mask] = 0.0
-    if fixed is not None and fixed.size:
-        displacement[fixed] = 0.0
 
     max_length = float(np.linalg.norm(displacement, axis=1).max())
     if max_length == 0.0:

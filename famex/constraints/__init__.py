@@ -24,6 +24,7 @@ from famex.constraints.constraints import (
     parse_constraints,
     project_holonomic_perpendicular_force,
     project_holonomic_tangent,
+    remap_constraints,
     remap_fix_internals,
     remap_index_attr,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "parse_constraints",
     "project_holonomic_perpendicular_force",
     "project_holonomic_tangent",
+    "remap_constraints",
     "remap_fix_internals",
     "remap_index_attr",
 ]

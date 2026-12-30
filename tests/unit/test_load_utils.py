@@ -9,19 +9,10 @@ import pytest
 
 from famex.core.exceptions import ConfigurationError, DependencyError
 from famex.potentials._load_utils import (
-    callable_parameters,
     load_backend_calculator,
     run_with_oom_release,
     unpack_batch_energy_forces,
 )
-
-
-def test_callable_parameters_valid_and_uninspectable() -> None:
-    def _fn(a: int, b: str = "x") -> None:
-        _ = (a, b)
-
-    assert set(callable_parameters(_fn)) == {"a", "b"}
-    assert callable_parameters(12345) == {}
 
 
 def test_run_with_oom_release_branches() -> None:

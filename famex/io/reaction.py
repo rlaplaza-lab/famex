@@ -4,25 +4,22 @@ from __future__ import annotations
 
 import copy
 import math
+import operator
+import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms, FixCartesian, FixCom, FixInternals, Hookean
 from ase.data import covalent_radii, vdw_radii
 from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
 from famex.backends.constants import DEFAULT_EMBEDDER
-from famex.constraints import (
-    clone_constraint,
-    copy_managed_constraint_attrs,
-    remap_fix_internals,
-    remap_index_attr,
-)
+from famex.constraints import remap_constraints
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
@@ -36,14 +33,14 @@ from famex.io.geometry import (
     read_geometry,
     serialize_bonds,
 )
-from famex.io.reaction_smiles import (
-    forbid_reaction_smiles_single_loader,
-    forbid_reaction_smiles_with_product,
-    split_reaction_smiles,
-)
 from famex.utils.logging import get_famex_logger
 from famex.utils.path_security import safe_is_file
-from famex.utils.validation import bond_key, optional_int, require_non_periodic
+from famex.utils.validation import (
+    bond_key,
+    optional_int,
+    require_finite_positions,
+    require_non_periodic,
+)
 
 logger = get_famex_logger(__name__)
 
@@ -73,14 +70,44 @@ _GEOM_SUFFIXES = frozenset(
     }
 )
 
+_NON_DATIVE_ARROW_RE = re.compile(r"(?<!-)>(?!>)")
+_MULTI_ARG_REACTION_SMILES_MSG = (
+    "Reaction SMILES (R>>P) must be a single string; do not pass '>>' or '>' on either "
+    "side when reactant and product are given separately"
+)
+_HANDLED_INFO_KEYS: frozenset[str] = frozenset(
+    {
+        "charge",
+        "spin",
+        "mult",
+        "multiplicity",
+        "bonds",
+        "atom_map",
+        "energy",
+        "potential_energy",
+        "forces",
+        "smiles",
+        "comment",
+        "embedder",
+        "assembled_from_fragments",
+        "pubchem_cid",
+        "pubchem_title",
+        "source",
+        "coordinates",
+    }
+)
+_STANDARD_ARRAYS: frozenset[str] = frozenset({"numbers", "positions", "masses"})
+
 __all__ = [
     "COVALENT_SCALE",
     "concatenate_fragments",
     "covalent_radius_for_z",
+    "forbid_multi_arg_reaction_smiles",
     "formula",
     "fragment_vdw_gap",
     "get_atom_map",
     "get_bonds",
+    "is_reaction_smiles",
     "load_atoms_from_path",
     "load_complex",
     "load_reaction_endpoints",
@@ -91,6 +118,42 @@ __all__ = [
     "split_fragment_token",
     "split_reaction_smiles",
 ]
+
+
+def is_reaction_smiles(text: str) -> bool:
+    """Return True if ``text`` contains reaction-SMILES arrow syntax (``>>`` or non-dative ``>``)."""
+    stripped = text.strip()
+    return ">>" in stripped or bool(_NON_DATIVE_ARROW_RE.search(stripped))
+
+
+def split_reaction_smiles(text: str) -> tuple[str, str] | None:
+    """Split ``reactant>>product`` into the two sides, or return ``None``."""
+    stripped = text.strip()
+    if ">>" not in stripped:
+        if _NON_DATIVE_ARROW_RE.search(stripped):
+            raise ValueError(
+                f"Reaction SMILES {text!r} uses '>' agent/reagent syntax; "
+                "use 'reactant>>product' without middle agents"
+            )
+        return None
+    left, _, right = stripped.partition(">>")
+    reactant = left.strip()
+    product = right.strip()
+    if not reactant or not product:
+        raise ValueError(f"Reaction SMILES {text!r} must have non-empty reactant and product sides")
+    if (
+        ">>" in product
+        or _NON_DATIVE_ARROW_RE.search(reactant)
+        or _NON_DATIVE_ARROW_RE.search(product)
+    ):
+        raise ValueError(f"Reaction SMILES {text!r} must contain exactly one '>>' separator")
+    return reactant, product
+
+
+def forbid_multi_arg_reaction_smiles(tokens: Sequence[str]) -> None:
+    """Reject reaction SMILES inside a multi-argument structure sequence."""
+    if len(tokens) > 1 and any(is_reaction_smiles(text) for text in tokens):
+        raise ValueError(_MULTI_ARG_REACTION_SMILES_MSG)
 
 
 def load_atoms_from_path(path: str | Path) -> Atoms:
@@ -127,7 +190,11 @@ def load_structure_or_smiles(
     if pubchem.is_pubchem_query(stripped):
         return pubchem.fetch_pubchem(stripped, embedder=embedder, embed_kwargs=embed_kwargs)
 
-    forbid_reaction_smiles_single_loader(stripped)
+    if split_reaction_smiles(stripped) is not None:
+        raise ValueError(
+            f"{stripped!r} looks like a reaction SMILES (R>>P). Pass it as a single "
+            "path endpoint, or provide reactant and product separately."
+        )
     try:
         extra = dict(embed_kwargs or {})
         return cast(Atoms, smiles_to_atoms(stripped, embedder=embedder, **extra))
@@ -216,8 +283,7 @@ def perceive_bonds_from_arrays(
     """Perceive covalent bonds from raw position and atomic-number arrays."""
     pos = np.asarray(positions, dtype=float)
     nums = np.asarray(atomic_numbers, dtype=int)
-    if pos.size and not np.all(np.isfinite(pos)):
-        raise ValueError("Positions contain non-finite coordinates")
+    require_finite_positions(pos, "Positions")
     if len(nums) < 2:
         return []
     radii = np.asarray([covalent_radius_for_z(int(z), dummy_zero=True) for z in nums], dtype=float)
@@ -324,47 +390,13 @@ def _combine_fragment_charge_and_spin(
     return total_charge, None, any_charge_explicit, False, True
 
 
-def _offset_fragment_constraints(
-    constraints: Sequence[Any], offset: int
-) -> tuple[list[Any], list[str]]:
-    """Shift atom-index constraints by ``offset``; return ``(shifted, skipped_names)``."""
-
-    def _shift(idx: int) -> int:
-        return idx + offset
-
-    shifted: list[Any] = []
-    skipped: list[str] = []
-    for constraint in constraints:
-        if isinstance(constraint, FixAtoms):
-            indices = [_shift(int(i)) for i in constraint.get_indices()]
-            shifted.append(copy_managed_constraint_attrs(constraint, FixAtoms(indices=indices)))
-        elif isinstance(constraint, FixCartesian):
-            raw_idx = getattr(constraint, "index", None)
-            mask = getattr(constraint, "mask", None)
-            if isinstance(raw_idx, (int, np.integer)):
-                new_c = FixCartesian(_shift(int(raw_idx)), mask=mask)
-            elif isinstance(raw_idx, (Sequence, np.ndarray)):
-                new_c = FixCartesian([_shift(int(i)) for i in raw_idx], mask=mask)
-            else:
-                skipped.append(type(constraint).__name__)
-                continue
-            shifted.append(copy_managed_constraint_attrs(constraint, new_c))
-        elif isinstance(constraint, FixInternals):
-            shifted.append(remap_fix_internals(constraint, _shift))
-        elif isinstance(constraint, (FixCom, Hookean)):
-            skipped.append(type(constraint).__name__)
-        else:
-            cloned = clone_constraint(constraint)
-            remapped_attr = False
-            for attr in ("indices", "index"):
-                if hasattr(cloned, attr):
-                    remap_index_attr(cloned, attr, _shift)
-                    shifted.append(cloned)
-                    remapped_attr = True
-                    break
-            if not remapped_attr:
-                skipped.append(type(constraint).__name__)
-    return shifted, skipped
+def _values_equal(first: Any, other: Any) -> bool:
+    try:
+        if isinstance(first, np.ndarray) or isinstance(other, np.ndarray):
+            return bool(np.array_equal(np.asarray(first), np.asarray(other)))
+        return bool(first == other)
+    except (TypeError, ValueError):
+        return False
 
 
 def concatenate_fragments(
@@ -446,7 +478,11 @@ def concatenate_fragments(
             have_any_map = True
             atom_map.extend(frag_map)
         if frag.constraints:
-            shifted, skipped = _offset_fragment_constraints(frag.constraints, offset)
+            shifted, skipped = remap_constraints(
+                frag.constraints,
+                partial(operator.add, offset),
+                skip_unsupported=True,
+            )
             merged_constraints.extend(shifted)
             for name in skipped:
                 if name not in skipped_constraint_types:
@@ -476,9 +512,8 @@ def concatenate_fragments(
             ", ".join(skipped_constraint_types),
         )
 
-    _standard_arrays = {"numbers", "positions", "masses"}
     all_extra_keys = sorted(
-        {k for frag in fragments for k in frag.arrays if k not in _standard_arrays}
+        {k for frag in fragments for k in frag.arrays if k not in _STANDARD_ARRAYS}
     )
     dropped_array_keys: list[str] = []
     for key in all_extra_keys:
@@ -497,32 +532,13 @@ def concatenate_fragments(
             ", ".join(dropped_array_keys),
         )
 
-    _handled_info_keys = {
-        "charge",
-        "spin",
-        "mult",
-        "multiplicity",
-        "bonds",
-        "atom_map",
-        "energy",
-        "potential_energy",
-        "forces",
-        "smiles",
-        "comment",
-        "embedder",
-        "assembled_from_fragments",
-        "pubchem_cid",
-        "pubchem_title",
-        "source",
-        "coordinates",
-    }
     custom_info_keys = sorted(
         {
             k
             for frag in fragments
             if isinstance(getattr(frag, "info", None), dict)
             for k in frag.info
-            if k not in _handled_info_keys and not str(k).startswith("_famex_")
+            if k not in _HANDLED_INFO_KEYS and not str(k).startswith("_famex_")
         }
     )
     dropped_info_keys: list[str] = []
@@ -533,19 +549,7 @@ def concatenate_fragments(
             dropped_info_keys.append(key)
             continue
         first_val = fragments[0].info[key]
-        same = True
-        for frag in fragments[1:]:
-            other_val = frag.info[key]
-            try:
-                if isinstance(first_val, np.ndarray) or isinstance(other_val, np.ndarray):
-                    same = bool(np.array_equal(np.asarray(first_val), np.asarray(other_val)))
-                else:
-                    same = bool(first_val == other_val)
-            except (TypeError, ValueError):
-                same = False
-            if not same:
-                break
-        if same:
+        if all(_values_equal(first_val, frag.info[key]) for frag in fragments[1:]):
             geom.info[key] = copy.deepcopy(first_val)
         else:
             dropped_info_keys.append(key)
@@ -625,11 +629,9 @@ def load_reaction_endpoints(
 
     if len(reactant_tokens) == 1:
         reaction = split_reaction_smiles(reactant_tokens[0])
-        forbid_reaction_smiles_with_product(
-            has_reaction_smiles=reaction is not None,
-            product_tokens=product_tokens,
-        )
         if reaction is not None:
+            if product_tokens:
+                raise ValueError("Do not combine a reaction SMILES (>>) with --product")
             reactant_tokens, product_tokens = [reaction[0]], [reaction[1]]
 
     common_kwargs: dict[str, Any] = {

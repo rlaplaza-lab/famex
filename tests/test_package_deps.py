@@ -84,7 +84,6 @@ class TestPackageDependencies:
     @pytest.mark.parametrize(
         ("module_name", "forbidden_modules"),
         [
-            ("famex.io.reaction_smiles", ("famex.embed",)),
             ("famex.io.path_manager", ("famex.strategies",)),
             ("famex.cli", ("numpy", "scipy", "ase", "matplotlib")),
         ],

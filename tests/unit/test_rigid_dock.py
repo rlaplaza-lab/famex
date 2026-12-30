@@ -24,6 +24,7 @@ from famex.potentials.mock_potential import MockCalculator
 from famex.utils.kabsch import fibonacci_sphere, kabsch_rmsd
 from tests.helpers import (
     BatchedMockCalculator,
+    ConstantForceCalculator,
     assert_central_fd_grad,
     pairwise_distances,
 )
@@ -34,6 +35,10 @@ def _water_geom(shift: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> Geometry
     g = Geometry(atoms=["O", "H", "H"], positions=pos, charge=0, mult=1)
     g.info["bonds"] = [[0, 1], [0, 2]]
     return g
+
+
+def _water_pair(dx: float = 5.0) -> Geometry:
+    return concatenate_fragments([_water_geom(), _water_geom((dx, 0.0, 0.0))])
 
 
 @functools.cache
@@ -106,7 +111,8 @@ class TestSE3KinematicsAndGradients:
         q = np.array([0.4, -0.2, 0.7, 2.2, -1.1, 0.5], dtype=np.float64)
         v = np.array([0.1, -0.2, 0.3, 0.25, -0.15, 0.1], dtype=np.float64)
         before = sys_rb.forward(q)
-        assert sys_rb.recenter_if_needed(q, v) is True
+        assert sys_rb.recenter_if_needed(q, v) is not None
+        assert sys_rb.recenter_if_needed(q, v) is None
         np.testing.assert_allclose(q, 0.0, atol=1e-12)
         np.testing.assert_allclose(sys_rb.forward(q), before, atol=1e-12)
         assert np.all(np.isfinite(v))
@@ -149,26 +155,20 @@ class TestSE3KinematicsAndGradients:
         np.testing.assert_array_equal(g_inact, np.zeros_like(inactive_pos))
 
         # Global SE(3) invariance when include_ref_tether=False & include_reactive=False delta.
-        e_with_rxn, g_with_rxn = bias.energy_grad(
-            pos, include_reactive=True, include_ref_tether=False
+        e_rxn, g_rxn = bias.energy_grad(pos, include_reactive=True, include_ref_tether=False)
+        e_no_rxn, _ = bias.energy_grad(pos, include_reactive=False, include_ref_tether=False)
+        assert e_rxn > e_no_rxn
+        pos_rot = pos @ so3_exp(np.array([0.3, -0.5, 0.7])).T + np.array([1.2, -3.4, 2.1])
+        assert bias.energy_grad(pos_rot, include_reactive=True, include_ref_tether=False)[
+            0
+        ] == pytest.approx(e_rxn, rel=1e-12, abs=1e-12)
+        assert (
+            bias.energy_grad(pos - 1e-3 * g_rxn, include_reactive=True, include_ref_tether=False)[0]
+            < e_rxn
         )
-        e_no_rxn, _g_no_rxn = bias.energy_grad(
-            pos, include_reactive=False, include_ref_tether=False
-        )
-        assert e_with_rxn > e_no_rxn
-        rot = so3_exp(np.array([0.3, -0.5, 0.7]))
-        pos_rot = pos @ rot.T + np.array([1.2, -3.4, 2.1])
-        e_rot, _ = bias.energy_grad(pos_rot, include_reactive=True, include_ref_tether=False)
-        assert e_rot == pytest.approx(e_with_rxn, rel=1e-12, abs=1e-12)
-        # Stepping along -grad into the well lowers energy.
-        e_step, _ = bias.energy_grad(
-            pos - 1e-3 * g_with_rxn, include_reactive=True, include_ref_tether=False
-        )
-        assert e_step < e_with_rxn
 
-    @pytest.mark.parametrize(
-        ("positions", "fragments", "match"),
-        [
+    def test_rigid_body_bias_and_config_validation_errors(self) -> None:
+        for positions, fragments, match in (
             (np.zeros((2, 2)), [[0], [1]], "shape"),
             (np.zeros((2, 3)), [[0, 1]], "at least 2 fragments"),
             (np.zeros((2, 3)), [[], [1]], "non-empty"),
@@ -176,44 +176,49 @@ class TestSE3KinematicsAndGradients:
             (np.zeros((2, 3)), [[0], [-1]], "out of range"),
             (np.zeros((3, 3)), [[0, 1], [1, 2]], "disjoint"),
             (np.zeros((3, 3)), [[0, 0], [1, 2]], "duplicate"),
-        ],
-    )
-    def test_rigid_body_system_validation_errors(
-        self, positions: np.ndarray, fragments: list[list[int]], match: str
-    ) -> None:
-        with pytest.raises(ValueError, match=match):
-            RigidBodySystem(positions, fragments)
+        ):
+            with pytest.raises(ValueError, match=match):
+                RigidBodySystem(positions, fragments)
 
-    @pytest.mark.parametrize(
-        ("kwargs", "match"),
-        [
-            ({"fragments": [[], [1]]}, "non-empty"),
-            ({"fragments": [[0], [-1]]}, "out of range"),
-            ({"fragments": [[0], [9]]}, "out of range"),
-            ({"fragments": [[0, 1], [1, 2]]}, "disjoint"),
-            ({"fragments": [[0, 0], [1, 2]]}, "duplicate"),
-            ({"fragments": [[0, 1], [2]], "reactive_pairs": [(0, 5)]}, "out of range"),
-            ({"fragments": [[0], [2]], "reactive_pairs": [(0, 1)]}, "unassigned atom"),
-            ({"fragments": [[0, 1], [2]], "confinement_radii": [1.0, 2.0]}, "confinement_radii"),
+        for frags, extra, match in (
+            ([[], [1]], {}, "non-empty"),
+            ([[0], [-1]], {}, "out of range"),
+            ([[0], [9]], {}, "out of range"),
+            ([[0, 1], [1, 2]], {}, "disjoint"),
+            ([[0, 0], [1, 2]], {}, "duplicate"),
+            ([[0, 1], [2]], {"reactive_pairs": [(0, 5)]}, "out of range"),
+            ([[0], [2]], {"reactive_pairs": [(0, 1)]}, "unassigned atom"),
+            ([[0, 1], [2]], {"confinement_radii": [1.0, 2.0]}, "confinement_radii"),
+            ([[0, 1], [2]], {"k_ref_tether": 1.0, "reference_positions": None}, "k_ref_tether"),
             (
-                {"fragments": [[0, 1], [2]], "k_ref_tether": 1.0, "reference_positions": None},
-                "k_ref_tether",
-            ),
-            (
-                {
-                    "fragments": [[0, 1], [2]],
-                    "k_ref_tether": 1.0,
-                    "reference_positions": np.zeros((2, 3)),
-                },
+                [[0, 1], [2]],
+                {"k_ref_tether": 1.0, "reference_positions": np.zeros((2, 3))},
                 "reference_positions shape",
             ),
-        ],
-    )
-    def test_docking_bias_potential_validation_errors(
-        self, kwargs: dict[str, Any], match: str
-    ) -> None:
-        with pytest.raises(ValueError, match=match):
-            DockingBiasPotential([1, 1, 1], **kwargs)
+        ):
+            with pytest.raises(ValueError, match=match):
+                DockingBiasPotential([1, 1, 1], frags, **extra)
+
+        bad_cfg: dict[str, Any] = {
+            "n_poses": 0,
+            "n_refine": 0,
+            "max_steps": -1,
+            "fmax": 0.0,
+            "max_step": -0.1,
+            "reactive_window_scale": (2.0, 1.0),
+            "k_reactive": -1.0,
+            "clash_scale": 0.0,
+            "k_clash": -1.0,
+            "k_confine": -1.0,
+            "confinement_padding": -0.5,
+            "k_ref_tether": -0.5,
+            "polish_steps": -1,
+            "rmsd_tol": -0.1,
+            "seed": -1,
+        }
+        for key, val in bad_cfg.items():
+            with pytest.raises(ValueError, match=key):
+                RigidDockConfig(**{key: val})
 
     def test_so3_left_jacobian_small_angle_and_pi(self) -> None:
         from famex.dock.se3 import so3_left_jacobian
@@ -231,38 +236,12 @@ class TestSE3KinematicsAndGradients:
         rhs = so3_exp(j_pi @ dw) @ so3_exp(w_pi)
         np.testing.assert_allclose(lhs, rhs, atol=1e-8)
 
-    @pytest.mark.parametrize(
-        ("bad_kw", "match"),
-        [
-            ({"n_poses": 0}, "n_poses"),
-            ({"n_refine": 0}, "n_refine"),
-            ({"max_steps": -1}, "max_steps"),
-            ({"fmax": 0.0}, "fmax"),
-            ({"max_step": -0.1}, "max_step"),
-            ({"reactive_window_scale": (2.0, 1.0)}, "reactive_window_scale"),
-            ({"k_reactive": -1.0}, "k_reactive"),
-            ({"clash_scale": 0.0}, "clash_scale"),
-            ({"k_clash": -1.0}, "k_clash"),
-            ({"k_confine": -1.0}, "k_confine"),
-            ({"confinement_padding": -0.5}, "confinement_padding"),
-            ({"k_ref_tether": -0.5}, "k_ref_tether"),
-            ({"polish_steps": -1}, "polish_steps"),
-            ({"rmsd_tol": -0.1}, "rmsd_tol"),
-            ({"seed": -1}, "seed"),
-        ],
-    )
-    def test_rigid_dock_config_validation(self, bad_kw: dict[str, Any], match: str) -> None:
-        with pytest.raises(ValueError, match=match):
-            RigidDockConfig(**bad_kw)
-
 
 class TestMLIPRigidDocking:
     @pytest.mark.parametrize("use_batched", [True, False])
     def test_standalone_complex_docking_preserves_strict_rigidity(self, use_batched: bool) -> None:
         calc: Any = BatchedMockCalculator() if use_batched else MockCalculator()
-        assembled = concatenate_fragments(
-            [_water_geom((0.0, 0.0, 0.0)), _water_geom((8.0, 0.0, 0.0))]
-        )
+        assembled = _water_pair(8.0)
         orig_d0 = pairwise_distances(assembled.get_positions()[:3])
         orig_d1 = pairwise_distances(assembled.get_positions()[3:6])
 
@@ -311,28 +290,9 @@ class TestMLIPRigidDocking:
         famex.write_geometry(w2, f2)
         cli_res = CliRunner().invoke(
             main,
-            [
-                "minima",
-                "--strategy",
-                "dock",
-                str(f1),
-                str(f2),
-                "--backend",
-                "mock",
-                "--n-poses",
-                "6",
-                "--n-refine",
-                "2",
-                "--steps",
-                "20",
-                "--fmax",
-                "5.0",
-                "--output",
-                str(out_xyz),
-            ],
+            f"minima --strategy dock {f1} {f2} --backend mock --n-poses 6 --n-refine 2 --steps 20 --fmax 5.0 --output {out_xyz}".split(),
         )
-        assert cli_res.exit_code == 0, cli_res.output
-        assert out_xyz.exists()
+        assert cli_res.exit_code == 0 and out_xyz.exists()
 
     def test_bilateral_reaction_docking_anchors_largest_fragment_and_sorts_indices(self) -> None:
         calc = BatchedMockCalculator()
@@ -388,21 +348,10 @@ class TestMLIPRigidDocking:
         assert isinstance(direct.converged, bool)
 
         # Regression: k_ref_tether aligns reference onto fixed fragment 0's local frame.
-        from ase.calculators.calculator import Calculator, all_changes
-
-        class _ZeroCalc(Calculator):
-            implemented_properties = ["energy", "forces"]
-
-            def calculate(
-                self, atoms=None, properties=("energy", "forces"), system_changes=all_changes
-            ):
-                super().calculate(atoms, properties, system_changes)
-                self.results = {"energy": 0.0, "forces": np.zeros((len(self.atoms), 3))}
-
-        w_ref = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((3.5, 0.0, 0.0))])
+        w_ref = _water_pair(3.5)
         rot = so3_exp(np.array([0.8, -0.5, 0.4]))
         w_ref.set_positions(w_ref.get_positions() @ rot.T + np.array([20.0, -15.0, 9.0]))
-        w_mob = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((9.0, 0.0, 0.0))])
+        w_mob = _water_pair(9.0)
         tether_cfg = RigidDockConfig(
             n_poses=4,
             n_refine=2,
@@ -415,11 +364,15 @@ class TestMLIPRigidDocking:
             k_ref_tether=20.0,
             seed=0,
         )
-        res_tether = dock_reaction_mlip(w_mob, w_ref, calculator=_ZeroCalc(), config=tether_cfg)
+        res_tether = dock_reaction_mlip(
+            w_mob, w_ref, calculator=ConstantForceCalculator(np.zeros((6, 3))), config=tether_cfg
+        )
         assert res_tether.converged is True
         assert kabsch_rmsd(res_tether.best_atoms.get_positions(), w_ref.get_positions()) < 0.05
 
-    def test_minima_dock_strategy_reaction_endpoints_reactive_pairs_and_relax(self) -> None:
+    def test_minima_dock_strategy_reaction_endpoints_reactive_pairs_and_relax(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         aligned = align_endpoints(list(_da_raw()))
 
         exp = famex.Explorer(atoms=aligned, backend="mock", target="minima", strategy="dock")
@@ -448,7 +401,7 @@ class TestMLIPRigidDocking:
             with pytest.raises(ValueError, match=match):
                 exp_rev.run(**bad_kw)
 
-        # Bilateral minima:dock counts pure optimizer steps (never n_screened) and records history (#31, N11).
+        # Bilateral minima:dock counts pure optimizer steps (never n_screened) and records history.
         sn2_aligned = align_endpoints(list(_sn2_raw()))
         exp_bi = famex.Explorer(atoms=sn2_aligned, backend="mock", target="minima", strategy="dock")
         res_zero = exp_bi.run(n_poses=4, n_refine=2, steps=0, polish_steps=0)
@@ -459,8 +412,7 @@ class TestMLIPRigidDocking:
         )
         assert res_bi["converged"] is True and len(res_bi["docked_endpoints"]) == 2
         assert res_bi["n_screened"] == 8 and res_bi["n_refined"] >= 2
-        assert res_bi["steps_taken"] > 0
-        assert len(res_bi["optimization_trajectory"]) >= 2
+        assert res_bi["steps_taken"] > 0 and len(res_bi["optimization_trajectory"]) >= 2
 
         res_relax = exp_bi.run(
             n_poses=4,
@@ -475,20 +427,93 @@ class TestMLIPRigidDocking:
         assert res_relax["n_screened"] == 8 and res_relax["steps_taken"] >= res_bi["steps_taken"]
         assert len(res_relax["optimization_trajectory"]) >= 1
 
-        pair = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((5.0, 0.0, 0.0))])
-        exp_rxn = famex.Explorer(atoms=pair, backend="mock", target="minima", strategy="dock")
-        res_rxn = exp_rxn.run(
-            n_poses=4, n_refine=2, steps=10, fmax=5.0, polish_steps=4, reactive_pairs=["0,3"]
+        exp_rxn = famex.Explorer(
+            atoms=_water_pair(5.0), backend="mock", target="minima", strategy="dock"
         )
-        assert res_rxn["converged"] is True
+        assert (
+            exp_rxn.run(
+                n_poses=4, n_refine=2, steps=10, fmax=5.0, polish_steps=4, reactive_pairs=["0,3"]
+            )["converged"]
+            is True
+        )
+
+        # DockMinimaStrategy honors Explorer.dock_config, DockResult.converged, and bilateral relax/stats.
+        from ase import Atoms
+
+        from famex.dock.rigid_dock import DockResult
+        from famex.strategies.dock import DockMinimaStrategy
+        from famex.strategies.local import LocalMinimaStrategy
+
+        dimer = Atoms("H4", positions=[[0, 0, 0], [0.74, 0, 0], [4.0, 0, 0], [4.74, 0, 0]])
+        dimer_p = dimer.copy()
+        dimer_p.positions[2:, 0] += 0.5
+        seen_cfg: list[RigidDockConfig] = []
+
+        def _fake_complex(atoms, *, calculator, reactive_pairs, config):
+            seen_cfg.append(config)
+            return DockResult(
+                atoms.copy(), [atoms.copy()], np.array([-1.0]), None, None, 7, 3, 4, converged=False
+            )
+
+        monkeypatch.setattr("famex.strategies.dock.dock_complex_mlip", _fake_complex)
+        base_cfg = RigidDockConfig(n_poses=7, n_refine=3, max_steps=19, seed=42)
+        exp_cfg = famex.Explorer(
+            dimer, backend="mock", target="minima", strategy="dock", dock_config=base_cfg
+        )
+        res_cfg = DockMinimaStrategy(exp_cfg).run([dimer], fmax=0.03)
+        assert len(seen_cfg) == 1 and res_cfg["converged"] is False
+        c0 = seen_cfg[0]
+        assert (c0.n_poses, c0.n_refine, c0.max_steps, c0.seed, c0.fmax) == (
+            7,
+            3,
+            19,
+            42,
+            pytest.approx(0.03),
+        )
+
+        relaxed_r, relaxed_p = dimer.copy(), dimer_p.copy()
+        relaxed_r.positions[0, 1], relaxed_p.positions[0, 1] = 0.25, -0.25
+        bi_conv, seen_relax_targets = {"flag": False}, []
+
+        def _fake_bilateral(atoms_seq, *, calculator, config, stats_out):
+            stats_out.update(
+                {"n_screened": 4, "n_refined": 2, "n_opt_steps": 3, "converged": bi_conv["flag"]}
+            )
+            return [dimer.copy(), dimer_p.copy()]
+
+        def _fake_local_run(self, atoms_list, **_kw):
+            seen_relax_targets.append(list(atoms_list))
+            return {
+                "optimized_atoms": [relaxed_r, relaxed_p],
+                "steps_taken": [5, 6],
+                "converged": [True, False],
+            }
+
+        monkeypatch.setattr("famex.strategies.dock.dock_reaction_endpoints_mlip", _fake_bilateral)
+        monkeypatch.setattr(LocalMinimaStrategy, "run", _fake_local_run)
+        exp_b2 = famex.Explorer([dimer, dimer_p], backend="mock", target="minima", strategy="dock")
+        assert (
+            DockMinimaStrategy(exp_b2).run([dimer, dimer_p], relax_docked=False)["converged"]
+            is False
+        )
+        bi_conv["flag"] = True
+        assert (
+            DockMinimaStrategy(exp_b2).run([dimer, dimer_p], relax_docked=False)["converged"]
+            is True
+        )
+        res_b2 = DockMinimaStrategy(exp_b2).run([dimer, dimer_p], relax_docked=True)
+        assert len(seen_relax_targets) == 1 and len(seen_relax_targets[0]) == 2
+        assert res_b2["converged"] is False and res_b2["steps_taken"] == 14
+        np.testing.assert_allclose(res_b2["optimized_atoms"].positions, relaxed_r.positions)
+        np.testing.assert_allclose(res_b2["docked_endpoints"][0].positions, relaxed_r.positions)
+        np.testing.assert_allclose(res_b2["docked_endpoints"][1].positions, relaxed_p.positions)
 
     def test_serial_failure_ionic_isolated_skip_and_batched_rollback(self) -> None:
         from unittest.mock import MagicMock
 
         from ase import Atoms
 
-        from famex.dock.potentials import DockingBiasPotential
-        from famex.dock.rigid_dock import _evaluate_isolated_fragments, _optimize_se3_poses
+        from famex.dock.rigid_dock import _DockPipeline, _evaluate_isolated_fragments
         from famex.optimizers.batched_opt import BatchedMLIPEvaluator, run_batched_fire
 
         nacl = Atoms("NaCl", positions=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
@@ -512,22 +537,22 @@ class TestMLIPRigidDocking:
             get_forces=MagicMock(side_effect=RuntimeError("fail")),
         )
         pos = nacl.get_positions()
-        _poses, energies, ok, _conv, _steps = _optimize_se3_poses(
-            [pos],
+        bias = DockingBiasPotential([11, 17], [[0], [1]], positions=pos)
+        assert bias.confinement_radii is not None and len(bias.confinement_radii) == 1
+        pipe = _DockPipeline(
             nacl,
             [[0], [1]],
-            DockingBiasPotential.with_auto_confinement(pos, [11, 17], [[0], [1]]),
-            BatchedMLIPEvaluator(bad_calc, allow_batch=False),
-            max_steps=3,
-            fmax=0.05,
-            max_step=0.2,
-            include_reactive=False,
-            include_ref_tether=False,
+            calculator=bad_calc,
+            reactive_pairs=(),
+            reference_positions=None,
+            config=RigidDockConfig(fmax=0.05),
+        )
+        _poses, energies, ok, _conv, _steps = pipe._optimize_se3(
+            [pos], max_steps=3, max_step=0.2, include_reactive=False, include_ref_tether=False
         )
         assert not ok[0] and np.isnan(energies[0])
 
-        pair = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((4.0, 0.0, 0.0))])
-        rb = RigidBodySystem(pair.get_positions(), [[0, 1, 2], [3, 4, 5]])
+        rb = RigidBodySystem(_water_pair(4.0).get_positions(), [[0, 1, 2], [3, 4, 5]])
         orig_pos = rb.forward(rb.zero_coords()).copy()
         calls = {"n": 0, "recentered": 0, "rolled_back": 0}
 
@@ -543,11 +568,10 @@ class TestMLIPRigidDocking:
             return np.array([np.nan]), np.zeros_like(q), np.array([False])
 
         def _retract(_i: int, q: np.ndarray, v: np.ndarray):
-            snap = rb.snapshot()
-            if rb.recenter_if_needed(q, v):
+            snap = rb.recenter_if_needed(q, v)
+            if snap is not None:
                 calls["recentered"] += 1
-                return snap
-            return None
+            return snap
 
         def _rollback(_i: int, snap) -> None:
             calls["rolled_back"] += 1
@@ -576,10 +600,9 @@ class TestMLIPRigidDocking:
         pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
 
         # Explicit k_ref_tether > 0 in standalone dock_complex_mlip (no reference_positions) fails fast.
-        pair = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((5.0, 0.0, 0.0))])
         with pytest.raises(ValueError, match="k_ref_tether"):
             dock_complex_mlip(
-                pair,
+                _water_pair(5.0),
                 calculator=MockCalculator(),
                 config=RigidDockConfig(k_ref_tether=2.0, n_poses=2, n_refine=1, max_steps=3),
             )
@@ -612,7 +635,6 @@ class TestMLIPRigidDocking:
             "dock_reaction_endpoints_mlip",
         }
 
-        # Explorer.run() must raise StrategyNotFoundError before running MLIP endpoint docking
         exp_bad = famex.Explorer(
             atoms=[atoms.copy(), atoms.copy()],
             backend="mock",
@@ -628,23 +650,23 @@ class TestMLIPRigidDocking:
         mock_dock.assert_not_called()
 
     def test_validate_fragments_partition_quaternion_bias_knobs_and_symmetry_dedup(self) -> None:
-        """Cover #43 (partition check), #65 (quaternion_to_rotation_matrix), #35 (bias knobs), #13 (sym dedup)."""
         from famex.dock.se3 import quaternion_to_rotation_matrix, validate_fragments
+        from famex.embed.conformers import compute_heavy_automorphisms, symmetry_aware_rmsd
+        from famex.utils.kabsch import greedy_rmsd_dedup
 
-        # #43: unassigned atoms fail partition validation
         with pytest.raises(ValueError, match="partition all 4 atoms"):
             validate_fragments([[0, 1], [2]], n_atoms=4)
         validate_fragments([[0, 1], [2, 3]], n_atoms=4)
 
-        # #65: quaternion_to_rotation_matrix orthogonality and 90 deg z-rotation (scalar-last x,y,z,w)
-        r_id = quaternion_to_rotation_matrix(np.array([0.0, 0.0, 0.0, 1.0]))
-        np.testing.assert_allclose(r_id, np.eye(3), atol=1e-12)
-        q_z90 = np.array([0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4)])
-        r_z90 = quaternion_to_rotation_matrix(q_z90)
+        np.testing.assert_allclose(
+            quaternion_to_rotation_matrix(np.array([0.0, 0.0, 0.0, 1.0])), np.eye(3), atol=1e-12
+        )
+        r_z90 = quaternion_to_rotation_matrix(
+            np.array([0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4)])
+        )
         np.testing.assert_allclose(r_z90 @ r_z90.T, np.eye(3), atol=1e-12)
         np.testing.assert_allclose(r_z90 @ np.array([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0], atol=1e-12)
 
-        # #35: bias knobs accepted on RigidDockConfig
         cfg = RigidDockConfig(
             clash_scale=0.6,
             k_clash=15.0,
@@ -661,17 +683,14 @@ class TestMLIPRigidDocking:
             3.0,
         )
 
-        # #13: symmetry-aware dedup collapses swapped identical-fragment poses
-        from famex.embed.conformers import compute_heavy_automorphisms, symmetry_aware_rmsd
-        from famex.utils.kabsch import greedy_rmsd_dedup
-
-        pair = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((4.0, 0.0, 0.0))])
+        pair = _water_pair(4.0)
         swapped = pair.positions[[3, 4, 5, 0, 1, 2]].copy()
-        bonds = [(0, 1), (0, 2), (3, 4), (3, 5)]
-        h_idx, auts = compute_heavy_automorphisms(pair.get_chemical_symbols(), bonds)
+        h_idx, auts = compute_heavy_automorphisms(
+            pair.get_chemical_symbols(), [(0, 1), (0, 2), (3, 4), (3, 5)]
+        )
         kept, n_dup, n_win = greedy_rmsd_dedup(
             [(0.0, pair.positions), (0.0, swapped)],
             lambda a, b: symmetry_aware_rmsd(a[1], b[1], h_idx, auts),
             0.1,
         )
-        assert len(kept) == 1 and n_dup == 1 and n_win == 0
+        assert (len(kept), n_dup, n_win) == (1, 1, 0)

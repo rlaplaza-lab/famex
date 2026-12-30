@@ -19,10 +19,7 @@ from famex.utils.logging import get_famex_logger
 logger = get_famex_logger(__name__)
 
 _HA_PER_BOHR2_TO_EV_PER_A2 = Hartree / (Bohr**2)
-__all__ = [
-    "PySCFPotential",
-    "xc_needs_dispersion",
-]
+__all__ = ["PySCFPotential", "xc_needs_dispersion"]
 
 
 def xc_needs_dispersion(xc: str) -> bool:
@@ -53,13 +50,10 @@ class PySCFPotential(BasePotential):
         self._last_mf: Any | None = None
         self._last_forces: np.ndarray | None = None
         self._last_scf_key: tuple[tuple[str, ...], bytes, int, int] | None = None
-
         super().__init__(model_name=f"{self.xc}/{self.basis}", **kwargs)
 
     def _reset_backend_calculators(self) -> None:
-        self._last_mf = None
-        self._last_forces = None
-        self._last_scf_key = None
+        self._last_mf = self._last_forces = self._last_scf_key = None
         super()._reset_backend_calculators()
 
     def _load_calculator(self) -> None:
@@ -73,7 +67,7 @@ class PySCFPotential(BasePotential):
 
             self._pyscf_gto = gto
             self._pyscf_dft = dft
-            self._calc = dft
+            self._calc = object()
 
     def _run_scf(self, atoms: Atoms, charge: int, mult: int) -> tuple[Any, float]:
         if self._pyscf_gto is None or self._pyscf_dft is None:
@@ -114,9 +108,6 @@ class PySCFPotential(BasePotential):
         self._last_scf_key = key
         return mf, energy_ha * Hartree
 
-    def _backend_for_property(self, _target: Atoms) -> Any:
-        return None
-
     def calculate(
         self,
         atoms: Atoms | None = None,
@@ -138,18 +129,15 @@ class PySCFPotential(BasePotential):
                 self._last_forces = -grad * (Hartree / Bohr)
             recorded["forces"] = self._last_forces.copy()
         self._record_results(target, charge_mult=(charge, mult), **recorded)
-        if "hessian" in props and self._get_cached_hessian(target) is None:
+        if "hessian" in props and self.results.get("hessian") is None:
             self._finalize_hessian(self._hessian_from_mf(mf, len(target)))
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical Hessian ``(3N, 3N)`` in eV/Å²."""
-        target, cached_hessian, (charge, mult) = self._prepare_hessian_request(atoms)
-        if cached_hessian is not None:
-            return cached_hessian
-        self._require_calc()
-        mf, energy = self._run_scf(target, charge, mult)
-        self._record_results(target, charge_mult=(charge, mult), energy=energy)
-        return self._finalize_hessian(self._hessian_from_mf(mf, len(target)))
+        target = atoms if atoms is not None else self._require_atoms()
+        if self._results_are_stale(target) or self.results.get("hessian") is None:
+            self.calculate(target, properties=["hessian"])
+        return np.asarray(self.results["hessian"], dtype=np.float64).copy()
 
     @staticmethod
     def _hessian_from_mf(mf: Any, n_atoms: int) -> np.ndarray:

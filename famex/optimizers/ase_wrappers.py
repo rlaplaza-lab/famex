@@ -10,14 +10,16 @@ from typing import IO, Any, TextIO, cast
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator, all_changes, compare_atoms
+from ase.calculators.calculator import Calculator, all_changes
 from ase.optimize.optimize import Optimizer
 
 from famex.constraints import SOFT_CONSTRAINT_TYPES
+from famex.core.charge_spin import extract_charge_spin_from_atoms
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_OPT_STEPS,
     STATE_CHANGE_TOL,
+    canonicalize_optimizer_name,
     max_atomic_force,
     prepare_optimizer_io_args,
     validate_optimizer_path,
@@ -27,6 +29,14 @@ from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_non_periodic
 
 logger = get_famex_logger(__name__)
+
+_ASE_OPTIMIZER_SPECS: dict[str, tuple[str, str]] = {
+    "lbfgs": ("ase.optimize.lbfgs", "LBFGS"),
+    "bfgs": ("ase.optimize", "BFGS"),
+    "fire": ("ase.optimize", "FIRE"),
+    "sella": ("sella", "Sella"),
+    "sella-analytical": ("sella", "Sella"),
+}
 
 
 def _copy_if_array(val: Any) -> Any:
@@ -78,6 +88,9 @@ class _CalculatorWrapperBase(Calculator):
         self.implemented_properties = list(
             getattr(calculator, "implemented_properties", ["energy", "forces"])
         )
+
+    def rewrap(self, calculator: Any) -> Any:
+        raise NotImplementedError
 
     @property
     def name(self) -> str:
@@ -176,6 +189,9 @@ class ProfilerCalculatorWrapper(_CalculatorWrapperBase):
         self.profiler = profiler
         self._sync_state()
 
+    def rewrap(self, calculator: Any) -> ProfilerCalculatorWrapper:
+        return ProfilerCalculatorWrapper(calculator, self.profiler)
+
     def _record_calls(self, properties: Sequence[str], count: int = 1) -> None:
         if count <= 0:
             return
@@ -269,87 +285,70 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
     def __init__(self, calculator: Any, molecular_symmetry: Any) -> None:
         super().__init__(calculator)
         self.molecular_symmetry = molecular_symmetry
-        self._reset_projected_cache()
+        self._proj_sig: tuple[bytes, bytes, tuple[int, int]] | None = None
+        self._proj_cache: dict[str, tuple[Any, np.ndarray]] = {}
         self._sync_state()
 
-    def _reset_projected_cache(self) -> None:
-        self._projected_atoms_copy: Atoms | None = None
-        self._projected_state_sig: tuple[Any, ...] | None = None
-        self._projected_sources: dict[str, Any] = {}
-
-    def _same_projected_state(
-        self, target: Atoms | None, target_sig: tuple[Any, ...] | None = None
-    ) -> bool:
-        if target is None or self._projected_atoms_copy is None:
-            return False
-        sig = self._electronic_state_sig(target) if target_sig is None else target_sig
-        return self._projected_state_sig == sig and not bool(
-            compare_atoms(self._projected_atoms_copy, target)
-        )
+    def rewrap(self, calculator: Any) -> SymmetryCalculatorWrapper:
+        return SymmetryCalculatorWrapper(calculator, self.molecular_symmetry)
 
     @staticmethod
-    def _electronic_state_sig(atoms: Atoms) -> tuple[Any, ...]:
-        info = atoms.info or {}
+    def _state_sig(atoms: Atoms) -> tuple[bytes, bytes, tuple[int, int]]:
         return (
-            info.get("charge"),
-            info.get("spin"),
-            info.get("mult"),
-            info.get("multiplicity"),
-            getattr(atoms, "charge", None),
-            getattr(atoms, "mult", None),
+            np.asarray(atoms.positions, dtype=np.float64).tobytes(),
+            np.asarray(atoms.numbers, dtype=np.int64).tobytes(),
+            extract_charge_spin_from_atoms(atoms, strict=False),
         )
 
-    def _try_atoms_for_projection(self, atoms: Atoms | None) -> Atoms | None:
+    def _resolve_atoms(self, atoms: Atoms | None) -> Atoms | None:
         if atoms is not None:
             return atoms
         calc_atoms = getattr(self.calculator, "atoms", None)
-        if calc_atoms is not None:
-            return cast(Atoms, calc_atoms)
-        return cast(Atoms, self.atoms) if self.atoms is not None else None
-
-    def _atoms_for_projection(self, atoms: Atoms | None) -> Atoms:
-        target = self._try_atoms_for_projection(atoms)
-        if target is None:
-            raise RuntimeError("No atoms available for point-group projection")
-        return target
+        return cast(Atoms | None, calc_atoms if calc_atoms is not None else self.atoms)
 
     def _project_property(self, prop: str, target: Atoms, value: Any) -> np.ndarray:
         arr = np.asarray(value, dtype=np.float64)
         if prop == "hessian":
             arr = coerce_square_hessian_shape(arr, len(target))
-        if prop == "forces":
-            return np.asarray(self.molecular_symmetry.project_forces(target, arr), dtype=np.float64)
-        return np.asarray(self.molecular_symmetry.project_hessian(target, arr), dtype=np.float64)
-
-    def _has_fresh_projected(self, prop: str, atoms: Atoms | None) -> bool:
-        if self.results.get(prop) is None:
-            return False
-        target = self._try_atoms_for_projection(atoms)
-        if not self._same_projected_state(target):
-            return False
-        wrapped = getattr(self.calculator, "results", None)
-        if isinstance(wrapped, dict) and prop in wrapped:
-            if wrapped[prop] is not self._projected_sources.get(prop):
-                return False
-        return not self._wrapped_calculation_required(target, [prop], default=False)
+            return np.asarray(
+                self.molecular_symmetry.project_hessian(target, arr), dtype=np.float64
+            )
+        return np.asarray(self.molecular_symmetry.project_forces(target, arr), dtype=np.float64)
 
     def _get_or_project(
         self, prop: str, atoms: Atoms | None, fetch_fn: Callable[[], Any]
     ) -> np.ndarray | None:
-        if self._has_fresh_projected(prop, atoms):
-            return cast(np.ndarray, self.results[prop]).copy()
+        target = self._resolve_atoms(atoms)
+        wrapped = getattr(self.calculator, "results", None)
+        if (
+            target is not None
+            and prop in self._proj_cache
+            and self._proj_sig == self._state_sig(target)
+        ):
+            cached_raw, cached_proj = self._proj_cache[prop]
+            if (
+                not isinstance(wrapped, dict) or prop not in wrapped or wrapped[prop] is cached_raw
+            ) and not self._wrapped_calculation_required(target, [prop], default=False):
+                return cached_proj.copy()
+
         raw = fetch_fn()
         if raw is None:
             self._sync_state(atoms)
             return None
-        projected = (
-            self._project_property(prop, self._atoms_for_projection(atoms), raw)
-            if self.molecular_symmetry.should_project
-            else np.asarray(raw, dtype=np.float64)
-        )
+        if not self.molecular_symmetry.should_project:
+            self._sync_state(atoms)
+            return np.asarray(raw, dtype=np.float64).copy()
+
+        target = self._resolve_atoms(atoms)
+        if target is None:
+            raise RuntimeError("No atoms available for point-group projection")
+        projected = self._project_property(prop, target, raw)
         wrapped = getattr(self.calculator, "results", None)
         raw_source = wrapped.get(prop, raw) if isinstance(wrapped, dict) else raw
-        self._sync_state(atoms, preprojected={prop: (projected, raw_source)})
+        self._sync_state(atoms)
+        self._proj_sig = self._state_sig(target)
+        self._proj_cache[prop] = (raw_source, projected.copy())
+        self.results[prop] = projected.copy()
         return projected.copy()
 
     def _sync_state(
@@ -357,7 +356,6 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
         atoms: Atoms | None = None,
         *,
         project_properties: Sequence[str] | None = None,
-        preprojected: dict[str, tuple[Any, Any]] | None = None,
     ) -> None:
         self._sync_atoms_ref(atoms)
         wrapped = getattr(self.calculator, "results", None)
@@ -367,55 +365,35 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
             self.results = dict(wrapped)
             return
 
-        target = self._try_atoms_for_projection(atoms)
-        target_sig = self._electronic_state_sig(target) if target is not None else None
-        same_state = self._same_projected_state(target, target_sig)
+        target = self._resolve_atoms(atoms)
+        sig = self._state_sig(target) if target is not None else None
+        if sig != self._proj_sig:
+            self._proj_cache.clear()
+            self._proj_sig = sig
+
         synced: dict[str, Any] = {
             k: v for k, v in wrapped.items() if k not in self._PROJECTED_PROPS
         }
-        new_sources: dict[str, Any] = {}
-        if same_state:
-            for key in self._PROJECTED_PROPS:
-                if (
-                    key in self.results
-                    and key in wrapped
-                    and wrapped[key] is self._projected_sources.get(key)
-                ):
-                    synced[key] = self.results[key]
-                    new_sources[key] = self._projected_sources[key]
-        if preprojected:
-            for key, (value, raw_source) in preprojected.items():
-                synced[key] = _copy_if_array(value)
-                new_sources[key] = raw_source
-        if project_properties and target is not None:
-            for prop in self._PROJECTED_PROPS:
-                if (
-                    prop in project_properties
-                    and prop not in synced
-                    and wrapped.get(prop) is not None
-                ):
-                    synced[prop] = self._project_property(prop, target, wrapped[prop]).copy()
-                    new_sources[prop] = wrapped[prop]
-
-        if target is not None and any(p in synced for p in self._PROJECTED_PROPS):
-            self._projected_atoms_copy = target.copy()
-            self._projected_state_sig = target_sig
-        self._projected_sources = new_sources
+        for prop in self._PROJECTED_PROPS:
+            raw_val = wrapped.get(prop)
+            if raw_val is None:
+                continue
+            cached = self._proj_cache.get(prop)
+            if cached is not None and cached[0] is raw_val:
+                synced[prop] = cached[1]
+            elif project_properties and prop in project_properties and target is not None:
+                proj = self._project_property(prop, target, raw_val).copy()
+                self._proj_cache[prop] = (raw_val, proj)
+                synced[prop] = proj
         self.results = synced
 
     def reset(self) -> None:
-        self._reset_projected_cache()
+        self._proj_sig = None
+        self._proj_cache.clear()
         super().reset()
 
     def __getattr__(self, name: str) -> Any:
-        if name in (
-            "calculator",
-            "molecular_symmetry",
-            "_name",
-            "_projected_atoms_copy",
-            "_projected_state_sig",
-            "_projected_sources",
-        ):
+        if name in ("calculator", "molecular_symmetry", "_name", "_proj_sig", "_proj_cache"):
             raise AttributeError(name)
         if name == "get_hessian":
             attr = self._require_wrapped_get_hessian()
@@ -429,7 +407,8 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
         system_changes: Any = all_changes,
     ) -> Any:
         props, changes = self._normalize_calculate_args(properties, system_changes)
-        self._reset_projected_cache()
+        self._proj_sig = None
+        self._proj_cache.clear()
         result = self.calculator.calculate(atoms, props, changes)
         self._sync_state(atoms, project_properties=props)
         return dict(self.results) if isinstance(result, dict) else result
@@ -490,6 +469,20 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
         return projected
 
 
+def profiler_from_calculator(calc: Any) -> Any | None:
+    """Return the first ``PerformanceProfiler`` attached via ``ProfilerCalculatorWrapper``."""
+    from famex.analysis.symmetry import iter_unwrapped_calculators
+
+    return next(
+        (
+            c.profiler
+            for c in iter_unwrapped_calculators(calc)
+            if isinstance(c, ProfilerCalculatorWrapper)
+        ),
+        None,
+    )
+
+
 def unwrap_profiler_calculator(calc: Any) -> Any:
     """Strip ``ProfilerCalculatorWrapper`` layers while preserving outer wrapper chains."""
     from famex.analysis.symmetry import strip_calculator_wrapper
@@ -501,31 +494,21 @@ def wrap_calculator_with_profiler(atoms: Atoms, profiler: Any) -> None:
     """Wrap ``atoms.calc`` in ``ProfilerCalculatorWrapper`` when ``profiler`` is provided."""
     if profiler is None or atoms.calc is None:
         return
-    current_calc = atoms.calc
-    if isinstance(current_calc, SymmetryCalculatorWrapper) and isinstance(
-        current_calc.calculator, ProfilerCalculatorWrapper
-    ):
-        inner = unwrap_profiler_calculator(current_calc.calculator)
-        if (
-            current_calc.calculator.profiler is not profiler
-            or inner is not current_calc.calculator.calculator
-        ):
-            atoms.calc = SymmetryCalculatorWrapper(
-                ProfilerCalculatorWrapper(inner, profiler),
-                current_calc.molecular_symmetry,
-            )
-        return
     from famex.analysis.symmetry import iter_unwrapped_calculators
 
+    current = atoms.calc
     profilers = [
-        inner
-        for inner in iter_unwrapped_calculators(current_calc)
-        if isinstance(inner, ProfilerCalculatorWrapper)
+        c for c in iter_unwrapped_calculators(current) if isinstance(c, ProfilerCalculatorWrapper)
     ]
     if len(profilers) == 1 and profilers[0].profiler is profiler:
         return
-    base = unwrap_profiler_calculator(current_calc) if profilers else current_calc
-    atoms.calc = ProfilerCalculatorWrapper(base, profiler)
+    base = unwrap_profiler_calculator(current) if profilers else current
+    if isinstance(current, SymmetryCalculatorWrapper) and isinstance(
+        current.calculator, ProfilerCalculatorWrapper
+    ):
+        atoms.calc = current.rewrap(ProfilerCalculatorWrapper(base.calculator, profiler))
+    else:
+        atoms.calc = ProfilerCalculatorWrapper(base, profiler)
 
 
 class VerboseOptimizerWrapper:
@@ -660,47 +643,6 @@ class VerboseOptimizerWrapper:
         return getattr(self.wrapped_optimizer, name)
 
 
-class _LazyASEVerboseOptimizer(VerboseOptimizerWrapper):
-    _ase_module: str
-    _ase_class_name: str
-
-    def __init__(
-        self,
-        atoms: Atoms,
-        logfile: IO[Any] | TextIO | str | Path | None = "-",
-        trajectory: str | Path | None = None,
-        verbose: int = 1,
-        **kwargs: Any,
-    ) -> None:
-        opt_cls = cast(
-            type[Optimizer],
-            getattr(importlib.import_module(self._ase_module), self._ase_class_name),
-        )
-        super().__init__(
-            atoms=atoms,
-            wrapped_optimizer_class=opt_cls,
-            logfile=logfile,
-            trajectory=trajectory,
-            verbose=verbose,
-            **kwargs,
-        )
-
-
-class VerboseLBFGS(_LazyASEVerboseOptimizer):
-    _ase_module = "ase.optimize.lbfgs"
-    _ase_class_name = "LBFGS"
-
-
-class VerboseBFGS(_LazyASEVerboseOptimizer):
-    _ase_module = "ase.optimize"
-    _ase_class_name = "BFGS"
-
-
-class VerboseFIRE(_LazyASEVerboseOptimizer):
-    _ase_module = "ase.optimize"
-    _ase_class_name = "FIRE"
-
-
 def validate_calculator_supports_hessian(calculator: Any) -> None:
     """Validate that ``calculator`` provides an analytical Hessian for ``sella-analytical``."""
     from famex.analysis.utils import has_calculator_property
@@ -753,51 +695,30 @@ def _prepare_sella_constraints(atoms: Atoms, kwargs: dict[str, Any]) -> None:
         kwargs["constraints"] = _SoftIgnoringSellaConstraints(atoms)
 
 
-class VerboseSella(VerboseOptimizerWrapper):
-    def __init__(
-        self,
-        atoms: Atoms,
-        logfile: IO[Any] | TextIO | str | Path | None = "-",
-        trajectory: str | Path | None = None,
-        verbose: int = 1,
-        profiler: Any = None,
-        **kwargs: Any,
-    ) -> None:
-        from sella import Sella
-
-        run_kwargs = dict(kwargs)
+def create_ase_optimizer(
+    name: str,
+    atoms: Atoms,
+    *,
+    verbose: int = 1,
+    profiler: Any = None,
+    **kwargs: Any,
+) -> VerboseOptimizerWrapper:
+    """Create a ``VerboseOptimizerWrapper`` for ``lbfgs``, ``bfgs``, ``fire``, ``sella``, or ``sella-analytical``."""
+    canon = canonicalize_optimizer_name(name)
+    spec = _ASE_OPTIMIZER_SPECS.get(canon)
+    if spec is None:
+        raise ValueError(f"Unknown ASE optimizer: {name!r}")
+    run_kwargs = dict(kwargs)
+    if canon == "sella-analytical" and "hessian_function" not in run_kwargs:
+        validate_calculator_supports_hessian(atoms.calc)
+        run_kwargs["hessian_function"] = make_analytical_hessian_function()
+    if canon in {"sella", "sella-analytical"}:
         _prepare_sella_constraints(atoms, run_kwargs)
-        super().__init__(
-            atoms=atoms,
-            wrapped_optimizer_class=Sella,
-            logfile=logfile,
-            trajectory=trajectory,
-            verbose=verbose,
-            profiler=profiler,
-            **run_kwargs,
-        )
-
-
-class VerboseSellaAnalytical(VerboseSella):
-    """Sella optimizer that uses analytical Hessians from the attached calculator."""
-
-    def __init__(
-        self,
-        atoms: Atoms,
-        logfile: IO[Any] | TextIO | str | Path | None = "-",
-        trajectory: str | Path | None = None,
-        verbose: int = 1,
-        profiler: Any = None,
-        **kwargs: Any,
-    ) -> None:
-        if "hessian_function" not in kwargs:
-            validate_calculator_supports_hessian(atoms.calc)
-            kwargs["hessian_function"] = make_analytical_hessian_function()
-        super().__init__(
-            atoms=atoms,
-            logfile=logfile,
-            trajectory=trajectory,
-            verbose=verbose,
-            profiler=profiler,
-            **kwargs,
-        )
+    opt_cls = cast(type[Optimizer], getattr(importlib.import_module(spec[0]), spec[1]))
+    return VerboseOptimizerWrapper(
+        atoms=atoms,
+        wrapped_optimizer_class=opt_cls,
+        verbose=verbose,
+        profiler=profiler,
+        **run_kwargs,
+    )

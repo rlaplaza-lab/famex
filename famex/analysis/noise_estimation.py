@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import numpy as np
 from ase import Atoms
@@ -18,24 +18,22 @@ from famex.analysis.hessian import (
 from famex.analysis.physics_constants import (
     ADAPTIVE_FD_DELTA_RANGE,
     DEFAULT_ADAPTIVE_FD_MAX_ITER,
+    DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
     DEFAULT_NOISE_PERTURBATION,
     DEFAULT_NOISE_SAMPLES,
     DEFAULT_TARGET_FORCE_NOISE,
-    RICHARDSON_DELTA_RTOL,
 )
 from famex.analysis.symmetry import unwrap_symmetry_calculator
 from famex.analysis.utils import (
     CalculatorProtocol,
-    evaluate_batch_forces,
     unconstrained_atoms_copy,
     validate_adaptive_delta_params,
     validate_indices,
 )
 from famex.core.exceptions import CALCULATION_ERRORS
-from famex.potentials.torchsim_batch import check_calculator_batch_support
+from famex.optimizers.batched_opt import BatchedMLIPEvaluator
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
-    is_finite_number,
     require_non_empty_molecular_atoms,
     require_positive_float,
     require_positive_int,
@@ -53,34 +51,8 @@ class AdaptiveDeltaResult(NamedTuple):
     delta: float
     half_delta: float
     noise: float
-    hessian: NDArray[np.float64]
-    hessian_half: NDArray[np.float64]
-    asymmetry: float | None
-    asymmetry_half: float | None
     raw_hessian: NDArray[np.float64]
     raw_hessian_half: NDArray[np.float64]
-
-
-def estimate_richardson_noise(
-    hessian1: NDArray[np.float64],
-    hessian2: NDArray[np.float64],
-    order: int = 2,
-    *,
-    ratio: float = 2.0,
-) -> float:
-    """Estimate RMS Hessian truncation/noise error from two step sizes ``r = delta1 / delta2``."""
-    order = require_positive_int("order", order)
-    if not is_finite_number(ratio) or float(ratio) <= 1.0 + RICHARDSON_DELTA_RTOL:
-        raise ValueError(f"ratio must be finite and > 1.0, got {ratio!r}")
-
-    h1 = np.asarray(hessian1, dtype=np.float64)
-    h2 = np.asarray(hessian2, dtype=np.float64)
-    if h1.shape != h2.shape:
-        raise ValueError(f"hessian1 shape {h1.shape} does not match hessian2 shape {h2.shape}")
-    if h1.size == 0:
-        raise ValueError("Hessian arrays must be non-empty")
-
-    return rms_error(richardson_error(h1, h2, float(ratio), int(order)))
 
 
 def estimate_force_noise(
@@ -99,81 +71,38 @@ def estimate_force_noise(
     indices = validate_indices(atoms, indices)
     generator = rng if rng is not None else np.random.default_rng()
     raw_calculator = unwrap_symmetry_calculator(calculator)
-
-    atoms_ref = unconstrained_atoms_copy(atoms)
     selected_idx = np.asarray(indices, dtype=np.intp)
-    perturbations: list[NDArray[np.float64]] = []
+
+    atoms_batch: list[Atoms] = [unconstrained_atoms_copy(atoms)]
     for _ in range(n_samp):
         perturb = np.zeros_like(atoms.positions, dtype=np.float64)
         perturb[selected_idx] = generator.normal(0.0, pert_size, size=(len(selected_idx), 3))
-        perturbations.append(perturb)
+        atoms_batch.append(unconstrained_atoms_copy(atoms, positions=atoms.positions + perturb))
+        atoms_batch.append(unconstrained_atoms_copy(atoms, positions=atoms.positions - perturb))
 
-    def _accumulate(
-        raw_plus: object,
-        raw_minus: object,
-        forces_ref: NDArray[np.float64],
-        sample_idx: int,
-    ) -> tuple[float, int]:
-        forces_plus = np.asarray(raw_plus, dtype=np.float64)[selected_idx].flatten()
-        forces_minus = np.asarray(raw_minus, dtype=np.float64)[selected_idx].flatten()
-        if not (np.all(np.isfinite(forces_plus)) and np.all(np.isfinite(forces_minus))):
-            logger.debug("Non-finite forces for perturbation sample %s, skipping", sample_idx)
-            return 0.0, 0
-        # Symmetric ±δ cancels H·δ; residual has variance (1/4 + 1/4 + 1) * σ_F² = 1.5 * σ_F².
-        residual = 0.5 * (forces_plus + forces_minus) - forces_ref
-        return float(np.dot(residual, residual)), int(residual.size)
-
-    def _perturbed(perturb: NDArray[np.float64], sign: float, calc: Any | None = None) -> Atoms:
-        return unconstrained_atoms_copy(
-            atoms, positions=atoms.positions + sign * perturb, calc=calc
-        )
+    evaluator = BatchedMLIPEvaluator(raw_calculator, chunk_size=DEFAULT_HESSIAN_BATCH_CHUNK_SIZE)
+    _, forces_all, valid = evaluator.evaluate(atoms_batch, properties=("forces",))
+    if not valid[0]:
+        raise RuntimeError("Calculator returned non-finite reference forces.")
+    forces_ref = forces_all[0][selected_idx].ravel()
 
     sum_sq = 0.0
     total_elements = 0
     succeeded_samples = 0
-    batch_succeeded = False
-
-    def _record_sample(
-        raw_plus: object,
-        raw_minus: object,
-        forces_ref: NDArray[np.float64],
-        sample_idx: int,
-    ) -> None:
-        nonlocal sum_sq, total_elements, succeeded_samples
-        sq, elems = _accumulate(raw_plus, raw_minus, forces_ref, sample_idx)
-        if elems > 0:
-            sum_sq += sq
-            total_elements += elems
-            succeeded_samples += 1
-
-    if check_calculator_batch_support(raw_calculator):
-        displaced = [_perturbed(p, s) for p in perturbations for s in (1.0, -1.0)]
-        try:
-            batch_forces = evaluate_batch_forces([atoms_ref, *displaced], raw_calculator)
-            forces_ref_batch = np.asarray(batch_forces[0], dtype=np.float64)[selected_idx].flatten()
-            for i in range(n_samp):
-                _record_sample(
-                    batch_forces[1 + 2 * i], batch_forces[2 + 2 * i], forces_ref_batch, i
-                )
-            batch_succeeded = total_elements > 0
-        except CALCULATION_ERRORS:
-            logger.debug("Batch force noise evaluation failed; falling back to serial sampling")
-            sum_sq = 0.0
-            total_elements = 0
-            succeeded_samples = 0
-
-    if not batch_succeeded:
-        atoms_ref.calc = raw_calculator
-        forces_ref = np.asarray(atoms_ref.get_forces(), dtype=np.float64)[selected_idx].flatten()
-        if not np.all(np.isfinite(forces_ref)):
-            raise RuntimeError("Calculator returned non-finite reference forces.")
-        for i, perturb in enumerate(perturbations):
-            try:
-                atoms_plus = _perturbed(perturb, 1.0, calc=raw_calculator)
-                atoms_minus = _perturbed(perturb, -1.0, calc=raw_calculator)
-                _record_sample(atoms_plus.get_forces(), atoms_minus.get_forces(), forces_ref, i)
-            except CALCULATION_ERRORS:
-                logger.debug("Force calculation failed for perturbation sample %s, skipping", i)
+    for i in range(n_samp):
+        idx_p, idx_m = 1 + 2 * i, 2 + 2 * i
+        if not (valid[idx_p] and valid[idx_m]):
+            logger.debug("Force calculation failed or non-finite for sample %s, skipping", i)
+            continue
+        # Symmetric ±δ cancels H·δ; residual has variance (1/4 + 1/4 + 1) * σ_F² = 1.5 * σ_F².
+        residual = (
+            0.5
+            * (forces_all[idx_p][selected_idx].ravel() + forces_all[idx_m][selected_idx].ravel())
+            - forces_ref
+        )
+        sum_sq += float(np.dot(residual, residual))
+        total_elements += int(residual.size)
+        succeeded_samples += 1
 
     if total_elements == 0:
         raise RuntimeError("All force noise samples failed. Cannot estimate noise.")
@@ -183,7 +112,6 @@ def estimate_force_noise(
             succeeded_samples,
             n_samp,
         )
-
     return float(
         math.sqrt(sum_sq / total_elements) / math.sqrt(_SYMMETRIC_PERTURBATION_VARIANCE_FACTOR)
     )
@@ -232,11 +160,7 @@ def search_optimal_delta(
     log_progress = logger.info if verbose >= 1 else logger.debug
 
     for iteration in range(int(max_iterations)):
-        if not eval1_done:
-            slot, fine_delta = 1, math.exp(x1)
-        else:
-            slot, fine_delta = 2, math.exp(x2)
-
+        slot, fine_delta = (1, math.exp(x1)) if not eval1_done else (2, math.exp(x2))
         coarse_delta = 2.0 * fine_delta
         log_progress(
             "Iteration %s: trying fine=%.4f, coarse=%.4f (ratio=2.000)",
@@ -247,7 +171,7 @@ def search_optimal_delta(
 
         noise_estimate: float | None = None
         try:
-            hessian_coarse, asym_coarse, raw_coarse = _compute_hessian_at_delta(
+            raw_coarse = _compute_hessian_at_delta(
                 atoms,
                 calculator,
                 coarse_delta,
@@ -256,7 +180,7 @@ def search_optimal_delta(
                 n_workers=n_workers,
                 allow_batch=allow_batch,
             )
-            hessian_fine, asym_fine, raw_fine = _compute_hessian_at_delta(
+            raw_fine = _compute_hessian_at_delta(
                 atoms,
                 calculator,
                 fine_delta,
@@ -265,9 +189,7 @@ def search_optimal_delta(
                 n_workers=n_workers,
                 allow_batch=allow_batch,
             )
-            noise_estimate = estimate_richardson_noise(
-                hessian_coarse, hessian_fine, order=order, ratio=2.0
-            )
+            noise_estimate = rms_error(richardson_error(raw_coarse, raw_fine, 2.0, order))
             if not np.isfinite(noise_estimate):
                 raise ValueError(f"Non-finite Richardson noise estimate: {noise_estimate}")
             log_progress("Noise estimate: %.2e eV/Å²", noise_estimate)
@@ -277,10 +199,6 @@ def search_optimal_delta(
                     delta=coarse_delta,
                     half_delta=fine_delta,
                     noise=noise_estimate,
-                    hessian=hessian_coarse,
-                    hessian_half=hessian_fine,
-                    asymmetry=asym_coarse,
-                    asymmetry_half=asym_fine,
                     raw_hessian=raw_coarse,
                     raw_hessian_half=raw_fine,
                 )
@@ -338,8 +256,8 @@ def estimate_optimal_delta(
 ) -> tuple[float, float]:
     """Estimate optimal delta for finite difference Hessian calculation."""
     res = search_optimal_delta(
-        atoms=atoms,
-        calculator=calculator,
+        atoms,
+        calculator,
         delta_range=delta_range,
         method=method,
         target_noise=target_noise,
@@ -360,7 +278,7 @@ def _compute_hessian_at_delta(
     n_workers: int | None = None,
     *,
     allow_batch: bool = True,
-) -> tuple[NDArray[np.float64], float | None, NDArray[np.float64]]:
+) -> NDArray[np.float64]:
     hessian_calc = HessianCalculator(
         atoms=atoms,
         calculator=calculator,
@@ -370,20 +288,14 @@ def _compute_hessian_at_delta(
         verbose=0,
         n_workers=n_workers,
         _skip_delta_check=True,
+        _finalize=False,
     )
-    hessian = hessian_calc.calculate_numerical_hessian(allow_batch=allow_batch)
-    raw_hessian = (
-        hessian_calc._last_raw_hessian
-        if hessian_calc._last_raw_hessian is not None
-        else np.asarray(hessian, dtype=np.float64)
-    )
-    return hessian, hessian_calc.last_raw_asymmetry, raw_hessian
+    return hessian_calc.calculate_numerical_hessian(allow_batch=allow_batch)
 
 
 __all__ = [
     "AdaptiveDeltaResult",
     "estimate_force_noise",
     "estimate_optimal_delta",
-    "estimate_richardson_noise",
     "search_optimal_delta",
 ]

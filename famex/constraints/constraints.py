@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import numpy as np
-from ase.constraints import FixAtoms, FixCartesian, FixConstraint, FixInternals, Hookean
+from ase.constraints import FixAtoms, FixCartesian, FixCom, FixConstraint, FixInternals, Hookean
 
 from famex.optimizers.constants import CONSTRAINT_TANGENT_NORM_FLOOR
 from famex.utils.logging import get_famex_logger
@@ -55,18 +55,6 @@ SUPPORTED_CLI_CONSTRAINT_TYPES = (
 SUPPORTED_CLI_CONSTRAINT_TYPES_MSG = ", ".join(SUPPORTED_CLI_CONSTRAINT_TYPES)
 
 
-def _bond_angle_from_vectors(
-    r1: np.ndarray,
-    r2: np.ndarray,
-) -> tuple[float, float, np.ndarray, np.ndarray, float, float] | None:
-    n1 = float(np.linalg.norm(r1))
-    n2 = float(np.linalg.norm(r2))
-    if n1 < ZERO_NORM_TOL or n2 < ZERO_NORM_TOL:
-        return None
-    cos_theta = float(np.clip(np.dot(r1, r2) / (n1 * n2), -1.0, 1.0))
-    return float(np.arccos(cos_theta)), cos_theta, r1, r2, n1, n2
-
-
 def _atoms_angle_geometry(
     atoms: Atoms,
     indices: Sequence[int],
@@ -75,7 +63,11 @@ def _atoms_angle_geometry(
     positions = atoms.positions
     r1 = np.asarray(positions[i], dtype=np.float64) - np.asarray(positions[j], dtype=np.float64)
     r2 = np.asarray(positions[k], dtype=np.float64) - np.asarray(positions[j], dtype=np.float64)
-    return _bond_angle_from_vectors(r1, r2)
+    n1, n2 = float(np.linalg.norm(r1)), float(np.linalg.norm(r2))
+    if n1 < ZERO_NORM_TOL or n2 < ZERO_NORM_TOL:
+        return None
+    cos_theta = float(np.clip(np.dot(r1, r2) / (n1 * n2), -1.0, 1.0))
+    return float(np.arccos(cos_theta)), cos_theta, r1, r2, n1, n2
 
 
 def _shuffle_constraint_indices(
@@ -83,17 +75,14 @@ def _shuffle_constraint_indices(
     n_atoms: int,
     ind: Sequence[int] | np.ndarray | slice,
 ) -> list[int]:
-    if isinstance(ind, slice):
-        selected = list(range(*ind.indices(n_atoms)))
-    elif isinstance(ind, np.ndarray) and ind.dtype == bool:
-        selected = [int(i) for i in np.flatnonzero(ind)]
-    elif isinstance(ind, Sequence) and ind and all(isinstance(x, (bool, np.bool_)) for x in ind):
-        selected = [idx for idx, flag in enumerate(ind) if flag]
+    if isinstance(ind, (slice, np.ndarray)):
+        selected = np.arange(n_atoms)[ind]
+    elif len(ind) == 0:
+        selected = np.empty(0, dtype=int)
     else:
-        selected = [int(i) for i in ind]
+        selected = np.arange(n_atoms)[list(ind)]
     old_to_new: dict[int, int] = {}
-    for new_idx, raw_old in enumerate(selected):
-        old_idx = raw_old + n_atoms if raw_old < 0 else raw_old
+    for new_idx, old_idx in enumerate(selected.tolist()):
         old_to_new.setdefault(old_idx, new_idx)
     try:
         return [old_to_new[int(old_idx)] for old_idx in current_indices]
@@ -122,9 +111,7 @@ def clone_constraint(constraint: Any, *, preserve_managed_tags: bool = True) -> 
     cloned = copy_fn() if callable(copy_fn) else None
     if cloned is None or cloned is constraint:
         cloned = copy.deepcopy(constraint)
-    if preserve_managed_tags:
-        return copy_managed_constraint_attrs(constraint, cloned)
-    return cloned
+    return copy_managed_constraint_attrs(constraint, cloned) if preserve_managed_tags else cloned
 
 
 def remap_index_attr(obj: Any, attr: str, index_fn: Callable[[int], int]) -> None:
@@ -145,18 +132,93 @@ def remap_fix_internals(constraint: FixInternals, index_fn: Callable[[int], int]
         "mic": bool(raw_kwargs.get("mic", False)),
     }
     for key in ("bonds", "angles_deg", "dihedrals_deg"):
-        entries = [
+        if entries := [
             [val, [index_fn(int(i)) for i in idxs]] for val, idxs in (raw_kwargs.get(key) or [])
-        ]
-        if entries:
+        ]:
             fi_kwargs[key] = entries
-    bondcombos = [
+    if bondcombos := [
         [val, [[index_fn(int(t[0])), index_fn(int(t[1])), *t[2:]] for t in terms]]
         for val, terms in (raw_kwargs.get("bondcombos") or [])
-    ]
-    if bondcombos:
+    ]:
         fi_kwargs["bondcombos"] = bondcombos
     return cast(FixInternals, copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
+
+
+def remap_constraints(
+    constraints: Sequence[Any],
+    index_fn: Callable[[int], int],
+    *,
+    order_list: list[int] | None = None,
+    atoms: Atoms | None = None,
+    allow_fix_com: bool = False,
+    skip_unsupported: bool = False,
+) -> tuple[list[Any], list[str]]:
+    """Remap atom-index constraints via ``index_fn``; return ``(remapped, skipped_names)``."""
+    ref_atoms: Atoms | None = atoms
+    if order_list is not None and ref_atoms is None:
+        from ase import Atoms as _Atoms
+
+        ref_atoms = _Atoms(numbers=[1] * len(order_list))
+
+    remapped: list[Any] = []
+    skipped: list[str] = []
+    for constraint in constraints:
+        if isinstance(constraint, FixInternals):
+            remapped.append(remap_fix_internals(constraint, index_fn))
+            continue
+        if isinstance(constraint, FixCom):
+            if allow_fix_com:
+                remapped.append(clone_constraint(constraint))
+            elif skip_unsupported:
+                skipped.append(type(constraint).__name__)
+            else:
+                raise ValueError(f"Cannot remap constraint {type(constraint).__name__}")
+            continue
+        if isinstance(constraint, Hookean) and skip_unsupported:
+            skipped.append(type(constraint).__name__)
+            continue
+
+        cloned = clone_constraint(constraint)
+        if order_list is not None and callable(shuffle := getattr(cloned, "index_shuffle", None)):
+            try:
+                shuffle(ref_atoms, order_list)
+                remapped.append(cloned)
+                continue
+            except NotImplementedError:
+                pass
+            except IndexError as exc:
+                raw_index = getattr(cloned, "index", None)
+                if isinstance(raw_index, (Sequence, np.ndarray)) and len(raw_index) == 0:
+                    continue
+                if skip_unsupported:
+                    skipped.append(type(constraint).__name__)
+                    continue
+                raise ValueError(
+                    f"Cannot remap constraint {type(constraint).__name__} across atom permutation"
+                ) from exc
+
+        for attr in ("indices", "index"):
+            if hasattr(cloned, attr):
+                raw = getattr(cloned, attr)
+                is_int = isinstance(raw, (int, np.integer)) and not isinstance(
+                    raw, (bool, np.bool_)
+                )
+                is_seq = isinstance(raw, (Sequence, np.ndarray)) and not isinstance(
+                    raw, (str, bytes)
+                )
+                if is_int or is_seq:
+                    remap_index_attr(cloned, attr, index_fn)
+                    remapped.append(cloned)
+                    break
+        else:
+            if skip_unsupported:
+                skipped.append(type(constraint).__name__)
+            else:
+                raise ValueError(
+                    f"Cannot remap constraint {type(constraint).__name__} across atom reordering: "
+                    "constraint does not implement index_shuffle() or expose index/indices"
+                )
+    return remapped, skipped
 
 
 def fixed_atom_indices(atoms: Atoms) -> np.ndarray:
@@ -164,14 +226,12 @@ def fixed_atom_indices(atoms: Atoms) -> np.ndarray:
     n_atoms = len(atoms)
     chunks: list[np.ndarray] = []
     for constraint in getattr(atoms, "constraints", ()):
-        if not isinstance(constraint, FixAtoms):
-            continue
-        get_indices = getattr(constraint, "get_indices", None)
-        if not callable(get_indices):
-            continue
-        raw = np.asarray(get_indices(), dtype=int).ravel()
-        if raw.size:
-            chunks.append(raw)
+        if isinstance(constraint, FixAtoms) and callable(
+            get_indices := getattr(constraint, "get_indices", None)
+        ):
+            raw = np.asarray(get_indices(), dtype=int).ravel()
+            if raw.size:
+                chunks.append(raw)
     if not chunks:
         return np.zeros(0, dtype=int)
     raw_all = np.concatenate(chunks)
@@ -189,10 +249,8 @@ def apply_ase_energy_constraints(atoms: Atoms, energy: float) -> float:
     """Apply ASE ``adjust_potential_energy`` constraints to a scalar ``energy``."""
     total = float(energy)
     for constraint in atoms.constraints:
-        adj_e = getattr(constraint, "adjust_potential_energy", None)
-        if callable(adj_e):
-            delta = adj_e(atoms)
-            if delta is not None:
+        if callable(adj_e := getattr(constraint, "adjust_potential_energy", None)):
+            if (delta := adj_e(atoms)) is not None:
                 total += float(delta)
     return total
 
@@ -201,6 +259,7 @@ class _HarmonicASEConstraintBase(FixConstraint):
     """Shared ASE FixConstraint boilerplate for soft harmonic restraints."""
 
     _expected_n_indices: int = 0
+    _target_attr: str = ""
 
     def __init__(self, indices: Sequence[int], k: float) -> None:
         if len(indices) != self._expected_n_indices:
@@ -209,6 +268,25 @@ class _HarmonicASEConstraintBase(FixConstraint):
             )
         self.indices = validate_unique_index_list(indices, None, name="Atom", allow_empty=True)
         self.k = require_positive_float("Force constant", k)
+
+    def copy(self) -> Self:
+        cls: Any = type(self)
+        return cast(
+            Self,
+            copy_managed_constraint_attrs(
+                self, cls(list(self.indices), getattr(self, self._target_attr), self.k)
+            ),
+        )
+
+    def todict(self) -> dict[str, Any]:
+        return {
+            "name": type(self).__name__,
+            "kwargs": {
+                "indices": list(self.indices),
+                self._target_attr: getattr(self, self._target_attr),
+                "k": self.k,
+            },
+        }
 
     def adjust_momenta(self, _atoms: Atoms, _momenta: np.ndarray) -> None:
         return
@@ -232,23 +310,15 @@ class HarmonicBondASEConstraint(_HarmonicASEConstraintBase):
     """
 
     _expected_n_indices = 2
+    _target_attr = "r0"
 
     def __init__(self, indices: Sequence[int], r0: float, k: float) -> None:
         super().__init__(indices, k)
         self.r0 = require_non_negative_float("r0", r0)
 
-    def copy(self) -> HarmonicBondASEConstraint:
-        return cast(
-            HarmonicBondASEConstraint,
-            copy_managed_constraint_attrs(
-                self, HarmonicBondASEConstraint(list(self.indices), self.r0, self.k)
-            ),
-        )
-
     def _bond_vector(self, atoms: Atoms) -> tuple[np.ndarray, float]:
         i, j = self.indices
-        positions = atoms.positions
-        vec = np.asarray(positions[j] - positions[i], dtype=np.float64)
+        vec = np.asarray(atoms.positions[j] - atoms.positions[i], dtype=np.float64)
         return vec, float(np.linalg.norm(vec))
 
     def adjust_potential_energy(self, atoms: Atoms) -> float:
@@ -264,12 +334,6 @@ class HarmonicBondASEConstraint(_HarmonicASEConstraintBase):
         forces[j] += fj
         forces[i] -= fj
 
-    def todict(self) -> dict[str, Any]:
-        return {
-            "name": "HarmonicBondASEConstraint",
-            "kwargs": {"indices": list(self.indices), "r0": self.r0, "k": self.k},
-        }
-
 
 class HarmonicAngleASEConstraint(_HarmonicASEConstraintBase):
     """Soft harmonic angle restraint: E = 0.5 * k * (θ - θ0)².
@@ -280,20 +344,13 @@ class HarmonicAngleASEConstraint(_HarmonicASEConstraintBase):
     """
 
     _expected_n_indices = 3
+    _target_attr = "theta0"
 
     def __init__(self, indices: Sequence[int], theta0: float, k: float) -> None:
         super().__init__(indices, k)
         if not is_finite_number(theta0) or not (0.0 <= float(theta0) <= np.pi):
             raise ValueError(f"theta0 must be finite and in [0, pi], got {theta0!r}")
         self.theta0 = float(theta0)
-
-    def copy(self) -> HarmonicAngleASEConstraint:
-        return cast(
-            HarmonicAngleASEConstraint,
-            copy_managed_constraint_attrs(
-                self, HarmonicAngleASEConstraint(list(self.indices), self.theta0, self.k)
-            ),
-        )
 
     def adjust_potential_energy(self, atoms: Atoms) -> float:
         geom = _atoms_angle_geometry(atoms, self.indices)
@@ -321,12 +378,6 @@ class HarmonicAngleASEConstraint(_HarmonicASEConstraintBase):
         forces[i] += fi
         forces[j] -= fi + fk
         forces[k] += fk
-
-    def todict(self) -> dict[str, Any]:
-        return {
-            "name": "HarmonicAngleASEConstraint",
-            "kwargs": {"indices": list(self.indices), "theta0": self.theta0, "k": self.k},
-        }
 
 
 SOFT_CONSTRAINT_TYPES = (HarmonicBondASEConstraint, HarmonicAngleASEConstraint, Hookean)
@@ -432,7 +483,6 @@ def _resolve_fixinternals_target(
 def _apply_constraint_string(constraint_str: str, atoms: Atoms, *, verbose: int = 0) -> list[Any]:
     specs = [spec.strip() for spec in constraint_str.split(";") if spec.strip()]
     n_atoms = len(atoms)
-
     existing = list(atoms.constraints)
     frozen_indices: set[int] = (
         {int(i) for i in np.flatnonzero(np.any(linear_frozen_mask(atoms), axis=1))}
@@ -451,7 +501,7 @@ def _apply_constraint_string(constraint_str: str, atoms: Atoms, *, verbose: int 
     def _record_harmonic(
         htype_name: str, canon_atoms: tuple[int, ...], k_cur: float, label: str
     ) -> bool:
-        h_key: tuple[str, tuple[int, ...]] = (htype_name, canon_atoms)
+        h_key = (htype_name, canon_atoms)
         if h_key in seen_harmonic:
             prev_k = seen_harmonic[h_key]
             if abs(prev_k - k_cur) > CONSTRAINT_TARGET_EQ_TOL * max(1.0, abs(prev_k), abs(k_cur)):
@@ -484,65 +534,57 @@ def _apply_constraint_string(constraint_str: str, atoms: Atoms, *, verbose: int 
             frozen_indices.update(atom_indices)
             new_fix_indices.extend(atom_indices)
             log_entries.append(f"  Fixed atoms: {atom_indices}")
-
         elif ctype.startswith("harmonic_"):
             htype = ctype.removeprefix("harmonic_")
             force_k = _parse_single_float_option(parts[2:], "k", ctype)
+            default_k = (
+                DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT
+                if htype == "angle"
+                else DEFAULT_HARMONIC_FORCE_CONSTANT
+            )
             k_val = require_positive_float(
-                "Force constant",
-                (
-                    DEFAULT_HARMONIC_ANGLE_FORCE_CONSTANT
-                    if htype == "angle"
-                    else DEFAULT_HARMONIC_FORCE_CONSTANT
-                )
-                if force_k is None
-                else force_k,
+                "Force constant", default_k if force_k is None else force_k
             )
 
             if htype == "position":
-                added_indices: list[int] = []
-                for idx in atom_indices:
-                    if not _record_harmonic(htype, (idx,), k_val, f"atom {idx}"):
-                        continue
+                added = [
+                    idx
+                    for idx in atom_indices
+                    if _record_harmonic(htype, (idx,), k_val, f"atom {idx}")
+                ]
+                for idx in added:
                     pos = tuple(float(v) for v in atoms.positions[idx])
                     new_constraints.append(Hookean(a1=idx, a2=pos, k=k_val, rt=0.0))
-                    added_indices.append(idx)
-                if added_indices:
-                    log_entries.append(f"  Harmonic position: atoms {added_indices}, k={k_val}")
-            elif htype == "bond":
-                if len(atom_indices) != 2:
-                    raise ValueError("Bond constraint requires exactly 2 atoms")
+                if added:
+                    log_entries.append(f"  Harmonic position: atoms {added}, k={k_val}")
+            else:
+                arity = _FIXINTERNALS_ARITY[htype]
+                if len(atom_indices) != arity:
+                    raise ValueError(
+                        f"{htype.capitalize()} constraint requires exactly {arity} atoms"
+                    )
                 if not _record_harmonic(
                     htype,
-                    _canonical_fixinternals_key("bond", atom_indices),
+                    _canonical_fixinternals_key(htype, atom_indices),
                     k_val,
                     f"atoms {atom_indices}",
                 ):
                     continue
-                r0 = float(atoms.get_distance(atom_indices[0], atom_indices[1]))
-                new_constraints.append(HarmonicBondASEConstraint(atom_indices, r0=r0, k=k_val))
-                log_entries.append(f"  Harmonic bond: atoms {atom_indices}, k={k_val}, ref={r0}")
-            elif htype == "angle":
-                if len(atom_indices) != 3:
-                    raise ValueError("Angle constraint requires exactly 3 atoms")
-                if not _record_harmonic(
-                    htype,
-                    _canonical_fixinternals_key("angle", atom_indices),
-                    k_val,
-                    f"atoms {atom_indices}",
-                ):
-                    continue
-                geom = _atoms_angle_geometry(atoms, atom_indices)
-                if geom is None:
-                    raise ValueError("Angle constraint reference geometry is degenerate")
-                new_constraints.append(
-                    HarmonicAngleASEConstraint(atom_indices, theta0=geom[0], k=k_val)
-                )
+                if htype == "bond":
+                    ref = float(atoms.get_distance(atom_indices[0], atom_indices[1]))
+                    new_constraints.append(HarmonicBondASEConstraint(atom_indices, r0=ref, k=k_val))
+                else:
+                    geom = _atoms_angle_geometry(atoms, atom_indices)
+                    if geom is None:
+                        raise ValueError("Angle constraint reference geometry is degenerate")
+                    ref = geom[0]
+                    new_constraints.append(
+                        HarmonicAngleASEConstraint(atom_indices, theta0=ref, k=k_val)
+                    )
                 log_entries.append(
-                    f"  Harmonic angle: atoms {atom_indices}, k={k_val}, ref={geom[0]}"
+                    f"  Harmonic {htype}: atoms {atom_indices}, k={k_val}, ref={ref}"
                 )
-
-        elif ctype.startswith("fixinternals_"):
+        else:
             fi_type = ctype.removeprefix("fixinternals_")
             expected = _FIXINTERNALS_ARITY[fi_type]
             if len(atom_indices) != expected:
@@ -568,18 +610,12 @@ def _apply_constraint_string(constraint_str: str, atoms: Atoms, *, verbose: int 
             )
 
     if new_fix_indices:
-        existing_fix_indices = {
-            int(i) for c in existing if isinstance(c, FixAtoms) for i in c.get_indices()
-        }
-        dedup_fix_indices = [
-            i for i in dict.fromkeys(new_fix_indices) if i not in existing_fix_indices
-        ]
-        if dedup_fix_indices:
-            new_constraints.append(FixAtoms(indices=dedup_fix_indices))
+        existing_fix = {int(i) for i in fixed_atom_indices(atoms)}
+        if dedup_fix := [i for i in dict.fromkeys(new_fix_indices) if i not in existing_fix]:
+            new_constraints.append(FixAtoms(indices=dedup_fix))
 
     if any(fi_buckets.values()):
-        overlap = sorted(fi_atoms & frozen_indices)
-        if overlap:
+        if overlap := sorted(fi_atoms & frozen_indices):
             logger.warning(
                 "FixInternals shares atom indices %s with FixAtoms/FixCartesian; "
                 "Cartesian freezes take precedence over internal projection.",
@@ -607,29 +643,29 @@ def parse_constraints(
         return cast(
             list[FixConstraint], _apply_constraint_string(constraint_specs, atoms, verbose=verbose)
         )
-    if isinstance(constraint_specs, list):
-        if not constraint_specs:
-            return cast(list[FixConstraint], list(atoms.constraints))
-        if all(hasattr(c, "adjust_positions") for c in constraint_specs):
-            combined = list(atoms.constraints)
-            for c in constraint_specs:
-                if not any(existing_c is c for existing_c in combined):
-                    combined.append(c)
-            ordered = order_constraints_soft_first(combined)
-            atoms.set_constraint(ordered)
-            return cast(list[FixConstraint], ordered)
-        strings: list[str] = []
-        for spec in constraint_specs:
-            if not isinstance(spec, str):
-                raise ValueError(f"Unsupported constraint specification in list: {spec}")
-            strings.append(spec)
-        return cast(
-            list[FixConstraint],
-            _apply_constraint_string("; ".join(strings), atoms, verbose=verbose),
+    if not isinstance(constraint_specs, list):
+        raise TypeError(
+            f"Unsupported constraint specification type: {type(constraint_specs).__name__}. "
+            "Expected str, list[str], or list[FixConstraint]."
         )
-    raise TypeError(
-        f"Unsupported constraint specification type: {type(constraint_specs).__name__}. "
-        "Expected str, list[str], or list[FixConstraint]."
+    if not constraint_specs:
+        return cast(list[FixConstraint], list(atoms.constraints))
+    if all(hasattr(c, "adjust_positions") for c in constraint_specs):
+        combined = list(atoms.constraints)
+        for c in constraint_specs:
+            if not any(existing_c is c for existing_c in combined):
+                combined.append(c)
+        ordered = order_constraints_soft_first(combined)
+        atoms.set_constraint(ordered)
+        return cast(list[FixConstraint], ordered)
+    if not all(isinstance(spec, str) for spec in constraint_specs):
+        bad = next(spec for spec in constraint_specs if not isinstance(spec, str))
+        raise ValueError(f"Unsupported constraint specification in list: {bad}")
+    return cast(
+        list[FixConstraint],
+        _apply_constraint_string(
+            "; ".join(cast(list[str], constraint_specs)), atoms, verbose=verbose
+        ),
     )
 
 
@@ -652,8 +688,7 @@ def linear_frozen_mask(atoms: Atoms) -> np.ndarray:
     mask = np.zeros((n_atoms, 3), dtype=bool)
     if not atoms.constraints:
         return mask
-    fixed_idx = fixed_atom_indices(atoms)
-    if fixed_idx.size:
+    if (fixed_idx := fixed_atom_indices(atoms)).size:
         mask[fixed_idx, :] = True
     probe: np.ndarray | None = None
     for constraint in atoms.constraints:
@@ -679,8 +714,7 @@ def apply_ase_force_constraints(atoms: Atoms, forces: np.ndarray) -> np.ndarray:
     """Return a copy of ``forces`` with all ASE constraint ``adjust_forces`` hooks applied."""
     forces_out = np.asarray(forces, dtype=np.float64).copy()
     for constraint in atoms.constraints:
-        adjust = getattr(constraint, "adjust_forces", None)
-        if callable(adjust):
+        if callable(adjust := getattr(constraint, "adjust_forces", None)):
             adjust(atoms, forces_out)
     return forces_out
 
@@ -709,11 +743,8 @@ def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
     ]
     if not holonomic or forces.size == 0:
         return
-    if len(holonomic) == 1:
-        holonomic[0].adjust_forces(atoms, forces)
-        return
-    # Commuting Cartesian freezes are exact in a single pass with no sweep allocation.
-    if not any(is_nonlinear_holonomic_constraint(c) for c in holonomic):
+    # Single constraint or commuting Cartesian freezes are exact in one pass.
+    if len(holonomic) == 1 or not any(is_nonlinear_holonomic_constraint(c) for c in holonomic):
         for constraint in holonomic:
             constraint.adjust_forces(atoms, forces)
         return

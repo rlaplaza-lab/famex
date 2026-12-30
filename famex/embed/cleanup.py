@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 from scipy.optimize import minimize
@@ -48,6 +49,54 @@ _LBFGS_MAXFUN = 600
 _LBFGS_FTOL = 1e-8
 _LBFGS_GTOL = 1e-4
 _ENERGY_IMPROVE_TOL = 1e-6
+
+
+def _unpack_cols(rows: Sequence[Sequence[Any]], dtypes: Sequence[Any]) -> tuple[np.ndarray, ...]:
+    if not rows:
+        return tuple(np.empty(0, dtype=dt) for dt in dtypes)
+    arr = np.asarray(rows, dtype=float).T
+    return tuple(np.asarray(col, dtype=dt) for col, dt in zip(arr, dtypes, strict=True))
+
+
+def accumulate_pair_flat_bottom(
+    pos: np.ndarray,
+    idx_i: np.ndarray,
+    idx_j: np.ndarray,
+    r_lo: np.ndarray | None,
+    r_hi: np.ndarray | None,
+    k: float | np.ndarray,
+    grad: np.ndarray,
+) -> float:
+    """Accumulate pairwise harmonic/flat-bottom/one-sided wall energy and gradient in-place.
+
+    Pass ``r_lo == r_hi`` for a harmonic spring, ``r_lo < r_hi`` for a flat-bottom
+    well, ``r_hi=None`` for a lower repulsive wall, or ``r_lo=None`` for an upper wall.
+    ``k`` may be a positive scalar or a per-pair force-constant array.
+    """
+    if idx_i.size == 0 or (not isinstance(k, np.ndarray) and k <= 0.0):
+        return 0.0
+    vec = pos[idx_j] - pos[idx_i]
+    dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
+    diff = np.zeros_like(dist)
+    if r_lo is not None:
+        diff += np.minimum(0.0, dist - r_lo)
+    if r_hi is not None:
+        diff += np.maximum(0.0, dist - r_hi)
+    active = diff != 0.0
+    if not np.any(active):
+        return 0.0
+
+    vec_a, dist_a, diff_a = vec[active], dist[active], diff[active]
+    tiny = dist_a < AXIS_NORM_TOL
+    dist_use = np.where(tiny, AXIS_NORM_TOL, dist_a)
+    hat = np.zeros_like(vec_a)
+    hat[~tiny] = vec_a[~tiny] / dist_use[~tiny, None]
+    hat[tiny, 0] = 1.0
+    k_a: float | np.ndarray = k[active] if isinstance(k, np.ndarray) else k
+    pair_grad = (k_a * diff_a)[:, None] * hat
+    np.add.at(grad, idx_j[active], pair_grad)
+    np.add.at(grad, idx_i[active], -pair_grad)
+    return 0.5 * float(np.sum(k_a * diff_a * diff_a))
 
 
 def signed_tetrahedral_volume(
@@ -279,98 +328,75 @@ class UFFModel:
         self.n_atoms = graph.n_atoms
 
         ideal = resolve_ideal_bonds(graph, params, ideal_bonds)
-        bond_i = [i for i, _j, _o in graph.bonds]
-        bond_j = [j for _i, j, _o in graph.bonds]
-        bond_r0 = [ideal[bond_key(i, j)] for i, j, _o in graph.bonds]
-        bond_k = [
-            bond_force_constant(params[i], params[j], r0)
-            for (i, j, _o), r0 in zip(graph.bonds, bond_r0, strict=True)
+        bond_rows = [
+            (i, j, (r0 := ideal[bond_key(i, j)]), bond_force_constant(params[i], params[j], r0))
+            for i, j, _o in graph.bonds
         ]
-        self.bond_i = np.asarray(bond_i, dtype=np.intp)
-        self.bond_j = np.asarray(bond_j, dtype=np.intp)
-        self.bond_r0 = np.asarray(bond_r0, dtype=float)
-        self.bond_k = np.asarray(bond_k, dtype=float)
+        self.bond_i, self.bond_j, self.bond_r0, self.bond_k = _unpack_cols(
+            bond_rows, (np.intp, np.intp, float, float)
+        )
 
-        ang_i: list[int] = []
-        ang_j: list[int] = []
-        ang_k: list[int] = []
-        ang_theta0: list[float] = []
-        ang_kang: list[float] = []
-        ang_cn: list[int] = []
-        for i, j, k in graph.angle_indices():
-            r_ij, r_jk = ideal[bond_key(i, j)], ideal[bond_key(j, k)]
-            ang_i.append(i)
-            ang_j.append(j)
-            ang_k.append(k)
-            ang_theta0.append(math.radians(params[j].theta))
-            ang_kang.append(
-                angle_force_constant(params[i].zstar, params[k].zstar, r_ij, r_jk, params[j].theta)
+        ang_rows = [
+            (
+                i,
+                j,
+                k,
+                math.radians(params[j].theta),
+                angle_force_constant(
+                    params[i].zstar,
+                    params[k].zstar,
+                    ideal[bond_key(i, j)],
+                    ideal[bond_key(j, k)],
+                    params[j].theta,
+                ),
+                params[j].cn,
             )
-            ang_cn.append(params[j].cn)
-        self.ang_i = np.asarray(ang_i, dtype=np.intp)
-        self.ang_j = np.asarray(ang_j, dtype=np.intp)
-        self.ang_k = np.asarray(ang_k, dtype=np.intp)
-        self.ang_theta0 = np.asarray(ang_theta0, dtype=float)
-        self.ang_kang = np.asarray(ang_kang, dtype=float)
-        self.ang_cn = np.asarray(ang_cn, dtype=int)
+            for i, j, k in graph.angle_indices()
+        ]
+        self.ang_i, self.ang_j, self.ang_k, self.ang_theta0, self.ang_kang, self.ang_cn = (
+            _unpack_cols(ang_rows, (np.intp, np.intp, np.intp, float, float, int))
+        )
 
         neigh = graph.neighbor_lists
         stereo = expand_ez_lookup(graph.ez, neigh)
-        tor_i: list[int] = []
-        tor_j: list[int] = []
-        tor_k: list[int] = []
-        tor_l: list[int] = []
-        tor_v2: list[float] = []
-        tor_v1: list[float] = []
-        tor_v1_sign: list[float] = []
+        tor_rows: list[tuple[int, int, int, int, float, float, float]] = []
         for j, k, order in graph.bonds:
-            is_planar_pi = is_planar_pi_bond(order, params[j].theta, params[k].theta)
             quartets = torsion_quartets(neigh, j, k)
             if not quartets:
                 continue
             base_v2 = (
                 (_PLANAR_V2_DOUBLE if order >= DOUBLE_ORDER_THRESHOLD else _PLANAR_V2_AROMATIC)
                 / len(quartets)
-                if is_planar_pi
+                if is_planar_pi_bond(order, params[j].theta, params[k].theta)
                 else 0.0
             )
             for a, b in quartets:
                 label = stereo.get((a, j, k, b))
                 v1 = _EZ_V1_BARRIER if label in {"cis", "trans"} else 0.0
-                if base_v2 <= 0.0 and v1 <= 0.0:
-                    continue
-                tor_i.append(a)
-                tor_j.append(j)
-                tor_k.append(k)
-                tor_l.append(b)
-                tor_v2.append(base_v2)
-                tor_v1.append(v1)
-                tor_v1_sign.append(-1.0 if label == "cis" else (1.0 if label == "trans" else 0.0))
+                if base_v2 > 0.0 or v1 > 0.0:
+                    sign = -1.0 if label == "cis" else (1.0 if label == "trans" else 0.0)
+                    tor_rows.append((a, j, k, b, base_v2, v1, sign))
+        (
+            self.tor_i,
+            self.tor_j,
+            self.tor_k,
+            self.tor_l,
+            self.tor_v2,
+            self.tor_v1,
+            self.tor_v1_sign,
+        ) = _unpack_cols(tor_rows, (np.intp, np.intp, np.intp, np.intp, float, float, float))
 
-        self.tor_i = np.asarray(tor_i, dtype=np.intp)
-        self.tor_j = np.asarray(tor_j, dtype=np.intp)
-        self.tor_k = np.asarray(tor_k, dtype=np.intp)
-        self.tor_l = np.asarray(tor_l, dtype=np.intp)
-        self.tor_v2 = np.asarray(tor_v2, dtype=float)
-        self.tor_v1 = np.asarray(tor_v1, dtype=float)
-        self.tor_v1_sign = np.asarray(tor_v1_sign, dtype=float)
-
-        imp_c, imp_a, imp_b, imp_d = [], [], [], []
-        for center, nbs in enumerate(neigh):
-            if (
-                len(nbs) == 3
-                and params[center].cn == 3
-                and _IMPROPER_THETA_RANGE[0] <= params[center].theta <= _IMPROPER_THETA_RANGE[1]
-                and graph.elements[center] not in PYRAMIDAL_ELEMENTS
-            ):
-                imp_c.append(center)
-                imp_a.append(nbs[0])
-                imp_b.append(nbs[1])
-                imp_d.append(nbs[2])
-        self.imp_c = np.asarray(imp_c, dtype=np.intp)
-        self.imp_a = np.asarray(imp_a, dtype=np.intp)
-        self.imp_b = np.asarray(imp_b, dtype=np.intp)
-        self.imp_d = np.asarray(imp_d, dtype=np.intp)
+        imp_rows = [
+            (center, nbs[0], nbs[1], nbs[2])
+            for center, nbs in enumerate(neigh)
+            if len(nbs) == 3
+            and params[center].cn == 3
+            and _IMPROPER_THETA_RANGE[0] <= params[center].theta <= _IMPROPER_THETA_RANGE[1]
+            and graph.elements[center] not in PYRAMIDAL_ELEMENTS
+        ]
+        self.imp_c, self.imp_a, self.imp_b, self.imp_d = _unpack_cols(
+            imp_rows, (np.intp, np.intp, np.intp, np.intp)
+        )
 
         self.chi_a, self.chi_b, self.chi_c, self.chi_d, self.chi_vmin = build_chiral_arrays(
             graph.chiral
@@ -398,21 +424,9 @@ class UFFModel:
     def energy_grad(self, x: np.ndarray) -> tuple[float, np.ndarray]:
         coords = np.asarray(x, dtype=float).reshape(self.n_atoms, 3)
         grad = np.zeros_like(coords)
-        energy = 0.0
-
-        if self.bond_i.size > 0:
-            vec = coords[self.bond_j] - coords[self.bond_i]
-            dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
-            tiny = dist < AXIS_NORM_TOL
-            dist_use = np.where(tiny, AXIS_NORM_TOL, dist)
-            hat = np.zeros_like(vec)
-            hat[~tiny] = vec[~tiny] / dist_use[~tiny, None]
-            hat[tiny, 0] = 1.0
-            diff = dist_use - self.bond_r0
-            energy += 0.5 * float(np.sum(self.bond_k * diff * diff))
-            b_force = (self.bond_k * diff)[:, None] * hat
-            np.add.at(grad, self.bond_j, b_force)
-            np.add.at(grad, self.bond_i, -b_force)
+        energy = accumulate_pair_flat_bottom(
+            coords, self.bond_i, self.bond_j, self.bond_r0, self.bond_r0, self.bond_k, grad
+        )
 
         if self.ang_i.size > 0:
             v1 = coords[self.ang_i] - coords[self.ang_j]

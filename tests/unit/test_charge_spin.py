@@ -19,7 +19,6 @@ from famex.core.charge_spin import (
     set_explicit_charge_spin,
     validate_atoms_info_charge_spin,
     validate_electron_spin_parity,
-    validate_resolved_spin_and_parity,
 )
 from famex.io.geometry import Geometry
 from tests.helpers import h2_atoms
@@ -157,7 +156,7 @@ def test_charge_spin_no_inference_and_strict_parity(
     assert extract_charge_spin_from_atoms(h2, default_charge=0, default_spin=1) == (0, 1)
 
     h2._mult_explicit = True  # type: ignore[attr-defined]
-    ensure_atoms_charge_spin(h2, charge=0, spin=0, overwrite_spin=True)
+    ensure_atoms_charge_spin(h2, charge=0, spin=0, overwrite=True)
     assert h2.info["spin"] == 0 and h2._mult_explicit is False  # type: ignore[attr-defined]
 
     assert resolve_charge_and_spin(h2, default_charge=0, default_spin=0, allow_zero_spin=True) == (
@@ -205,9 +204,11 @@ def test_validate_electron_spin_parity_edge_cases() -> None:
     with pytest.raises(ValueError, match="exceeds total electron count"):
         validate_electron_spin_parity(h_atom, charge=0, spin=4)
 
-    validate_resolved_spin_and_parity(h_atom, charge=0, spin=0, allow_zero_spin=True)
+    assert resolve_charge_and_spin(
+        h_atom, explicit_charge=0, explicit_spin=0, allow_zero_spin=True
+    ) == (0, 0)
     with pytest.raises(ValueError, match="Spin multiplicity must be >= 1"):
-        validate_resolved_spin_and_parity(h_atom, charge=0, spin=0, allow_zero_spin=False)
+        resolve_charge_and_spin(h_atom, explicit_charge=0, explicit_spin=0, allow_zero_spin=False)
 
 
 def test_uma_task_name_reconcile_and_apply_override() -> None:

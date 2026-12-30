@@ -40,7 +40,6 @@ class TestBackendAvailabilityChecker:
         assert checker._reason_cache == {}
         assert BACKEND_REQUIREMENTS[BACKEND_PET] == ("upet", "torch")
         assert BACKEND_REQUIREMENTS[BACKEND_PYSCF] == ("pyscf",)
-        assert checker._check_import_compatibility(BACKEND_MOCK) is None
         assert checker.is_backend_available(BACKEND_MOCK) is True
         assert checker.is_backend_available("  mock  ") is True
         assert checker._reason_cache[BACKEND_MOCK] is None
@@ -49,14 +48,16 @@ class TestBackendAvailabilityChecker:
     def test_dependency_checks_and_caching(self, checker: BackendAvailabilityChecker) -> None:
         with (
             patch("famex.backends.availability.deps") as mock_deps,
-            patch.object(checker, "_check_import_compatibility", return_value=None) as mock_imp,
+            patch(
+                "famex.backends.registry.calculator_registry.get_load_error", return_value=None
+            ) as mock_err,
         ):
             mock_deps.env_generation = 0
             mock_deps.has.return_value = True
             assert checker.is_backend_available("uma") is True
             assert checker.is_backend_available(" UMA ") is True
             assert checker.get_availability_reason("uma") == "Available"
-            mock_imp.assert_called_once_with("uma")
+            mock_err.assert_called_once_with("uma")
 
         checker.clear_cache()
         assert checker._reason_cache == {}
@@ -76,7 +77,10 @@ class TestBackendAvailabilityChecker:
         checker.clear_cache()
         with (
             patch("famex.backends.availability.deps") as mock_deps,
-            patch.object(checker, "_check_import_compatibility", return_value="ImportError: boom"),
+            patch(
+                "famex.backends.registry.calculator_registry.get_load_error",
+                return_value=ImportError("boom"),
+            ),
         ):
             mock_deps.env_generation = 0
             mock_deps.has.return_value = True

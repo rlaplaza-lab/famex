@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -18,7 +19,7 @@ from famex.analysis.physics_constants import (
     filter_positive_frequencies,
     normalize_frequencies_cm1,
 )
-from famex.analysis.quasiharmonic import calculate_qRRHO_entropy
+from famex.analysis.thermodynamics import calculate_qRRHO_entropy
 from famex.analysis.utils import validate_hessian
 from famex.constraints import HarmonicBondASEConstraint
 from famex.core.exceptions import FAMEXError
@@ -41,6 +42,22 @@ from tests.helpers import (
     h2_atoms,
     water_c2v_atoms,
 )
+
+
+def _prop_calc(values: list[float] | np.ndarray, *, prop: str = "frequencies") -> SimpleNamespace:
+    def _get(name: str, _atoms: object = None) -> np.ndarray:
+        assert name == prop
+        return np.array(values, copy=True)
+
+    return SimpleNamespace(implemented_properties=[prop], get_property=_get)
+
+
+def _fake_fa(atoms: Atoms, freqs: list[float], *, nfree: int | None = None) -> FrequencyAnalysis:
+    fa = FrequencyAnalysis(atoms, calculator=None, nfree=nfree, verbose=0)
+    n = 3 * len(atoms)
+    fa._hessian, fa._normal_modes = np.eye(n), np.eye(n)
+    fa._frequencies, fa._is_calculated = np.array(freqs, dtype=float), True
+    return fa
 
 
 class TestFrequencyAnalysis:
@@ -80,23 +97,12 @@ class TestFrequencyAnalysis:
         assert vib_modes.shape == (expected_size, 3)
         assert np.all(np.linalg.norm(vib_modes, axis=0) > 0.0)
 
-    @staticmethod
-    def _direct_freq_calc(values: list[float] | np.ndarray, *, prop: str = "frequencies"):
-        class _DirectFreqCalc:
-            implemented_properties = [prop]
-
-            def get_property(self, name, atoms=None):
-                assert name == prop
-                return np.array(values, copy=True)
-
-        return _DirectFreqCalc()
-
     def test_respect_constraints_unconstrained_allows_direct_frequencies(
         self, h2_equilibrium_molecule
     ):
         fa = FrequencyAnalysis(
             h2_equilibrium_molecule,
-            self._direct_freq_calc([4400.0]),
+            _prop_calc([4400.0]),
             respect_constraints=True,
             verbose=0,
         )
@@ -132,113 +138,75 @@ class TestFrequencyAnalysis:
         atoms = h2o_molecule.copy()
         fa = FrequencyAnalysis(
             atoms,
-            self._direct_freq_calc([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1595.0, 3657.0, 3756.0]),
+            _prop_calc([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1595.0, 3657.0, 3756.0]),
             verbose=0,
         )
         np.testing.assert_allclose(fa.get_frequencies(), [1595.0, 3657.0, 3756.0])
-
         with pytest.raises(FAMEXError, match="Normal modes are unavailable"):
             fa.get_normal_modes()
 
         # Exact expected_vib length direct frequencies are returned sorted ascending
-        fa_short = FrequencyAnalysis(
-            atoms, self._direct_freq_calc([3756.0, 1595.0, 3657.0]), verbose=0
-        )
+        fa_short = FrequencyAnalysis(atoms, _prop_calc([3756.0, 1595.0, 3657.0]), verbose=0)
         np.testing.assert_allclose(fa_short.get_frequencies(), [1595.0, 3657.0, 3756.0])
 
     def test_get_normal_modes_rejects_non_finite_frequencies(self, h2o_molecule_with_mock):
-        fa = FrequencyAnalysis(h2o_molecule_with_mock, h2o_molecule_with_mock.calc, verbose=0)
-        fa._hessian = np.eye(9)
-        fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, np.nan, 1500.0, 3500.0])
-        fa._normal_modes = np.eye(9)
-        fa._is_calculated = True
+        fa = _fake_fa(
+            h2o_molecule_with_mock, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, np.nan, 1500.0, 3500.0]
+        )
         with pytest.raises(FAMEXError, match="non-finite frequencies"):
             fa.get_normal_modes()
 
     def test_recalculating_hessian_invalidates_all_caches(self, h2o_molecule):
-        class _SwitchableCalc:
-            implemented_properties = ["hessian"]
+        scale = [1.0]
+        calc = SimpleNamespace(
+            implemented_properties=["hessian"],
+            get_property=lambda name, atoms=None: np.eye(9) * scale[0],
+        )
+        fa = FrequencyAnalysis(h2o_molecule.copy(), calc, verbose=0)
+        zpe_1, freqs_1 = fa.get_zero_point_energy(), fa.get_frequencies().copy()
 
-            def __init__(self, scale: float) -> None:
-                self.scale = scale
-
-            def get_property(self, name, atoms=None):
-                assert name == "hessian"
-                return np.eye(9) * self.scale
-
-        atoms = h2o_molecule.copy()
-        calc = _SwitchableCalc(scale=1.0)
-        fa = FrequencyAnalysis(atoms, calc, verbose=0)
-        zpe_1 = fa.get_zero_point_energy()
-        freqs_1 = fa.get_frequencies().copy()
-
-        calc.scale = 4.0
+        scale[0] = 4.0
         fa.calculate_hessian(method="direct")
-        assert fa._frequencies is None
-        assert fa._normal_modes is None
-        assert fa._zero_point_energy is None
-        assert fa._is_calculated is False
-
-        freqs_2 = fa.get_frequencies()
-        zpe_2 = fa.get_zero_point_energy()
-        np.testing.assert_allclose(freqs_2, freqs_1 * 2.0, rtol=1e-6)
-        assert zpe_2 == pytest.approx(zpe_1 * 2.0, rel=1e-6)
+        assert (
+            fa._frequencies is None
+            and fa._normal_modes is None
+            and fa._zero_point_energy is None
+            and fa._is_calculated is False
+        )
+        np.testing.assert_allclose(fa.get_frequencies(), freqs_1 * 2.0, rtol=1e-6)
+        assert fa.get_zero_point_energy() == pytest.approx(zpe_1 * 2.0, rel=1e-6)
 
     def test_is_transition_state_and_is_minimum_forward_threshold(self, h2o_molecule_with_mock):
-        fa = FrequencyAnalysis(h2o_molecule_with_mock, h2o_molecule_with_mock.calc, verbose=0)
         # Contaminated rigid modes up to 40 cm-1 plus an imaginary mode at -30 cm-1
-        fa._hessian = np.eye(9)
-        fa._frequencies = np.array([40.0, 38.0, 36.0, 34.0, 32.0, 28.0, -30.0, 1500.0, 3500.0])
-        fa._normal_modes = np.eye(9)
-        fa._is_calculated = True
-
+        fa = _fake_fa(
+            h2o_molecule_with_mock, [40.0, 38.0, 36.0, 34.0, 32.0, 28.0, -30.0, 1500.0, 3500.0]
+        )
         # With threshold=20.0, -30.0 must be preserved by select_vibrational_indices
         ts_res = fa.is_transition_state(threshold=20.0)
-        assert ts_res["is_transition_state"] is True
-        assert ts_res["n_imaginary_frequencies"] == 1
+        assert ts_res["is_transition_state"] is True and ts_res["n_imaginary_frequencies"] == 1
 
         min_res = fa.is_minimum(threshold=20.0)
-        assert min_res["is_minimum"] is False
-        assert min_res["n_significant_imaginary_frequencies"] == 1
+        assert (
+            min_res["is_minimum"] is False and min_res["n_significant_imaginary_frequencies"] == 1
+        )
 
         # get_normal_modes(imag_threshold=...) works without relying on _keep_indices side effect
         modes_20 = fa.get_normal_modes(imag_threshold=20.0)
-        assert modes_20.shape == (9, 3)
-        # Column corresponding to index 6 (-30 cm^-1) must be present
-        assert np.any(np.isclose(modes_20[6, :], 1.0))
+        assert modes_20.shape == (9, 3) and np.any(np.isclose(modes_20[6, :], 1.0))
 
     def test_auto_method_uses_batch_when_richardson_enabled(self, h2o_molecule):
-        class _CountingBatchEMT(BatchEMTCalculator):
-            def __init__(self) -> None:
-                super().__init__()
-                self.batch_calls = 0
-
-            def calculate_batch(self, atoms_list, properties=None):
-                self.batch_calls += 1
-                return super().calculate_batch(atoms_list, properties=properties)
-
-        atoms = h2o_molecule.copy()
-        calc = _CountingBatchEMT()
-        fa = FrequencyAnalysis(atoms, calc, delta=0.01, richardson=True, verbose=0)
+        calc = BatchEMTCalculator()
+        fa = FrequencyAnalysis(h2o_molecule.copy(), calc, delta=0.01, richardson=True, verbose=0)
         hessian = fa.calculate_hessian(method="auto")
-        assert hessian is not None
-        assert hessian.shape == (9, 9)
-        assert fa.last_method_used == "batch"
-        assert calc.batch_calls == 2
+        assert hessian is not None and hessian.shape == (9, 9)
+        assert fa.last_method_used == "batch" and calc.batch_calls == 2
 
     def test_batch_hessian_requests_forces_only(self, h2o_molecule):
-        seen_props: list[list[str] | None] = []
-
-        class _BatchForcesOnly(BatchEMTCalculator):
-            def calculate_batch(self, atoms_list, properties=None):
-                seen_props.append(list(properties) if properties is not None else None)
-                return super().calculate_batch(atoms_list, properties=properties)
-
-        atoms = h2o_molecule.copy()
-        fa = FrequencyAnalysis(atoms, _BatchForcesOnly(), delta=0.005, verbose=0)
+        calc = BatchEMTCalculator()
+        fa = FrequencyAnalysis(h2o_molecule.copy(), calc, delta=0.005, verbose=0)
         hessian = fa.calculate_hessian(method="batch")
         assert hessian is not None and hessian.shape == (9, 9)
-        assert seen_props == [["forces"]]
+        assert calc.seen_properties == [("forces",)]
 
     def test_autoselect_caps_energy_fd_above_20_atoms(self):
         positions = np.array([[i * 1.5, (i % 3) * 0.5, 0.0] for i in range(21)])
@@ -307,7 +275,7 @@ class TestFrequencyAnalysis:
 
         fa = FrequencyAnalysis(
             water_c2v.copy(),
-            self._direct_freq_calc(canonical_hessian, prop="hessian"),
+            _prop_calc(canonical_hessian, prop="hessian"),
             indices=perm_atoms,
             verbose=0,
         )
@@ -324,44 +292,30 @@ class TestFrequencyAnalysis:
         )
         np.testing.assert_allclose(val_kwargs["null_basis"], expected_basis)
 
-    def test_is_minimum_reports_moderate_negative_frequencies_without_gap(
-        self, h2o_molecule_with_mock
-    ):
-        fa = FrequencyAnalysis(h2o_molecule_with_mock, h2o_molecule_with_mock.calc, verbose=0)
-        fa._hessian = np.eye(9)
-        fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -35.0, 1500.0, 3500.0])
-        fa._normal_modes = np.eye(9)
-        fa._is_calculated = True
-
-        res = fa.is_minimum(threshold=50.0, small_negative_cutoff=-10.0)
-        assert res["is_minimum"] is True
-        assert res["n_significant_imaginary_frequencies"] == 0
-        assert res["n_moderate_negative_frequencies"] == 1
-        assert res["moderate_negative_frequencies"] == [-35.0]
-        assert res["n_small_negative_frequencies"] == 0
-        assert res["assessment"] != "Minimum (no imaginary frequencies)"
-        assert "moderate negative" in str(res["assessment"])
-
-        # Boundary checks: -50.0 and -10.0 land in moderate_negative; -5.0 in small_negative
-        fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, -5.0, -10.0, -50.0, -80.0])
-        fa.nfree = 5
-        res_all = fa.is_minimum(threshold=50.0, small_negative_cutoff=-10.0)
-        assert res_all["significant_imaginary_frequencies"] == [-80.0]
-        assert sorted(res_all["moderate_negative_frequencies"]) == [-50.0, -10.0]
-        assert res_all["small_negative_frequencies"] == [-5.0]
-
-        # Boundary check when small_negative_cutoff < -threshold: no overlap with significant modes
-        fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, -5.0, -15.0, -35.0, -60.0])
-        res_overlap = fa.is_minimum(threshold=20.0, small_negative_cutoff=-50.0)
-        assert sorted(res_overlap["significant_imaginary_frequencies"]) == [-60.0, -35.0]
-        assert res_overlap["moderate_negative_frequencies"] == []
-        assert sorted(res_overlap["small_negative_frequencies"]) == [-15.0, -5.0]
-
-        # Singular grammar for 1 small negative frequency and validation of cutoff
-        fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -5.0, 1500.0, 3500.0])
-        fa.nfree = 6
-        res_small = fa.is_minimum(threshold=50.0, small_negative_cutoff=-10.0)
-        assert "1 small negative frequency likely numerical noise" in str(res_small["assessment"])
+    def test_is_minimum_cutoff_boundaries(self, h2o_molecule_with_mock):
+        # fmt: off
+        cases = (
+            ([0.0] * 6 + [-35.0, 1500.0, 3500.0], 6, 50.0, -10.0, True, [], [-35.0], [], "moderate negative"),
+            ([0.0] * 5 + [-5.0, -10.0, -50.0, -80.0], 5, 50.0, -10.0, False, [-80.0], [-50.0, -10.0], [-5.0], "transition state"),
+            ([0.0] * 5 + [-5.0, -15.0, -35.0, -60.0], 5, 20.0, -50.0, False, [-60.0, -35.0], [], [-15.0, -5.0], "saddle point"),
+            ([0.0] * 6 + [-5.0, 1500.0, 3500.0], 6, 50.0, -10.0, True, [], [], [-5.0], "1 small negative frequency likely numerical noise"),
+        )
+        # fmt: on
+        for freqs, nfree, thresh, cutoff, is_min, sig, mod, small, substr in cases:
+            fa = _fake_fa(h2o_molecule_with_mock, freqs, nfree=nfree)
+            res = fa.is_minimum(threshold=thresh, small_negative_cutoff=cutoff)
+            assert res["is_minimum"] is is_min
+            assert sorted(res["significant_imaginary_frequencies"]) == sig
+            assert sorted(res["moderate_negative_frequencies"]) == mod
+            assert sorted(res["small_negative_frequencies"]) == small
+            assert (
+                res["n_significant_imaginary_frequencies"],
+                res["n_moderate_negative_frequencies"],
+                res["n_small_negative_frequencies"],
+            ) == (len(sig), len(mod), len(small))
+            assert substr in str(res["assessment"]).lower()
+            if mod:
+                assert res["assessment"] != "Minimum (no imaginary frequencies)"
         with pytest.raises(ValueError, match="small_negative_cutoff"):
             fa.is_minimum(small_negative_cutoff="bad")  # type: ignore[arg-type]
 
@@ -393,23 +347,20 @@ class TestFrequencyAnalysis:
 
 class TestAutoAndAutoselectMethods:
     def test_auto_prefers_analytical_over_batch_and_respects_indices(self, harmonic_atoms) -> None:
-        class _BatchAndAnalytical(QuadraticCalculator):
-            implemented_properties = ["energy", "forces", "hessian"]
-            supports_batch_evaluation = True
-            batch_called = False
-
-            def calculate_batch(self, atoms_list, properties=None):
-                self.batch_called = True
-                raise AssertionError("batch path should not be used when analytical Hessian exists")
-
-        calc = _BatchAndAnalytical()
+        calc = QuadraticCalculator()
+        calc.supports_batch_evaluation = True  # type: ignore[attr-defined]
+        calc.calculate_batch = MagicMock(  # type: ignore[attr-defined]
+            side_effect=AssertionError(
+                "batch path should not be used when analytical Hessian exists"
+            )
+        )
         atoms = harmonic_atoms.copy()
         atoms.calc = calc
         calc.atoms = atoms
 
         hessian = FrequencyAnalysis(atoms, calc, verbose=0).calculate_hessian(method="auto")
         np.testing.assert_allclose(hessian, np.eye(6))
-        assert not calc.batch_called
+        calc.calculate_batch.assert_not_called()
 
         sub_h = FrequencyAnalysis(atoms, calc, indices=[0], verbose=0).calculate_hessian(
             method="direct"
@@ -485,24 +436,11 @@ def test_select_vibrational_indices_sorts_imaginary_first() -> None:
 
 
 def test_direct_frequencies_calculator_works_with_diagonalize_and_validate_ts() -> None:
-    from ase.calculators.calculator import Calculator
-
     from famex.core.explorer import Explorer
     from famex.strategies.helpers import validate_ts_structure
 
-    class _DirectFreqCalc(Calculator):
-        implemented_properties = ["energy", "forces", "frequencies"]
-
-        def calculate(self, atoms=None, properties=None, system_changes=None):
-            super().calculate(atoms, properties or ["energy"], system_changes)
-            self.results = {
-                "energy": -1.0,
-                "forces": np.zeros((len(self.atoms), 3)),
-                "frequencies": np.array([-350.0, 1200.0, 1500.0]),
-            }
-
     atoms = water_c2v_atoms()
-    atoms.calc = _DirectFreqCalc()
+    atoms.calc = _prop_calc([-350.0, 1200.0, 1500.0])
     exp = Explorer(atoms, backend="mock", symmetry=False)
     ts_info = validate_ts_structure(atoms, exp)
     assert isinstance(ts_info, dict) and ts_info["is_transition_state"] is True
@@ -513,24 +451,16 @@ def test_direct_frequencies_calculator_works_with_diagonalize_and_validate_ts() 
 def test_frequency_analysis_forwards_noise_estimate_into_validate_hessian() -> None:
     h2 = h2_atoms()
     fa = FrequencyAnalysis(h2, calculator=MockCalculator(), verbose=0)
-
     seen_kwargs: dict[str, object] = {}
-
-    def _spy_validate(hessian: np.ndarray, **kwargs):
-        seen_kwargs.update(kwargs)
-        return {
-            "is_valid": True,
-            "is_symmetric": True,
-            "is_well_conditioned": True,
-            "warnings": [],
-        }
-
     seen_allow_batch: list[bool] = []
+
+    def _spy_validate(_h: np.ndarray, **kw):
+        seen_kwargs.update(kw)
+        return {"is_valid": True, "is_symmetric": True, "is_well_conditioned": True, "warnings": []}
 
     def _fake_num_hessian(self_hc, *, allow_batch: bool = True):
         seen_allow_batch.append(allow_batch)
-        self_hc.last_estimated_noise = 1.23e-4
-        self_hc.last_raw_asymmetry = 2.5e-6
+        self_hc.last_estimated_noise, self_hc.last_raw_asymmetry = 1.23e-4, 2.5e-6
         return np.eye(6)
 
     with (
@@ -543,15 +473,15 @@ def test_frequency_analysis_forwards_noise_estimate_into_validate_hessian() -> N
     assert seen_kwargs["estimated_noise"] == pytest.approx(1.23e-4)
     assert seen_kwargs["pre_symmetrization_asymmetry"] == pytest.approx(2.5e-6)
 
-    # Regression: invalid delta2 when richardson=True rejected upfront; scalar direct_frequencies normalized;
-    # direct_frequencies rejects all-fixed atoms.
     with pytest.raises(ValueError, match="delta2"):
         FrequencyAnalysis(h2, calculator=MockCalculator(), delta=0.01, richardson=True, delta2=0.02)
-    scalar_calc = MagicMock()
-    scalar_calc.implemented_properties = ["frequencies"]
-    scalar_calc.get_property.return_value = np.float64(1500.0)
-    fa_dir = FrequencyAnalysis(h2, calculator=scalar_calc, nfree=0, verbose=0)
-    np.testing.assert_allclose(fa_dir.get_frequencies(), [1500.0])
+    scalar_calc = SimpleNamespace(
+        implemented_properties=["frequencies"], get_property=lambda _n, _a=None: np.float64(1500.0)
+    )
+    np.testing.assert_allclose(
+        FrequencyAnalysis(h2, calculator=scalar_calc, nfree=0, verbose=0).get_frequencies(),
+        [1500.0],
+    )
     h2_fixed = h2.copy()
     h2_fixed.set_constraint(FixAtoms(indices=[0, 1]))
     with pytest.raises(ValueError, match="direct_frequencies"):
@@ -561,58 +491,40 @@ def test_frequency_analysis_forwards_noise_estimate_into_validate_hessian() -> N
 
 
 def test_frequency_analysis_nfree_zero_skips_tr_projection() -> None:
-    from famex.analysis.frequency import select_vibrational_indices
-
     atoms = h2_atoms()
     k_vals = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-    fa = FrequencyAnalysis(
-        atoms,
-        calculator=TestFrequencyAnalysis._direct_freq_calc(np.diag(k_vals), prop="hessian"),
-        nfree=0,
-        verbose=0,
-    )
+    fa = FrequencyAnalysis(atoms, _prop_calc(np.diag(k_vals), prop="hessian"), nfree=0, verbose=0)
     fa.calculate_hessian(method="direct")
     freqs, modes = fa.diagonalize_hessian()
-    expected = np.sqrt(k_vals / atoms.get_masses()[0]) * SI_ASE_EIG_TO_CM1
-    np.testing.assert_allclose(freqs, expected, rtol=1e-6)
+    np.testing.assert_allclose(
+        freqs, np.sqrt(k_vals / atoms.get_masses()[0]) * SI_ASE_EIG_TO_CM1, rtol=1e-6
+    )
     assert modes.shape == (6, 6)
 
     # Regression: select_vibrational_indices rescues largest-magnitude imaginary modes first.
     raw = np.array([-200.0, -150.0, -80.0, -60.0, 0.0, 0.0, 0.0, 0.0, 90.0])
-    kept = raw[select_vibrational_indices(raw, nfree=6, imag_threshold=50.0)]
-    np.testing.assert_allclose(kept, [-200.0, -150.0, -80.0])
+    np.testing.assert_allclose(
+        raw[select_vibrational_indices(raw, nfree=6, imag_threshold=50.0)], [-200.0, -150.0, -80.0]
+    )
 
-    # Regression: fixed-delta Richardson FD populates last_estimated_noise.
+    # Regression: fixed-delta Richardson FD populates last_estimated_noise; tiny delta accepted.
     hc = HessianCalculator(
         atoms, MockCalculator(), delta=0.02, method="central", richardson=True, verbose=0
     )
     hc.calculate_numerical_hessian()
-    assert hc.last_estimated_noise is not None and np.isfinite(hc.last_estimated_noise)
-    assert 0.0 <= hc.last_estimated_noise < 1e-3
+    assert hc.last_estimated_noise is not None and 0.0 <= hc.last_estimated_noise < 1e-3
+    assert HessianCalculator(
+        water_c2v_atoms(), MockCalculator(), delta=1e-8, richardson=True, verbose=0
+    ).delta2 == pytest.approx(5e-9)
 
     # Regression: near-linear CO2 preserves DOF conservation (nfree=6 -> nonlinear thermo).
-    bent_co2 = Atoms(
-        "CO2",
-        positions=[[0.0, 0.0, 0.005], [0.0, 0.0, -1.16], [0.0, 0.0, 1.16]],
-    )
-    bent_co2.positions[0, 1] = 0.005
-    fa_bent = FrequencyAnalysis(
-        bent_co2,
-        calculator=TestFrequencyAnalysis._direct_freq_calc(np.eye(9), prop="hessian"),
-        verbose=0,
-    )
-    assert fa_bent.nfree == 6
+    bent_co2 = Atoms("CO2", positions=[[0.0, 0.005, 0.005], [0.0, 0.0, -1.16], [0.0, 0.0, 1.16]])
+    fa_bent = FrequencyAnalysis(bent_co2, _prop_calc(np.eye(9), prop="hessian"), verbose=0)
+    assert fa_bent.nfree == 6 and len(fa_bent.get_frequencies()) == 3
     thermo = fa_bent.get_thermodynamic_properties(
         temperature=298.15, symmetry_tolerance=0.05, energy=-10.0
     )
-    assert len(fa_bent.get_frequencies()) == 3
     assert thermo["enthalpy_rot"] == pytest.approx(1.5 * units.kB * 298.15, rel=1e-6)
-
-
-def test_richardson_accepts_small_delta_below_default_isclose_atol() -> None:
-    water = Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.24, 0.93, 0.0]])
-    hc = HessianCalculator(water, MockCalculator(), delta=1e-8, richardson=True, verbose=0)
-    assert hc.delta2 == pytest.approx(5e-9)
 
 
 def test_frequency_analysis_honors_fix_atoms_and_soft_constraints() -> None:
@@ -656,18 +568,16 @@ def test_frequency_analysis_honors_fix_atoms_and_soft_constraints() -> None:
 
 
 def test_frequency_analysis_residual_rotations_and_all_fixed() -> None:
+    def _nfreq(atoms: Atoms, calc: object) -> int:
+        return len(
+            FrequencyAnalysis(atoms, calc, verbose=0, respect_constraints=True).get_frequencies()
+        )
+
     ch_min = Atoms("CH", positions=[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
     ch_min.set_constraint(FixAtoms(indices=[0]))
-    fa_ch = FrequencyAnalysis(
-        ch_min,
-        CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0),
-        verbose=0,
-        respect_constraints=True,
-    )
-    assert len(fa_ch.get_frequencies()) == 1
+    assert _nfreq(ch_min, CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0)) == 1
 
     mock_calc = MockCalculator()
-    # Exact stationary H2O geometry for MockCalculator (fmax < 1e-10, zero opt steps).
     water_min = Atoms(
         "OHH",
         positions=[
@@ -677,25 +587,11 @@ def test_frequency_analysis_residual_rotations_and_all_fixed() -> None:
         ],
     )
     water_min.set_constraint(FixAtoms(indices=[0]))
-    assert (
-        len(
-            FrequencyAnalysis(
-                water_min, mock_calc, verbose=0, respect_constraints=True
-            ).get_frequencies()
-        )
-        == 3
-    )
+    assert _nfreq(water_min, mock_calc) == 3
 
     water_all = water_c2v_atoms()
     water_all.set_constraint(FixAtoms(indices=[0, 1, 2]))
-    assert (
-        len(
-            FrequencyAnalysis(
-                water_all, mock_calc, verbose=0, respect_constraints=True
-            ).get_frequencies()
-        )
-        == 0
-    )
+    assert _nfreq(water_all, mock_calc) == 0
 
 
 def test_frequency_analysis_rejects_pbc_and_invalid_masses() -> None:
@@ -778,25 +674,17 @@ def test_exact_heteronuclear_diatomic_frequency_units_and_isotope_ratio() -> Non
 def test_production_physics_constants_pinned_to_si2019() -> None:
     """Pin production physical constants against independent SI-2019 literal references (#16)."""
     import famex.analysis.physics_constants as pc
+    import tests.constants as tc
     from famex.utils.hessian_ops import _ASE_EIG_TO_CM1
-    from tests.constants import (
-        SI_AMU_KG,
-        SI_AVOGADRO_NA,
-        SI_BOLTZMANN_KB,
-        SI_GAS_CONSTANT,
-        SI_J_PER_MOL_TO_EV,
-        SI_PLANCK_H,
-        SI_SPEED_OF_LIGHT_CM,
-    )
 
     for prod, ref in (
-        (pc.PLANCK_CONSTANT, SI_PLANCK_H),
-        (pc.BOLTZMANN_CONSTANT, SI_BOLTZMANN_KB),
-        (pc.AVOGADRO_CONSTANT, SI_AVOGADRO_NA),
-        (pc.SPEED_OF_LIGHT, SI_SPEED_OF_LIGHT_CM),
-        (pc.AMU_TO_KG, SI_AMU_KG),
-        (pc.GAS_CONSTANT, SI_GAS_CONSTANT),
-        (pc.J_PER_MOL_TO_EV, SI_J_PER_MOL_TO_EV),
+        (pc.PLANCK_CONSTANT, tc.SI_PLANCK_H),
+        (pc.BOLTZMANN_CONSTANT, tc.SI_BOLTZMANN_KB),
+        (pc.AVOGADRO_CONSTANT, tc.SI_AVOGADRO_NA),
+        (pc.SPEED_OF_LIGHT, tc.SI_SPEED_OF_LIGHT_CM),
+        (pc.AMU_TO_KG, tc.SI_AMU_KG),
+        (pc.GAS_CONSTANT, tc.SI_GAS_CONSTANT),
+        (pc.J_PER_MOL_TO_EV, tc.SI_J_PER_MOL_TO_EV),
         (_ASE_EIG_TO_CM1, SI_ASE_EIG_TO_CM1),
         (pc.IMAGINARY_MODE_THRESHOLD_CM, IMAGINARY_MODE_THRESHOLD_CM),
     ):
@@ -810,12 +698,7 @@ def test_is_transition_state_moderate_negative_and_uncovered_fallbacks() -> None
     from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 
     # #5: shallow -30 cm^-1 mode must surface moderate_negative and consistent assessment.
-    fa = FrequencyAnalysis(water_c2v_atoms(), calculator=None, verbose=0)
-    fa._hessian = np.eye(9)
-    fa._frequencies = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -30.0, 1600.0, 3600.0])
-    fa._normal_modes = np.eye(9)
-    fa._keep_indices = np.array([6, 7, 8])
-    fa._is_calculated = True
+    fa = _fake_fa(water_c2v_atoms(), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -30.0, 1600.0, 3600.0])
     ts_res = fa.is_transition_state()
     min_res = fa.is_minimum()
     assert ts_res["is_transition_state"] is False
@@ -848,10 +731,11 @@ def test_is_transition_state_moderate_negative_and_uncovered_fallbacks() -> None
     # #54: isotope_mass_amu RDKit path and ImportError integer fallback.
     with patch.dict("sys.modules", {"rdkit": None, "rdkit.Chem": None}):
         assert isotope_mass_amu("Fe", 56) == 56.0
-    fake_pt = MagicMock()
-    fake_pt.GetAtomicNumber.return_value = 26
-    fake_pt.GetMassForIsotope.return_value = 55.934937
-    fake_chem = MagicMock()
-    fake_chem.GetPeriodicTable.return_value = fake_pt
-    with patch.dict("sys.modules", {"rdkit": MagicMock(Chem=fake_chem), "rdkit.Chem": fake_chem}):
+    fake_pt = SimpleNamespace(
+        GetAtomicNumber=lambda _sym: 26, GetMassForIsotope=lambda _z, _a: 55.934937
+    )
+    fake_chem = SimpleNamespace(GetPeriodicTable=lambda: fake_pt)
+    with patch.dict(
+        "sys.modules", {"rdkit": SimpleNamespace(Chem=fake_chem), "rdkit.Chem": fake_chem}
+    ):
         assert isotope_mass_amu("Fe", 56) == pytest.approx(55.934937)

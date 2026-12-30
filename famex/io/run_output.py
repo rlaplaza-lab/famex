@@ -89,14 +89,13 @@ def _resolve_output_targets(
     strategy: str,
     output: str | Path | None,
     history: bool,
-) -> tuple[Path, str]:
-    if output is None:
-        effective_stem = _normalize_stem(stem)
-        default_path = validate_output_path(default_output_name(effective_stem, target, strategy))
-        return default_path, effective_stem
-    output_path = validate_output_path(output)
-    effective_stem = _normalize_stem(output_path.stem) if history else ""
-    return output_path, effective_stem
+) -> Path:
+    default_path = validate_output_path(
+        default_output_name(stem, target, strategy) if output is None else output
+    )
+    if history:
+        _normalize_stem(default_path.stem)
+    return default_path
 
 
 def expected_history_tags(target: str, strategy: str) -> tuple[str, ...]:
@@ -129,21 +128,12 @@ def validate_run_output_paths(
     write_json: bool = False,
 ) -> None:
     """Preflight-validate primary, history, JSON results, and vibrational-mode output paths."""
-    default_path, effective_stem = _resolve_output_targets(
+    default_path = _resolve_output_targets(
         stem, target=target, strategy=strategy, output=output, history=history
     )
     if history:
         for tag in expected_history_tags(target, strategy):
-            validate_output_path(
-                _place_history(
-                    default_path,
-                    effective_stem,
-                    target,
-                    strategy,
-                    tag,
-                    custom_output=output is not None,
-                )
-            )
+            validate_output_path(_place_history(default_path, tag))
     if write_json:
         validate_output_path(results_json_path(default_path))
     if write_modes:
@@ -162,69 +152,43 @@ def write_run_outputs(
     history: bool = False,
 ) -> RunOutputResult:
     """Write the default artifact and, when asked, geometry history."""
-    default_path, effective_stem = _resolve_output_targets(
+    from famex.io.geometry import write_geometry
+
+    default_path = _resolve_output_targets(
         stem, target=target, strategy=strategy, output=output, history=history
     )
     written = [str(default_path)]
     default_frames = select_default_frames(result, target)
     frame_count = len(default_frames) if isinstance(default_frames, list) else 1
-    _write_frames(default_frames, default_path)
+    write_geometry(default_frames, default_path)
 
     if not history:
         return RunOutputResult(written, frame_count)
 
-    search_path = result.get("search_path")
-    if strategy == "growing_string" and as_atoms_list(search_path, allow_single=False) is None:
-        search_path = result.get("trajectory")
     tag_sources: dict[str, Any] = {
         "forward": result.get("forward_path"),
         "reverse": result.get("backward_path"),
         "trajectory": result.get("optimization_trajectory"),
-        "path": search_path,
+        "path": result.get("search_path"),
     }
 
     for tag in expected_history_tags(target, strategy):
         frames = as_atoms_list(tag_sources.get(tag), allow_single=False)
         if frames is None:
             continue
-        path = _place_history(
-            default_path,
-            effective_stem,
-            target,
-            strategy,
-            tag,
-            custom_output=output is not None,
-        )
-        _write_frames(frames, path)
+        path = _place_history(default_path, tag)
+        write_geometry(frames, path)
         written.append(path)
 
     return RunOutputResult(written, frame_count)
 
 
-def _place_history(
-    default_path: str | Path,
-    stem: str,
-    target: str,
-    strategy: str,
-    tag: str,
-    *,
-    custom_output: bool = False,
-) -> str:
-    if custom_output:
-        clean_tag = validate_filename_token(tag, name="history tag")
-        filename = f"{stem}_{clean_tag}.xyz"
-    else:
-        filename = Path(history_output_name(stem, target, strategy, tag)).name
-    return str(Path(default_path).parent / filename)
-
-
-def _write_frames(frames: Atoms | list[Atoms], path: str | Path) -> None:
-    from famex.core.file_io import write_atoms_safely, write_trajectory_safely
-
-    if isinstance(frames, Atoms):
-        write_atoms_safely(frames, path)
-    else:
-        write_trajectory_safely(frames, path)
+def _place_history(default_path: Path, tag: str) -> str:
+    return str(
+        default_path.with_name(
+            f"{default_path.stem}_{validate_filename_token(tag, name='history tag')}.xyz"
+        )
+    )
 
 
 __all__ = [

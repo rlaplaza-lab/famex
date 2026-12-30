@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import io
 import os
 import sys
 import threading
@@ -29,79 +28,40 @@ _TBLITE_OUTPUT_LOCK = threading.RLock()
 _TBLITE_SUPPRESS_DEPTH = 0
 
 
-def _resolve_stream_fd(stream: Any, fallback_stream: Any) -> int | None:
-    for candidate in (stream, fallback_stream):
-        if candidate is None:
-            continue
-        try:
-            fd = candidate.fileno()
-        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-            continue
-        if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
-            try:
-                os.fstat(fd)
-                return fd
-            except OSError:
-                continue
-    return None
-
-
-def _flush_quietly(*streams: Any) -> None:
-    seen: set[int] = set()
-    for stream in streams:
-        if stream is None or id(stream) in seen:
-            continue
-        seen.add(id(stream))
-        with contextlib.suppress(AttributeError, OSError, ValueError):
-            stream.flush()
-
-
 @contextlib.contextmanager
 def suppress_tblite_output() -> Iterator[None]:
     """Suppress TBLite stdout/stderr at the OS file-descriptor level."""
     global _TBLITE_SUPPRESS_DEPTH
     with _TBLITE_OUTPUT_LOCK:
-        if _TBLITE_SUPPRESS_DEPTH > 0:
-            _TBLITE_SUPPRESS_DEPTH += 1
+        _TBLITE_SUPPRESS_DEPTH += 1
+        if _TBLITE_SUPPRESS_DEPTH > 1:
             try:
                 yield
             finally:
                 _TBLITE_SUPPRESS_DEPTH -= 1
             return
-
-        stdout_fd = _resolve_stream_fd(sys.stdout, getattr(sys, "__stdout__", None))
-        stderr_fd = _resolve_stream_fd(sys.stderr, getattr(sys, "__stderr__", None))
-        if stdout_fd is None and stderr_fd is None:
-            yield
-            return
-        if stderr_fd == stdout_fd:
-            stderr_fd = None
-
-        devnull_fd = os.open(os.devnull, os.O_WRONLY)
-        saved_fds: list[tuple[int, int]] = []
-        streams = (
-            sys.stdout,
-            sys.stderr,
-            getattr(sys, "__stdout__", None),
-            getattr(sys, "__stderr__", None),
-        )
+        saved: list[tuple[int, int]] = []
+        devnull = os.open(os.devnull, os.O_WRONLY)
         try:
-            _TBLITE_SUPPRESS_DEPTH = 1
-            _flush_quietly(*streams)
-            for target_fd in (stdout_fd, stderr_fd):
-                if target_fd is not None:
-                    saved_fds.append((target_fd, os.dup(target_fd)))
-                    os.dup2(devnull_fd, target_fd)
+            for s in (sys.stdout, sys.stderr):
+                with contextlib.suppress(AttributeError, OSError, ValueError):
+                    s.flush()
+            for fd in (1, 2):
+                with contextlib.suppress(OSError):
+                    saved.append((fd, os.dup(fd)))
+                    os.dup2(devnull, fd)
             yield
         finally:
-            _flush_quietly(*streams)
-            for target_fd, saved_fd in saved_fds:
+            for s in (sys.stdout, sys.stderr):
+                with contextlib.suppress(AttributeError, OSError, ValueError):
+                    s.flush()
+            for fd, orig in saved:
                 with contextlib.suppress(OSError):
-                    os.dup2(saved_fd, target_fd)
+                    os.dup2(orig, fd)
                 with contextlib.suppress(OSError):
-                    os.close(saved_fd)
+                    os.close(orig)
             with contextlib.suppress(OSError):
-                os.close(devnull_fd)
+                os.close(devnull)
             _TBLITE_SUPPRESS_DEPTH = 0
 
 
@@ -111,7 +71,6 @@ class TBLitePotential(BasePotential):
     implemented_properties = ["energy", "forces", "charges", "dipole"]
     _default_backend = BACKEND_TBLITE
     _default_model_name = DEFAULT_TBLITE_MODEL
-    _use_delegated_calculate = True
 
     def __init__(
         self,
@@ -136,13 +95,8 @@ class TBLitePotential(BasePotential):
         self._last_tblite_cm = None
         super()._reset_backend_calculators()
 
-    @contextlib.contextmanager
-    def _output_context(self) -> Iterator[None]:
-        if self.verbosity > 0:
-            yield
-            return
-        with suppress_tblite_output():
-            yield
+    def _output_context(self) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext() if self.verbosity > 0 else suppress_tblite_output()
 
     def _load_calculator(self) -> None:
         if self._calc is not None:
@@ -163,10 +117,7 @@ class TBLitePotential(BasePotential):
             self._last_tblite_cm = (charge, mult)
 
     def _prepare_evaluation_atoms(
-        self,
-        target: Atoms,
-        *,
-        charge_mult: tuple[int, int] | None = None,
+        self, target: Atoms, *, charge_mult: tuple[int, int] | None = None
     ) -> Atoms:
         charge, mult = (
             charge_mult if charge_mult is not None else self._prepare_atoms_charge_spin(target)

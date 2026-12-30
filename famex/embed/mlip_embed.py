@@ -36,7 +36,7 @@ from famex.optimizers.batched_opt import (
 )
 from famex.utils.kabsch import AXIS_NORM_TOL, fibonacci_sphere
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import bond_key, require_int_at_least, require_positive_float
+from famex.utils.validation import bond_key, require_int_at_least, validate_fields
 
 logger = get_famex_logger(__name__)
 
@@ -68,18 +68,25 @@ class MLIPEmbedConfig:
 
     def __post_init__(self) -> None:
         if self.n_trials is not None:
-            require_int_at_least("n_trials", self.n_trials, 1)
+            object.__setattr__(self, "n_trials", require_int_at_least("n_trials", self.n_trials, 1))
         if self.init_mode not in {"spectral", "random", "dg"}:
             raise ValueError(
                 f"Unknown init_mode {self.init_mode!r}. Choose from: spectral, random, dg"
             )
-        require_int_at_least("homotopy_steps_stage1", self.homotopy_steps_stage1, 0)
-        require_int_at_least("homotopy_steps_stage2", self.homotopy_steps_stage2, 0)
-        require_int_at_least("polish_steps", self.polish_steps, 0)
-        require_positive_float("homotopy_fmax_stage1", self.homotopy_fmax_stage1)
-        require_positive_float("homotopy_fmax_stage2", self.homotopy_fmax_stage2)
-        require_positive_float("polish_fmax", self.polish_fmax)
-        require_positive_float("max_step", self.max_step)
+        validate_fields(
+            self,
+            positive_floats=(
+                "homotopy_fmax_stage1",
+                "homotopy_fmax_stage2",
+                "polish_fmax",
+                "max_step",
+            ),
+            min_ints=(
+                ("homotopy_steps_stage1", 0),
+                ("homotopy_steps_stage2", 0),
+                ("polish_steps", 0),
+            ),
+        )
 
 
 def _coordination_shell_directions(n: int, *, planar_cn4: bool) -> np.ndarray:
@@ -298,20 +305,16 @@ def _stage0_seeds(
         context = prepare_embed_context(sub_graph, params)
         out: list[np.ndarray] = []
         for trial in range(n_trials):
-            rng = np.random.default_rng((seed, trial))
-            try:
-                coords = embed_coordinates(
-                    sub_graph, params, rng, deterministic=(trial == 0), context=context
-                )
-                if np.all(np.isfinite(coords)):
-                    out.append(coords)
-                    continue
-            except (np.linalg.LinAlgError, ValueError, FloatingPointError) as exc:
-                logger.debug(
-                    "DG stage-0 seed trial %d failed, falling back to spectral: %s", trial, exc
-                )
-            raw = _spectral_seed_component(sub_graph, rng, trial_idx=trial, init_mode="spectral")
-            out.append(_precondition_seed(raw, restraint))
+            coords = embed_coordinates(
+                sub_graph,
+                params,
+                np.random.default_rng((seed, trial)),
+                deterministic=(trial == 0),
+                context=context,
+            )
+            if not np.all(np.isfinite(coords)):
+                raise RuntimeError(f"DG stage-0 seed trial {trial} produced non-finite coordinates")
+            out.append(coords)
         return out
 
     return [
@@ -391,38 +394,31 @@ def _embed_component_mlip(
         sub_graph, restraint, n_trials=n_trials, seed=seed, init_mode=config.init_mode
     )
 
-    if config.homotopy_steps_stage1 > 0:
-        stage1_res = run_batched_fire(
-            coords_cur,
-            make_restrained_eval_fn(template, evaluator, restraint, w_topo=1.0, w_stereo=1.0),
-            fmax=config.homotopy_fmax_stage1,
-            max_steps=config.homotopy_steps_stage1,
-            max_step=config.max_step,
+    for stage_idx, (steps, fmax, w) in enumerate(
+        (
+            (config.homotopy_steps_stage1, config.homotopy_fmax_stage1, 1.0),
+            (config.homotopy_steps_stage2, config.homotopy_fmax_stage2, 0.25),
         )
-        coords_cur = [c for c, ok in zip(stage1_res.coords, stage1_res.valid, strict=True) if ok]
-        if not coords_cur:
-            raise RuntimeError("MLIP embedding produced no finite geometries")
-
-    if sub_graph.chiral or sub_graph.ez:
-        for idx, pos in enumerate(coords_cur):
-            fixed = pos.copy()
-            enforce_ez(fixed, sub_graph)
-            if fix_chirality(fixed, sub_graph):
+    ):
+        if steps > 0:
+            stage_res = run_batched_fire(
+                coords_cur,
+                make_restrained_eval_fn(template, evaluator, restraint, w_topo=w, w_stereo=w),
+                fmax=fmax,
+                max_steps=steps,
+                max_step=config.max_step,
+            )
+            coords_cur = [c for c, ok in zip(stage_res.coords, stage_res.valid, strict=True) if ok]
+            if not coords_cur:
+                raise RuntimeError("MLIP embedding produced no finite geometries")
+        if stage_idx == 0 and (sub_graph.chiral or sub_graph.ez):
+            for idx, pos in enumerate(coords_cur):
+                fixed = pos.copy()
                 enforce_ez(fixed, sub_graph)
-            if not np.array_equal(fixed, pos) and np.all(np.isfinite(fixed)):
-                coords_cur[idx] = fixed
-
-    if config.homotopy_steps_stage2 > 0:
-        stage2_res = run_batched_fire(
-            coords_cur,
-            make_restrained_eval_fn(template, evaluator, restraint, w_topo=0.25, w_stereo=0.25),
-            fmax=config.homotopy_fmax_stage2,
-            max_steps=config.homotopy_steps_stage2,
-            max_step=config.max_step,
-        )
-        coords_cur = [c for c, ok in zip(stage2_res.coords, stage2_res.valid, strict=True) if ok]
-        if not coords_cur:
-            raise RuntimeError("MLIP embedding produced no finite geometries")
+                if fix_chirality(fixed, sub_graph):
+                    enforce_ez(fixed, sub_graph)
+                if not np.array_equal(fixed, pos) and np.all(np.isfinite(fixed)):
+                    coords_cur[idx] = fixed
 
     polish_atoms = atoms_batch_from_coords(template, coords_cur)
     if config.polish_steps > 0:
@@ -440,37 +436,51 @@ def _embed_component_mlip(
     return _rank_component_trials(relaxed, energies, valid, sub_graph, config)
 
 
-def _build_mlip_geometry(
+def _assemble_mlip_geometries(
     graph: MolGraph,
-    coords: np.ndarray,
+    components: Sequence[list[int]],
+    comp_coords: Sequence[Sequence[np.ndarray]],
     smiles: str,
     spin: int | None,
-    bonds: list[list[int]],
+    n_conf: int,
     *,
-    energy: float | None = None,
-    topo_ok: bool | None = None,
-    stereo_ok: bool | None = None,
-) -> Geometry:
-    """Wrap embedded coordinates in a :class:`Geometry` with full FAMEX metadata."""
-    geom = to_geometry(
-        smiles.strip(),
-        graph.total_charge,
-        graph.elements,
-        coords,
-        embedder="mlip",
-        spin=spin,
-        atom_maps=graph.atom_maps,
-        bonds=bonds,
-        isotopes=graph.isotopes,
-    )
-    if energy is not None:
-        geom.energy = float(energy)
-        geom.info["mlip_energy"] = float(energy)
-    if topo_ok is not None:
-        geom.info["topology_preserved"] = topo_ok
-    if stereo_ok is not None:
-        geom.info["stereo_preserved"] = stereo_ok
-    return geom
+    energies: Sequence[float] | None = None,
+    topo_flags: Sequence[bool] | None = None,
+    stereo_flags: Sequence[bool] | None = None,
+) -> list[Geometry]:
+    """Pack per-component coordinates and wrap them in :class:`Geometry` with metadata."""
+    bonds = serialize_bonds(graph.bond_orders)
+    out: list[Geometry] = []
+    for rank in range(n_conf):
+        coords = (
+            comp_coords[0][rank]
+            if len(components) == 1
+            else pack_fragments_along_x(
+                graph.n_atoms,
+                graph.numbers,
+                [(comp, comp_coords[ci][rank]) for ci, comp in enumerate(components)],
+            )
+        )
+        geom = to_geometry(
+            smiles.strip(),
+            graph.total_charge,
+            graph.elements,
+            coords,
+            embedder="mlip",
+            spin=spin,
+            atom_maps=graph.atom_maps,
+            bonds=bonds,
+            isotopes=graph.isotopes,
+        )
+        if energies is not None:
+            geom.energy = float(energies[rank])
+            geom.info["mlip_energy"] = float(energies[rank])
+        if topo_flags is not None:
+            geom.info["topology_preserved"] = topo_flags[rank]
+        if stereo_flags is not None:
+            geom.info["stereo_preserved"] = stereo_flags[rank]
+        out.append(geom)
+    return out
 
 
 def _prepare_embed_inputs(
@@ -480,7 +490,7 @@ def _prepare_embed_inputs(
     seed: int,
     add_h: bool,
     spin: int | None,
-) -> tuple[int, int, int | None, MolGraph, list[list[int]]]:
+) -> tuple[int, int, int | None, MolGraph, list[list[int]], list[MolGraph]]:
     n_conf = require_int_at_least("n_conf", n_conf, 1)
     seed = require_int_at_least("seed", seed, 0)
     resolved_spin = require_int_at_least("spin", spin, 1) if spin is not None else None
@@ -491,7 +501,8 @@ def _prepare_embed_inputs(
             "Explicit spin cannot be unambiguously partitioned across disconnected fragments "
             "in embed_with_mlip(); embed each fragment individually with its own spin."
         )
-    return n_conf, seed, resolved_spin, graph, components
+    sub_graphs = [_sub_molgraph(graph, comp) for comp in components]
+    return n_conf, seed, resolved_spin, graph, components, sub_graphs
 
 
 def embed_with_mlip(
@@ -505,7 +516,7 @@ def embed_with_mlip(
     config: MLIPEmbedConfig | None = None,
 ) -> list[Geometry]:
     """Embed ``n_conf`` 3D geometries from SMILES via DG-free MLIP homotopy."""
-    n_conf, seed, resolved_spin, graph, components = _prepare_embed_inputs(
+    n_conf, seed, resolved_spin, graph, components, sub_graphs = _prepare_embed_inputs(
         smiles, n_conf=n_conf, seed=seed, add_h=add_h, spin=spin
     )
     cfg = config if config is not None else MLIPEmbedConfig()
@@ -516,14 +527,14 @@ def embed_with_mlip(
 
     comp_results = [
         _embed_component_mlip(
-            _sub_molgraph(graph, comp),
+            sub_g,
             evaluator,
             n_trials=n_trials,
             seed=seed + _TRIAL_SEED_STRIDE * ci,
             spin=resolved_spin,
             config=cfg,
         )
-        for ci, comp in enumerate(components)
+        for ci, sub_g in enumerate(sub_graphs)
     ]
     n_available = min(len(r) for r in comp_results)
     if n_available < n_conf:
@@ -532,36 +543,24 @@ def embed_with_mlip(
             f"requested {n_conf}"
         )
 
-    bonds = serialize_bonds(graph.bond_orders)
-    geometries: list[Geometry] = []
-    any_topo_warn = any_stereo_warn = False
-    for rank in range(n_conf):
-        if len(components) == 1:
-            coords, total_e, topo_ok, stereo_ok = comp_results[0][rank]
-        else:
-            pieces = [(comp, comp_results[ci][rank][0]) for ci, comp in enumerate(components)]
-            coords = pack_fragments_along_x(graph.n_atoms, graph.numbers, pieces)
-            total_e = float(sum(comp_results[ci][rank][1] for ci in range(len(components))))
-            topo_ok = all(comp_results[ci][rank][2] for ci in range(len(components)))
-            stereo_ok = all(comp_results[ci][rank][3] for ci in range(len(components)))
-        any_topo_warn |= not topo_ok
-        any_stereo_warn |= not stereo_ok
-        geometries.append(
-            _build_mlip_geometry(
-                graph,
-                coords,
-                smiles,
-                resolved_spin,
-                bonds,
-                energy=total_e,
-                topo_ok=topo_ok,
-                stereo_ok=stereo_ok,
-            )
-        )
-
-    if any_topo_warn and cfg.preserve_topology:
+    comp_coords = [[r[rank][0] for rank in range(n_conf)] for r in comp_results]
+    energies = [float(sum(r[rank][1] for r in comp_results)) for rank in range(n_conf)]
+    topo_flags = [all(r[rank][2] for r in comp_results) for rank in range(n_conf)]
+    stereo_flags = [all(r[rank][3] for r in comp_results) for rank in range(n_conf)]
+    geometries = _assemble_mlip_geometries(
+        graph,
+        components,
+        comp_coords,
+        smiles,
+        resolved_spin,
+        n_conf,
+        energies=energies,
+        topo_flags=topo_flags,
+        stereo_flags=stereo_flags,
+    )
+    if not all(topo_flags) and cfg.preserve_topology:
         logger.warning("MLIP embedding for %s could not preserve all input graph bonds.", smiles)
-    if any_stereo_warn and cfg.preserve_stereo:
+    if not all(stereo_flags) and cfg.preserve_stereo:
         logger.warning("MLIP embedding for %s could not satisfy all annotated stereo.", smiles)
     return geometries
 
@@ -575,10 +574,9 @@ def embed_with_mlip_dry_run(
     spin: int | None = None,
 ) -> list[Geometry]:
     """Validate SMILES and build Stage-0 spectral placeholder geometries without loading an MLIP."""
-    n_conf, seed, resolved_spin, graph, components = _prepare_embed_inputs(
+    n_conf, seed, resolved_spin, graph, components, sub_graphs = _prepare_embed_inputs(
         smiles, n_conf=n_conf, seed=seed, add_h=add_h, spin=spin
     )
-    bonds = serialize_bonds(graph.bond_orders)
     comp_seeds = [
         _stage0_seeds(
             sub_g,
@@ -587,18 +585,9 @@ def embed_with_mlip_dry_run(
             seed=seed + _TRIAL_SEED_STRIDE * ci,
             init_mode="spectral",
         )
-        for ci, comp in enumerate(components)
-        for sub_g in (_sub_molgraph(graph, comp),)
+        for ci, sub_g in enumerate(sub_graphs)
     ]
-    out: list[Geometry] = []
-    for idx in range(n_conf):
-        if len(components) == 1:
-            coords = comp_seeds[0][idx]
-        else:
-            pieces = [(comp, comp_seeds[ci][idx]) for ci, comp in enumerate(components)]
-            coords = pack_fragments_along_x(graph.n_atoms, graph.numbers, pieces)
-        out.append(_build_mlip_geometry(graph, coords, smiles, resolved_spin, bonds))
-    return out
+    return _assemble_mlip_geometries(graph, components, comp_seeds, smiles, resolved_spin, n_conf)
 
 
 __all__ = [

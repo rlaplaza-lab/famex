@@ -64,7 +64,7 @@ class TestOutputBoundaryTraversal:
         }
         with pytest.raises(PathSecurityError, match="Unsafe output path"):
             write_vibrational_modes(h2_equilibrium_molecule, freq_res, bad_path, nframes=3)
-        with pytest.raises(ValueError, match="Unsafe filename_prefix"):
+        with pytest.raises(PathSecurityError, match="Invalid filename_prefix"):
             write_vibrational_modes(
                 h2_equilibrium_molecule, freq_res, "modes_out", filename_prefix=bad_path, nframes=3
             )

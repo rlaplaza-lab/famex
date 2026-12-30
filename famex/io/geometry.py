@@ -10,13 +10,13 @@ from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms, FixCom, FixInternals
+from ase.constraints import FixAtoms
 from ase.data import chemical_symbols
 from ase.io import read
 
 from famex.analysis.physics_constants import isotope_mass_amu
 from famex.backends.constants import DEFAULT_EMBEDDER
-from famex.constraints import clone_constraint, remap_fix_internals, remap_index_attr
+from famex.constraints import clone_constraint, remap_constraints
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
@@ -31,7 +31,12 @@ from famex.io.xyz_io import (
     replace_comment_keys,
 )
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import bond_key, optional_int, require_non_periodic
+from famex.utils.validation import (
+    bond_key,
+    optional_int,
+    require_finite_positions,
+    require_non_periodic,
+)
 
 logger = get_famex_logger(__name__)
 
@@ -51,23 +56,20 @@ def apply_isotope_masses(
     atoms: Atoms,
     *,
     mass_numbers: Sequence[int] | None = None,
-    masses: Sequence[float] | None = None,
 ) -> None:
-    """Apply positive per-atom isotope mass numbers or explicit masses (amu) onto ``atoms``."""
-    n = len(atoms)
-    if mass_numbers is not None and len(mass_numbers) == n and any(iso > 0 for iso in mass_numbers):
-        cur = atoms.get_masses().copy()
-        symbols = atoms.get_chemical_symbols()
-        for idx, iso in enumerate(mass_numbers):
-            if iso > 0:
-                cur[idx] = isotope_mass_amu(symbols[idx], int(iso))
-        atoms.set_masses(cur)
-    elif masses is not None and len(masses) == n and any(m > 0.0 for m in masses):
-        cur = atoms.get_masses().copy()
-        for idx, mass in enumerate(masses):
-            if mass > 0.0:
-                cur[idx] = float(mass)
-        atoms.set_masses(cur)
+    """Apply positive per-atom isotope mass numbers onto ``atoms``."""
+    if (
+        mass_numbers is None
+        or len(mass_numbers) != len(atoms)
+        or not any(iso > 0 for iso in mass_numbers)
+    ):
+        return
+    cur = atoms.get_masses().copy()
+    symbols = atoms.get_chemical_symbols()
+    for idx, iso in enumerate(mass_numbers):
+        if iso > 0:
+            cur[idx] = isotope_mass_amu(symbols[idx], int(iso))
+    atoms.set_masses(cur)
 
 
 def _sync_info_comment_token(
@@ -82,61 +84,6 @@ def _sync_info_comment_token(
     updated, replaced = replace_comment_keys(comment, aliases, f"{canonical_key}={value}")
     if replaced:
         info["comment"] = re.sub(r" {2,}", " ", updated).strip()
-
-
-def _remap_constraints_for_order(
-    constraints: Sequence[Any],
-    inverse: list[int],
-    atoms: Atoms | None = None,
-) -> list[Any]:
-    """Remap atom-index constraints through ``inverse[old] = new``."""
-    n_atoms = len(inverse)
-    order_list = [0] * n_atoms
-    for old_idx, new_idx in enumerate(inverse):
-        order_list[new_idx] = old_idx
-    ref_atoms = atoms if atoms is not None else Atoms(numbers=[1] * n_atoms)
-
-    def _remap(idx: int) -> int:
-        return inverse[idx]
-
-    remapped: list[Any] = []
-    for constraint in constraints:
-        if isinstance(constraint, FixInternals):
-            remapped.append(remap_fix_internals(constraint, _remap))
-            continue
-
-        cloned = clone_constraint(constraint)
-        if isinstance(cloned, FixCom):
-            remapped.append(cloned)
-            continue
-
-        shuffle = getattr(cloned, "index_shuffle", None)
-        if callable(shuffle):
-            try:
-                shuffle(ref_atoms, order_list)
-                remapped.append(cloned)
-                continue
-            except NotImplementedError:
-                pass
-            except IndexError as exc:
-                raw_index = getattr(cloned, "index", None)
-                if isinstance(raw_index, (Sequence, np.ndarray)) and len(raw_index) == 0:
-                    continue
-                raise ValueError(
-                    f"Cannot remap constraint {type(constraint).__name__} across atom permutation"
-                ) from exc
-
-        for attr in ("indices", "index"):
-            if hasattr(cloned, attr):
-                remap_index_attr(cloned, attr, _remap)
-                remapped.append(cloned)
-                break
-        else:
-            raise ValueError(
-                f"Cannot remap constraint {type(constraint).__name__} across atom reordering: "
-                "constraint does not implement index_shuffle() or expose index/indices"
-            )
-    return remapped
 
 
 class Geometry(Atoms):
@@ -359,20 +306,6 @@ class Geometry(Atoms):
             raise ValueError(
                 f"Permutation must be a rearrangement of 0..{n_atoms - 1}, got {order_list!r}"
             )
-        if order_list == list(range(n_atoms)):
-            geom = self.copy()
-            geom.info.pop("endpoint_map", None)
-            if self.constraints:
-                geom.set_constraint([clone_constraint(c) for c in self.constraints])
-            for bond_key_name in BOND_METADATA_KEYS:
-                bonds = geom.info.get(bond_key_name)
-                if bonds is not None:
-                    from famex.io.reaction import normalize_bonds
-
-                    geom.info[bond_key_name] = serialize_bonds(
-                        normalize_bonds(bonds, n_atoms=n_atoms)
-                    )
-            return geom
         symbols = list(self.get_chemical_symbols())
         positions = self.get_positions()
         geom = Geometry(
@@ -397,8 +330,12 @@ class Geometry(Atoms):
             inverse[old] = new
 
         if self.constraints:
-            remapped_constraints = _remap_constraints_for_order(
-                self.constraints, inverse, atoms=self
+            remapped_constraints, _ = remap_constraints(
+                self.constraints,
+                lambda idx: inverse[idx],
+                order_list=order_list,
+                atoms=self,
+                allow_fix_com=True,
             )
             if remapped_constraints:
                 geom.set_constraint(remapped_constraints)
@@ -449,9 +386,7 @@ class Geometry(Atoms):
 
 
 def _validate_finite_positions(geom: Geometry, filename: str | Path) -> Geometry:
-    pos = geom.get_positions()
-    if pos.size and not np.all(np.isfinite(pos)):
-        raise ValueError(f"Structure file {filename} contains non-finite (NaN or Inf) coordinates")
+    require_finite_positions(geom, f"Structure file {filename}")
     return geom
 
 
@@ -540,6 +475,15 @@ def _is_charge_mult_line(line: str) -> bool:
         return False
 
 
+def _parse_gaussian_symbol(token: str) -> str | None:
+    """Return canonical element symbol for a Gaussian atomic-number or symbol token."""
+    if token.isdigit():
+        atomic_num = int(token)
+        return chemical_symbols[atomic_num] if 1 <= atomic_num < len(chemical_symbols) else None
+    symbol = token.capitalize()
+    return symbol if symbol in VALID_ELEMENT_SYMBOLS else None
+
+
 def _parse_gaussian_coord_line(
     line: str, *, strict_element: bool
 ) -> tuple[str, list[float], int] | None:
@@ -562,22 +506,14 @@ def _parse_gaussian_coord_line(
     except ValueError:
         return None
 
-    if symbol_token.isdigit():
-        atomic_num = int(symbol_token)
-        if 1 <= atomic_num < len(chemical_symbols):
-            symbol = chemical_symbols[atomic_num]
-        elif strict_element:
-            raise ValueError(f"Invalid atomic number in Gaussian input: {symbol_token!r}")
-        else:
-            return None
-    else:
-        symbol = symbol_token.capitalize()
-        if symbol not in VALID_ELEMENT_SYMBOLS:
-            if strict_element:
-                raise ValueError(f"Invalid element symbol in Gaussian input: {parts[0]!r}")
-            return None
-    if strict_element and not all(np.isfinite(pos)):
-        raise ValueError("Gaussian input contains non-finite atomic coordinates.")
+    symbol = _parse_gaussian_symbol(symbol_token)
+    if symbol is None:
+        if strict_element:
+            kind = "atomic number" if symbol_token.isdigit() else "element symbol"
+            raise ValueError(f"Invalid {kind} in Gaussian input: {parts[0]!r}")
+        return None
+    if strict_element:
+        require_finite_positions(pos, "Gaussian input")
     return symbol, pos, freeze_flag
 
 
@@ -667,10 +603,7 @@ def _parse_gaussian_input(
             break
         parsed = _parse_gaussian_coord_line(line, strict_element=True)
         if parsed is None:
-            first = line.strip().split()[0]
-            if (
-                first.isdigit() and 1 <= int(first) < len(chemical_symbols)
-            ) or first.capitalize() in VALID_ELEMENT_SYMBOLS:
+            if _parse_gaussian_symbol(line.strip().split()[0]) is not None:
                 raise ValueError(f"Malformed Gaussian coordinate line: {line!r}")
             break
         symbol, pos, freeze_flag = parsed

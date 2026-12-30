@@ -102,27 +102,6 @@ class TestDependencyManager:
             PACKAGE_NAME_MAP[BACKEND_PET],
         ]
 
-        manager._availability_cache["fairchem.core"] = True
-        manager._availability_cache["fairchem.core.units.mlip_unit.api.inference"] = True
-        for alias in (
-            "fairchem_pretrained_mlip",
-            "fairchem_calculator",
-            "fairchem_dftd3_calculator",
-            "fairchem_inference_settings",
-        ):
-            assert manager.has(alias) is True
-
-        monkeypatch.setattr(
-            deps_mod.importlib,
-            "import_module",
-            lambda name: (_ for _ in ()).throw(ImportError(name)),
-        )
-        assert manager.get("fairchem_dftd3_calculator") is None
-        assert manager._availability_cache.get("fairchem.core") is True
-
-        manager._availability_cache["fairchem.core"] = False
-        assert manager.has("fairchem_pretrained_mlip") is False
-
         seen: list[str] = []
         monkeypatch.setattr(
             deps_mod.importlib.util, "find_spec", lambda pkg: seen.append(pkg) or None

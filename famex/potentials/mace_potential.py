@@ -13,7 +13,7 @@ from famex.backends.constants import BACKEND_MACE, DEFAULT_MACE_MODEL, DEFAULT_M
 from famex.backends.dependencies import deps
 from famex.backends.model_names import parse_mace_model_name
 from famex.potentials.base_potential import BasePotential
-from famex.potentials.torchsim_batch import TorchSimBatchMixin, torchsim_force_stress_kwargs
+from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.device import tensor_to_numpy
 from famex.utils.logging import get_famex_logger
 
@@ -50,7 +50,6 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
     implemented_properties = ["energy", "forces", "hessian"]
     _default_backend = BACKEND_MACE
     _default_model_name = DEFAULT_MACE_MODEL
-    _use_delegated_calculate = True
     _torchsim_wrapper_module = "torch_sim.models.mace"
 
     def _load_calculator(self) -> None:
@@ -97,7 +96,8 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
         init_kwargs: dict[str, Any] = {
             "model": models[0],
             "device": torch.device(self.device),
-            **torchsim_force_stress_kwargs(MaceModel),
+            "compute_forces": True,
+            "compute_stress": False,
         }
         calc_dtype = getattr(calc, "default_dtype", None)
         if calc_dtype in {"float32", "float64"}:
@@ -109,19 +109,22 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical Hessian (3N x 3N, eV/Å²), with FD fallback if unavailable."""
+        target, cached, _ = self._prepare_hessian_request(atoms)
+        if cached is not None:
+            return cached
+        calc = self._require_calc()
 
-        def _compute_mace_hessian(target: Atoms) -> np.ndarray:
-            get_hessian_fn = getattr(self._calc, "get_hessian", None)
+        def _compute_mace_hessian() -> np.ndarray:
+            get_hessian_fn = getattr(calc, "get_hessian", None)
             if not callable(get_hessian_fn):
                 raise RuntimeError("MACE calculator does not provide analytical get_hessian")
             hessian = get_hessian_fn(atoms=target)
             if isinstance(hessian, list):
                 return np.asarray(
-                    np.mean([tensor_to_numpy(member) for member in hessian], axis=0),
-                    dtype=np.float64,
+                    np.mean([tensor_to_numpy(m) for m in hessian], axis=0), dtype=np.float64
                 )
             return tensor_to_numpy(hessian)
 
-        return self._get_hessian_with_fallback(
-            atoms, _compute_mace_hessian, backend_label="MACE", require_calc=True
+        return self._compute_hessian_with_fd_fallback(
+            target, _compute_mace_hessian, backend_label="MACE"
         )

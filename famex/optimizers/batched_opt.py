@@ -30,6 +30,7 @@ from famex.utils.validation import (
     require_non_negative_float,
     require_non_periodic,
     require_positive_float,
+    require_positive_int,
 )
 
 logger = get_famex_logger(__name__)
@@ -109,15 +110,124 @@ def _unpack_eval_entry(
 class BatchedMLIPEvaluator:
     """Backend-agnostic batched energy/force evaluator with automatic serial fallback."""
 
-    def __init__(self, calculator: Any, *, allow_batch: bool = True) -> None:
+    def __init__(
+        self,
+        calculator: Any,
+        *,
+        allow_batch: bool | None = None,
+        chunk_size: int | None = None,
+        profiler: Any | None = None,
+    ) -> None:
+        self.chunk_size: int | None = (
+            None if chunk_size is None else require_positive_int("chunk_size", chunk_size)
+        )
+        self.profiler = profiler
+        if profiler is not None and calculator is not None:
+            from famex.analysis.symmetry import iter_unwrapped_calculators
+            from famex.optimizers.ase_wrappers import (
+                ProfilerCalculatorWrapper,
+                unwrap_profiler_calculator,
+            )
+
+            profilers = [
+                inner
+                for inner in iter_unwrapped_calculators(calculator)
+                if isinstance(inner, ProfilerCalculatorWrapper)
+            ]
+            if not (len(profilers) == 1 and profilers[0].profiler is profiler):
+                base = unwrap_profiler_calculator(calculator) if profilers else calculator
+                calculator = ProfilerCalculatorWrapper(base, profiler)
         self.calculator = calculator
-        if allow_batch:
+        if calculator is None or allow_batch is False:
+            self.supports_batch = False
+        else:
             from famex.potentials.torchsim_batch import check_calculator_batch_support
 
             self.supports_batch = check_calculator_batch_support(calculator)
-        else:
-            self.supports_batch = False
         self._consecutive_batch_failures = 0
+
+    @classmethod
+    def for_images(
+        cls,
+        images: Sequence[Atoms],
+        *,
+        enabled: bool | None = None,
+        chunk_size: int | None = None,
+        profiler: Any | None = None,
+    ) -> BatchedMLIPEvaluator:
+        """Build a ``BatchedMLIPEvaluator`` sharing one calculator across ``images``."""
+        if not images:
+            raise ValueError("images must be non-empty")
+
+        from famex.analysis.symmetry import (
+            molecular_symmetry_from_calculator,
+            unwrap_symmetry_calculator,
+        )
+        from famex.optimizers.ase_wrappers import (
+            ProfilerCalculatorWrapper,
+            unwrap_profiler_calculator,
+            wrap_calculator_with_profiler,
+        )
+
+        if profiler is not None:
+            for img in images:
+                wrap_calculator_with_profiler(img, profiler)
+
+        raw_calcs = [unwrap_profiler_calculator(img.calc) for img in images if img.calc is not None]
+        calc = raw_calcs[0] if raw_calcs else None
+        base_key = (
+            (unwrap_symmetry_calculator(calc), molecular_symmetry_from_calculator(calc))
+            if calc is not None
+            else None
+        )
+        shared = (
+            base_key is not None
+            and len(raw_calcs) == len(images)
+            and all(
+                (unwrap_symmetry_calculator(c), molecular_symmetry_from_calculator(c)) == base_key
+                for c in raw_calcs
+            )
+        )
+        effective_profiler = profiler
+        if shared and profiler is None:
+            if all(img.calc is images[0].calc for img in images):
+                calc = images[0].calc
+            elif isinstance(images[0].calc, ProfilerCalculatorWrapper) and all(
+                isinstance(img.calc, ProfilerCalculatorWrapper)
+                and img.calc.profiler is images[0].calc.profiler
+                for img in images
+            ):
+                effective_profiler = images[0].calc.profiler
+        return cls(
+            calc,
+            allow_batch=(False if not shared else enabled),
+            chunk_size=chunk_size,
+            profiler=(effective_profiler if shared else None),
+        )
+
+    def _evaluate_batch_chunks(
+        self,
+        items: list[Atoms],
+        props: list[str],
+    ) -> list[dict[str, Any]] | None:
+        from famex.potentials.torchsim_batch import evaluate_atoms_batch_properties
+
+        if self.chunk_size is None or len(items) <= self.chunk_size:
+            return evaluate_atoms_batch_properties(
+                items, self.calculator, properties=props, supports_batch=True
+            )
+        entries: list[dict[str, Any]] = []
+        for start in range(0, len(items), self.chunk_size):
+            chunk_entries = evaluate_atoms_batch_properties(
+                items[start : start + self.chunk_size],
+                self.calculator,
+                properties=props,
+                supports_batch=True,
+            )
+            if chunk_entries is None:
+                return None
+            entries.extend(chunk_entries)
+        return entries
 
     def _evaluate_serial_one(
         self,
@@ -162,11 +272,7 @@ class BatchedMLIPEvaluator:
 
         batch_failed = False
         if self.supports_batch:
-            from famex.potentials.torchsim_batch import evaluate_atoms_batch_properties
-
-            entries = evaluate_atoms_batch_properties(
-                items, self.calculator, properties=props, supports_batch=True
-            )
+            entries = self._evaluate_batch_chunks(items, props)
             if entries is not None:
                 self._consecutive_batch_failures = 0
                 for idx, (atoms, entry) in enumerate(zip(items, entries, strict=True)):
@@ -191,6 +297,79 @@ class BatchedMLIPEvaluator:
             if n == 1 or self._consecutive_batch_failures >= _MAX_CONSECUTIVE_BATCH_FAILURES:
                 self.supports_batch = False
         return energies, forces_list, valid
+
+    def evaluate_strict(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        properties: Sequence[str] = ("energy", "forces"),
+        allow_batch: bool = True,
+    ) -> tuple[list[float], list[np.ndarray]]:
+        """Evaluate ``atoms_list`` strictly, latching serial fallback and raising on invalid data."""
+        items = list(atoms_list)
+        if not items:
+            return [], []
+        for atoms in items:
+            require_non_periodic(atoms, context="BatchedMLIPEvaluator")
+
+        props = list(properties)
+        want_e, want_f = "energy" in props, "forces" in props
+        use_batch = self.supports_batch and allow_batch
+
+        if use_batch:
+            entries = self._evaluate_batch_chunks(items, props)
+            if entries is not None:
+                energies_out: list[float] = []
+                forces_out: list[np.ndarray] = []
+                for idx, (atoms, entry) in enumerate(zip(items, entries, strict=True)):
+                    e_i, f_i, ok_i = _unpack_eval_entry(
+                        len(atoms),
+                        entry.get("energy"),
+                        entry.get("forces"),
+                        want_energy=want_e,
+                        want_forces=want_f,
+                    )
+                    if not ok_i:
+                        raise RuntimeError(
+                            f"Batch evaluation returned invalid or non-finite results at index {idx}"
+                        )
+                    energies_out.append(e_i)
+                    forces_out.append(f_i)
+                return energies_out, forces_out
+            self.supports_batch = False
+
+        energies_serial: list[float] = []
+        forces_serial: list[np.ndarray] = []
+        for idx, atoms in enumerate(items):
+            if atoms.calc is None and self.calculator is not None:
+                target = atoms.copy()
+                target.calc = self.calculator
+            else:
+                target = atoms
+            raw_f = target.get_forces() if want_f else None
+            raw_e = target.get_potential_energy() if want_e else None
+            e_i, f_i, ok_i = _unpack_eval_entry(
+                len(target), raw_e, raw_f, want_energy=want_e, want_forces=want_f
+            )
+            if not ok_i:
+                raise RuntimeError(
+                    f"Calculator returned invalid or non-finite results at index {idx}"
+                )
+            energies_serial.append(e_i)
+            forces_serial.append(f_i)
+        return energies_serial, forces_serial
+
+    def evaluate_forces(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        allow_batch: bool = True,
+    ) -> list[np.ndarray]:
+        """Strictly evaluate forces for ``atoms_list``, raising on invalid or non-finite results."""
+        _, forces_list = self.evaluate_strict(
+            atoms_list, properties=("forces",), allow_batch=allow_batch
+        )
+        return forces_list
 
 
 def validate_fire_params(
@@ -315,8 +494,10 @@ def run_batched_fire(
     astart: float = float(FIRE_DEFAULTS["astart"]),
     fa: float = float(FIRE_DEFAULTS["fa"]),
     per_atom_3d: bool = True,
+    atom_ndim: int | None = None,
     retract_fn: RetractFn | None = None,
     rollback_fn: RollbackFn | None = None,
+    on_step: Callable[[int], None] | None = None,
     max_step_retries: int = 3,
 ) -> BatchedOptResult:
     """Minimize ``B`` independent trajectories with active-subset-compressed FIRE."""
@@ -347,14 +528,23 @@ def run_batched_fire(
         )
 
     orig_shape = tuple(np.asarray(initial_coords[0], dtype=np.float64).shape)
-    if per_atom_3d:
+    resolved_atom_ndim: int | None
+    if atom_ndim is not None:
+        ndim_int = require_int_at_least("atom_ndim", atom_ndim, 1)
+        total_dof = int(np.prod(orig_shape))
+        if total_dof % ndim_int != 0:
+            raise ValueError(
+                f"Coordinate size {total_dof} is not divisible by atom_ndim={ndim_int}"
+            )
+        resolved_atom_ndim = ndim_int
+    elif per_atom_3d:
         if len(orig_shape) < 2 or orig_shape[-1] != 3:
             raise ValueError(
                 f"per_atom_3d=True requires coordinate shape (..., 3), got {orig_shape}"
             )
-        atom_ndim: int | None = 3
+        resolved_atom_ndim = 3
     else:
-        atom_ndim = None
+        resolved_atom_ndim = None
 
     x = np.stack([np.asarray(c, dtype=np.float64).reshape(-1) for c in initial_coords], axis=0)
     v = np.zeros_like(x)
@@ -413,7 +603,7 @@ def run_batched_fire(
 
         good = act[ok_act]
         if good.size > 0:
-            f_norms = _row_max_norm(forces_all[good], atom_ndim=atom_ndim)
+            f_norms = _row_max_norm(forces_all[good], atom_ndim=resolved_atom_ndim)
             max_forces[good] = f_norms
             converged[good] = f_norms < fmax
         return np.flatnonzero(valid & ~converged)
@@ -442,7 +632,7 @@ def run_batched_fire(
             fdec=fdec,
             astart=astart,
             fa=fa,
-            atom_ndim=atom_ndim,
+            atom_ndim=resolved_atom_ndim,
         )
         x_prev = x[active].copy()
         x_next = x_prev + disp
@@ -458,6 +648,8 @@ def run_batched_fire(
         dt_arr[active], alpha_arr[active], n_pos_arr[active] = dt_cur, alpha_cur, npos_cur
         x[active] = x_next
         active = _eval_and_record(active, x_prev=x_prev, retract_snapshots=retract_snapshots)
+        if on_step is not None:
+            on_step(_step + 1)
 
     return BatchedOptResult(
         coords=[x[i].reshape(orig_shape).copy() for i in range(n_traj)],

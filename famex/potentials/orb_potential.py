@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import threading
-from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -12,16 +10,10 @@ from ase import Atoms
 
 from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.backends.model_names import (
-    ORB_CANONICAL_NAMES,
-    ORB_LOADER_ATTRS,
-    canonicalize_orb_model_name,
-    resolve_orb_compile_model,
-)
+from famex.backends.model_names import ORB_CANONICAL_NAMES, canonicalize_orb_model_name
 from famex.core.exceptions import DependencyError
-from famex.potentials._load_utils import callable_parameters
 from famex.potentials.base_potential import BasePotential
-from famex.potentials.torchsim_batch import TorchSimBatchMixin, torchsim_force_stress_kwargs
+from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.device import tensor_to_numpy
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
 from famex.utils.logging import get_famex_logger
@@ -30,26 +22,9 @@ logger = get_famex_logger(__name__)
 _ORB_HESSIAN_PATCH_LOCK = threading.Lock()
 
 
-@contextlib.contextmanager
-def _temporary_torch_dynamo_disable() -> Iterator[None]:
-    """Disable torch dynamo for a block without leaving process-global state."""
-    import torch
-
-    dynamo_config = getattr(getattr(torch, "_dynamo", None), "config", None)
-    if dynamo_config is None:
-        yield
-        return
-    previous = bool(getattr(dynamo_config, "disable", False))
-    dynamo_config.disable = True
-    try:
-        yield
-    finally:
-        dynamo_config.disable = previous
-
-
 def _resolve_orb_loader(pretrained: Any, model_name: str) -> tuple[Any, str]:
     canonical = canonicalize_orb_model_name(model_name)
-    loader = getattr(pretrained, ORB_LOADER_ATTRS[canonical], None)
+    loader = getattr(pretrained, canonical.replace("-", "_"), None)
     if loader is None:
         raise DependencyError(
             "orb-models",
@@ -65,7 +40,6 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
     implemented_properties = ["energy", "forces", "hessian"]
     _default_backend = BACKEND_ORB
     _default_model_name = DEFAULT_ORB_MODEL
-    _use_delegated_calculate = True
     _calculate_hessian_first = True
     _torchsim_wrapper_module = "torch_sim.models.orb"
 
@@ -81,9 +55,8 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             if isinstance(model_name, str)
             else model_name
         )
-        self._compile_model = resolve_orb_compile_model(compile_model, needs_hessian)
+        self._compile_model = bool(compile_model) and not bool(needs_hessian)
         self.needs_hessian = bool(needs_hessian) or not self._compile_model
-
         super().__init__(model_name=canonical_model, **kwargs)
 
     def _load_calculator(self) -> None:
@@ -109,21 +82,14 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         orb_module = getattr(calc, "model", None)
         if orb_module is None:
             raise RuntimeError("Orb calculator has no underlying forcefield module")
-        model_cls: Any = OrbModel
         init_kwargs: dict[str, Any] = {
             "device": torch.device(self.device),
-            **torchsim_force_stress_kwargs(model_cls),
+            "compute_forces": True,
+            "compute_stress": False,
         }
-        sig_params = callable_parameters(model_cls)
-        adapter = getattr(calc, "adapter", None)
-        if adapter is not None and "atoms_adapter" in sig_params:
+        if (adapter := getattr(calc, "adapter", None)) is not None:
             init_kwargs["atoms_adapter"] = adapter
-        if "model" in sig_params:
-            return model_cls(model=orb_module, **init_kwargs)
-        return model_cls(orb_module, **init_kwargs)
-
-    def _requires_fd_hessian(self, calc: Any) -> bool:
-        return not getattr(calc, "conservative", False)
+        return OrbModel(model=orb_module, **init_kwargs)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Analytical Hessian (3N x 3N, eV/Å²) for conservative Orb models, else FD fallback."""
@@ -138,7 +104,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             if pre_uncompile
             else self._require_calc()
         )
-        use_fd = self._requires_fd_hessian(calc)
+        use_fd = not getattr(calc, "conservative", False)
         if not use_fd and self._compile_model:
             calc = self._upgrade_for_hessian(attr_updates=hessian_attrs, needs_reload=True)
         if use_fd:
@@ -156,7 +122,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                 device=calc.device,
             )
 
-            with _ORB_HESSIAN_PATCH_LOCK, _temporary_torch_dynamo_disable():
+            with _ORB_HESSIAN_PATCH_LOCK, torch._dynamo.config.patch(disable=True):
                 original = orb_regressor.compute_gradient_forces_and_stress
 
                 def _keep_force_graph(*args: Any, **kwargs: Any) -> Any:
@@ -170,9 +136,12 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                     prediction = calc.model(batch)
                     forces = prediction[calc.model.grad_forces_name]
                     positions = batch.node_features["positions"]
-                    rows = autograd_hessian_rows_from_forces(forces, positions)
-                    hessian = torch.stack(rows)
-                    self._record_optional_energy_forces(target, prediction.get("energy"), forces)
+                    hessian = torch.stack(autograd_hessian_rows_from_forces(forces, positions))
+                    self._record_requested_results(
+                        target,
+                        {"energy": prediction.get("energy"), "forces": forces},
+                        ("energy", "forces"),
+                    )
                 finally:
                     orb_regressor.compute_gradient_forces_and_stress = original
                     calc.model.train(was_training)
@@ -180,8 +149,5 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
             return tensor_to_numpy(hessian)
 
         return self._compute_hessian_with_fd_fallback(
-            target,
-            _compute_autograd_hessian,
-            backend_label="Orb",
-            extra_exceptions=(ImportError,),
+            target, _compute_autograd_hessian, backend_label="Orb", extra_exceptions=(ImportError,)
         )

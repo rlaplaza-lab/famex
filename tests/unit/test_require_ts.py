@@ -11,11 +11,7 @@ from ase import Atoms
 from famex.core.exceptions import TSValidationError
 from famex.core.explorer import Explorer
 from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
-from famex.strategies.helpers import (
-    enforce_require_ts,
-    resolve_require_ts,
-    ts_has_one_imaginary_mode,
-)
+from famex.strategies.helpers import enforce_require_ts, ts_has_one_imaginary_mode
 from famex.strategies.interpolate import MultiStructureTSGuessStrategy
 from famex.strategies.local import LocalTSStrategy
 from famex.strategies.neb import MultiStructureTSCINEBStrategy
@@ -24,12 +20,15 @@ from tests.helpers import h2_atoms, water_c2v_atoms
 
 
 def _run_local_ts_with_stubbed_freq(
-    atoms: Atoms,
-    freq: dict[str, Any],
+    atoms: Atoms | list[Atoms],
+    freq: dict[str, Any] | list[dict[str, Any]],
     *,
     ts_kwargs: dict[str, Any] | None = None,
     run_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    atoms_list = [atoms] if isinstance(atoms, Atoms) else list(atoms)
+    freq_list = [freq] if isinstance(freq, dict) else list(freq)
+    n = len(atoms_list)
     explorer = Explorer(
         atoms, backend="mock", target="ts", strategy="local", ts_kwargs=ts_kwargs or {}
     )
@@ -38,25 +37,17 @@ def _run_local_ts_with_stubbed_freq(
         patch("famex.strategies.helpers.validate_ts_optimization_setup"),
         patch(
             "famex.strategies.local.run_local_optimization_pass",
-            return_value=([atoms], [1], [True], []),
+            return_value=(atoms_list, [1] * n, [True] * n, []),
         ),
         patch(
             "famex.strategies.local._run_post_optimization_frequencies",
-            return_value=([freq], [None]),
+            return_value=(freq_list, [None] * n),
         ),
     ):
-        return strategy.run([atoms], **(run_kwargs or {}))
+        return strategy.run(atoms_list, **(run_kwargs or {}))
 
 
 class TestRequireTsHelpers:
-    def test_resolve_require_ts(self) -> None:
-        explorer = MagicMock(ts_kwargs={"require_ts": False})
-        assert resolve_require_ts(True, explorer) is True
-        explorer.ts_kwargs = {"require_ts": True}
-        assert resolve_require_ts(None, explorer) is True
-        explorer.ts_kwargs = {}
-        assert resolve_require_ts(None, explorer) is False
-
     @pytest.mark.parametrize(
         ("freq", "expected"),
         [
@@ -120,18 +111,32 @@ class TestLocalTSRequireTs:
         not_saddle = {"is_ts": False, "n_imaginary_frequencies": 0}
 
         with pytest.raises(TSValidationError, match="require_ts=True"):
-            _run_local_ts_with_stubbed_freq(atoms, not_saddle, run_kwargs={"require_ts": True})
+            _run_local_ts_with_stubbed_freq(
+                atoms, not_saddle, ts_kwargs={"require_ts": False}, run_kwargs={"require_ts": True}
+            )
 
         res_ok = _run_local_ts_with_stubbed_freq(
             atoms, not_saddle, run_kwargs={"require_ts": False}
         )
         assert res_ok["optimized_atoms"] is atoms
+        assert _run_local_ts_with_stubbed_freq(atoms, not_saddle)["optimized_atoms"] is atoms
 
         with pytest.raises(TSValidationError, match="require_ts=True"):
             _run_local_ts_with_stubbed_freq(
                 atoms,
                 {"is_ts": False, "ts_analysis": {"n_imaginary_frequencies": 2}},
                 ts_kwargs={"require_ts": True},
+            )
+
+        a1, a2 = h2_atoms(0.8, axis="z"), h2_atoms(1.0, axis="z")
+        with pytest.raises(TSValidationError, match="require_ts=True"):
+            _run_local_ts_with_stubbed_freq(
+                [a1, a2],
+                [
+                    {"is_ts": True, "n_imaginary_frequencies": 1},
+                    {"is_ts": False, "n_imaginary_frequencies": 0},
+                ],
+                run_kwargs={"require_ts": True},
             )
 
 

@@ -312,7 +312,7 @@ class TestPubChemAPI:
         assert geom._mult_explicit is False
 
     def test_v2000_iso_preserves_exact_isotope_mass(self) -> None:
-        from famex.io.pubchem import _normalize_sdf_and_extract_bonds
+        from famex.io.pubchem import _geometry_from_sdf, _normalize_sdf_and_extract_bonds
 
         sdf = "\n".join(
             [
@@ -328,8 +328,10 @@ class TestPubChemAPI:
                 "$$$$",
             ]
         )
-        _, _, iso_masses = _normalize_sdf_and_extract_bonds(sdf)
-        assert iso_masses[0] == pytest.approx(2.01410178, abs=1e-3)
+        _, _, mass_numbers = _normalize_sdf_and_extract_bonds(sdf)
+        assert mass_numbers == [2, 0]
+        geom = _geometry_from_sdf(sdf, cid=1, charge=0)
+        assert geom.get_masses()[0] == pytest.approx(2.01410178, abs=1e-3)
 
     def test_v2000_parsers_and_missing_conformer_error_paths(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -346,9 +348,9 @@ class TestPubChemAPI:
         assert pc._parse_v2000_two_ints("1000  2  1  0") == (1000, 2)
         assert pc._parse_v2000_two_ints("1234  5  1  0") == (1234, 5)
         assert pc._parse_v2000_two_ints("not ints") is None
-        assert pc._parse_v2000_pairs("OTHER", "M  ISO") is None
-        assert pc._parse_v2000_pairs("M  ISO  1  10  13", "M  ISO") == [(10, 13)]
-        assert pc._parse_v2000_pairs("M  ISO  x", "M  ISO") == []
+        assert pc._parse_v2000_pairs("OTHER") is None
+        assert pc._parse_v2000_pairs("M  ISO  1  10  13") == [(10, 13)]
+        assert pc._parse_v2000_pairs("M  ISO  x") == []
         assert pc._normalize_sdf_and_extract_bonds("too\nshort") == ("too\nshort", None, [])
         assert pc._normalize_sdf_and_extract_bonds("a\nb\nc\nbad line\n") == (
             "a\nb\nc\nbad line\n",

@@ -149,31 +149,35 @@ class TestTSStep:
 
     def test_make_atoms_hessp_normalizes_vec_handles_zero_and_restores_on_error(self):
         atoms = h2_atoms(axis="z")
-        atoms.calc = MockCalculator()
+        base_calc = MockCalculator()
         x0 = atoms.get_positions().ravel().copy()
         delta = 1e-3
-
         displacements: list[float] = []
-        orig_set_positions = atoms.set_positions
+        fail = [False]
 
-        def _tracking_set_positions(pos):
-            diff = float(np.linalg.norm(np.asarray(pos).ravel() - x0))
-            if diff > 0:
-                displacements.append(diff)
-            orig_set_positions(pos)
+        class _SpyCalc:
+            def get_forces(self, target=None):
+                if fail[0]:
+                    raise RuntimeError("boom")
+                assert target is not None
+                diff = float(np.linalg.norm(target.get_positions().ravel() - x0))
+                if diff > 0:
+                    displacements.append(diff)
+                return base_calc.get_forces(target)
 
-        atoms.set_positions = _tracking_set_positions  # type: ignore[method-assign]
+        atoms.calc = _SpyCalc()
         hessp = make_atoms_hessp(atoms, x0, delta=delta)
 
         assert np.allclose(hessp(np.zeros(6)), 0.0) and displacements == []
 
         unit = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
         hv_unit, hv_scaled = hessp(unit), hessp(1e3 * unit)
+        assert len(displacements) == 4
         assert all(d == pytest.approx(delta, rel=1e-9) for d in displacements)
         assert np.allclose(hv_scaled, 1e3 * hv_unit, rtol=1e-9)
+        assert np.allclose(atoms.get_positions().ravel(), x0)
 
-        atoms.set_positions = orig_set_positions  # type: ignore[method-assign]
-        atoms.get_forces = MagicMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        fail[0] = True
         with pytest.raises(RuntimeError, match="boom"):
             hessp(unit)
         assert np.allclose(atoms.get_positions().ravel(), x0)

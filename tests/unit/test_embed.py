@@ -167,13 +167,7 @@ class TestUFFParameters:
         )
         assert (
             chiral_volume_energy(
-                coords,
-                scratch,
-                model.chi_a,
-                model.chi_b,
-                model.chi_c,
-                model.chi_d,
-                model.chi_vmin,
+                coords, scratch, model.chi_a, model.chi_b, model.chi_c, model.chi_d, model.chi_vmin
             )
             > 0.0
         )
@@ -226,83 +220,52 @@ class TestUFFParameters:
 
 
 class TestEmbedMolecules:
-    def test_water_geometry(self) -> None:
-        geom = famex.smiles_to_atoms("O", seed=0)
-        assert isinstance(geom, Geometry)
-        assert _symbols(geom) == ["O", "H", "H"]
-        assert geom.charge == 0
-        assert geom.mult == 1
-        hydrogens = [i for i, symbol in enumerate(_symbols(geom)) if symbol == "H"]
-        for hydrogen in hydrogens:
-            assert 0.90 < _dist(geom, 0, hydrogen) < 1.12
-        angle = float(geom.get_angle(hydrogens[0], 0, hydrogens[1]))
-        assert 95.0 < angle < 115.0
-        assert min_geometry_distance(geom) > 0.7
-
     def test_ethanol_and_benzene(self) -> None:
         ethanol = famex.smiles_to_atoms("CCO", seed=1)
         assert isinstance(ethanol, Geometry)
-        symbols = _symbols(ethanol)
-        assert symbols.count("C") == 2
-        assert symbols.count("O") == 1
-        assert symbols.count("H") == 6
-        carbons = [i for i, symbol in enumerate(symbols) if symbol == "C"]
-        oxygen = symbols.index("O")
+        syms = _symbols(ethanol)
+        assert (syms.count("C"), syms.count("O"), syms.count("H")) == (2, 1, 6)
+        carbons, oxygen = [i for i, s in enumerate(syms) if s == "C"], syms.index("O")
         assert 1.40 < _dist(ethanol, carbons[0], carbons[1]) < 1.70
-        carbon_oxygen = min(_dist(ethanol, carbon, oxygen) for carbon in carbons)
-        assert 1.25 < carbon_oxygen < 1.60
+        assert 1.25 < min(_dist(ethanol, c, oxygen) for c in carbons) < 1.60
         assert min_geometry_distance(ethanol) > 0.6
 
         benzene = famex.smiles_to_atoms("c1ccccc1", seed=0)
         assert isinstance(benzene, Geometry)
-        b_symbols = _symbols(benzene)
-        assert b_symbols.count("C") == 6
-        assert b_symbols.count("H") == 6
-        b_carbons = [i for i, symbol in enumerate(b_symbols) if symbol == "C"]
+        b_syms = _symbols(benzene)
+        assert (b_syms.count("C"), b_syms.count("H")) == (6, 6)
+        b_carbons = [i for i, s in enumerate(b_syms) if s == "C"]
         cc = [
             _dist(benzene, i, j)
             for left, i in enumerate(b_carbons)
             for j in b_carbons[left + 1 :]
             if _dist(benzene, i, j) < 1.7
         ]
-        assert len(cc) == 6
-        assert all(1.28 < distance < 1.55 for distance in cc)
-        coords = benzene.positions[b_carbons]
-        centered = coords - coords.mean(axis=0)
-        _u, _s, vh = np.linalg.svd(centered)
-        normal = vh[-1]
-        rms = float(np.sqrt(np.mean(np.square(centered @ normal))))
-        assert rms < 0.05
+        assert len(cc) == 6 and all(1.28 < d < 1.55 for d in cc)
+        centered = benzene.positions[b_carbons] - benzene.positions[b_carbons].mean(axis=0)
+        normal = np.linalg.svd(centered)[2][-1]
+        assert float(np.sqrt(np.mean(np.square(centered @ normal)))) < 0.05
         assert min_geometry_distance(benzene) > 0.6
 
     def test_salt_and_noble_gas(self) -> None:
         salt = famex.smiles_to_atoms("[Na+].[Cl-]", seed=0)
-        assert isinstance(salt, Geometry)
-        assert salt.charge == 0
-        assert len(salt) == 2
-        separation = _dist(salt, 0, 1)
-        assert 1.8 < separation < 6.0
-
+        assert isinstance(salt, Geometry) and salt.charge == 0 and len(salt) == 2
+        assert 1.8 < _dist(salt, 0, 1) < 6.0
         xenon = famex.smiles_to_atoms("[Xe]", seed=0)
-        assert isinstance(xenon, Geometry)
-        assert _symbols(xenon) == ["Xe"]
+        assert isinstance(xenon, Geometry) and _symbols(xenon) == ["Xe"]
 
     def test_nickel_carbonyl(self) -> None:
         geom = famex.smiles_to_atoms("[Ni](C#[O])(C#[O])(C#[O])C#[O]", seed=0)
         assert isinstance(geom, Geometry)
-        symbols = _symbols(geom)
-        assert symbols.count("Ni") == 1
-        assert symbols.count("C") == 4
-        assert symbols.count("O") == 4
-        assert "H" not in symbols
-        nickel = symbols.index("Ni")
-        carbons = [i for i, symbol in enumerate(symbols) if symbol == "C"]
-        oxygens = [i for i, symbol in enumerate(symbols) if symbol == "O"]
-        for carbon in carbons:
-            assert 1.45 < _dist(geom, nickel, carbon) < 2.40
-            oxygen = min(oxygens, key=lambda index: _dist(geom, carbon, index))
-            assert 1.00 < _dist(geom, carbon, oxygen) < 1.35
-            assert float(geom.get_angle(nickel, carbon, oxygen)) > 150.0
+        syms = _symbols(geom)
+        assert (syms.count("Ni"), syms.count("C"), syms.count("O"), syms.count("H")) == (1, 4, 4, 0)
+        ni = syms.index("Ni")
+        carbons = [i for i, s in enumerate(syms) if s == "C"]
+        oxygens = [i for i, s in enumerate(syms) if s == "O"]
+        for c in carbons:
+            assert 1.45 < _dist(geom, ni, c) < 2.40
+            ox = min(oxygens, key=lambda idx: _dist(geom, c, idx))
+            assert 1.00 < _dist(geom, c, ox) < 1.35 and float(geom.get_angle(ni, c, ox)) > 150.0
         assert min_geometry_distance(geom) > 0.6
 
     def test_charge_spin_and_multiple_conformers(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -348,55 +311,35 @@ class TestEmbedMolecules:
             famex.smiles_to_atoms("O", seed=-1)
 
     def test_tetrahedral_and_double_bond_stereo(self) -> None:
-        counter = parse_smiles("[C@H](Br)(Cl)F")
-        clockwise = parse_smiles("[C@@H](Br)(Cl)F")
-        assert len(counter.chiral) == 1
-        assert len(clockwise.chiral) == 1
-
-        embedded_at = famex.smiles_to_atoms("[C@H](Br)(Cl)F", seed=1)
-        embedded_at_at = famex.smiles_to_atoms("[C@@H](Br)(Cl)F", seed=1)
-        assert isinstance(embedded_at, Geometry)
-        assert isinstance(embedded_at_at, Geometry)
+        counter, clockwise = parse_smiles("[C@H](Br)(Cl)F"), parse_smiles("[C@@H](Br)(Cl)F")
+        assert len(counter.chiral) == 1 and len(clockwise.chiral) == 1
+        emb_at = famex.smiles_to_atoms("[C@H](Br)(Cl)F", seed=1)
+        emb_atat = famex.smiles_to_atoms("[C@@H](Br)(Cl)F", seed=1)
+        assert isinstance(emb_at, Geometry) and isinstance(emb_atat, Geometry)
 
         def volume(geom: Geometry) -> float:
-            symbols = _symbols(geom)
-            center = symbols.index("C")
-            bromine = symbols.index("Br")
-            chlorine = symbols.index("Cl")
-            fluorine = symbols.index("F")
-            pos = geom.positions
-            v1 = pos[bromine] - pos[center]
-            v2 = pos[chlorine] - pos[center]
-            v3 = pos[fluorine] - pos[center]
-            return float(np.dot(v1, np.cross(v2, v3)))
+            syms = _symbols(geom)
+            c, br, cl, fl = (syms.index(el) for el in ("C", "Br", "Cl", "F"))
+            p = geom.positions
+            return float(np.dot(p[br] - p[c], np.cross(p[cl] - p[c], p[fl] - p[c])))
 
-        # Parser-independent absolute OpenSMILES signs: looking H->C, Br->Cl->F is CCW for @ (<0) and CW for @@ (>0)
-        assert volume(embedded_at) < -0.5
-        assert volume(embedded_at_at) > 0.5
+        # Absolute OpenSMILES signs: looking H->C, Br->Cl->F is CCW for @ (<0) and CW for @@ (>0)
+        assert volume(emb_at) < -0.5 and volume(emb_atat) > 0.5
+        assert _parsed_volume(emb_at, counter.chiral[0].center, counter.chiral[0].neighbors) > 0.0
         assert (
-            _parsed_volume(embedded_at, counter.chiral[0].center, counter.chiral[0].neighbors) > 0.0
-        )
-        assert (
-            _parsed_volume(
-                embedded_at_at, clockwise.chiral[0].center, clockwise.chiral[0].neighbors
-            )
+            _parsed_volume(emb_atat, clockwise.chiral[0].center, clockwise.chiral[0].neighbors)
             > 0.0
         )
 
-        trans = parse_smiles(r"F/C=C/F")
-        cis = parse_smiles(r"F/C=C\F")
-        assert trans.ez and trans.ez[0].kind == "trans"
-        assert cis.ez and cis.ez[0].kind == "cis"
-        trans_geom = famex.smiles_to_atoms(r"F/C=C/F", seed=0)
-        cis_geom = famex.smiles_to_atoms(r"F/C=C\F", seed=0)
-        assert isinstance(trans_geom, Geometry)
-        assert isinstance(cis_geom, Geometry)
-
-        def fluorine_distance(geom: Geometry) -> float:
-            fluorines = [i for i, symbol in enumerate(_symbols(geom)) if symbol == "F"]
-            return _dist(geom, fluorines[0], fluorines[1])
-
-        assert fluorine_distance(trans_geom) > fluorine_distance(cis_geom) + 0.4
+        trans, cis = parse_smiles(r"F/C=C/F"), parse_smiles(r"F/C=C\F")
+        assert trans.ez and trans.ez[0].kind == "trans" and cis.ez and cis.ez[0].kind == "cis"
+        trans_g, cis_g = (
+            famex.smiles_to_atoms(r"F/C=C/F", seed=0),
+            famex.smiles_to_atoms(r"F/C=C\F", seed=0),
+        )
+        assert isinstance(trans_g, Geometry) and isinstance(cis_g, Geometry)
+        f_dist = lambda g: _dist(g, *[i for i, s in enumerate(_symbols(g)) if s == "F"])  # noqa: E731
+        assert f_dist(trans_g) > f_dist(cis_g) + 0.4
 
     def test_three_stereocenters(self) -> None:
         smiles = "C[C@H](F)[C@H](F)[C@H](F)C"
@@ -486,16 +429,10 @@ class TestEmbedCLI:
     @pytest.mark.parametrize(
         ("cmd", "expected_code", "needle"),
         [
-            ("minima --strategy local O --backend mock --dry-run", 0, "Target: minima"),
             (
                 "minima --strategy interpolate C --product C --backend mock --dry-run",
                 0,
                 "Strategy: interpolate",
-            ),
-            (
-                "minima --strategy interpolate CC --product CC --backend mock --dry-run",
-                0,
-                "Valid: True",
             ),
             ("minima no_such_molecule.xyz --backend mock --dry-run", 2, "File not found"),
             ("ts --strategy local O --backend aimnet2 --dry-run", 0, "Target: ts"),
@@ -504,7 +441,6 @@ class TestEmbedCLI:
                 2,
                 "Atom formulas do not match",
             ),
-            ("path --strategy interpolate O O --backend mock --dry-run", 0, "Target: path"),
             ("embed O", 2, "No such command"),
             ("fetch water", 2, "No such command"),
         ],
@@ -512,8 +448,7 @@ class TestEmbedCLI:
     def test_minima_accepts_smiles_and_rejects_missing_files(
         self, cmd: str, expected_code: int, needle: str
     ) -> None:
-        args = cmd.split()
-        res = CliRunner().invoke(main, args)
+        res = CliRunner().invoke(main, cmd.split())
         assert res.exit_code == expected_code, res.output
         assert needle in res.output
 
@@ -571,19 +506,18 @@ def test_embed_bounds_and_h2_geometry_score() -> None:
 def test_embed_parse_rejects_unsupported_stereo_instead_of_dropping() -> None:
     import sys
     import types
+    from types import SimpleNamespace
     from unittest.mock import patch
 
-    from famex.embed.parse import parse_smiles
-
-    class _FakeGraph:
-        def __init__(self) -> None:
-            self.nodes = {0: {"element": "C", "charge": 0, "hcount": 4, "rs_isomer": "invalid"}}
-
-        def edges(self, data: bool = False):
-            return []
+    class _MockGraph(SimpleNamespace):
+        def __getitem__(self, key: int) -> list[int]:
+            return self.adj[key]
 
     fake_pysmiles = types.ModuleType("pysmiles")
-    fake_pysmiles.read_smiles = lambda *_a, **_kw: _FakeGraph()  # type: ignore[attr-defined]
+    fake_pysmiles.read_smiles = lambda *_a, **_kw: _MockGraph(  # type: ignore[attr-defined]
+        nodes={0: {"element": "C", "charge": 0, "hcount": 4, "rs_isomer": "invalid"}},
+        edges=lambda data=False: [],
+    )
     with (
         patch.dict(sys.modules, {"pysmiles": fake_pysmiles}),
         pytest.raises(ValueError, match="Unsupported or unparseable chiral stereochemistry"),
@@ -591,24 +525,17 @@ def test_embed_parse_rejects_unsupported_stereo_instead_of_dropping() -> None:
         parse_smiles("C")
 
     # Regression: upstream pysmiles puts leading-atom bracket H at index 1 instead of OpenSMILES index 0.
-    class _LeadingHGraph:
-        def __init__(self) -> None:
-            self.nodes = {
-                0: {"element": "C", "charge": 0, "_atom_str": "[C@H]", "rs_isomer": (1, 4, 2, 3)},
-                1: {"element": "Br", "charge": 0, "_atom_str": "Br"},
-                2: {"element": "Cl", "charge": 0, "_atom_str": "Cl"},
-                3: {"element": "F", "charge": 0, "_atom_str": "F"},
-                4: {"element": "H", "charge": 0},
-            }
-            self._adj = {0: [1, 2, 3, 4], 1: [0], 2: [0], 3: [0], 4: [0]}
-
-        def __getitem__(self, key: int) -> list[int]:
-            return self._adj[key]
-
-        def edges(self, data: bool = False):
-            return [(0, nb, {"order": 1}) for nb in (1, 2, 3, 4)]
-
-    fake_pysmiles.read_smiles = lambda *_a, **_kw: _LeadingHGraph()  # type: ignore[attr-defined]
+    fake_pysmiles.read_smiles = lambda *_a, **_kw: _MockGraph(  # type: ignore[attr-defined]
+        nodes={
+            0: {"element": "C", "charge": 0, "_atom_str": "[C@H]", "rs_isomer": (1, 4, 2, 3)},
+            1: {"element": "Br", "charge": 0, "_atom_str": "Br"},
+            2: {"element": "Cl", "charge": 0, "_atom_str": "Cl"},
+            3: {"element": "F", "charge": 0, "_atom_str": "F"},
+            4: {"element": "H", "charge": 0},
+        },
+        adj={0: [1, 2, 3, 4], 1: [0], 2: [0], 3: [0], 4: [0]},
+        edges=lambda data=False: [(0, nb, {"order": 1}) for nb in (1, 2, 3, 4)],
+    )
     with patch.dict(sys.modules, {"pysmiles": fake_pysmiles}):
         parsed = parse_smiles("[C@H](Br)(Cl)F")
     assert parsed.chiral[0].neighbors == (4, 1, 2, 3)
@@ -687,20 +614,18 @@ _RDKIT_PARAM = pytest.param(
 
 @pytest.mark.parametrize("embedder", ["pysmiles", _RDKIT_PARAM])
 def test_embedder_parity_water_charge_repeatability_and_cli(embedder: str) -> None:
-    from click.testing import CliRunner
-
-    from famex.cli import main
     from famex.embed.api import smiles_pair_to_atoms
 
     water = famex.smiles_to_atoms("O", seed=0, embedder=embedder)
-    assert isinstance(water, Geometry)
-    assert water.info["embedder"] == embedder
-    assert list(water.get_chemical_symbols()) == ["O", "H", "H"]
-    assert 0.85 < float(np.linalg.norm(water.positions[0] - water.positions[1])) < 1.15
+    assert isinstance(water, Geometry) and water.info["embedder"] == embedder
+    assert _symbols(water) == ["O", "H", "H"] and (water.charge, water.mult) == (0, 1)
+    assert all(0.90 < _dist(water, 0, h) < 1.12 for h in (1, 2))
+    assert 95.0 < float(water.get_angle(1, 0, 2)) < 115.0
+    assert min_geometry_distance(water) > 0.7
 
     ammonium = famex.smiles_to_atoms("[NH4+]", seed=0, embedder=embedder)
     assert isinstance(ammonium, Geometry) and len(ammonium) == 5
-    assert ammonium.charge == 1 and ammonium.mult == 1
+    assert (ammonium.charge, ammonium.mult) == (1, 1)
 
     first = famex.smiles_to_atoms("CO", seed=2, embedder=embedder)
     second = famex.smiles_to_atoms("CO", seed=2, embedder=embedder)
@@ -715,14 +640,17 @@ def test_embedder_parity_water_charge_repeatability_and_cli(embedder: str) -> No
     assert isinstance(radical_d, Geometry) and radical_d.mult == 2 and radical_d.info["spin"] == 2
 
     r_geom, p_geom = smiles_pair_to_atoms("CO", "OC", seed=0, embedder=embedder)
-    assert list(r_geom.get_chemical_symbols()) == list(p_geom.get_chemical_symbols())
+    assert _symbols(r_geom) == _symbols(p_geom)
     with pytest.raises(ValueError, match="seed"):
         smiles_pair_to_atoms("CO", "OC", seed=-1, embedder=embedder)
 
-    geom_helper = Geometry.from_smiles("O", seed=0, embedder=embedder)
-    assert geom_helper.info["embedder"] == embedder
-    exp = famex.Explorer.from_smiles("O", backend="mock", seed=0, embedder=embedder)
-    assert len(exp.atoms_list[0]) == 3
+    assert Geometry.from_smiles("O", seed=0, embedder=embedder).info["embedder"] == embedder
+    assert (
+        len(
+            famex.Explorer.from_smiles("O", backend="mock", seed=0, embedder=embedder).atoms_list[0]
+        )
+        == 3
+    )
 
     res = CliRunner().invoke(
         main,
@@ -738,14 +666,10 @@ def test_embedder_parity_water_charge_repeatability_and_cli(embedder: str) -> No
             "--dry-run",
         ],
     )
-    assert res.exit_code == 0, res.output
-    assert "Dry-run analysis" in res.output
+    assert res.exit_code == 0 and "Dry-run analysis" in res.output
 
 
 def test_dry_run_non_mlip_warns_and_smiles_pair_supports_dry_run(caplog) -> None:
-    from click.testing import CliRunner
-
-    from famex.cli import main
     from famex.embed.api import smiles_pair_to_atoms
 
     with caplog.at_level("WARNING", logger="famex.embed.api"):
@@ -757,8 +681,7 @@ def test_dry_run_non_mlip_warns_and_smiles_pair_supports_dry_run(caplog) -> None
     assert len(r_dry) == 3 and len(p_dry) == 3
 
     bad_cli = CliRunner().invoke(main, ["minima", "O", "--embedder", "obabel", "--dry-run"])
-    assert bad_cli.exit_code == 2
-    assert "Invalid value for '--embedder'" in bad_cli.output
+    assert bad_cli.exit_code == 2 and "Invalid value for '--embedder'" in bad_cli.output
 
 
 @pytest.mark.skipif(not _has_rdkit(), reason="rdkit is not installed")

@@ -10,11 +10,10 @@ import pytest
 
 from famex.backends.constants import DEFAULT_UMA_MODEL
 from famex.utils.logging import (
-    enter_quiet_context,
-    exit_quiet_context,
     get_famex_logger,
     is_in_quiet_context,
     print_model_info,
+    quiet_context,
     setup_famex_logging,
 )
 
@@ -147,16 +146,10 @@ class TestGetFamexLoggerAndQuietContext:
 
     def test_nested_quiet_context_refcount(self):
         assert is_in_quiet_context() is False
-        enter_quiet_context()
-        try:
-            enter_quiet_context()
-            try:
+        with quiet_context():
+            with quiet_context():
                 assert is_in_quiet_context() is True
-            finally:
-                exit_quiet_context()
             assert is_in_quiet_context() is True
-        finally:
-            exit_quiet_context()
         assert is_in_quiet_context() is False
 
 

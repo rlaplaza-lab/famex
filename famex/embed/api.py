@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast, overload
 
 import numpy as np
 
@@ -19,7 +19,7 @@ from famex.embed.dgeom import (
 from famex.embed.parse import parse_smiles
 from famex.embed.typing import assign_parameters
 from famex.io.geometry import Geometry, apply_isotope_masses, serialize_bonds
-from famex.io.reaction_smiles import forbid_multi_arg_reaction_smiles, split_reaction_smiles
+from famex.io.reaction import forbid_multi_arg_reaction_smiles, split_reaction_smiles
 from famex.utils.kabsch import greedy_rmsd_dedup
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_int_at_least
@@ -203,27 +203,37 @@ def extract_mlip_embed_kwargs(
     return out
 
 
-def _resolve_mlip_calculator(
-    *,
-    calculator: Any = None,
-    backend: str | None = None,
-    model_name: str | None = None,
-    model_path: str | None = None,
-    device: str | None = None,
-    task_name: str | None = None,
-    dftd3_functional: str | None = None,
-) -> Any:
-    if calculator is not None:
-        return calculator
+class _MLIPCalcKwargs(TypedDict, total=False):
+    calculator: Any
+    backend: str | None
+    model_name: str | None
+    model_path: str | None
+    device: str | None
+    task_name: str | None
+    dftd3_functional: str | None
+
+
+class _EmbedKwargs(_MLIPCalcKwargs, total=False):
+    seed: int
+    add_h: bool
+    embedder: str
+    spin: int | None
+    embed_config: MLIPEmbedConfig | None
+    dry_run: bool
+
+
+def _resolve_mlip_calculator(**kwargs: Unpack[_MLIPCalcKwargs]) -> Any:
+    if (calc := kwargs.get("calculator")) is not None:
+        return calc
     from famex.backends.registry import create_calculator
 
     return create_calculator(
-        backend=backend or BACKEND_UMA,
-        model_name=model_name,
-        model_path=model_path,
-        device=device,
-        task_name=task_name,
-        dftd3_functional=dftd3_functional,
+        backend=kwargs.get("backend") or BACKEND_UMA,
+        model_name=kwargs.get("model_name"),
+        model_path=kwargs.get("model_path"),
+        device=kwargs.get("device"),
+        task_name=kwargs.get("task_name"),
+        dftd3_functional=kwargs.get("dftd3_functional"),
     )
 
 
@@ -235,15 +245,9 @@ def embed_smiles(
     add_h: bool = True,
     embedder: str = DEFAULT_EMBEDDER,
     spin: int | None = None,
-    calculator: Any = None,
-    backend: str | None = None,
-    model_name: str | None = None,
-    model_path: str | None = None,
-    device: str | None = None,
-    task_name: str | None = None,
-    dftd3_functional: str | None = None,
     embed_config: MLIPEmbedConfig | None = None,
     dry_run: bool = False,
+    **calc_kwargs: Unpack[_MLIPCalcKwargs],
 ) -> list[Geometry]:
     """Embed up to ``n_conf`` 3D geometries from a SMILES string.
 
@@ -271,18 +275,9 @@ def embed_smiles(
             )
         from famex.embed.mlip_embed import embed_with_mlip
 
-        calc = _resolve_mlip_calculator(
-            calculator=calculator,
-            backend=backend,
-            model_name=model_name,
-            model_path=model_path,
-            device=device,
-            task_name=task_name,
-            dftd3_functional=dftd3_functional,
-        )
         return embed_with_mlip(
             smiles,
-            calculator=calc,
+            calculator=_resolve_mlip_calculator(**calc_kwargs),
             n_conf=n_conf,
             seed=seed,
             add_h=add_h,
@@ -291,58 +286,24 @@ def embed_smiles(
         )
     from famex.embed.rdkit_embed import embed_with_rdkit
 
-    return embed_with_rdkit(
-        smiles,
-        n_conf=n_conf,
-        seed=seed,
-        add_h=add_h,
-        spin=resolved_spin,
-    )
+    return embed_with_rdkit(smiles, n_conf=n_conf, seed=seed, add_h=add_h, spin=resolved_spin)
 
 
 @overload
 def smiles_to_atoms(
-    smiles: str,
-    *,
-    n_conf: Literal[1] = 1,
-    seed: int = 0,
-    add_h: bool = True,
-    embedder: str = DEFAULT_EMBEDDER,
-    spin: int | None = None,
-    calculator: Any = None,
-    backend: str | None = None,
-    model_name: str | None = None,
-    model_path: str | None = None,
-    device: str | None = None,
-    task_name: str | None = None,
-    dftd3_functional: str | None = None,
-    embed_config: MLIPEmbedConfig | None = None,
-    dry_run: bool = False,
+    smiles: str, *, n_conf: Literal[1] = 1, **kwargs: Unpack[_EmbedKwargs]
 ) -> Geometry: ...
 
 
 @overload
 def smiles_to_atoms(
-    smiles: str,
-    *,
-    n_conf: int,
-    seed: int = 0,
-    add_h: bool = True,
-    embedder: str = DEFAULT_EMBEDDER,
-    spin: int | None = None,
-    calculator: Any = None,
-    backend: str | None = None,
-    model_name: str | None = None,
-    model_path: str | None = None,
-    device: str | None = None,
-    task_name: str | None = None,
-    dftd3_functional: str | None = None,
-    embed_config: MLIPEmbedConfig | None = None,
-    dry_run: bool = False,
+    smiles: str, *, n_conf: int, **kwargs: Unpack[_EmbedKwargs]
 ) -> Geometry | list[Geometry]: ...
 
 
-def smiles_to_atoms(smiles: str, *, n_conf: int = 1, **kwargs: Any) -> Geometry | list[Geometry]:
+def smiles_to_atoms(
+    smiles: str, *, n_conf: int = 1, **kwargs: Unpack[_EmbedKwargs]
+) -> Geometry | list[Geometry]:
     """Build one (``n_conf=1``) or ``n_conf`` 3D geometries from SMILES."""
     geoms = embed_smiles(smiles, n_conf=n_conf, **kwargs)
     return geoms[0] if n_conf == 1 else geoms
@@ -356,15 +317,9 @@ def smiles_pair_to_atoms(
     add_h: bool = True,
     embedder: str = DEFAULT_EMBEDDER,
     spin: int | None = None,
-    calculator: Any = None,
-    backend: str | None = None,
-    model_name: str | None = None,
-    model_path: str | None = None,
-    device: str | None = None,
-    task_name: str | None = None,
-    dftd3_functional: str | None = None,
     embed_config: MLIPEmbedConfig | None = None,
     dry_run: bool = False,
+    **calc_kwargs: Unpack[_MLIPCalcKwargs],
 ) -> tuple[Geometry, Geometry]:
     """Embed a reactant/product SMILES pair onto one shared atom index and aligned 3D pose.
 
@@ -384,20 +339,11 @@ def smiles_pair_to_atoms(
         forbid_multi_arg_reaction_smiles((reactant, product))
 
     resolved_calc = (
-        _resolve_mlip_calculator(
-            calculator=calculator,
-            backend=backend,
-            model_name=model_name,
-            model_path=model_path,
-            device=device,
-            task_name=task_name,
-            dftd3_functional=dftd3_functional,
-        )
+        _resolve_mlip_calculator(**calc_kwargs)
         if normalize_embedder(embedder) == "mlip" and not dry_run
-        else calculator
+        else calc_kwargs.get("calculator")
     )
-    embed_kwargs: dict[str, Any] = {
-        "n_conf": 1,
+    embed_kwargs: _EmbedKwargs = {
         "seed": seed,
         "add_h": add_h,
         "embedder": embedder,
@@ -406,7 +352,7 @@ def smiles_pair_to_atoms(
         "embed_config": embed_config,
         "dry_run": dry_run,
     }
-    reactant_geom = embed_smiles(reactant.strip(), **embed_kwargs)[0]
-    product_geom = embed_smiles(product.strip(), **embed_kwargs)[0]
+    reactant_geom = embed_smiles(reactant.strip(), n_conf=1, **embed_kwargs)[0]
+    product_geom = embed_smiles(product.strip(), n_conf=1, **embed_kwargs)[0]
     aligned_r, aligned_p = align_endpoints([reactant_geom, product_geom])
     return cast(Geometry, aligned_r), cast(Geometry, aligned_p)

@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL, DEFAULT_PET_VERSION
 from famex.backends.dependencies import deps
-from famex.backends.model_names import (
-    PET_SIZES,
-    is_pet_checkpoint_spec,
-    parse_pet_model_name,
-)
+from famex.backends.model_names import is_pet_checkpoint_spec, parse_pet_model_name
 from famex.potentials.base_potential import BasePotential
-from famex.potentials.torchsim_batch import TorchSimBatchMixin, torchsim_force_stress_kwargs
+from famex.potentials.torchsim_batch import TorchSimBatchMixin
 from famex.utils.device import tensor_to_numpy
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
 from famex.utils.logging import get_famex_logger
@@ -26,20 +21,9 @@ from famex.utils.path_security import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
     from ase import Atoms
 
 logger = get_famex_logger(__name__)
-
-
-@contextmanager
-def _math_attention_context() -> Iterator[None]:
-    """Force math SDPA so CUDA second-order autograd can run."""
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
-    with sdpa_kernel([SDPBackend.MATH]):
-        yield
 
 
 class PETPotential(TorchSimBatchMixin, BasePotential):
@@ -48,7 +32,6 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
     implemented_properties = ["energy", "forces", "hessian"]
     _default_backend = BACKEND_PET
     _default_model_name = DEFAULT_PET_MODEL
-    _use_delegated_calculate = True
     _calculate_hessian_first = True
     _torchsim_wrapper_module = "metatomic_torchsim"
     _extra_calc_attrs = ("_hessian_calc",)
@@ -88,7 +71,6 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             raise PathSecurityError(f"Unsafe model version: {resolved_version}")
         self.pet_model = parsed_model
         self.pet_version = resolved_version
-
         super().__init__(model_name=model_name or DEFAULT_PET_MODEL, **kwargs)
 
     def _load_calculator(self) -> None:
@@ -113,30 +95,10 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
     def _load_exported_atomistic_model(self) -> Any:
         if self._exported_atomistic_model is not None:
             return self._exported_atomistic_model
-
-        model = getattr(self._calc, "_model", None) if self._calc is not None else None
+        calc = self._require_calc()
+        model = getattr(calc, "_model", None)
         if model is None or not callable(getattr(model, "parameters", None)):
-            resolved_path = validate_optional_model_path(self.model_path, must_exist=True)
-            with self._load_context(label=self.model_path or self.pet_model):
-                from upet._models import _get_upet_exported_atomistic_model
-
-                if resolved_path is not None:
-                    model = _get_upet_exported_atomistic_model(checkpoint_path=resolved_path)
-                else:
-                    if "-" not in self.pet_model:
-                        raise ValueError(
-                            f"Cannot infer PET model family and size from '{self.pet_model}' "
-                            "(expected '<family>-<size>', e.g. 'pet-mad-s')."
-                        )
-                    parts = self.pet_model.rsplit("-", 1)
-                    if len(parts) == 2 and parts[0] and parts[1].lower() in PET_SIZES:
-                        model = _get_upet_exported_atomistic_model(
-                            model=parts[0], size=parts[1], version=self.pet_version
-                        )
-                    else:
-                        model = _get_upet_exported_atomistic_model(
-                            model=self.pet_model, version=self.pet_version
-                        )
+            raise RuntimeError("UPET calculator does not expose an exported atomistic '_model'")
         for parameter in model.parameters():
             parameter.requires_grad_(False)
         self._exported_atomistic_model = model.eval()
@@ -146,8 +108,6 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         if self._hessian_calc is None:
             from metatomic_ase import MetatomicCalculator
 
-            if self._calc is None and self._exported_atomistic_model is None:
-                self._require_calc()
             self._hessian_calc = MetatomicCalculator(
                 self._load_exported_atomistic_model(),
                 device=self.device,
@@ -158,28 +118,32 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
     def _build_torchsim_model(self) -> Any:
         from metatomic_torchsim import MetatomicModel
 
-        if self._calc is None and self._exported_atomistic_model is None:
-            self._require_calc()
         return MetatomicModel(
             self._load_exported_atomistic_model(),
             device=self.device,
-            **torchsim_force_stress_kwargs(MetatomicModel),
+            compute_forces=True,
+            compute_stress=False,
         )
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return the analytical Hessian (3N x 3N) in eV/Å²."""
-        return self._get_hessian_with_fallback(
-            atoms,
-            self._compute_analytical_hessian,
+        target, cached, _ = self._prepare_hessian_request(atoms)
+        if cached is not None:
+            return cached
+        if self._exported_atomistic_model is None:
+            self._require_calc()
+        return self._compute_hessian_with_fd_fallback(
+            target,
+            lambda: self._compute_analytical_hessian(target),
             backend_label="PET",
             extra_exceptions=(ImportError,),
-            require_calc=(self._exported_atomistic_model is None),
         )
 
     def _compute_analytical_hessian(self, atoms: Atoms) -> np.ndarray:
         import torch
         from metatomic.torch import ModelEvaluationOptions, System
         from metatomic_ase._calculator import _ase_to_torch_data, _get_ase_input
+        from torch.nn.attention import SDPBackend, sdpa_kernel
 
         hessian_calc = self._ensure_hessian_calculator()
         types, positions, cell, pbc = _ase_to_torch_data(
@@ -204,7 +168,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             calculate_stress=False,
             calculate_stresses=False,
         )
-        with _math_attention_context():
+        with sdpa_kernel([SDPBackend.MATH]):
             predictions = hessian_calc._model(
                 systems=[input_system],
                 options=ModelEvaluationOptions(length_unit="angstrom", outputs=outputs),
@@ -219,5 +183,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
                 0
             ]
             rows = autograd_hessian_rows_from_forces(forces, positions)
-        self._record_optional_energy_forces(atoms, energy, forces)
+        self._record_requested_results(
+            atoms, {"energy": energy, "forces": forces}, ("energy", "forces")
+        )
         return tensor_to_numpy(torch.stack(rows))

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _quiet_context_local = threading.local()
 _FAMEX_DEFAULT_HANDLER_ATTR = "_is_famex_default_handler"
@@ -26,8 +30,6 @@ VERBOSE_DEBUG_LEVEL = 2
 class FAMEXFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         message = super().format(record)
-        if record.levelno == logging.INFO:
-            return message
         if record.levelno == logging.DEBUG:
             return f"[DEBUG] {message}"
         if record.levelno == logging.WARNING:
@@ -46,9 +48,9 @@ def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
     famex_logger = logging.getLogger("famex")
     famex_logger.setLevel(log_level)
     famex_logger.propagate = False
-
-    ase_level = logging.DEBUG if verbosity >= VERBOSE_DEBUG_LEVEL else logging.WARNING
-    logging.getLogger("ase").setLevel(ase_level)
+    logging.getLogger("ase").setLevel(
+        logging.DEBUG if verbosity >= VERBOSE_DEBUG_LEVEL else logging.WARNING
+    )
 
     if force:
         famex_logger.handlers.clear()
@@ -72,30 +74,27 @@ def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
             setattr(handler, _FAMEX_DEFAULT_HANDLER_ATTR, True)
             setattr(handler, _FAMEX_STREAM_TARGET_ATTR, target_name)
             famex_logger.addHandler(handler)
-    else:
-        for existing in famex_logger.handlers:
-            if getattr(existing, _FAMEX_DEFAULT_HANDLER_ATTR, False):
-                target_name = getattr(existing, _FAMEX_STREAM_TARGET_ATTR, "stdout")
-                target_stream, level = _stream_and_level(target_name)
-                existing.setLevel(level)
-                if isinstance(existing, logging.StreamHandler) and (
-                    getattr(existing.stream, "closed", False)
-                    or existing.stream is not target_stream
-                ):
-                    if getattr(existing.stream, "closed", False):
-                        existing.acquire()
-                        try:
-                            existing.stream = target_stream
-                        finally:
-                            existing.release()
-                    else:
-                        existing.setStream(target_stream)
+        return
+
+    for existing in famex_logger.handlers:
+        if getattr(existing, _FAMEX_DEFAULT_HANDLER_ATTR, False):
+            target_stream, level = _stream_and_level(
+                getattr(existing, _FAMEX_STREAM_TARGET_ATTR, "stdout")
+            )
+            existing.setLevel(level)
+            if isinstance(existing, logging.StreamHandler) and (
+                getattr(existing.stream, "closed", False) or existing.stream is not target_stream
+            ):
+                existing.acquire()
+                try:
+                    existing.stream = target_stream
+                finally:
+                    existing.release()
 
 
 def get_famex_logger(name: str) -> logging.Logger:
     if name != "famex" and not name.startswith("famex."):
         name = "famex" if name == "__main__" else f"famex.{name}"
-
     return logging.getLogger(name)
 
 
@@ -103,14 +102,14 @@ def is_in_quiet_context() -> bool:
     return getattr(_quiet_context_local, "depth", 0) > 0
 
 
-def enter_quiet_context() -> None:
-    depth = getattr(_quiet_context_local, "depth", 0) + 1
-    _quiet_context_local.depth = depth
-
-
-def exit_quiet_context() -> None:
-    depth = max(0, getattr(_quiet_context_local, "depth", 0) - 1)
-    _quiet_context_local.depth = depth
+@contextlib.contextmanager
+def quiet_context() -> Iterator[None]:
+    """Increment thread-local quiet-context depth for the duration of the block."""
+    _quiet_context_local.depth = getattr(_quiet_context_local, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _quiet_context_local.depth = max(0, getattr(_quiet_context_local, "depth", 0) - 1)
 
 
 logger = get_famex_logger(__name__)
@@ -129,20 +128,16 @@ def print_model_info(
 
     logger.info("\n🔧 Initializing %s Backend", backend.upper())
     logger.info("%s", SEPARATOR_LINE)
-
     if model_name:
         logger.info("Model: %s", model_name)
-
     if model_path:
         logger.info("Model Path: %s", model_path)
-
     if device:
         logger.info("Device: %s", device)
         from famex.utils.device import get_device_info, is_cuda_device
 
-        if is_cuda_device(device):
-            device_info = get_device_info(device, backend=backend)
-            if device_info["gpu_name"]:
-                logger.info("GPU: %s", device_info["gpu_name"])
-
+        if is_cuda_device(device) and (
+            gpu_name := get_device_info(device, backend=backend)["gpu_name"]
+        ):
+            logger.info("GPU: %s", gpu_name)
     logger.info("%s", SEPARATOR_LINE)

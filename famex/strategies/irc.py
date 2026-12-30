@@ -16,6 +16,7 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.charge_spin import copy_atoms_preserving_charge_spin
 from famex.core.registry import REGISTRY
 from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
+from famex.optimizers.batched_opt import BatchedMLIPEvaluator
 from famex.optimizers.constants import (
     CONSTRAINT_TANGENT_NORM_FLOOR,
     DEFAULT_FMAX,
@@ -24,12 +25,9 @@ from famex.optimizers.constants import (
     max_atomic_force,
 )
 from famex.strategies.helpers import (
-    BatchBandEvaluator,
-    coerce_step_count,
     compute_diagonalized_frequencies,
     profiler_section,
     resolve_and_validate_minima_optimizer,
-    resolve_verbose,
     validate_ts_structure,
 )
 from famex.strategies.kwargs_policy import IRC_RUN_KEYS, take_allowed_kwargs
@@ -37,6 +35,7 @@ from famex.strategies.local import LocalOptimizationConfig, run_local_optimizati
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
     ZERO_NORM_TOL,
+    is_finite_number,
     require_non_negative_float,
     require_positive_float,
     require_positive_int,
@@ -94,7 +93,11 @@ class LocalIRCStrategy(BaseStrategy):
         local_optimizer_name = resolve_and_validate_minima_optimizer(
             run_extra.get("local_optimizer_name"), context="IRC endpoint optimization"
         )
-        verbose = resolve_verbose(run_extra, self.explorer)
+        verbose = int(
+            getattr(self.explorer, "verbose", 1)
+            if run_extra.get("verbose") is None
+            else run_extra["verbose"]
+        )
         imag_threshold = resolve_optional_param(
             run_extra.get("imag_threshold"),
             IMAGINARY_MODE_THRESHOLD_CM,
@@ -127,7 +130,6 @@ class LocalIRCStrategy(BaseStrategy):
         transition_mode, hessian_used, raw_indices = self._get_transition_vector(
             ts_atoms, freq_analysis=validated_freq, imag_threshold=imag_threshold
         )
-        hessian_indices = list(raw_indices)
 
         logger.info(
             "Starting IRC calculation: direction=%s, steps=%s, step_size=%s, fmax=%s",
@@ -182,19 +184,18 @@ class LocalIRCStrategy(BaseStrategy):
         backward_path = branch_paths.get("backward", [])
         ts_snapshot = self._snapshot_irc_frame(ts_atoms, energy=ts_energy_ref)
         trajectory = [*reversed(backward_path), ts_snapshot, *forward_path]
-        irc_converged = all(branch_conv.values())
 
         result = self.prepare_result(
             trajectory,
             steps_taken=total_irc_steps,
-            converged=irc_converged,
+            converged=all(branch_conv.values()),
             trajectory=list(trajectory),
             forward_path=forward_path,
             backward_path=backward_path,
         )
         result["hessian_computed"] = True
         result["hessian"] = hessian_used
-        result["indices"] = hessian_indices
+        result["indices"] = list(raw_indices)
         if validation_result is not None:
             result["ts_validation"] = validation_result
         return self._merge_profiler_results(result)
@@ -224,20 +225,19 @@ class LocalIRCStrategy(BaseStrategy):
         step_size: float,
         *,
         directions: Sequence[tuple[str, float]],
-    ) -> tuple[dict[str, Atoms], dict[str, tuple[float, np.ndarray]], BatchBandEvaluator]:
+    ) -> tuple[dict[str, Atoms], dict[str, tuple[float, np.ndarray]], BatchedMLIPEvaluator]:
         q_vec = transition_mode.reshape((-1, 3)) * sqrt_m
         q_norm = float(np.linalg.norm(q_vec))
         if q_norm < ZERO_NORM_TOL:
             raise RuntimeError("IRC transition vector has zero mass-weighted norm")
-        q_hat = q_vec / q_norm
         base_pos = ts_atoms.get_positions()
-        unit_disp = q_hat / sqrt_m
+        unit_disp = (q_vec / q_norm) / sqrt_m
 
         candidates: dict[str, Atoms] = {
             label: copy_atoms_preserving_charge_spin(ts_atoms, copy_calc=True)
             for label, _ in directions
         }
-        evaluator = BatchBandEvaluator.for_images(
+        evaluator = BatchedMLIPEvaluator.for_images(
             list(candidates.values()),
             enabled=(len(directions) > 1),
             profiler=self.profiler,
@@ -245,27 +245,30 @@ class LocalIRCStrategy(BaseStrategy):
         signs = dict(directions)
         pending = [label for label, _ in directions]
         trial_steps = dict.fromkeys(pending, step_size)
-        last_trials = dict(trial_steps)
         initial_evals: dict[str, tuple[float, np.ndarray]] = {}
 
         for _ in range(_IRC_DISPLACE_MAX_HALVINGS):
             if not pending:
                 break
             for label in pending:
-                last_trials[label] = trial_steps[label]
                 candidates[label].set_positions(
                     base_pos + signs[label] * trial_steps[label] * unit_disp
                 )
-            energies, forces_list = evaluator.evaluate(
-                [candidates[label] for label in pending],
-                allow_batch=(len(pending) > 1),
+            energies, forces_list, valid = evaluator.evaluate(
+                [candidates[label] for label in pending]
             )
             next_pending: list[str] = []
-            for label, e_val, f_val in zip(pending, energies, forces_list, strict=True):
-                trial_e = float(e_val)
-                trial_f = np.asarray(f_val, dtype=float)
+            for label, e_val, f_val, ok_val in zip(
+                pending, energies, forces_list, valid, strict=True
+            ):
+                trial_e = float(e_val) if bool(ok_val) else np.nan
+                trial_f = (
+                    np.asarray(f_val, dtype=float)
+                    if bool(ok_val)
+                    else np.full((len(candidates[label]), 3), np.nan)
+                )
                 initial_evals[label] = (trial_e, trial_f)
-                if np.isfinite(trial_e) and trial_e <= ts_energy_ref + _IRC_DISPLACE_ENERGY_TOL:
+                if bool(ok_val) and trial_e <= ts_energy_ref + _IRC_DISPLACE_ENERGY_TOL:
                     continue
                 trial_steps[label] *= 0.5
                 next_pending.append(label)
@@ -277,30 +280,16 @@ class LocalIRCStrategy(BaseStrategy):
                 "proceeding with smallest trial step (%.4f)",
                 signs[label],
                 _IRC_DISPLACE_MAX_HALVINGS,
-                last_trials[label],
+                trial_steps[label] * 2.0,
             )
         return candidates, initial_evals, evaluator
-
-    def _advance_irc_step(
-        self,
-        current: Atoms,
-        mw_f: np.ndarray,
-        sqrt_m: np.ndarray,
-        eff_step: float,
-    ) -> Atoms | None:
-        norm = float(np.linalg.norm(mw_f))
-        if norm < CONSTRAINT_TANGENT_NORM_FLOOR:
-            return None
-        next_atoms = copy_atoms_preserving_charge_spin(current, copy_calc=True)
-        next_atoms.set_positions(current.get_positions() + eff_step * (mw_f / norm) / sqrt_m)
-        return next_atoms
 
     def _follow_irc_branches(
         self,
         branch_starts: dict[str, Atoms],
         *,
-        initial_evals: dict[str, tuple[float, np.ndarray]] | None = None,
-        evaluator: BatchBandEvaluator | None = None,
+        initial_evals: dict[str, tuple[float, np.ndarray]],
+        evaluator: BatchedMLIPEvaluator,
         sqrt_m: np.ndarray,
         step_size: float,
         fmax: float,
@@ -314,14 +303,6 @@ class LocalIRCStrategy(BaseStrategy):
             label: copy_atoms_preserving_charge_spin(start, copy_calc=True)
             for label, start in branch_starts.items()
         }
-
-        if evaluator is None:
-            evaluator = BatchBandEvaluator.for_images(
-                list(tips.values()),
-                enabled=(len(labels) > 1),
-                profiler=self.profiler,
-            )
-
         paths: dict[str, list[Atoms]] = {label: [] for label in labels}
         active = dict.fromkeys(labels, True)
         converged = dict.fromkeys(labels, False)
@@ -332,13 +313,11 @@ class LocalIRCStrategy(BaseStrategy):
         cur_f: dict[str, np.ndarray] = {}
         pending_polish: list[tuple[str, Atoms]] = []
 
-        if initial_evals is not None and all(label in initial_evals for label in labels):
-            init_e = [initial_evals[label][0] for label in labels]
-            init_f = [initial_evals[label][1] for label in labels]
-        else:
-            init_e, init_f = evaluator.evaluate([tips[label] for label in labels])
-        for label, e_val, f_val in zip(labels, init_e, init_f, strict=True):
-            e_init, f_arr = float(e_val), np.asarray(f_val, dtype=float)
+        for label in labels:
+            e_init, f_arr = (
+                float(initial_evals[label][0]),
+                np.asarray(initial_evals[label][1], dtype=float),
+            )
             if not (np.isfinite(e_init) and np.all(np.isfinite(f_arr))):
                 logger.warning(
                     "IRC %s initial displaced geometry returned non-finite energy/forces; stopping branch",
@@ -365,26 +344,26 @@ class LocalIRCStrategy(BaseStrategy):
                 if accepted_steps[label] >= max_steps:
                     active[label] = False
                     continue
-                advanced = self._advance_irc_step(
-                    tips[label], prev_mw[label], sqrt_m, eff_steps[label]
-                )
-                if advanced is None:
+                mw_norm = float(np.linalg.norm(prev_mw[label]))
+                if mw_norm < CONSTRAINT_TANGENT_NORM_FLOOR:
                     pending_polish.append((label, tips[label]))
                     active[label] = False
                     continue
+                advanced = copy_atoms_preserving_charge_spin(tips[label], copy_calc=True)
+                advanced.set_positions(
+                    tips[label].get_positions()
+                    + eff_steps[label] * (prev_mw[label] / mw_norm) / sqrt_m
+                )
                 step_labels.append(label)
                 next_tips[label] = advanced
 
             if not step_labels:
                 break
 
-            b_e, b_f = evaluator.evaluate(
-                [next_tips[label] for label in step_labels], allow_batch=(len(step_labels) > 1)
-            )
+            b_e, b_f, b_ok = evaluator.evaluate([next_tips[label] for label in step_labels])
             accepted_count = 0
-            for label, e_val, f_val in zip(step_labels, b_e, b_f, strict=True):
-                e_new, f_arr = float(e_val), np.asarray(f_val, dtype=float)
-                if not (np.isfinite(e_new) and np.all(np.isfinite(f_arr))):
+            for label, e_val, f_val, ok_val in zip(step_labels, b_e, b_f, b_ok, strict=True):
+                if not bool(ok_val):
                     eff_steps[label] *= 0.5
                     if eff_steps[label] < min_damped:
                         logger.warning(
@@ -394,6 +373,7 @@ class LocalIRCStrategy(BaseStrategy):
                         active[label] = False
                         converged[label] = False
                     continue
+                e_new, f_arr = float(e_val), np.asarray(f_val, dtype=float)
                 mw_new = self._mw_forces(f_arr, sqrt_m)
                 if (
                     float(np.dot(mw_new.ravel(), prev_mw[label].ravel())) < 0.0
@@ -433,29 +413,36 @@ class LocalIRCStrategy(BaseStrategy):
             polished: list[Atoms] = []
             for g_atoms, g_budget in groups:
                 if g_budget > 0:
-                    g_pol, polish_steps = self._polish_irc_endpoints(
+                    g_pol, step_counts, _, _ = run_local_optimization_pass(
+                        self,
                         g_atoms,
-                        fmax=fmax,
-                        steps=g_budget,
-                        local_optimizer_name=local_optimizer_name,
-                        verbose=verbose,
+                        LocalOptimizationConfig(
+                            fmax=fmax,
+                            steps=g_budget,
+                            local_optimizer_name=local_optimizer_name,
+                            verbose=verbose,
+                            calculate_frequencies=False,
+                            temperature=STANDARD_TEMPERATURE_K,
+                            stationary_point_target="minima",
+                            use_manager_symmetry=False,
+                            include_explorer_hessian=False,
+                            reuse_existing_calculator=True,
+                        ),
+                        local_optimizer_name,
                     )
-                    total_irc_steps += polish_steps
+                    total_irc_steps += sum(int(c) for c in step_counts if is_finite_number(c))
                     polished.extend(g_pol)
                 else:
                     polished.extend(g_atoms)
 
-            polish_evaluator = BatchBandEvaluator.for_images(
-                polished,
-                enabled=(len(polished) > 1 and evaluator.supports_batch),
-                profiler=self.profiler,
-            )
-            pol_e, pol_f = polish_evaluator.evaluate(polished, allow_batch=(len(polished) > 1))
-            for label, p_atoms, e_val, f_val in zip(p_labels, polished, pol_e, pol_f, strict=True):
-                p_e, p_f = float(e_val), np.asarray(f_val, dtype=float)
-                if not (np.isfinite(p_e) and np.all(np.isfinite(p_f))):
+            pol_e, pol_f, pol_ok = evaluator.evaluate(polished)
+            for label, p_atoms, e_val, f_val, ok_val in zip(
+                p_labels, polished, pol_e, pol_f, pol_ok, strict=True
+            ):
+                if not bool(ok_val):
                     converged[label] = False
                     continue
+                p_e, p_f = float(e_val), np.asarray(f_val, dtype=float)
                 is_monotone = p_e <= prev_e[label] + _IRC_DISPLACE_ENERGY_TOL
                 differs = not paths[label] or not np.allclose(
                     p_atoms.positions,
@@ -468,35 +455,6 @@ class LocalIRCStrategy(BaseStrategy):
                 converged[label] = is_monotone and max_atomic_force(p_f) < fmax
 
         return paths, converged, total_irc_steps
-
-    def _polish_irc_endpoints(
-        self,
-        tips: list[Atoms],
-        *,
-        fmax: float,
-        steps: int = DEFAULT_IRC_STEPS,
-        local_optimizer_name: str = "lbfgs",
-        verbose: int = 1,
-    ) -> tuple[list[Atoms], int]:
-        """Polish one or two IRC endpoints via the shared local minima pass."""
-        polished, step_counts, _, _ = run_local_optimization_pass(
-            self,
-            tips,
-            LocalOptimizationConfig(
-                fmax=fmax,
-                steps=steps,
-                local_optimizer_name=local_optimizer_name,
-                verbose=verbose,
-                calculate_frequencies=False,
-                temperature=STANDARD_TEMPERATURE_K,
-                stationary_point_target="minima",
-                use_manager_symmetry=False,
-                include_explorer_hessian=False,
-                reuse_existing_calculator=True,
-            ),
-            local_optimizer_name,
-        )
-        return polished, sum(coerce_step_count(c) for c in step_counts)
 
     def _get_transition_vector(
         self,

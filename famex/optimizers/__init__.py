@@ -6,56 +6,41 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from famex.optimizers.ase_wrappers import (
+        LoggingFile,
         ProfilerCalculatorWrapper,
         SymmetryCalculatorWrapper,
-        VerboseBFGS,
-        VerboseFIRE,
-        VerboseLBFGS,
         VerboseOptimizerWrapper,
-        VerboseSella,
-        VerboseSellaAnalytical,
+        create_ase_optimizer,
     )
-    from famex.optimizers.hessian_optimizer_base import (
-        HessianOptimizerBase,
-        NewtonCG,
-        RFOTransitionState,
-        TrustExact,
-        TrustKrylov,
-        TrustNCG,
+    from famex.optimizers.batched_opt import (
+        BatchedMLIPEvaluator,
+        relax_batch_unrestrained,
+        run_batched_fire,
     )
+    from famex.optimizers.hessian_optimizer_base import HessianOptimizerBase
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BatchedMLIPEvaluator": ("famex.optimizers.batched_opt", "BatchedMLIPEvaluator"),
+    "HessianOptimizerBase": ("famex.optimizers.hessian_optimizer_base", "HessianOptimizerBase"),
+    "LoggingFile": ("famex.optimizers.ase_wrappers", "LoggingFile"),
     "ProfilerCalculatorWrapper": ("famex.optimizers.ase_wrappers", "ProfilerCalculatorWrapper"),
     "SymmetryCalculatorWrapper": ("famex.optimizers.ase_wrappers", "SymmetryCalculatorWrapper"),
     "VerboseOptimizerWrapper": ("famex.optimizers.ase_wrappers", "VerboseOptimizerWrapper"),
-    "VerboseLBFGS": ("famex.optimizers.ase_wrappers", "VerboseLBFGS"),
-    "VerboseBFGS": ("famex.optimizers.ase_wrappers", "VerboseBFGS"),
-    "VerboseFIRE": ("famex.optimizers.ase_wrappers", "VerboseFIRE"),
-    "VerboseSella": ("famex.optimizers.ase_wrappers", "VerboseSella"),
-    "VerboseSellaAnalytical": ("famex.optimizers.ase_wrappers", "VerboseSellaAnalytical"),
-    "HessianOptimizerBase": ("famex.optimizers.hessian_optimizer_base", "HessianOptimizerBase"),
-    "RFOTransitionState": ("famex.optimizers.hessian_optimizer_base", "RFOTransitionState"),
-    "TrustKrylov": ("famex.optimizers.hessian_optimizer_base", "TrustKrylov"),
-    "TrustNCG": ("famex.optimizers.hessian_optimizer_base", "TrustNCG"),
-    "TrustExact": ("famex.optimizers.hessian_optimizer_base", "TrustExact"),
-    "NewtonCG": ("famex.optimizers.hessian_optimizer_base", "NewtonCG"),
+    "create_ase_optimizer": ("famex.optimizers.ase_wrappers", "create_ase_optimizer"),
+    "relax_batch_unrestrained": ("famex.optimizers.batched_opt", "relax_batch_unrestrained"),
+    "run_batched_fire": ("famex.optimizers.batched_opt", "run_batched_fire"),
 }
 
 __all__ = [
+    "BatchedMLIPEvaluator",
     "HessianOptimizerBase",
-    "NewtonCG",
+    "LoggingFile",
     "ProfilerCalculatorWrapper",
-    "RFOTransitionState",
     "SymmetryCalculatorWrapper",
-    "TrustExact",
-    "TrustKrylov",
-    "TrustNCG",
-    "VerboseBFGS",
-    "VerboseFIRE",
-    "VerboseLBFGS",
     "VerboseOptimizerWrapper",
-    "VerboseSella",
-    "VerboseSellaAnalytical",
+    "create_ase_optimizer",
+    "relax_batch_unrestrained",
+    "run_batched_fire",
 ]
 
 

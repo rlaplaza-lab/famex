@@ -97,9 +97,11 @@ class CalculatorManager:
         return any(inner in self._created_calculators for inner in iter_unwrapped_calculators(calc))
 
     def _effective_default_spin(self) -> int:
-        if normalize_backend_name(self.backend) == BACKEND_UMA:
-            return effective_uma_default_spin(self.task_name, self.default_spin)
-        return self.default_spin
+        return (
+            effective_uma_default_spin(self.task_name, self.default_spin)
+            if normalize_backend_name(self.backend) == BACKEND_UMA
+            else self.default_spin
+        )
 
     def _is_non_omol_uma(self) -> bool:
         return (
@@ -107,7 +109,9 @@ class CalculatorManager:
             and normalize_uma_task_name(self.task_name) != DEFAULT_UMA_TASK
         )
 
-    def validate_electronic_state(self, atoms: Atoms) -> tuple[int, int, bool, bool]:
+    def validate_electronic_state(
+        self, atoms: Atoms, *, warn_unsupported: bool = True
+    ) -> tuple[int, int, bool, bool]:
         """Resolve and validate ``(charge, spin, charge_present, spin_present)`` for ``atoms``."""
         charge, spin, c_pres, s_pres = resolve_charge_and_spin(
             atoms,
@@ -116,17 +120,20 @@ class CalculatorManager:
             allow_zero_spin=self._is_non_omol_uma(),
             return_presence=True,
         )
-        if (charge != DEFAULT_CHARGE or spin != DEFAULT_MULTIPLICITY) and (
-            not backend_model_supports_charge_spin(
+        if (
+            warn_unsupported
+            and (charge != DEFAULT_CHARGE or spin != DEFAULT_MULTIPLICITY)
+            and not backend_model_supports_charge_spin(
                 self.backend, model_name=self.model_name, model_path=self.model_path
             )
         ):
+            backend_key = normalize_backend_name(self.backend)
             eff_model = (
                 clean_optional_str(self.model_name)
                 or clean_optional_str(self.model_path)
-                or DEFAULT_MODELS.get(normalize_backend_name(self.backend), self.backend)
+                or DEFAULT_MODELS.get(backend_key, self.backend)
             )
-            warn_key = (normalize_backend_name(self.backend), eff_model)
+            warn_key = (backend_key, eff_model)
             if warn_key not in self._warned_charge_spin_keys:
                 self._warned_charge_spin_keys.add(warn_key)
                 logger.warning(
@@ -140,13 +147,14 @@ class CalculatorManager:
         return charge, spin, c_pres, s_pres
 
     def get_effective_model_name(self) -> str:
-        cleaned = clean_optional_str(self.model_name)
-        if cleaned is not None:
+        if (cleaned := clean_optional_str(self.model_name)) is not None:
             return cleaned
         backend_lower = normalize_backend_name(self.backend)
         if backend_lower in DEFAULT_MODELS:
-            cleaned_path = clean_optional_str(self.model_path)
-            if backend_lower in MODEL_PATH_BACKENDS and cleaned_path is not None:
+            if (
+                backend_lower in MODEL_PATH_BACKENDS
+                and (cleaned_path := clean_optional_str(self.model_path)) is not None
+            ):
                 return cleaned_path
             return DEFAULT_MODELS[backend_lower]
         if calculator_registry.is_registered(self.backend):
@@ -161,9 +169,9 @@ class CalculatorManager:
         molecular_symmetry: Any = None,
         use_manager_symmetry: bool = True,
     ) -> Any:
-        charge, spin, charge_present, spin_present = self.validate_electronic_state(atoms)
-        non_omol_uma = self._is_non_omol_uma()
-
+        charge, spin, charge_present, spin_present = self.validate_electronic_state(
+            atoms, warn_unsupported=False
+        )
         effective_model_name = self.get_effective_model_name()
         calc = create_calculator(
             backend=self.backend,
@@ -178,17 +186,12 @@ class CalculatorManager:
             dftd3_functional=self.dftd3_functional,
         )
 
-        if self._warned_charge_spin_keys:
-            warned_keys = getattr(calc, "_warned_keys", None)
-            if isinstance(warned_keys, set):
-                warned_keys.add("unsupported_charge_spin")
-
         if not charge_present or not spin_present:
-            expected_default_spin = 0 if non_omol_uma else DEFAULT_MULTIPLICITY
-            non_standard_default = (not charge_present and charge != DEFAULT_CHARGE) or (
+            expected_default_spin = 0 if self._is_non_omol_uma() else DEFAULT_MULTIPLICITY
+            non_standard = (not charge_present and charge != DEFAULT_CHARGE) or (
                 not spin_present and spin != expected_default_spin
             )
-            if non_standard_default not in self._logged_default_levels:
+            if non_standard not in self._logged_default_levels:
                 missing = [
                     part
                     for cond, part in (
@@ -197,19 +200,14 @@ class CalculatorManager:
                     )
                     if cond
                 ]
-                log_fn = logger.warning if non_standard_default else logger.debug
-                log_fn(
+                (logger.warning if non_standard else logger.debug)(
                     "Charge and/or spin not specified in atoms. Using defaults: %s",
                     ", ".join(missing),
                 )
-                self._logged_default_levels.add(non_standard_default)
+                self._logged_default_levels.add(non_standard)
 
         sync_atoms_charge_spin(
-            atoms,
-            charge,
-            spin,
-            charge_present=charge_present,
-            spin_present=spin_present,
+            atoms, charge, spin, charge_present=charge_present, spin_present=spin_present
         )
 
         if self.verbose > 0 and not self._model_info_printed and not is_in_quiet_context():

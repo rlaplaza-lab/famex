@@ -23,21 +23,6 @@ PACKAGE_NAME_MAP: dict[str, str] = {
     },
 }
 
-_ATTR_LOADERS: dict[str, tuple[str, str]] = {
-    "fairchem_pretrained_mlip": ("fairchem.core", "pretrained_mlip"),
-    "fairchem_calculator": ("fairchem.core", "FAIRChemCalculator"),
-    "fairchem_dftd3_calculator": ("fairchem.core", "DFTD3Calculator"),
-    "fairchem_inference_settings": (
-        "fairchem.core.units.mlip_unit.api.inference",
-        "InferenceSettings",
-    ),
-}
-
-_FAIRCHEM_ALIASES: frozenset[str] = frozenset(k for k in _ATTR_LOADERS if k.startswith("fairchem_"))
-_FAIRCHEM_OPTIONAL_ALIASES: frozenset[str] = frozenset(
-    {"fairchem_dftd3_calculator", "fairchem_inference_settings"}
-)
-
 _MISSING = object()
 
 
@@ -51,8 +36,7 @@ def _find_sub_spec_via_meta_path(fullname: str, locations: Any) -> Any:
         # parent in sys.modules. Synthesize a namespace spec from matching directories
         # so lazy availability checks never need to import parent packages.
         leaf = fullname.rsplit(".", 1)[-1]
-        ns_dirs = [str(candidate) for loc in locations if (candidate := Path(loc) / leaf).is_dir()]
-        if ns_dirs:
+        if ns_dirs := [str(c) for loc in locations if (c := Path(loc) / leaf).is_dir()]:
             ns_spec = importlib.machinery.ModuleSpec(fullname, loader=None, is_package=True)
             ns_spec.submodule_search_locations = ns_dirs
             return ns_spec
@@ -60,16 +44,14 @@ def _find_sub_spec_via_meta_path(fullname: str, locations: Any) -> Any:
     if sub_spec is not None:
         return sub_spec
     for finder in sys.meta_path:
-        if finder is importlib.machinery.PathFinder:
-            continue
-        find_spec = getattr(finder, "find_spec", None)
-        if callable(find_spec):
+        if finder is not importlib.machinery.PathFinder and callable(
+            find_spec := getattr(finder, "find_spec", None)
+        ):
             try:
-                spec = find_spec(fullname, locations)
+                if (spec := find_spec(fullname, locations)) is not None:
+                    return spec
             except (ImportError, TypeError, ValueError, AttributeError, KeyError):
-                spec = None
-            if spec is not None:
-                return spec
+                continue
     return None
 
 
@@ -137,13 +119,14 @@ class DependencyManager:
                             available = False
                             break
                         mod_spec = getattr(mod, "__spec__", None)
-                        if mod_spec is None:
-                            mod_path = getattr(mod, "__path__", None)
-                            if mod_path is not None:
-                                mod_spec = importlib.machinery.ModuleSpec(
-                                    prefix, loader=None, is_package=True
-                                )
-                                mod_spec.submodule_search_locations = list(mod_path)
+                        if (
+                            mod_spec is None
+                            and (mod_path := getattr(mod, "__path__", None)) is not None
+                        ):
+                            mod_spec = importlib.machinery.ModuleSpec(
+                                prefix, loader=None, is_package=True
+                            )
+                            mod_spec.submodule_search_locations = list(mod_path)
                         if mod_spec is not None:
                             spec = mod_spec
                             continue
@@ -180,32 +163,19 @@ class DependencyManager:
                 return fallback_value if cached is _MISSING else cached
             gen = self._cache_generation
         try:
-            loader = _ATTR_LOADERS.get(name)
-            if loader is not None:
-                loaded: Any = getattr(importlib.import_module(loader[0]), loader[1])
-            else:
-                loaded = importlib.import_module(name)
+            loaded: Any = importlib.import_module(name)
         except (ImportError, AttributeError):
             loaded = _MISSING
         with self._lock:
             if self._cache_generation == gen:
                 self._cache[name] = loaded
-                if loaded is _MISSING and name not in _FAIRCHEM_OPTIONAL_ALIASES:
-                    self._availability_cache[self._resolve_availability_package(name)] = False
+                if loaded is _MISSING:
+                    self._availability_cache[name] = False
         return fallback_value if loaded is _MISSING else loaded
 
     @staticmethod
     def _resolve_package_name(name: str) -> str:
-        lower = name.lower()
-        if lower in _ATTR_LOADERS:
-            return lower
-        return PACKAGE_NAME_MAP.get(lower, name)
-
-    @classmethod
-    def _resolve_availability_package(cls, name: str) -> str:
-        lower = name.lower()
-        loader = _ATTR_LOADERS.get(lower)
-        return loader[0] if loader is not None else cls._resolve_package_name(name)
+        return PACKAGE_NAME_MAP.get(name.lower(), name)
 
     def get(self, name: str, default: Any = None) -> Any:
         """Get a dependency, loading it lazily if needed."""
@@ -213,7 +183,7 @@ class DependencyManager:
 
     def has(self, name: str) -> bool:
         """Check if a dependency is available without importing it."""
-        return self._check_availability_lazy(self._resolve_availability_package(name))
+        return self._check_availability_lazy(self._resolve_package_name(name))
 
     def require(self, name: str, purpose: str = "this functionality") -> Any:
         """Require a dependency, raising DependencyError if not available."""
@@ -222,11 +192,10 @@ class DependencyManager:
             cached = self._cache.get(resolved)
         available = (
             cached is not None and cached is not _MISSING
-        ) or self._check_availability_lazy(self._resolve_availability_package(name))
+        ) or self._check_availability_lazy(resolved)
         value = self.get(name) if available else None
         if value is None:
-            install_key = "fairchem" if name.lower() in _FAIRCHEM_ALIASES else name
-            raise DependencyError(name, purpose, format_install_command(install_key))
+            raise DependencyError(name, purpose, format_install_command(name))
         return value
 
 

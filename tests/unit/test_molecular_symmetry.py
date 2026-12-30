@@ -15,12 +15,12 @@ from famex.analysis.hessian import EnergyBasedHessianCalculator, HessianCalculat
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
-    SymmetryHandler,
-    _evaluate_symmetry_reduced_hessian_with_asymmetry,
     build_symmetry_displacement_set,
     detect_symmetry_from_atoms,
     endpoints_share_point_group_axis,
+    evaluate_symmetry_reduced_hessian,
     get_point_group_symmetry_number,
+    resolve_symmetry,
     unwrap_symmetry_calculator,
 )
 from famex.core.explorer import Explorer
@@ -262,19 +262,17 @@ def test_molecular_symmetry_init_does_not_mutate_first_structure_on_failure(
     np.testing.assert_allclose(first.get_positions(), before)
 
 
-def test_symmetry_handler_validation_and_strip() -> None:
-    handler = SymmetryHandler(point_group="  C2v  ")
-    assert handler.point_group == "C2v"
-    assert handler.symmetry_number == 2
+def test_resolve_symmetry_validation_and_strip() -> None:
+    assert resolve_symmetry(point_group="  C2v  ") == (2, "C2v")
 
     for bad_sigma in (0, -2, True, False):
         with pytest.raises(ValueError, match="positive integer"):
-            SymmetryHandler(symmetry_number=bad_sigma)  # type: ignore[arg-type]
+            resolve_symmetry(symmetry_number=bad_sigma)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="Unknown point group"):
-        SymmetryHandler(point_group="invalid")
+        resolve_symmetry(point_group="invalid")
     with pytest.raises(ValueError, match="Unknown point group"):
-        SymmetryHandler(symmetry_number=2, point_group="invalid")
+        resolve_symmetry(symmetry_number=2, point_group="invalid")
 
 
 def test_unwrap_symmetry_calculator_handles_wrappers_and_mocks(water_c2v: Atoms) -> None:
@@ -287,44 +285,62 @@ def test_unwrap_symmetry_calculator_handles_wrappers_and_mocks(water_c2v: Atoms)
     assert unwrap_symmetry_calculator(mock_calc) is mock_calc
 
 
-def test_build_symmetry_displacement_set_returns_none_when_subgroup_fails(
+def test_build_symmetry_displacement_set_at_step_and_subgroup_failure(
     water_c2v: Atoms,
-) -> None:
-    sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
-    sym.resolved_point_group = "NonExistentGroup"
-    ds = build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym)
-    assert ds is None
-
-
-@pytest.mark.parametrize(
-    ("result_factory", "match"),
-    [
-        (lambda atoms_list, n: [{"forces": np.zeros((n, 3))}], "expected"),
-        (lambda atoms_list, _n: [{} for _ in atoms_list], "Missing forces"),
-        (
-            lambda atoms_list, n: [{"forces": np.full((n, 3), np.nan)} for _ in atoms_list],
-            "non-finite",
-        ),
-    ],
-)
-def test_evaluate_symmetry_reduced_hessian_batch_validation(
-    water_c2v: Atoms, result_factory, match: str
 ) -> None:
     sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
     ds = build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym)
     assert ds is not None
-    seen_properties: list[list[str] | None] = []
+    ds_half = ds.at_step(0.0025)
+    assert ds_half is not None and ds_half.n == ds.n
 
-    class _BadBatchCalc:
+    sym.resolved_point_group = "NonExistentGroup"
+    assert build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym) is None
+
+
+def test_evaluate_symmetry_reduced_hessian_batch_validation(water_c2v: Atoms) -> None:
+    sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
+    ds = build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym)
+    assert ds is not None
+    h_ref = evaluate_symmetry_reduced_hessian(
+        water_c2v, ds, calculator=EMT(), batch=False, molecular_symmetry=sym
+    )
+
+    # Malformed batch payloads (wrong length or missing forces) fall back to serial EMT cleanly.
+    class _FallbackBatchCalc(EMT):
+        supports_batch_evaluation = True
+
+        def __init__(self, factory) -> None:
+            super().__init__()
+            self._factory = factory
+            self.seen_properties: list[list[str] | None] = []
+
         def calculate_batch(self, atoms_list, properties=None):
-            seen_properties.append(properties)
-            return result_factory(atoms_list, len(water_c2v))
+            self.seen_properties.append(list(properties) if properties is not None else None)
+            return self._factory(atoms_list, len(water_c2v))
 
-    with pytest.raises(RuntimeError, match=match):
-        _evaluate_symmetry_reduced_hessian_with_asymmetry(
-            water_c2v, ds, calculator=_BadBatchCalc(), batch=True, molecular_symmetry=sym
+    for bad_factory in (
+        lambda atoms_list, n: [{"forces": np.zeros((n, 3))}],
+        lambda atoms_list, _n: [{} for _ in atoms_list],
+    ):
+        calc_fb = _FallbackBatchCalc(bad_factory)
+        h_fb = evaluate_symmetry_reduced_hessian(
+            water_c2v, ds, calculator=calc_fb, batch=True, molecular_symmetry=sym
         )
-    assert seen_properties == [["forces"]]
+        assert calc_fb.seen_properties == [["forces"]]
+        np.testing.assert_allclose(h_fb, h_ref, atol=1e-10, rtol=1e-10)
+
+    # Non-finite forces returned by batch evaluation raise RuntimeError immediately.
+    class _NanBatchCalc:
+        supports_batch_evaluation = True
+
+        def calculate_batch(self, atoms_list, properties=None):
+            return [{"forces": np.full((len(water_c2v), 3), np.nan)} for _ in atoms_list]
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        evaluate_symmetry_reduced_hessian(
+            water_c2v, ds, calculator=_NanBatchCalc(), batch=True, molecular_symmetry=sym
+        )
 
 
 @pytest.mark.parametrize(
@@ -422,13 +438,13 @@ def test_symmetry_fd_unconstrained_under_fix_atoms(water_c2v: Atoms) -> None:
     )
     ds = build_symmetry_displacement_set(atoms_free, delta=0.005, molecular_symmetry=sym)
     assert ds is not None
-    h_free, _ = _evaluate_symmetry_reduced_hessian_with_asymmetry(
+    h_free = evaluate_symmetry_reduced_hessian(
         atoms_free, ds, calculator=EMT(), batch=False, molecular_symmetry=sym
     )
 
     atoms_fixed = atoms_free.copy()
     atoms_fixed.set_constraint(FixAtoms(indices=[0, 1]))
-    h_fixed, _ = _evaluate_symmetry_reduced_hessian_with_asymmetry(
+    h_fixed = evaluate_symmetry_reduced_hessian(
         atoms_fixed, ds, calculator=EMT(), batch=False, molecular_symmetry=sym
     )
     np.testing.assert_allclose(h_fixed, h_free, atol=1e-10, rtol=1e-10)
@@ -458,8 +474,7 @@ def test_explorer_load_structure_refreshes_symmetry(water_c2v: Atoms) -> None:
 )
 def test_schoenflies_aliases_canonicalize(alias: str, canonical: str) -> None:
     assert get_point_group_symmetry_number(alias) == 1
-    handler = SymmetryHandler(point_group=alias)
-    assert (handler.symmetry_number, handler.point_group) == (1, canonical)
+    assert resolve_symmetry(point_group=alias) == (1, canonical)
 
 
 def test_isotope_symmetry_breaking_and_linear_endpoints(water_c2v: Atoms) -> None:

@@ -132,7 +132,10 @@ class TestPerformanceProfiler:
         mock_psutil.virtual_memory.return_value = MagicMock(
             total=16 * 1024**3, available=8 * 1024**3, percent=50.0
         )
-        monkeypatch.setattr("famex.utils.profiler._get_psutil", lambda: mock_psutil)
+        monkeypatch.setattr(
+            "famex.backends.dependencies.deps.get",
+            lambda name, default=None: mock_psutil if name == "psutil" else default,
+        )
 
         profiler = PerformanceProfiler()
         # Process created once and primed with cpu_percent() in __init__.
@@ -146,7 +149,10 @@ class TestPerformanceProfiler:
         assert resource_stats["process_memory_mb"] == pytest.approx(128.0)
         assert resource_stats["system_memory_total_mb"] == pytest.approx(16 * 1024.0)
 
-        monkeypatch.setattr("famex.utils.profiler._get_psutil", lambda: None)
+        monkeypatch.setattr(
+            "famex.backends.dependencies.deps.get",
+            lambda name, default=None: None if name == "psutil" else default,
+        )
         assert PerformanceProfiler().get_summary()["resources"] == {"error": "psutil not available"}
 
     def test_gpu_detection_and_memory_tracking(self, monkeypatch):
@@ -169,7 +175,10 @@ class TestPerformanceProfiler:
         mock_process.memory_percent.return_value = 1.0
         mock_psutil = MagicMock()
         mock_psutil.Process.return_value = mock_process
-        monkeypatch.setattr("famex.utils.profiler._get_psutil", lambda: mock_psutil)
+        monkeypatch.setattr(
+            "famex.backends.dependencies.deps.get",
+            lambda name, default=None: mock_psutil if name == "psutil" else default,
+        )
 
         mock_torch = MagicMock()
         mock_torch.cuda.is_available.return_value = True

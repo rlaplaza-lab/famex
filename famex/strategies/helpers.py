@@ -7,41 +7,25 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-import numpy as np
 from ase import Atoms
 
 from famex.analysis.physics_constants import (
     IMAGINARY_MODE_THRESHOLD_CM,
     STANDARD_TEMPERATURE_K,
 )
-from famex.analysis.symmetry import (
-    iter_unwrapped_calculators,
-    molecular_symmetry_from_calculator,
-    unwrap_symmetry_calculator,
-)
 from famex.analysis.thermodynamics import read_free_energy_correction
 from famex.backends.constants import FORBIDDEN_BACKENDS_FOR_TS
 from famex.core.charge_spin import copy_atoms_preserving_charge_spin
 from famex.io.path_manager import PathManager
 from famex.optimizers.ase_wrappers import (
-    ProfilerCalculatorWrapper,
-    unwrap_profiler_calculator,
+    profiler_from_calculator,
     wrap_calculator_with_profiler,
 )
 from famex.optimizers.constants import (
     FORBIDDEN_OPTIMIZERS_FOR_MINIMA,
     FORBIDDEN_OPTIMIZERS_FOR_TS,
     HESSIAN_OPTIMIZERS,
-    TRUST_MINIMA_HESSIAN_OPTIMIZERS,
-    TRUST_REGION_TS_OPTIMIZERS,
     canonicalize_optimizer_name,
-    is_sella_optimizer,
-    resolve_trust_mode,
-    resolve_trust_radii,
-)
-from famex.potentials.torchsim_batch import (
-    check_calculator_batch_support,
-    evaluate_atoms_batch_properties,
 )
 from famex.strategies.kwargs_policy import (
     LOCAL_TS_FORWARD_KEYS,
@@ -60,13 +44,9 @@ logger = get_famex_logger(__name__)
 
 StationaryPointTarget = Literal["minima", "ts"]
 
-CLEANUP_FREQUENCY_CONFIG_KEYS: tuple[str, ...] = (
-    "cleanup_frequency_optimizer",
-    "cleanup_frequency_max_attempts",
-    "cleanup_frequency_steps",
+_ASE_LOCAL_OPTIMIZERS: frozenset[str] = frozenset(
+    {"lbfgs", "bfgs", "fire", "sella", "sella-analytical"}
 )
-
-_REQUIRE_TS_KWARG = "require_ts"
 
 
 def get_step_count(optimizer: Any) -> int | None:
@@ -85,85 +65,11 @@ def get_convergence_status(optimizer: Any) -> bool:
     return bool(converged_attr()) if callable(converged_attr) else bool(converged_attr)
 
 
-class BatchBandEvaluator:
-    """Stateful batch energy/force evaluator that degrades cleanly to serial on fallback."""
-
-    def __init__(self, calculator: Any, *, enabled: bool | None = None) -> None:
-        self.calculator = calculator
-        self.supports_batch = (
-            check_calculator_batch_support(calculator)
-            if enabled is None
-            else (bool(enabled) and check_calculator_batch_support(calculator))
-        )
-
-    @classmethod
-    def for_images(
-        cls,
-        images: Sequence[Atoms],
-        *,
-        enabled: bool | None = None,
-        profiler: Any | None = None,
-    ) -> BatchBandEvaluator:
-        """Build a ``BatchBandEvaluator`` sharing one calculator across ``images``."""
-        if profiler is not None:
-            for img in images:
-                wrap_calculator_with_profiler(img, profiler)
-
-        raw_calcs = [unwrap_profiler_calculator(img.calc) for img in images if img.calc is not None]
-        calc = raw_calcs[0] if raw_calcs else None
-        base_key = (
-            (unwrap_symmetry_calculator(calc), molecular_symmetry_from_calculator(calc))
-            if calc is not None
-            else None
-        )
-        shared = (
-            base_key is not None
-            and len(raw_calcs) == len(images)
-            and all(
-                (unwrap_symmetry_calculator(c), molecular_symmetry_from_calculator(c)) == base_key
-                for c in raw_calcs
-            )
-        )
-        if shared:
-            if profiler is not None:
-                calc = ProfilerCalculatorWrapper(calc, profiler)
-            elif all(img.calc is images[0].calc for img in images):
-                calc = images[0].calc
-            elif isinstance(images[0].calc, ProfilerCalculatorWrapper) and all(
-                isinstance(img.calc, ProfilerCalculatorWrapper)
-                and img.calc.profiler is images[0].calc.profiler
-                for img in images
-            ):
-                calc = ProfilerCalculatorWrapper(calc, images[0].calc.profiler)
-        return cls(calc, enabled=(False if not shared else enabled))
-
-    def evaluate(
-        self,
-        images: Sequence[Atoms],
-        *,
-        allow_batch: bool = True,
-    ) -> tuple[list[float], list[np.ndarray]]:
-        path = list(images)
-        use_batch = self.supports_batch and allow_batch
-        batch_entries = evaluate_atoms_batch_properties(
-            path,
-            self.calculator,
-            properties=("energy", "forces"),
-            supports_batch=use_batch,
-        )
-        if batch_entries is not None:
-            return (
-                [float(item["energy"]) for item in batch_entries],
-                [np.asarray(item["forces"], dtype=np.float64) for item in batch_entries],
-            )
-        if use_batch:
-            self.supports_batch = False
-        energies: list[float] = []
-        forces_list: list[np.ndarray] = []
-        for atoms in path:
-            forces_list.append(np.asarray(atoms.get_forces(), dtype=np.float64))
-            energies.append(float(atoms.get_potential_energy()))
-        return energies, forces_list
+def warn_if_constraints_ignored(explorer: Any, atoms_seq: Sequence[Atoms], context: str) -> None:
+    if getattr(explorer, "constraints", None) or any(
+        getattr(a, "constraints", None) for a in atoms_seq
+    ):
+        logger.warning("Constraints are not enforced during %s and will be ignored.", context)
 
 
 def resolve_and_validate_minima_optimizer(
@@ -173,33 +79,18 @@ def resolve_and_validate_minima_optimizer(
     default: str | None = None,
 ) -> str:
     """Resolve and validate a local minima optimizer name."""
-    raw = None if name is None else str(name)
-    opt = canonicalize_optimizer_name(raw, target="minima", default=default)
-    _validate_minima_optimizer(opt, context=context)
+    opt = canonicalize_optimizer_name(
+        None if name is None else str(name), target="minima", default=default
+    )
+    if opt in FORBIDDEN_OPTIMIZERS_FOR_MINIMA:
+        from famex.core.exceptions import ConfigurationError
+
+        raise ConfigurationError(
+            f"Optimizer '{opt}' is a saddle-point (transition-state) optimizer "
+            f"and is not suitable for {context}. Use 'lbfgs', 'bfgs', 'fire', 'sella', "
+            "'trust-krylov', 'trust-ncg', 'trust-exact', or 'newton-cg' instead."
+        )
     return opt
-
-
-def coerce_step_count(value: Any) -> int:
-    """Coerce a finite numeric (non-boolean) step count to ``int``, defaulting to ``0``."""
-    return int(value) if is_finite_number(value) else 0
-
-
-def resolve_temperature(
-    kwargs: Mapping[str, Any], default: float = STANDARD_TEMPERATURE_K
-) -> float:
-    raw = kwargs.get("temperature")
-    return default if raw is None else require_positive_float("temperature", raw)
-
-
-def resolve_verbose(kwargs: Mapping[str, Any], explorer: Any) -> int:
-    raw = kwargs.get("verbose")
-    return int(getattr(explorer, "verbose", 1)) if raw is None else int(raw)
-
-
-def resolve_cleanup_frequencies(cleanup_frequencies: bool | None, explorer: Any) -> bool:
-    if cleanup_frequencies is not None:
-        return bool(cleanup_frequencies)
-    return bool(getattr(explorer, "cleanup_frequencies", False))
 
 
 def run_frequency_analysis_for_atoms(
@@ -248,14 +139,6 @@ def run_single_point_frequencies_no_cleanup(
     return freq_result
 
 
-def supports_initial_hessian(optimizer_name: str) -> bool:
-    return canonicalize_optimizer_name(optimizer_name) in HESSIAN_OPTIMIZERS
-
-
-def neb_method_name(*, climb: bool) -> str:
-    return "CI-NEB" if climb else "NEB"
-
-
 def profiler_section(profiler: Any | None, name: str) -> AbstractContextManager[Any]:
     return (
         cast(AbstractContextManager[Any], profiler.profile_section(name))
@@ -268,113 +151,6 @@ def optimizer_context(optimizer: Any) -> AbstractContextManager[Any]:
     if hasattr(optimizer, "__enter__") and hasattr(optimizer, "__exit__"):
         return cast(AbstractContextManager[Any], optimizer)
     return nullcontext(optimizer)
-
-
-def build_optimizer_kwargs(
-    optimizer_name: str,
-    explorer: Any,
-    *,
-    target: StationaryPointTarget = "minima",
-    initial_hessian: Any = None,
-    include_explorer_hessian: bool = True,
-) -> dict[str, Any]:
-    """Build default keyword arguments for local minima or TS optimizers."""
-    is_ts = target == "ts"
-    raw_kwargs = (
-        getattr(explorer, "ts_kwargs", {}) if is_ts else getattr(explorer, "optimizer_kwargs", {})
-    )
-    opt_kwargs = dict(raw_kwargs or {})
-    if is_ts:
-        opt_kwargs.pop(_REQUIRE_TS_KWARG, None)
-    for key in CLEANUP_FREQUENCY_CONFIG_KEYS:
-        opt_kwargs.pop(key, None)
-
-    canon = canonicalize_optimizer_name(optimizer_name)
-    if is_sella_optimizer(canon):
-        opt_kwargs.setdefault("order", 1 if is_ts else 0)
-        opt_kwargs.pop("hessian_method", None)
-    elif (is_ts and canon in TRUST_REGION_TS_OPTIMIZERS) or (
-        not is_ts and canon in TRUST_MINIMA_HESSIAN_OPTIMIZERS
-    ):
-        opt_kwargs.setdefault("hessian_method", "auto")
-        opt_kwargs.setdefault("hessian_update_freq", 1)
-        if canon == "rfo":
-            opt_kwargs.pop("ts_search", None)
-        else:
-            opt_kwargs.setdefault("use_bfgs_update", False)
-            opt_kwargs["ts_search"] = is_ts
-        if is_ts or canon in {"trust-krylov", "trust-ncg", "trust-exact"}:
-            mode = resolve_trust_mode(canon, ts_search=is_ts)
-            trust, max_trust = resolve_trust_radii(
-                mode,
-                opt_kwargs.get("trust_radius"),
-                opt_kwargs.get("max_trust_radius"),
-                min_trust_radius=opt_kwargs.get("min_trust_radius"),
-            )
-            opt_kwargs["trust_radius"] = trust
-            opt_kwargs["max_trust_radius"] = max_trust
-
-    hessian_set = TRUST_REGION_TS_OPTIMIZERS if is_ts else TRUST_MINIMA_HESSIAN_OPTIMIZERS
-    if getattr(explorer, "force_finite_diff_hessian", False) and canon in hessian_set:
-        opt_kwargs["hessian_method"] = "finite_differences"
-
-    if supports_initial_hessian(canon):
-        if initial_hessian is not None:
-            opt_kwargs["initial_hessian"] = initial_hessian
-        elif include_explorer_hessian:
-            explorer_h = getattr(explorer, "initial_hessian", None)
-            if explorer_h is not None:
-                opt_kwargs.setdefault("initial_hessian", explorer_h)
-        else:
-            opt_kwargs.pop("initial_hessian", None)
-    else:
-        dropped = opt_kwargs.pop("initial_hessian", None)
-        if (
-            dropped is not None
-            or initial_hessian is not None
-            or (include_explorer_hessian and getattr(explorer, "initial_hessian", None) is not None)
-        ):
-            logger.warning(
-                "Ignoring initial_hessian: optimizer '%s' does not support an initial Hessian.",
-                canon,
-            )
-
-    return opt_kwargs
-
-
-def can_use_batched_lbfgs(
-    explorer: Any,
-    atoms_seq: Sequence[Atoms],
-    *,
-    local_optimizer_name: str = "lbfgs",
-    record_history: bool = False,
-    cleanup_frequencies: bool = False,
-    initial_hessian: Any = None,
-    use_manager_symmetry: bool = True,
-    use_explorer_optimizer_kwargs: bool = True,
-) -> bool:
-    """Return True only when TorchSim batched LBFGS matches serial semantics."""
-    resolved_opt = canonicalize_optimizer_name(local_optimizer_name, target="minima")
-    if resolved_opt != "lbfgs" or record_history or cleanup_frequencies:
-        return False
-    if use_manager_symmetry:
-        explorer_sym = getattr(explorer, "molecular_symmetry", None)
-        if explorer_sym is not None and getattr(explorer_sym, "should_project", False):
-            return False
-    if any(
-        (sym := molecular_symmetry_from_calculator(a.calc)) is not None and sym.should_project
-        for a in atoms_seq
-        if a.calc is not None
-    ):
-        return False
-    if any(atoms.constraints for atoms in atoms_seq) or getattr(explorer, "constraints", None):
-        return False
-    if not use_explorer_optimizer_kwargs:
-        return True
-    opt_kwargs = build_optimizer_kwargs(
-        resolved_opt, explorer, target="minima", initial_hessian=initial_hessian
-    )
-    return not (set(opt_kwargs) - {"verbose", "profiler"})
 
 
 def interpolate_and_preflight(
@@ -490,15 +266,24 @@ def run_ts_refinement(
     forwarded = pick_pass_through_kwargs(setup.run_extra, LOCAL_TS_FORWARD_KEYS)
     if cleanup_frequencies is not None:
         forwarded["cleanup_frequencies"] = cleanup_frequencies
-    if require_ts is not None:
-        forwarded["require_ts"] = require_ts
-    resolved_require_ts = resolve_require_ts(forwarded.get("require_ts"), strategy.explorer)
-    temperature = resolve_temperature(forwarded)
-    effective_cleanup = resolve_cleanup_frequencies(
-        forwarded.get("cleanup_frequencies"), strategy.explorer
+    raw_require_ts = require_ts if require_ts is not None else forwarded.get("require_ts")
+    resolved_require_ts = bool(
+        (getattr(strategy.explorer, "ts_kwargs", None) or {}).get("require_ts", False)
+        if raw_require_ts is None
+        else raw_require_ts
+    )
+    temperature = resolve_optional_param(
+        forwarded.get("temperature"), STANDARD_TEMPERATURE_K, require_positive_float, "temperature"
+    )
+    raw_cleanup = forwarded.get("cleanup_frequencies")
+    effective_cleanup = bool(
+        getattr(strategy.explorer, "cleanup_frequencies", False)
+        if raw_cleanup is None
+        else raw_cleanup
     )
 
-    ts_strategy = LocalTSStrategy(strategy.explorer, profiler=getattr(strategy, "profiler", None))
+    profiler = getattr(strategy, "profiler", None)
+    ts_strategy = LocalTSStrategy(strategy.explorer, profiler=profiler)
     multi = len(candidates) > 1
 
     best_ts_result: dict[str, Any] | None = None
@@ -513,19 +298,19 @@ def run_ts_refinement(
         if rank > 0:
             run_kwargs.pop("initial_hessian", None)
             run_kwargs["include_explorer_hessian"] = False
-        if multi:
-            run_kwargs["require_ts"] = False
+        run_kwargs["require_ts"] = False
         ts_result = ts_strategy.run(
             [candidate],
             fmax=setup.refinement_fmax,
             steps=setup.refinement_steps,
             local_optimizer_name=setup.local_optimizer_name,
-            validate_ts=(False if multi else validate_ts),
+            validate_ts=False,
             calculate_frequencies=(True if multi else calculate_frequencies),
             record_history=setup.record_history,
             **run_kwargs,
         )
-        total_local_steps += coerce_step_count(ts_result.get("steps_taken"))
+        raw_steps = ts_result.get("steps_taken")
+        total_local_steps += int(raw_steps) if is_finite_number(raw_steps) else 0
         cand_converged = bool(ts_result.get("converged", False))
         raw_freq = ts_result.get("frequency_analysis")
         is_valid_saddle = ts_has_one_imaginary_mode(
@@ -555,12 +340,11 @@ def run_ts_refinement(
             f"TS strategy returned unexpected optimized_atoms type: {type(optimized_atoms)!r}"
         )
 
-    extra = prepare_result_kwargs or {}
     result = strategy.prepare_result(
         optimized_atoms,
         steps_taken=int(initial_steps_taken) + total_local_steps,
         converged=best_ts_result["converged"],
-        **extra,
+        **(prepare_result_kwargs or {}),
     )
 
     precomputed_freq: dict[str, Any] | None = None
@@ -573,21 +357,22 @@ def run_ts_refinement(
         for key in ("frequency_analysis", "is_ts", "free_energy_correction"):
             effective_ts_result.pop(key, None)
 
-    if isinstance(effective_ts_result.get("ts_validation"), dict):
-        result["ts_validation"] = effective_ts_result["ts_validation"]
-
-    finalize_ts_frequency_result(
-        result,
-        optimized_atoms,
-        strategy.explorer,
-        ts_result=effective_ts_result,
-        validate_ts=(validate_ts and "ts_validation" not in result),
-        require_ts=resolved_require_ts,
-        freq_analysis=precomputed_freq,
-        check_converged=(False if not best_ts_result.get("converged") else None),
-        temperature=temperature,
-        publish_frequency_fields=bool(calculate_frequencies or effective_cleanup),
+    need_require_freq = resolved_require_ts and not isinstance(
+        effective_ts_result.get("frequency_analysis"), dict
     )
+    with profiler_section(profiler if need_require_freq else None, "frequency_analysis"):
+        finalize_ts_frequency_result(
+            result,
+            optimized_atoms,
+            strategy.explorer,
+            ts_result=effective_ts_result,
+            validate_ts=validate_ts,
+            require_ts=resolved_require_ts,
+            freq_analysis=precomputed_freq,
+            check_converged=(False if not best_ts_result.get("converged") else None),
+            temperature=temperature,
+            publish_frequency_fields=bool(calculate_frequencies or effective_cleanup),
+        )
     if setup.record_history:
         if search_path:
             result["search_path"] = [image.copy() for image in search_path]
@@ -595,12 +380,6 @@ def run_ts_refinement(
         if isinstance(frames, list) and frames:
             result["optimization_trajectory"] = frames
     return cast(dict[str, Any], strategy._merge_profiler_results(result))
-
-
-def resolve_require_ts(require_ts: bool | None, explorer: Any) -> bool:
-    if require_ts is not None:
-        return bool(require_ts)
-    return bool((getattr(explorer, "ts_kwargs", None) or {}).get(_REQUIRE_TS_KWARG, False))
 
 
 def ts_has_one_imaginary_mode(freq_analysis: dict[str, Any] | None) -> bool:
@@ -663,18 +442,7 @@ def compute_diagonalized_frequencies(
     from famex.analysis.frequency import FrequencyAnalysis
 
     work_atoms = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
-    profiler = (
-        next(
-            (
-                inner.profiler
-                for inner in iter_unwrapped_calculators(atoms.calc)
-                if isinstance(inner, ProfilerCalculatorWrapper)
-            ),
-            None,
-        )
-        if atoms.calc is not None
-        else None
-    )
+    profiler = profiler_from_calculator(atoms.calc)
     force_fd = bool(getattr(explorer, "force_finite_diff_hessian", False))
     ensure_fn = getattr(explorer, "_ensure_calculator_for_hessian", None)
     if callable(ensure_fn):
@@ -724,19 +492,6 @@ def validate_ts_structure(
     return (validation_result, freq_analysis) if return_hessian else validation_result
 
 
-def _validate_minima_optimizer(
-    optimizer_name: str, *, context: str = "minima optimization"
-) -> None:
-    if (optimizer_name or "").strip().lower() in FORBIDDEN_OPTIMIZERS_FOR_MINIMA:
-        from famex.core.exceptions import ConfigurationError
-
-        raise ConfigurationError(
-            f"Optimizer '{optimizer_name}' is a saddle-point (transition-state) optimizer "
-            f"and is not suitable for {context}. Use 'lbfgs', 'bfgs', 'fire', 'sella', "
-            "'trust-krylov', 'trust-ncg', 'trust-exact', or 'newton-cg' instead."
-        )
-
-
 def validate_ts_optimization_setup(backend: str, optimizer_name: str) -> None:
     from famex.core.exceptions import ConfigurationError
 
@@ -766,28 +521,33 @@ def resolve_and_validate_ts_setup(explorer: Any, run_extra: Mapping[str, Any]) -
     return local_optimizer_name
 
 
-_LOCAL_OPTIMIZER_ATTRS: dict[str, str] = {
-    "lbfgs": "VerboseLBFGS",
-    "bfgs": "VerboseBFGS",
-    "fire": "VerboseFIRE",
-    "sella": "VerboseSella",
-    "sella-analytical": "VerboseSellaAnalytical",
-    "rfo": "RFOTransitionState",
-    "trust-krylov": "TrustKrylov",
-    "trust-ncg": "TrustNCG",
-    "trust-exact": "TrustExact",
-    "newton-cg": "NewtonCG",
-}
+def create_local_optimizer(
+    name: str,
+    atoms: Atoms,
+    *,
+    target: StationaryPointTarget = "minima",
+    verbose: int = 1,
+    profiler: Any | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Instantiate a local minima or TS optimizer directly."""
+    canon = canonicalize_optimizer_name(name, target=target)
+    if canon in _ASE_LOCAL_OPTIMIZERS:
+        from famex.optimizers.ase_wrappers import create_ase_optimizer
 
+        return create_ase_optimizer(canon, atoms, verbose=verbose, profiler=profiler, **kwargs)
+    if canon in HESSIAN_OPTIMIZERS:
+        from famex.optimizers.hessian_optimizer_base import HessianOptimizerBase
 
-def get_local_optimizer_class(name: str) -> type[Any]:
-    canon = canonicalize_optimizer_name(name)
-    attr_name = _LOCAL_OPTIMIZER_ATTRS.get(canon)
-    if attr_name is not None:
-        from famex import optimizers as optimizers_pkg
-
-        return cast(type[Any], getattr(optimizers_pkg, attr_name))
-
+        kwargs.pop("ts_search", None)
+        return HessianOptimizerBase(
+            atoms,
+            method=canon,
+            ts_search=(target == "ts"),
+            verbose=verbose,
+            profiler=profiler,
+            **kwargs,
+        )
     raise ValueError(f"Unknown optimizer name: {name}")
 
 
@@ -843,16 +603,6 @@ def attach_frequency_fields(
     target_dict["free_energy_correction"] = read_free_energy_correction(freq_dict)
 
 
-def _ts_validation_from_frequency_analysis(freq_analysis: dict[str, Any]) -> dict[str, Any]:
-    ts_info = freq_analysis.get("ts_analysis")
-    if isinstance(ts_info, dict):
-        return ts_info
-    return {
-        "is_transition_state": bool(freq_analysis.get("is_ts")),
-        "n_imaginary_frequencies": None,
-    }
-
-
 def finalize_ts_frequency_result(
     result: dict[str, Any],
     atoms: Atoms | None,
@@ -891,7 +641,15 @@ def finalize_ts_frequency_result(
 
     if validate_ts and "ts_validation" not in result:
         if freq_analysis is not None:
-            result["ts_validation"] = _ts_validation_from_frequency_analysis(freq_analysis)
+            ts_info = freq_analysis.get("ts_analysis")
+            result["ts_validation"] = (
+                ts_info
+                if isinstance(ts_info, dict)
+                else {
+                    "is_transition_state": bool(freq_analysis.get("is_ts")),
+                    "n_imaginary_frequencies": None,
+                }
+            )
         elif atoms is not None:
             validation = validate_ts_structure(atoms, explorer)
             if isinstance(validation, dict):

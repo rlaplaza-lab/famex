@@ -13,15 +13,9 @@ from io import StringIO
 from typing import Any, Literal, cast
 from urllib.parse import quote
 
-import numpy as np
 import requests
 from ase.io import read as ase_read
 
-from famex.analysis.physics_constants import (
-    DEUTERIUM_MASS_AMU,
-    TRITIUM_MASS_AMU,
-    isotope_mass_amu,
-)
 from famex.backends.constants import DEFAULT_EMBEDDER
 from famex.core.exceptions import DownloadError
 from famex.embed.api import smiles_to_atoms
@@ -29,7 +23,7 @@ from famex.io.geometry import Geometry, apply_isotope_masses, serialize_bonds
 from famex.io.http import TRANSIENT_STATUS_CODES, create_session, get_with_retries
 from famex.io.xyz_io import CTRL_CHARS_RE
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import bond_key, optional_int
+from famex.utils.validation import bond_key, optional_int, require_finite_positions
 
 logger = get_famex_logger(__name__)
 
@@ -152,14 +146,26 @@ def fetch_pubchem(
     return geom
 
 
+def _get_json(
+    session: requests.Session, url: str, *, query: str, not_found_msg: str
+) -> dict[str, Any]:
+    response = _get(session, url)
+    if response.status_code == 404:
+        raise ValueError(not_found_msg)
+    _raise_for_status(response, query)
+    return _json_object(response)
+
+
 def _resolve_cid(session: requests.Session, kind: QueryKind, value: str) -> int:
     if kind == "cid":
         return int(value)
-    response = _get(session, f"{_BASE}/compound/name/{quote(value, safe='')}/cids/JSON")
-    if response.status_code == 404:
-        raise ValueError(f"PubChem has no compound named {value!r}")
-    _raise_for_status(response, value)
-    id_list = _json_object(response).get("IdentifierList")
+    payload = _get_json(
+        session,
+        f"{_BASE}/compound/name/{quote(value, safe='')}/cids/JSON",
+        query=value,
+        not_found_msg=f"PubChem has no compound named {value!r}",
+    )
+    id_list = payload.get("IdentifierList")
     cids = id_list.get("CID", []) if isinstance(id_list, dict) else []
     if not isinstance(cids, list) or not cids:
         raise ValueError(f"PubChem has no compound named {value!r}")
@@ -172,12 +178,13 @@ def _resolve_cid(session: requests.Session, kind: QueryKind, value: str) -> int:
 
 
 def _properties(session: requests.Session, cid: int) -> dict[str, Any]:
-    url = f"{_BASE}/compound/cid/{cid}/property/Title,Charge,SMILES,ConnectivitySMILES/JSON"
-    response = _get(session, url)
-    if response.status_code == 404:
-        raise ValueError(f"PubChem has no compound with CID {cid}")
-    _raise_for_status(response, str(cid))
-    prop_table = _json_object(response).get("PropertyTable")
+    payload = _get_json(
+        session,
+        f"{_BASE}/compound/cid/{cid}/property/Title,Charge,SMILES,ConnectivitySMILES/JSON",
+        query=str(cid),
+        not_found_msg=f"PubChem has no compound with CID {cid}",
+    )
+    prop_table = payload.get("PropertyTable")
     rows = prop_table.get("Properties", []) if isinstance(prop_table, dict) else []
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
         raise ValueError(f"PubChem returned no properties for CID {cid}")
@@ -201,7 +208,7 @@ def _smiles_from_properties(props: dict[str, Any]) -> str:
 
 
 _V2000_HEADER_LINES = 4
-_V2000_SYMBOL_SLICE = slice(31, 34)
+_V2000_ISO_PREFIX = "M  ISO"
 
 
 def _parse_v2000_two_ints(line: str) -> tuple[int, int] | None:
@@ -225,11 +232,11 @@ def _parse_v2000_two_ints(line: str) -> tuple[int, int] | None:
     return None
 
 
-def _parse_v2000_pairs(line: str, prefix: str) -> list[tuple[int, int]] | None:
-    """Parse an MDL V2000 property line (e.g. ``M  ISO``) into ``(atom_1based, value)`` pairs."""
-    if not line.startswith(prefix):
+def _parse_v2000_pairs(line: str) -> list[tuple[int, int]] | None:
+    """Parse an MDL V2000 ``M  ISO`` line into ``(atom_1based, mass_number)`` pairs."""
+    if not line.startswith(_V2000_ISO_PREFIX):
         return None
-    tail = line[len(prefix) :]
+    tail = line[len(_V2000_ISO_PREFIX) :]
     tokens = tail.split()
     pairs: list[tuple[int, int]] = []
     parsed_ws = False
@@ -258,7 +265,7 @@ def _parse_v2000_pairs(line: str, prefix: str) -> list[tuple[int, int]] | None:
 
 def _normalize_sdf_and_extract_bonds(
     sdf: str,
-) -> tuple[str, list[list[int]] | None, list[float]]:
+) -> tuple[str, list[list[int]] | None, list[int]]:
     """Normalize V2000 ``D``/``T`` and ``M  ISO`` isotopes and extract covalent bonds."""
     lines = sdf.splitlines()
     if len(lines) < _V2000_HEADER_LINES:
@@ -270,15 +277,13 @@ def _normalize_sdf_and_extract_bonds(
     if n_atoms <= 0 or len(lines) < _V2000_HEADER_LINES + n_atoms:
         return sdf, None, []
 
-    isotope_masses: dict[int, float] = {}
+    iso_numbers: dict[int, int] = {}
     out_lines = list(lines)
     for atom_idx in range(n_atoms):
         line_idx = _V2000_HEADER_LINES + atom_idx
         match = _SDF_ISOTOPE_LINE_RE.match(out_lines[line_idx])
         if match:
-            isotope_masses[atom_idx] = (
-                DEUTERIUM_MASS_AMU if match.group(2) == "D" else TRITIUM_MASS_AMU
-            )
+            iso_numbers[atom_idx] = 2 if match.group(2) == "D" else 3
             out_lines[line_idx] = f"{match.group(1)}H{match.group(3)}"
 
     bonds: list[tuple[int, int]] = []
@@ -295,31 +300,18 @@ def _normalize_sdf_and_extract_bonds(
             if 0 <= a1 < n_atoms and 0 <= a2 < n_atoms and a1 != a2:
                 bonds.append(bond_key(a1, a2))
 
-    iso_numbers: dict[int, int] = {}
     for pline in out_lines[prop_start:]:
         if pline.strip() in ("M  END", "$$$$"):
             break
-        pairs = _parse_v2000_pairs(pline.lstrip(), "M  ISO")
+        pairs = _parse_v2000_pairs(pline.lstrip())
         if pairs is not None:
             for atom_1based, mass_num in pairs:
                 if 0 <= atom_1based - 1 < n_atoms and mass_num > 0:
                     iso_numbers[atom_1based - 1] = mass_num
 
-    for atom_idx, mass_num in iso_numbers.items():
-        atom_line = out_lines[_V2000_HEADER_LINES + atom_idx]
-        symbol = (
-            atom_line[_V2000_SYMBOL_SLICE].strip()
-            if len(atom_line) > _V2000_SYMBOL_SLICE.start
-            else ""
-        )
-        if not symbol.isalpha():
-            atom_parts = atom_line.split()
-            symbol = atom_parts[3] if len(atom_parts) >= 4 else ""
-        isotope_masses[atom_idx] = isotope_mass_amu(symbol, mass_num)
-
-    masses = [isotope_masses.get(i, 0.0) for i in range(n_atoms)] if isotope_masses else []
+    mass_numbers = [iso_numbers.get(i, 0) for i in range(n_atoms)] if iso_numbers else []
     bond_lists = serialize_bonds(bonds) if parsed_bonds else None
-    return "\n".join(out_lines) + "\n", bond_lists, masses
+    return "\n".join(out_lines) + "\n", bond_lists, mass_numbers
 
 
 def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
@@ -331,16 +323,15 @@ def _geometry_from_sdf(sdf: str, *, cid: int, charge: int) -> Geometry:
             len(records),
         )
     primary_sdf = records[0] if records else sdf
-    normalized_sdf, sdf_bonds, isotope_masses = _normalize_sdf_and_extract_bonds(primary_sdf)
+    normalized_sdf, sdf_bonds, mass_numbers = _normalize_sdf_and_extract_bonds(primary_sdf)
     try:
         atoms = ase_read(StringIO(normalized_sdf), format="sdf")
     except (OSError, ValueError, IndexError, KeyError) as exc:
         raise ValueError(f"Could not read the PubChem 3D record for CID {cid}") from exc
     if atoms is None or isinstance(atoms, list) or len(atoms) == 0:
         raise ValueError(f"PubChem 3D record for CID {cid} is empty")
-    if not np.all(np.isfinite(atoms.get_positions())):
-        raise ValueError(f"PubChem 3D record for CID {cid} contains non-finite coordinates")
-    apply_isotope_masses(atoms, masses=isotope_masses)
+    require_finite_positions(atoms, f"PubChem 3D record for CID {cid}")
+    apply_isotope_masses(atoms, mass_numbers=mass_numbers)
     geom = Geometry(ase_atoms=atoms, charge=charge, mult=None)
     if sdf_bonds is not None:
         geom.info["bonds"] = sdf_bonds

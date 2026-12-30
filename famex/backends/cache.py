@@ -33,31 +33,43 @@ def _release_cuda_memory_if_needed(evicted: list[Any]) -> None:
         release_cuda_cache(run_gc=True)
 
 
+def _type_tag(value: Any) -> str:
+    cls = type(value)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
 def _canonicalize_cache_value(value: Any) -> Any:
     """Convert nested values into type-tagged JSON-serializable structures without collisions."""
     if value is None or isinstance(value, (bool, int, float, str)):
         return [type(value).__qualname__, value]
     if isinstance(value, os.PathLike):
-        return [f"{type(value).__module__}.{type(value).__qualname__}", os.fspath(value)]
+        return [_type_tag(value), os.fspath(value)]
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        fields_data = [
-            [f.name, _canonicalize_cache_value(getattr(value, f.name))]
-            for f in dataclasses.fields(value)
+        return [
+            _type_tag(value),
+            [
+                [f.name, _canonicalize_cache_value(getattr(value, f.name))]
+                for f in dataclasses.fields(value)
+            ],
         ]
-        return [f"{type(value).__module__}.{type(value).__qualname__}", fields_data]
     if isinstance(value, Mapping):
-        items = [
-            [_canonicalize_cache_value(k), _canonicalize_cache_value(v)] for k, v in value.items()
-        ]
-        items.sort(key=lambda pair: json.dumps(pair[0], separators=(",", ":")))
+        items = sorted(
+            (
+                [_canonicalize_cache_value(k), _canonicalize_cache_value(v)]
+                for k, v in value.items()
+            ),
+            key=lambda pair: json.dumps(pair[0], separators=(",", ":")),
+        )
         return ["mapping", items]
     if isinstance(value, (list, tuple)):
         return [type(value).__qualname__, [_canonicalize_cache_value(v) for v in value]]
     if isinstance(value, (set, frozenset)):
-        items = [_canonicalize_cache_value(v) for v in value]
-        items.sort(key=lambda item: json.dumps(item, separators=(",", ":")))
+        items = sorted(
+            (_canonicalize_cache_value(v) for v in value),
+            key=lambda item: json.dumps(item, separators=(",", ":")),
+        )
         return [type(value).__qualname__, items]
-    return [f"{type(value).__module__}.{type(value).__qualname__}", repr(value)]
+    return [_type_tag(value), repr(value)]
 
 
 class CalculatorCache:
@@ -84,11 +96,7 @@ class CalculatorCache:
         self._generation = 0
 
     def _generate_key(
-        self,
-        backend: str,
-        model_name: str | None,
-        device: str | None,
-        **kwargs: Any,
+        self, backend: str, model_name: str | None, device: str | None, **kwargs: Any
     ) -> str:
         norm_device = (
             normalize_device(device) if isinstance(device, str) and device.strip() else device
@@ -110,13 +118,10 @@ class CalculatorCache:
         evicted: list[Any] = []
         if self.max_size <= 0:
             return evicted
-        if key in self._entries:
-            old = self._entries.pop(key)
-            if old is not calculator:
-                evicted.append(old)
+        if key in self._entries and (old := self._entries.pop(key)) is not calculator:
+            evicted.append(old)
         while len(self._entries) >= self.max_size:
-            _, old_calc = self._entries.popitem(last=False)
-            evicted.append(old_calc)
+            evicted.append(self._entries.popitem(last=False)[1])
         self._entries[key] = calculator
         return evicted
 
@@ -124,8 +129,8 @@ class CalculatorCache:
         self,
         factory: Callable[[], Any],
         backend: str,
-        model_name: str | None,
-        device: str | None,
+        model_name: str | None = None,
+        device: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Return cached calculator or create it once under a per-key lock."""
@@ -133,23 +138,17 @@ class CalculatorCache:
             return factory()
         key = self._generate_key(backend, model_name, device, **kwargs)
         with self._lock:
-            cached = self._entries.get(key)
-            if cached is not None:
+            if (cached := self._entries.get(key)) is not None:
                 self._entries.move_to_end(key)
                 return cached
-            entry = self._inflight_locks.get(key)
-            if entry is None:
-                entry = [threading.Lock(), 0]
-                self._inflight_locks[key] = entry
+            entry = self._inflight_locks.setdefault(key, [threading.Lock(), 0])
             entry[1] += 1
-            key_lock: threading.Lock = entry[0]
 
         evicted: list[Any] = []
         try:
-            with key_lock:
+            with entry[0]:
                 with self._lock:
-                    cached = self._entries.get(key)
-                    if cached is not None:
+                    if (cached := self._entries.get(key)) is not None:
                         self._entries.move_to_end(key)
                         return cached
                     gen = self._generation
@@ -168,21 +167,19 @@ class CalculatorCache:
         return created
 
     def evict_instance(self, calculator: Any, *, release_cuda: bool = False) -> int:
-        """Remove all cache entries holding ``calculator``; optionally flush CUDA cache.
-
-        Note: callers must also drop their own strong reference to ``calculator``
-        before GC can reclaim its GPU memory.
-        """
-        evicted: list[Any] = []
+        """Remove all cache entries holding ``calculator``; optionally flush CUDA cache."""
         with self._lock:
-            matching = [k for k, v in self._entries.items() if v is calculator]
-            evicted.extend(self._entries.pop(k) for k in matching)
+            evicted = [
+                self._entries.pop(k)
+                for k in [k for k, v in self._entries.items() if v is calculator]
+            ]
         count = len(evicted)
         if evicted and release_cuda:
             _release_cuda_memory_if_needed(evicted)
         return count
 
     def clear(self) -> None:
+        """Clear the in-memory calculator cache."""
         with self._lock:
             self._generation += 1
             evicted = list(self._entries.values())
@@ -192,28 +189,9 @@ class CalculatorCache:
 
 
 _calculator_cache = CalculatorCache()
-
-
-def get_or_create_cached_calculator(
-    factory: Callable[[], Any],
-    backend: str,
-    model_name: str | None = None,
-    device: str | None = None,
-    **kwargs: Any,
-) -> Any:
-    """Return a cached calculator or construct it once under a per-key lock."""
-    return _calculator_cache.get_or_create(factory, backend, model_name, device, **kwargs)
-
-
-def evict_cached_calculator(calculator: Any, *, release_cuda: bool = False) -> int:
-    """Remove all cache entries holding ``calculator`` (pass ``release_cuda=True`` to flush VRAM)."""
-    return _calculator_cache.evict_instance(calculator, release_cuda=release_cuda)
-
-
-def clear_all_caches() -> None:
-    """Clear the in-memory calculator cache."""
-    _calculator_cache.clear()
-
+get_or_create_cached_calculator = _calculator_cache.get_or_create
+evict_cached_calculator = _calculator_cache.evict_instance
+clear_all_caches = _calculator_cache.clear
 
 __all__ = [
     "DEFAULT_CALCULATOR_CACHE_SIZE",

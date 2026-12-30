@@ -229,48 +229,35 @@ class RigidBodySystem:
         self._centroids = [c.copy() for c in state[0]]
         self._rel_ref = [r.copy() for r in state[1]]
 
-    def needs_recenter(
-        self,
-        q: np.ndarray,
-        *,
-        threshold: float = _RECENTER_ANGLE_RAD,
-    ) -> bool:
-        """Return True if any mobile fragment rotation angle exceeds ``threshold``."""
-        q_view = np.asarray(q, dtype=np.float64).reshape(self.n_mobile, 6)
-        angles = np.linalg.norm(q_view[:, 3:6] / self._gyration[:, None], axis=1)
-        return bool(np.any(angles > threshold))
-
     def recenter_if_needed(
         self,
         q: np.ndarray,
         velocity: np.ndarray | None = None,
         *,
         threshold: float = _RECENTER_ANGLE_RAD,
-    ) -> bool:
+    ) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
         """Absorb large rotations into reference frames in-place to avoid SO(3) singularities.
 
-        Leaves ``forward(q)`` unchanged to machine precision and transports an
-        optional FIRE velocity vector smoothly into the re-centered tangent chart.
+        Leaves ``forward(q)`` unchanged to machine precision, transports an
+        optional FIRE velocity vector smoothly into the re-centered tangent
+        chart, and returns a pre-recenter snapshot (or ``None`` if unchanged).
         """
         q_view = q.reshape(self.n_mobile, 6)
         v_view = velocity.reshape(self.n_mobile, 6) if velocity is not None else None
-        recentered = False
+        snap: tuple[list[np.ndarray], list[np.ndarray]] | None = None
         for mob_i in range(self.n_mobile):
-            rg = float(self._gyration[mob_i])
-            omega = q_view[mob_i, 3:6] / rg
-            angle = float(np.linalg.norm(omega))
-            if angle <= threshold:
+            omega = q_view[mob_i, 3:6] / float(self._gyration[mob_i])
+            if float(np.linalg.norm(omega)) <= threshold:
                 continue
+            if snap is None:
+                snap = self.snapshot()
             rot = so3_exp(omega)
             if v_view is not None:
-                j_l = so3_left_jacobian(omega)
-                v_view[mob_i, 3:6] = j_l @ v_view[mob_i, 3:6]
+                v_view[mob_i, 3:6] = so3_left_jacobian(omega) @ v_view[mob_i, 3:6]
             self._rel_ref[mob_i + 1] = self._rel_ref[mob_i + 1] @ rot.T
             self._centroids[mob_i + 1] = self._centroids[mob_i + 1] + q_view[mob_i, :3]
-            q_view[mob_i, :3] = 0.0
-            q_view[mob_i, 3:6] = 0.0
-            recentered = True
-        return recentered
+            q_view[mob_i, :] = 0.0
+        return snap
 
 
 __all__ = [

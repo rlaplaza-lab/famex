@@ -18,14 +18,15 @@ from famex.analysis.physics_constants import (
     ADAPTIVE_FD_DELTA_RANGE,
     DEFAULT_ADAPTIVE_FD_MAX_ITER,
     DEFAULT_FD_HESSIAN_DELTA,
+    DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
     DEFAULT_TARGET_FORCE_NOISE,
     ENERGY_FD_MAX_ATOMS,
     RICHARDSON_DELTA_RTOL,
 )
 from famex.analysis.symmetry import (
-    analyze_symmetry_for_fd,
+    build_symmetry_displacement_set,
+    evaluate_symmetry_reduced_hessian,
     finalize_assembled_hessian,
-    try_symmetry_reduced_fd_hessian,
     unwrap_symmetry_calculator,
 )
 from famex.analysis.utils import (
@@ -33,12 +34,12 @@ from famex.analysis.utils import (
     CalculatorProtocol,
     CopyableCalculator,
     displaced_atoms,
-    evaluate_batch_forces,
     unconstrained_atoms_copy,
     validate_adaptive_delta_params,
     validate_indices,
 )
 from famex.core.exceptions import CALCULATION_ERRORS
+from famex.optimizers.batched_opt import BatchedMLIPEvaluator
 from famex.potentials.torchsim_batch import check_calculator_batch_support
 from famex.utils.hessian_ops import max_hessian_asymmetry
 from famex.utils.logging import get_famex_logger
@@ -139,6 +140,7 @@ class HessianCalculator:
         max_iterations: int = DEFAULT_ADAPTIVE_FD_MAX_ITER,
         n_workers: int | None = None,
         _skip_delta_check: bool = False,
+        _finalize: bool = True,
     ) -> None:
         require_non_empty_molecular_atoms(atoms, "HessianCalculator")
         delta = require_positive_float("delta", delta)
@@ -167,9 +169,9 @@ class HessianCalculator:
         self._raw_calculator: Any | None = None
         self.last_raw_asymmetry: float | None = None
         self.last_estimated_noise: float | None = None
-        self._last_raw_hessian: NDArray[np.float64] | None = None
         self._reference_forces: np.ndarray | None = None
         self.max_retries = _DEFAULT_FD_MAX_RETRIES
+        self._finalize = bool(_finalize)
 
         if not adaptive_delta and not _skip_delta_check:
             if len(self.indices) > 1:
@@ -213,11 +215,32 @@ class HessianCalculator:
         elif delta2 is not None:
             logger.warning("delta2 provided but richardson=False. delta2 will be ignored.")
 
+    def _finalize_raw_hessian(
+        self,
+        raw_h: NDArray[np.float64],
+        *,
+        fine_h: NDArray[np.float64] | None = None,
+        ratio: float | None = None,
+        estimated_noise: float | None = None,
+    ) -> NDArray[np.float64]:
+        if fine_h is not None:
+            if ratio is None:
+                raise ValueError("ratio is required when fine_h is provided")
+            raw_h, err = _richardson_extrapolate(raw_h, fine_h, ratio, self._stencil_order)
+            self.last_estimated_noise = rms_error(err)
+        elif estimated_noise is not None:
+            self.last_estimated_noise = estimated_noise
+        self.last_raw_asymmetry = max_hessian_asymmetry(raw_h)
+        if not self._finalize:
+            return raw_h
+        return finalize_assembled_hessian(
+            self.atoms, raw_h, calculator=self.calculator, indices=self.indices
+        )
+
     def calculate_numerical_hessian(self, *, allow_batch: bool = True) -> np.ndarray:
         """Calculate the symmetrized Cartesian Hessian matrix using finite differences."""
         self.last_raw_asymmetry = None
         self.last_estimated_noise = None
-        self._last_raw_hessian = None
         if not self.adaptive_delta:
             if allow_batch and check_calculator_batch_support(
                 unwrap_symmetry_calculator(self.calculator)
@@ -247,7 +270,11 @@ class HessianCalculator:
         batch_inputs = (
             [unconstrained_atoms_copy(self.atoms), *displaced] if zero_weight != 0.0 else displaced
         )
-        forces_all = evaluate_batch_forces(batch_inputs, raw_calculator)
+        forces_all = BatchedMLIPEvaluator(
+            raw_calculator,
+            allow_batch=True,
+            chunk_size=DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
+        ).evaluate_forces(batch_inputs)
         selected = np.asarray(self.indices, dtype=np.intp)
         if zero_weight != 0.0:
             forces_ref: NDArray[np.float64] | None = forces_all[0][selected].ravel()
@@ -286,29 +313,21 @@ class HessianCalculator:
 
         if self.method == "central":
             sym_hessian = self._try_symmetry_reduced_hessian(
-                batch=True, richardson=use_richardson, label="Symmetry-reduced batch FD Hessian"
+                batch=True,
+                richardson=use_richardson,
+                label="Symmetry-reduced batch FD Hessian",
             )
             if sym_hessian is not None:
                 return sym_hessian
 
+        coarse = self._batch_stencil_raw_hessian(self.delta, raw_calculator)
         if use_richardson:
             if self.delta2 is None:
                 raise RuntimeError("Richardson delta2 not set. Cannot perform extrapolation.")
             d2 = float(self.delta2)
-            coarse = self._batch_stencil_raw_hessian(self.delta, raw_calculator)
             fine = self._batch_stencil_raw_hessian(d2, raw_calculator)
-            hessian, err = _richardson_extrapolate(
-                coarse, fine, self.delta / d2, self._stencil_order
-            )
-            self.last_estimated_noise = rms_error(err)
-        else:
-            hessian = self._batch_stencil_raw_hessian(self.delta, raw_calculator)
-
-        self._last_raw_hessian = hessian
-        self.last_raw_asymmetry = max_hessian_asymmetry(hessian)
-        return finalize_assembled_hessian(
-            self.atoms, hessian, calculator=self.calculator, indices=self.indices
-        )
+            return self._finalize_raw_hessian(coarse, fine_h=fine, ratio=self.delta / d2)
+        return self._finalize_raw_hessian(coarse)
 
     def _compute_derivative_at_delta(
         self,
@@ -409,57 +428,29 @@ class HessianCalculator:
         richardson: bool = False,
         label: str = "Symmetry-reduced FD Hessian via libmolsymm",
     ) -> np.ndarray | None:
-        analyzed = analyze_symmetry_for_fd(
-            self.atoms, calculator=self.calculator, indices=list(self.indices)
+        disp_coarse = build_symmetry_displacement_set(
+            self.atoms, delta=self.delta, calculator=self.calculator, indices=list(self.indices)
         )
-        if analyzed is None:
+        if disp_coarse is None:
             return None
-        result = try_symmetry_reduced_fd_hessian(
-            self.atoms,
-            delta=self.delta,
-            calculator=self.calculator,
-            indices=list(self.indices),
-            batch=batch,
-            label=label,
-            finalize=False,
-            analyzed=analyzed,
+        logger.info("%s: %d unique ± displacements", label, int(disp_coarse.n))
+        h_coarse_raw = evaluate_symmetry_reduced_hessian(
+            self.atoms, disp_coarse, calculator=self.calculator, batch=batch, finalize=False
         )
-        if result is None:
-            return None
-        h_coarse_raw, asym_coarse = result
         if not richardson:
-            self._last_raw_hessian = h_coarse_raw
-            self.last_raw_asymmetry = asym_coarse
-            return finalize_assembled_hessian(
-                self.atoms, h_coarse_raw, calculator=self.calculator, indices=self.indices
-            )
+            return self._finalize_raw_hessian(h_coarse_raw)
 
         if self.delta2 is None:
             raise RuntimeError("Richardson delta2 not set. Cannot perform extrapolation.")
         d2 = float(self.delta2)
-        result_fine = try_symmetry_reduced_fd_hessian(
-            self.atoms,
-            delta=d2,
-            calculator=self.calculator,
-            indices=list(self.indices),
-            batch=batch,
-            label=label,
-            finalize=False,
-            analyzed=analyzed,
-        )
-        if result_fine is None:
+        disp_fine = disp_coarse.at_step(d2)
+        if disp_fine is None:
             return None
-        h_fine_raw, _ = result_fine
-        ratio = self.delta / d2
-        extrapolated_raw, err = _richardson_extrapolate(
-            h_coarse_raw, h_fine_raw, ratio, self._stencil_order
+        logger.info("%s: %d unique ± displacements", label, int(disp_fine.n))
+        h_fine_raw = evaluate_symmetry_reduced_hessian(
+            self.atoms, disp_fine, calculator=self.calculator, batch=batch, finalize=False
         )
-        self._last_raw_hessian = extrapolated_raw
-        self.last_estimated_noise = rms_error(err)
-        self.last_raw_asymmetry = max_hessian_asymmetry(extrapolated_raw)
-        return finalize_assembled_hessian(
-            self.atoms, extrapolated_raw, calculator=self.calculator, indices=self.indices
-        )
+        return self._finalize_raw_hessian(h_coarse_raw, fine_h=h_fine_raw, ratio=self.delta / d2)
 
     def _resolved_raw_calculator(self) -> Any:
         return (
@@ -541,7 +532,6 @@ class HessianCalculator:
             verbose=self.verbose,
             allow_batch=allow_batch,
         )
-        self.last_estimated_noise = float(res.noise)
         if self.richardson:
             self.delta = float(res.delta)
             self.delta2 = float(res.half_delta)
@@ -551,21 +541,14 @@ class HessianCalculator:
                 self.delta2,
                 res.noise,
             )
-            order = self._stencil_order
-            ratio = res.delta / res.half_delta
-            extrapolated_raw, _ = _richardson_extrapolate(
-                res.raw_hessian, res.raw_hessian_half, ratio, order
-            )
-            self._last_raw_hessian = extrapolated_raw
-            self.last_raw_asymmetry = max_hessian_asymmetry(extrapolated_raw)
-            return finalize_assembled_hessian(
-                self.atoms, extrapolated_raw, calculator=self.calculator, indices=self.indices
+            return self._finalize_raw_hessian(
+                res.raw_hessian,
+                fine_h=res.raw_hessian_half,
+                ratio=res.delta / res.half_delta,
             )
         self.delta = float(res.half_delta)
         logger.info("Adaptive delta selected: %.4f Å (noise %.2e eV/Å²)", self.delta, res.noise)
-        self._last_raw_hessian = res.raw_hessian_half
-        self.last_raw_asymmetry = res.asymmetry_half
-        return res.hessian_half
+        return self._finalize_raw_hessian(res.raw_hessian_half, estimated_noise=float(res.noise))
 
     def _compute_hessian_column(
         self, j: int, forces_ref: np.ndarray | None
@@ -658,13 +641,12 @@ class HessianCalculator:
             self._in_parallel_execution = None
             self._worker_local = None
 
-        if self.richardson and n_coords > 0:
-            self.last_estimated_noise = float(np.sqrt(richardson_sq_sum / (n_coords * n_coords)))
-        self._last_raw_hessian = hessian
-        self.last_raw_asymmetry = max_hessian_asymmetry(hessian)
-        symmetrized = finalize_assembled_hessian(
-            self.atoms, hessian, calculator=self.calculator, indices=self.indices
+        est_noise = (
+            float(np.sqrt(richardson_sq_sum / (n_coords * n_coords)))
+            if (self.richardson and n_coords > 0)
+            else None
         )
+        symmetrized = self._finalize_raw_hessian(hessian, estimated_noise=est_noise)
         logger.info(
             "Hessian calculation completed in %.2f seconds", time.perf_counter() - start_time
         )

@@ -15,6 +15,7 @@ from ase import Atoms
 
 from famex.embed.bounds import expand_ez_lookup
 from famex.embed.cleanup import (
+    accumulate_pair_flat_bottom,
     build_chiral_arrays,
     chiral_volume_energy,
     topo_distance_matrix,
@@ -29,7 +30,6 @@ from famex.optimizers.batched_opt import (
     BatchEvalFn,
     atoms_batch_from_coords,
 )
-from famex.utils.kabsch import AXIS_NORM_TOL
 from famex.utils.validation import bond_key
 
 _DEFAULT_BOND_K = 15.0  # eV / Å^2
@@ -68,45 +68,6 @@ METAL_ATOMIC_NUMBERS: frozenset[int] = frozenset(
 )
 _IS_METAL_Z = np.zeros(119, dtype=bool)
 _IS_METAL_Z[list(METAL_ATOMIC_NUMBERS)] = True
-
-
-def accumulate_pair_flat_bottom(
-    pos: np.ndarray,
-    idx_i: np.ndarray,
-    idx_j: np.ndarray,
-    r_lo: np.ndarray | None,
-    r_hi: np.ndarray | None,
-    k: float,
-    grad: np.ndarray,
-) -> float:
-    """Accumulate pairwise harmonic/flat-bottom/one-sided wall energy and gradient in-place.
-
-    Pass ``r_lo == r_hi`` for a harmonic spring, ``r_lo < r_hi`` for a flat-bottom
-    well, ``r_hi=None`` for a lower repulsive wall, or ``r_lo=None`` for an upper wall.
-    """
-    if idx_i.size == 0 or k <= 0.0:
-        return 0.0
-    vec = pos[idx_j] - pos[idx_i]
-    dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
-    diff = np.zeros_like(dist)
-    if r_lo is not None:
-        diff += np.minimum(0.0, dist - r_lo)
-    if r_hi is not None:
-        diff += np.maximum(0.0, dist - r_hi)
-    active = diff != 0.0
-    if not np.any(active):
-        return 0.0
-
-    vec_a, dist_a, diff_a = vec[active], dist[active], diff[active]
-    tiny = dist_a < AXIS_NORM_TOL
-    dist_use = np.where(tiny, AXIS_NORM_TOL, dist_a)
-    hat = np.zeros_like(vec_a)
-    hat[~tiny] = vec_a[~tiny] / dist_use[~tiny, None]
-    hat[tiny, 0] = 1.0
-    pair_grad = (k * diff_a)[:, None] * hat
-    np.add.at(grad, idx_j[active], pair_grad)
-    np.add.at(grad, idx_i[active], -pair_grad)
-    return 0.5 * k * float(np.sum(diff_a * diff_a))
 
 
 def _build_ez_arrays(

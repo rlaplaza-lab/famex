@@ -8,11 +8,19 @@ from famex.utils.validation import lazy_module_getattr
 
 if TYPE_CHECKING:
     from famex.dock.rigid_dock import (
-        DockResult,
-        RigidDockConfig,
-        dock_complex_mlip,
-        dock_reaction_endpoints_mlip,
-        dock_reaction_mlip,
+        DockResult as DockResult,
+    )
+    from famex.dock.rigid_dock import (
+        RigidDockConfig as RigidDockConfig,
+    )
+    from famex.dock.rigid_dock import (
+        dock_complex_mlip as dock_complex_mlip,
+    )
+    from famex.dock.rigid_dock import (
+        dock_reaction_endpoints_mlip as dock_reaction_endpoints_mlip,
+    )
+    from famex.dock.rigid_dock import (
+        dock_reaction_mlip as dock_reaction_mlip,
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -23,13 +31,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "dock_reaction_mlip": ("famex.dock.rigid_dock", "dock_reaction_mlip"),
 }
 
-__all__ = [
-    "DockResult",
-    "RigidDockConfig",
-    "dock_complex_mlip",
-    "dock_reaction_endpoints_mlip",
-    "dock_reaction_mlip",
-]
+__all__ = sorted(_LAZY_EXPORTS)  # noqa: PLE0605
 
 
 def __getattr__(name: str) -> Any:

@@ -9,12 +9,10 @@ from typing import Any
 import numpy as np
 
 from famex.interpolation.band_fire import (
-    FIREBandStepper,
     compute_neb_forces,
-    flatten_band_positions,
     normalize_flat_tangent,
+    prepare_band_fire_params,
     run_interior_fire_relaxation,
-    unflatten_band_positions,
 )
 from famex.optimizers.constants import (
     DEFAULT_IDPP_FMAX,
@@ -52,22 +50,6 @@ def _pairwise_diffs_and_dists(coords: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return diffs, np.linalg.norm(diffs, axis=2)
 
 
-def _validate_endpoints(
-    start_coords: np.ndarray,
-    end_coords: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    start = np.asarray(start_coords, dtype=float)
-    end = np.asarray(end_coords, dtype=float)
-    if start.ndim != 2 or end.ndim != 2 or start.shape != end.shape:
-        raise ValueError(
-            "start_coords and end_coords must be 2D arrays with matching shapes, "
-            f"got {start.shape} and {end.shape}"
-        )
-    if not (np.all(np.isfinite(start)) and np.all(np.isfinite(end))):
-        raise ValueError("start_coords and end_coords must contain finite numbers")
-    return start, end
-
-
 def _validate_frozen_mask(
     frozen_mask: np.ndarray | None,
     shape: tuple[int, ...],
@@ -81,6 +63,31 @@ def _validate_frozen_mask(
             f"got dtype={mask.dtype}, shape={mask.shape}"
         )
     return mask
+
+
+def _prepare_linear_path(
+    start_coords: np.ndarray,
+    end_coords: np.ndarray,
+    npoints: int,
+    frozen_mask: np.ndarray | None,
+) -> tuple[list[np.ndarray], np.ndarray | None]:
+    """Validate endpoints, ``npoints``, and ``frozen_mask``, returning linear path and mask."""
+    npoints = require_int_at_least("npoints", npoints, 2)
+    start = np.asarray(start_coords, dtype=float)
+    end = np.asarray(end_coords, dtype=float)
+    if start.ndim != 2 or end.ndim != 2 or start.shape != end.shape:
+        raise ValueError(
+            "start_coords and end_coords must be 2D arrays with matching shapes, "
+            f"got {start.shape} and {end.shape}"
+        )
+    if not (np.all(np.isfinite(start)) and np.all(np.isfinite(end))):
+        raise ValueError("start_coords and end_coords must contain finite numbers")
+    mask = _validate_frozen_mask(frozen_mask, start.shape)
+    path = [
+        np.asarray((1.0 - i / (npoints - 1)) * start + (i / (npoints - 1)) * end, dtype=float)
+        for i in range(npoints)
+    ]
+    return path, mask
 
 
 def _break_collinear_symmetry(
@@ -119,36 +126,6 @@ def _break_collinear_symmetry(
     return True
 
 
-def _linear_path(start: np.ndarray, end: np.ndarray, npoints: int) -> list[np.ndarray]:
-    return [
-        np.asarray((1.0 - i / (npoints - 1)) * start + (i / (npoints - 1)) * end, dtype=float)
-        for i in range(npoints)
-    ]
-
-
-def _init_distance_interpolation(
-    start_coords: np.ndarray,
-    end_coords: np.ndarray,
-    npoints: int,
-    frozen_mask: np.ndarray | None,
-) -> tuple[list[np.ndarray], list[np.ndarray] | None, np.ndarray, np.ndarray | None]:
-    """Build initial linear path and pairwise target distance matrices (None if trivial)."""
-    npoints = require_int_at_least("npoints", npoints, 2)
-    start, end = _validate_endpoints(start_coords, end_coords)
-    validated_mask = _validate_frozen_mask(frozen_mask, start.shape)
-    path = _linear_path(start, end, npoints)
-    if (
-        npoints == 2
-        or start.shape[0] < 2
-        or (validated_mask is not None and bool(np.all(validated_mask)))
-    ):
-        return path, None, end, validated_mask
-    d1 = _pairwise_diffs_and_dists(start)[1]
-    d2 = _pairwise_diffs_and_dists(end)[1]
-    targets = [(1.0 - (i / (npoints - 1))) * d1 + (i / (npoints - 1)) * d2 for i in range(npoints)]
-    return path, targets, end, validated_mask
-
-
 class InterpolationStrategy(ABC):
     """Base class for interpolation strategies."""
 
@@ -175,22 +152,11 @@ class LinearInterpolation(InterpolationStrategy):
         *,
         frozen_mask: np.ndarray | None = None,
     ) -> list[np.ndarray]:
-        npoints = require_int_at_least("npoints", npoints, 2)
-        start, end = _validate_endpoints(start_coords, end_coords)
-        _validate_frozen_mask(frozen_mask, start.shape)
-        return _linear_path(start, end, npoints)
+        return _prepare_linear_path(start_coords, end_coords, npoints, frozen_mask)[0]
 
 
-class GeodesicInterpolation(InterpolationStrategy):
-    """Geodesic-like short-range distance-preserving coordinate interpolation.
-
-    Attributes
-    ----------
-    last_converged : bool or None
-        ``True`` if all interior images converged during the last
-        :meth:`interpolate` call, ``False`` if any image hit the iteration
-        limit, or ``None`` before the first call.
-    """
+class _DistanceInterpolation(InterpolationStrategy):
+    """Shared initialization and convergence tracking for distance-preserving interpolators."""
 
     def __init__(self) -> None:
         self.last_converged: bool | None = None
@@ -204,39 +170,66 @@ class GeodesicInterpolation(InterpolationStrategy):
         frozen_mask: np.ndarray | None = None,
     ) -> list[np.ndarray]:
         self.last_converged = None
-        path, targets, end, mask = _init_distance_interpolation(
-            start_coords, end_coords, npoints, frozen_mask
-        )
-        if targets is None:
+        path, mask = _prepare_linear_path(start_coords, end_coords, npoints, frozen_mask)
+        if len(path) == 2 or path[0].shape[0] < 2 or (mask is not None and bool(np.all(mask))):
             self.last_converged = True
             return path
-        seeded_path = [c.copy() for c in path]
-        perturbed = _break_collinear_symmetry(seeded_path, targets, frozen_mask=mask)
+        d1 = _pairwise_diffs_and_dists(path[0])[1]
+        d2 = _pairwise_diffs_and_dists(path[-1])[1]
+        last = len(path) - 1
+        targets = [(1.0 - (i / last)) * d1 + (i / last) * d2 for i in range(len(path))]
+        perturbed = _break_collinear_symmetry(path, targets, frozen_mask=mask)
+        self.last_converged = self._refine_path(
+            path, targets, frozen_mask=mask, perturbed=perturbed
+        )
+        return path
 
+    @abstractmethod
+    def _refine_path(
+        self,
+        path: list[np.ndarray],
+        targets: list[np.ndarray],
+        *,
+        frozen_mask: np.ndarray | None,
+        perturbed: bool,
+    ) -> bool:
+        """Refine interior frames of ``path`` in-place and return convergence flag."""
+
+
+class GeodesicInterpolation(_DistanceInterpolation):
+    """Geodesic-like short-range distance-preserving coordinate interpolation."""
+
+    def _refine_path(
+        self,
+        path: list[np.ndarray],
+        targets: list[np.ndarray],
+        *,
+        frozen_mask: np.ndarray | None,
+        perturbed: bool,
+    ) -> bool:
+        npoints = len(path)
+        seeded_path = list(path)
+        end = path[-1]
         all_converged = True
         for i in range(1, npoints - 1):
             step_frac = 1.0 / (npoints - i)
             continuation_seed = (1.0 - step_frac) * path[i - 1] + step_frac * end
             if perturbed:
-                sym_delta = seeded_path[i] - (
-                    (1.0 - step_frac) * seeded_path[i - 1] + step_frac * end
+                continuation_seed = continuation_seed + (
+                    seeded_path[i] - ((1.0 - step_frac) * seeded_path[i - 1] + step_frac * end)
                 )
-                continuation_seed = continuation_seed + sym_delta
-            refined, image_converged = self._refine_coordinates(
-                _separate_overlapping_atoms(continuation_seed, seed=i, frozen_mask=mask),
+            path[i], image_converged = self._refine_coordinates(
+                _separate_overlapping_atoms(continuation_seed, seed=i, frozen_mask=frozen_mask),
                 targets[i],
-                frozen_mask=mask,
+                frozen_mask=frozen_mask,
             )
-            path[i] = refined
-            if not image_converged:
-                all_converged = False
-        self.last_converged = all_converged
+            all_converged = all_converged and image_converged
         if not all_converged:
             logger.warning(
                 "Geodesic interpolation did not converge within %d iterations for one or more images.",
                 _GEODESIC_MAX_ITER,
             )
-        return path
+        return all_converged
 
     def _refine_coordinates(
         self,
@@ -341,12 +334,8 @@ def idpp_energy_and_forces(
     return energy, np.asarray(forces, dtype=float)
 
 
-class IDPPInterpolation(InterpolationStrategy):
-    """Image-Dependent Pair Potential (Smidstrup / ASE IDPP).
-
-    Sets ``last_converged`` after each ``interpolate()`` call (``None`` before
-    running or if an error interrupts interpolation).
-    """
+class IDPPInterpolation(_DistanceInterpolation):
+    """Image-Dependent Pair Potential (Smidstrup / ASE IDPP)."""
 
     def __init__(
         self,
@@ -355,34 +344,25 @@ class IDPPInterpolation(InterpolationStrategy):
         steps: int = DEFAULT_IDPP_STEPS,
         spring_constant: float = DEFAULT_IDPP_SPRING_CONSTANT,
     ) -> None:
+        super().__init__()
         self.fmax = require_positive_float("fmax", fmax)
         self.steps = require_int_at_least("steps", steps, 0)
         self.spring_constant = require_non_negative_float("spring_constant", spring_constant)
-        self.last_converged: bool | None = None
 
-    def interpolate(
+    def _refine_path(
         self,
-        start_coords: np.ndarray,
-        end_coords: np.ndarray,
-        npoints: int,
+        path: list[np.ndarray],
+        targets: list[np.ndarray],
         *,
-        frozen_mask: np.ndarray | None = None,
-    ) -> list[np.ndarray]:
-        self.last_converged = None
-        path, targets, _end, mask = _init_distance_interpolation(
-            start_coords, end_coords, npoints, frozen_mask
-        )
-        if targets is None:
-            self.last_converged = True
-            return path
-
-        _break_collinear_symmetry(path, targets, frozen_mask=mask)
-        for idx in range(1, npoints - 1):
+        frozen_mask: np.ndarray | None,
+        perturbed: bool,
+    ) -> bool:
+        del perturbed
+        for idx in range(1, len(path) - 1):
             path[idx] = _separate_overlapping_atoms(
-                path[idx], seed=_IDPP_SEED_OFFSET + idx, frozen_mask=mask
+                path[idx], seed=_IDPP_SEED_OFFSET + idx, frozen_mask=frozen_mask
             )
-        self.last_converged = self._relax_path(path, targets, frozen_mask=mask)
-        return path
+        return self._relax_path(path, targets, frozen_mask=frozen_mask)
 
     def _relax_path(
         self,
@@ -393,7 +373,6 @@ class IDPPInterpolation(InterpolationStrategy):
     ) -> bool:
         npoints = len(path)
         natoms, ndim = path[0].shape
-        fire = FIREBandStepper(ndim=ndim)
         zero_forces = np.zeros((natoms, ndim), dtype=float)
 
         def _project_idpp_tangent(_idx: int, tau: np.ndarray) -> np.ndarray:
@@ -438,17 +417,17 @@ class IDPPInterpolation(InterpolationStrategy):
             )
             return list(neb_forces[1:-1])
 
-        def _apply_interior(new_flat: np.ndarray) -> None:
+        def _apply_interior(positions: list[np.ndarray]) -> None:
             step_counter[0] += 1
-            path[1:-1] = unflatten_band_positions(new_flat, npoints - 2, (natoms, ndim))
+            path[1:-1] = positions
 
         converged = run_interior_fire_relaxation(
-            fire,
             fmax=self.fmax,
             max_steps=self.steps,
             interior_forces=_interior_forces,
-            interior_positions_flat=lambda: flatten_band_positions(path[1:-1]),
-            apply_interior_positions_flat=_apply_interior,
+            interior_positions=lambda: path[1:-1],
+            apply_interior_positions=_apply_interior,
+            fire_params=prepare_band_fire_params(ndim=ndim),
         )
         if not converged and self.steps > 0:
             logger.warning(

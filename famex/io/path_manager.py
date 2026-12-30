@@ -185,22 +185,14 @@ class PathManager:
             unwrap_symmetry_calculator,
         )
 
+        def _calc_key(calc: Any) -> tuple[Any, Any]:
+            return (unwrap_symmetry_calculator(calc), molecular_symmetry_from_calculator(calc))
+
         calculator = structures[0].calc
         if calculator is None:
             return None
-        base_key = (
-            unwrap_symmetry_calculator(calculator),
-            molecular_symmetry_from_calculator(calculator),
-        )
-        if not all(
-            a.calc is not None
-            and (
-                unwrap_symmetry_calculator(a.calc),
-                molecular_symmetry_from_calculator(a.calc),
-            )
-            == base_key
-            for a in structures
-        ):
+        base_key = _calc_key(calculator)
+        if not all(a.calc is not None and _calc_key(a.calc) == base_key for a in structures):
             return None
         batch_entries = evaluate_atoms_batch_properties(
             structures, calculator, properties=("energy",)
@@ -210,25 +202,71 @@ class PathManager:
         return [float(item["energy"]) for item in batch_entries]
 
     @staticmethod
+    def _eval_energies(
+        structures: Sequence[Atoms],
+        *,
+        use_cache: bool,
+        strict: bool,
+        image_label: str = "path",
+    ) -> list[float | None]:
+        """Evaluate potential energies, with optional cache lookup and batched inference."""
+        energies: list[float | None] = [None] * len(structures)
+        pending: list[int] = []
+        if use_cache:
+            for i, atoms in enumerate(structures):
+                val = (
+                    cached_calculator_energy(atoms)
+                    if atoms.calc is not None
+                    else cached_atoms_energy(atoms)
+                )
+                if val is not None:
+                    energies[i] = val
+                elif atoms.calc is not None:
+                    pending.append(i)
+                else:
+                    logger.debug("Energy unavailable for structure %s", i + 1)
+        else:
+            pending = list(range(len(structures)))
+
+        if not pending:
+            return energies
+
+        batched = PathManager._try_batch_energies([structures[i] for i in pending])
+        if batched is not None:
+            for idx, energy in zip(pending, batched, strict=True):
+                energies[idx] = energy if (strict or np.isfinite(energy)) else None
+            return energies
+
+        for idx in pending:
+            atoms = structures[idx]
+            try:
+                energy = float(atoms.get_potential_energy())
+                energies[idx] = energy if (strict or np.isfinite(energy)) else None
+                continue
+            except CALCULATION_ERRORS as exc:
+                if strict:
+                    raise RuntimeError(
+                        f"Failed to evaluate energy for {image_label} image {idx}"
+                    ) from exc
+            val = cached_atoms_energy(atoms)
+            if val is not None:
+                energies[idx] = val
+            else:
+                logger.debug("Energy unavailable for structure %s", idx + 1)
+        return energies
+
+    @staticmethod
     def path_energies(path: Sequence[Atoms], *, image_label: str = "path") -> list[float]:
         """Evaluate potential energies along ``path``, using batched inference when supported."""
         path_list = list(path)
         if not path_list:
             raise RuntimeError("Path is empty; cannot select extrema")
-
-        batched = PathManager._try_batch_energies(path_list)
-        if batched is not None:
-            return batched
-
-        energies: list[float] = []
-        for index, atoms in enumerate(path_list):
-            try:
-                energies.append(float(atoms.get_potential_energy()))
-            except CALCULATION_ERRORS as exc:
-                raise RuntimeError(
-                    f"Failed to evaluate energy for {image_label} image {index}"
-                ) from exc
-        return energies
+        return cast(
+            list[float],
+            PathManager._eval_energies(
+                path_list, use_cache=False, strict=True, image_label=image_label
+            ),
+        )
 
     @staticmethod
     def rank_ts_candidate_indices(energies: Sequence[float]) -> list[tuple[int, float]]:
@@ -283,51 +321,6 @@ class PathManager:
         return kabsch_rmsd(p1, p2)
 
     @staticmethod
-    def _cached_or_eval_energies(structures: list[Atoms]) -> list[float | None]:
-        """Resolve energies using valid cached values first, batch-evaluating only missing ones."""
-        energies: list[float | None] = [None] * len(structures)
-        missing_calc_indices: list[int] = []
-
-        for i, atoms in enumerate(structures):
-            if atoms.calc is not None:
-                cached_calc = cached_calculator_energy(atoms)
-                if cached_calc is not None:
-                    energies[i] = cached_calc
-                else:
-                    missing_calc_indices.append(i)
-            else:
-                val = cached_atoms_energy(atoms)
-                if val is not None:
-                    energies[i] = val
-                else:
-                    logger.debug("Energy unavailable for structure %s", i + 1)
-
-        if not missing_calc_indices:
-            return energies
-
-        missing_structures = [structures[i] for i in missing_calc_indices]
-        batched = PathManager._try_batch_energies(missing_structures)
-        if batched is not None:
-            for idx, energy in zip(missing_calc_indices, batched, strict=True):
-                energies[idx] = energy if np.isfinite(energy) else None
-            return energies
-
-        for idx in missing_calc_indices:
-            atoms = structures[idx]
-            try:
-                energy = float(atoms.get_potential_energy())
-                energies[idx] = energy if np.isfinite(energy) else None
-                continue
-            except CALCULATION_ERRORS:
-                pass
-            val = cached_atoms_energy(atoms)
-            if val is not None:
-                energies[idx] = val
-            else:
-                logger.debug("Energy unavailable for structure %s", idx + 1)
-        return energies
-
-    @staticmethod
     def filter_redundant_structures(
         structures: list[Atoms],
         input_structures: list[Atoms] | None = None,
@@ -345,7 +338,7 @@ class PathManager:
         removed_indices: list[int] = []
         warning_messages: list[str] = []
 
-        energies = PathManager._cached_or_eval_energies(structures)
+        energies = PathManager._eval_energies(structures, use_cache=True, strict=False)
         struct_nums = [a.get_atomic_numbers() for a in structures]
         struct_pos = [a.get_positions() for a in structures]
 
@@ -462,12 +455,9 @@ class PathManager:
             sync_atoms_charge_spin(
                 struct, charge, spin, charge_present=charge_present, spin_present=spin_present
             )
-            if use_manager_symmetry:
-                explorer._create_and_attach_calculator(struct, needs_hessian=needs_hessian)
-            else:
-                explorer._create_and_attach_calculator(
-                    struct, needs_hessian=needs_hessian, use_manager_symmetry=False
-                )
+            explorer._create_and_attach_calculator(
+                struct, needs_hessian=needs_hessian, use_manager_symmetry=use_manager_symmetry
+            )
         PathManager._anchor_managed_constraints(explorer, struct_list)
         return struct_list[0].calc
 

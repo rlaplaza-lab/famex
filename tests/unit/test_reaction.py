@@ -17,26 +17,44 @@ from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.io.geometry import Geometry
 from famex.io.reaction import (
     concatenate_fragments,
+    covalent_radius_for_z,
+    forbid_multi_arg_reaction_smiles,
+    formula,
+    fragment_vdw_gap,
+    get_atom_map,
     get_bonds,
+    is_reaction_smiles,
     load_complex,
+    load_reaction_endpoints,
+    load_structure_or_smiles,
+    normalize_bonds,
+    perceive_bonds,
+    split_fragment_token,
+    split_reaction_smiles,
 )
-from famex.io.reaction_align import align_endpoints
+from famex.io.reaction_align import (
+    align_endpoints,
+    dock_fragments,
+    normalize_dock_mode,
+    order_fragments_largest_first,
+    required_shift_along_direction,
+)
 from famex.io.reaction_mapping import (
+    adjacency_lists,
+    bond_changes,
     connected_components,
     conserved_components,
+    mapping_from_atom_maps,
     permute_atoms,
     solve_mapping,
     subfragment_rmsd,
 )
 from famex.utils.kabsch import kabsch_rmsd
-from tests.helpers import h2_atoms, pairwise_distances, random_proper_rotation
+from tests.helpers import h2_atoms, pairwise_distances, random_proper_rotation, water_simple_atoms
 
 
 def _water(**info: object) -> Atoms:
-    atoms = Atoms(
-        "OHH",
-        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
-    )
+    atoms = water_simple_atoms()
     atoms.info.update(info)
     return atoms
 
@@ -158,24 +176,18 @@ def test_explicit_atom_map_preserves_hydroxyl_after_rotation() -> None:
         product.get_positions() @ _proper_rotation(2).T + np.array([5.0, -3.0, 2.0])
     )
     aligned = align_endpoints([reactant, product])
-    assert aligned[0].info["atom_map"] is not None
     assert aligned[0].info["atom_map"] == aligned[1].info["atom_map"]
     assert {1, 2}.issubset(set(aligned[0].info["atom_map"]))
     symbols = list(aligned[0].get_chemical_symbols())
     o_idx, c_idx = symbols.index("O"), symbols.index("C")
-
-    def h_on_o(bonds: set[tuple[int, int]]) -> list[int]:
-        return [
-            j if i == o_idx else i
-            for i, j in bonds
-            if o_idx in (i, j) and (i if j == o_idx else j) != c_idx
-        ]
-
+    h_on_o = lambda bonds: [  # noqa: E731
+        j if i == o_idx else i
+        for i, j in bonds
+        if o_idx in (i, j) and (i if j == o_idx else j) != c_idx
+    ]
     r_h = h_on_o(set(get_bonds(aligned[0])))
-    assert r_h == h_on_o(set(get_bonds(aligned[1])))
-    assert len(r_h) == 1 and symbols[r_h[0]] == "H"
-    assert aligned[0].info["formed_bonds"] == []
-    assert aligned[0].info["broken_bonds"] == []
+    assert r_h == h_on_o(set(get_bonds(aligned[1]))) and len(r_h) == 1 and symbols[r_h[0]] == "H"
+    assert aligned[0].info["formed_bonds"] == [] and aligned[0].info["broken_bonds"] == []
 
 
 @pytest.mark.parametrize(
@@ -243,19 +255,18 @@ def test_rigid_copy_preserves_pairwise_distances() -> None:
     aligned = align_endpoints([reactant, product])
     assert np.allclose(pairwise_distances(aligned[0].positions), pairwise_distances(before_r))
     assert np.allclose(pairwise_distances(aligned[1].positions), pairwise_distances(before_p))
-    assert aligned[0].info.get("formed_bonds") == []
-    assert aligned[0].info.get("broken_bonds") == []
+    assert aligned[0].info.get("formed_bonds") == [] and aligned[0].info.get("broken_bonds") == []
 
 
 def test_conserved_components_and_subfragment_rmsd() -> None:
     reactant = Atoms(
         "CCHHHH",
         positions=[
-            [0.0, 0.0, 0.0],
-            [1.5, 0.0, 0.0],
-            [-0.3, 0.9, 0.0],
+            [0, 0, 0],
+            [1.5, 0, 0],
+            [-0.3, 0.9, 0],
             [-0.3, -0.5, 0.8],
-            [1.8, 0.9, 0.0],
+            [1.8, 0.9, 0],
             [1.8, -0.5, 0.8],
         ],
     )
@@ -268,10 +279,10 @@ def test_conserved_components_and_subfragment_rmsd() -> None:
     same = Atoms(
         "CCOHHH",
         positions=[
-            [0.0, 0.0, 0.0],
-            [1.52, 0.0, 0.0],
-            [2.10, 1.25, 0.0],
-            [-0.5, 0.9, 0.0],
+            [0, 0, 0],
+            [1.52, 0, 0],
+            [2.1, 1.25, 0],
+            [-0.5, 0.9, 0],
             [-0.5, -0.5, 0.8],
             [2.9, 1.25, 0.4],
         ],
@@ -279,12 +290,11 @@ def test_conserved_components_and_subfragment_rmsd() -> None:
     same.info["bonds"] = [[0, 1], [1, 2], [0, 3], [0, 4], [2, 5]]
     other = same.copy()
     other.set_positions(other.get_positions() @ _proper_rotation(3).T + np.array([1.0, 2.0, -0.5]))
-    identity = list(range(len(same)))
     heavy = [i for i, s in enumerate(same.get_chemical_symbols()) if s != "H"]
     assert (
         abs(
             subfragment_rmsd(
-                identity,
+                list(range(len(same))),
                 get_bonds(same),
                 get_bonds(other),
                 same.get_positions(),
@@ -349,17 +359,9 @@ def test_three_path_frames_are_not_remapped(tmp_path) -> None:
     paths = []
     for shift in (0.0, 1.0, 2.0):
         path = tmp_path / f"frame_{shift}.xyz"
-        ase_write(
-            str(path),
-            Atoms(
-                "OHH",
-                positions=[
-                    [shift, 0.0, 0.0],
-                    [shift + 0.96, 0.0, 0.0],
-                    [shift - 0.24, 0.93, 0.0],
-                ],
-            ),
-        )
+        frame = _water()
+        frame.positions[:, 0] += shift
+        ase_write(str(path), frame)
         paths.append(path)
     loaded = load_path_structures(tuple(str(p) for p in paths))
     assert len(loaded) == 3
@@ -371,7 +373,6 @@ def test_three_path_frames_are_not_remapped(tmp_path) -> None:
 
 def test_complex_assembly_charges_spins_and_bare_string_guards() -> None:
     from famex.core.explorer import Explorer
-    from famex.io.reaction import load_reaction_endpoints
 
     complex_atoms = concatenate_fragments([_water(), _water()], charge=0, spin=1)
     assert len(complex_atoms) == 6 and complex_atoms.info.get("assembled_from_fragments") is True
@@ -448,16 +449,9 @@ def test_bond_perception_vdw_gap_dock_centroid_and_smiles_guards() -> None:
     import errno
     from unittest.mock import patch
 
-    from famex.io.reaction import fragment_vdw_gap, load_structure_or_smiles, perceive_bonds
-    from famex.io.reaction_align import dock_fragments, required_shift_along_direction
     from famex.io.reaction_mapping import (
         _aligned_product_positions_per_component,
         hydrogen_counts,
-    )
-    from famex.io.reaction_smiles import (
-        forbid_multi_arg_reaction_smiles,
-        forbid_reaction_smiles_single_loader,
-        split_reaction_smiles,
     )
 
     bonds = get_bonds(_water())
@@ -534,9 +528,8 @@ def test_bond_perception_vdw_gap_dock_centroid_and_smiles_guards() -> None:
     forbid_multi_arg_reaction_smiles(("C", "O"))
     with pytest.raises(ValueError, match="single string"):
         forbid_multi_arg_reaction_smiles(("C>>O", "extra"))
-    forbid_reaction_smiles_single_loader("CCO")
     with pytest.raises(ValueError, match="reaction SMILES"):
-        forbid_reaction_smiles_single_loader("C>>O")
+        load_structure_or_smiles("C>>O")
     assert split_reaction_smiles("[NH3]->[BH3]") is None
     assert split_reaction_smiles("[NH3]->[BH3]>>N#B") == ("[NH3]->[BH3]", "N#B")
     assert split_reaction_smiles("[NH3].[BH3]>>[NH3]->[BH3]") == ("[NH3].[BH3]", "[NH3]->[BH3]")
@@ -561,22 +554,11 @@ def test_solve_mapping_h_shift_tautomerization_not_blocked_by_hcount() -> None:
         ],
     )
     r.info["bonds"] = [[0, 2], [0, 3], [0, 4], [0, 5], [1, 6], [1, 7]]
-    p = Atoms(
-        "CCOHHHHH",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [4.0, 0.0, 0.0],
-            [1.4, 0.0, 0.0],
-            [-0.5, 0.9, 0.0],
-            [-0.5, -0.9, 0.0],
-            [4.5, 0.0, 0.9],
-            [4.5, 0.9, 0.0],
-            [4.5, -0.9, 0.0],
-        ],
-    )
+    p = r.copy()
+    p.positions[5, 0] = 4.5
     p.info["bonds"] = [[0, 2], [0, 3], [0, 4], [1, 5], [1, 6], [1, 7]]
     mapping = solve_mapping(r, p)
-    assert mapping[0] == 0 and mapping[1] == 1 and mapping[2] == 2
+    assert mapping[:3] == [0, 1, 2]
 
 
 def test_permute_atoms_and_cli_default_charge_override(tmp_path) -> None:
@@ -633,19 +615,8 @@ def test_pre_indexed_degenerate_sn2_preserves_identity_order_by_default() -> Non
         ],
     )
     reactant.info = {"charge": -1, "spin": 1}
-
-    product = Atoms(
-        ["Cl", "C", "Cl", "H", "H", "H"],
-        positions=[
-            [-1.78, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-            [3.20, 0.0, 0.0],
-            [0.36, 1.03, 0.0],
-            [0.36, -0.515, 0.892],
-            [0.36, -0.515, -0.892],
-        ],
-    )
-    product.info = {"charge": -1, "spin": 1}
+    product = reactant.copy()
+    product.positions[:, 0] = [-1.78, 0.0, 3.20, 0.36, 0.36, 0.36]
 
     r_default, p_default = align_endpoints([reactant, product])
     assert p_default.info["endpoint_map"] == [0, 1, 2, 3, 4, 5]
@@ -655,31 +626,26 @@ def test_pre_indexed_degenerate_sn2_preserves_identity_order_by_default() -> Non
 
     # When remap=True is explicitly requested, graph solver finds the 0-bond-change Cl swap
     _r_remap, p_remap = align_endpoints([reactant, product], remap=True)
-    assert p_remap.info["endpoint_map"][0] == 2
-    assert p_remap.info["endpoint_map"][2] == 0
+    assert (p_remap.info["endpoint_map"][0], p_remap.info["endpoint_map"][2]) == (2, 0)
 
 
 def test_substitution_reaction_keeps_molecules_rigid_and_separated() -> None:
-    from famex.io.reaction_align import dock_fragments
-
     reactant = Atoms(
-        ["Cl", "H", "Br"],
-        positions=[[8.0, 2.0, -3.0], [0.0, 0.0, 0.0], [1.42, 0.0, 0.0]],
+        ["Cl", "H", "Br"], positions=[[8.0, 2.0, -3.0], [0.0, 0.0, 0.0], [1.42, 0.0, 0.0]]
     )
-    reactant.info["bonds"] = np.array([[1, 2]], dtype=np.int64)
-    reactant.info["assembled_from_fragments"] = True
-
+    reactant.info.update(
+        {"bonds": np.array([[1, 2]], dtype=np.int64), "assembled_from_fragments": True}
+    )
     product = Atoms(
-        ["Cl", "H", "Br"],
-        positions=[[0.0, 0.0, 0.0], [1.28, 0.0, 0.0], [3.5, 0.0, 0.0]],
+        ["Cl", "H", "Br"], positions=[[0.0, 0.0, 0.0], [1.28, 0.0, 0.0], [3.5, 0.0, 0.0]]
     )
-    product.info["bonds"] = np.array([[0, 1]], dtype=np.int64)
-    product.info["assembled_from_fragments"] = True
+    product.info.update(
+        {"bonds": np.array([[0, 1]], dtype=np.int64), "assembled_from_fragments": True}
+    )
 
     r_aligned, p_aligned = align_endpoints([reactant, product])
     assert r_aligned.get_distance(1, 2) == pytest.approx(1.42, abs=1e-6)
     assert p_aligned.get_distance(0, 1) == pytest.approx(1.28, abs=1e-6)
-    # Cl(0) is docked from ~8.8 Å into a tight pre-reactive contact with H(1).
     assert 1.8 <= r_aligned.get_distance(0, 1) <= 3.0
 
     # Docking a far-apart product onto the aligned reactant pulls Br(2) into a tight contact too.
@@ -694,59 +660,44 @@ class TestMultiFragmentDockingAndAlignEndpoints:
     """Pure-ASE tests for multi-fragment rigid docking and endpoint alignment (no pysmiles needed)."""
 
     def test_dock_fragments_bimolecular_reactive_and_spectator_clearance(self) -> None:
-        from famex.io.reaction_align import (
-            align_endpoints,
-            dock_fragments,
-            required_shift_along_direction,
-        )
-
-        # Reference product: bonded C-C-O-H chain + spectator He (6 atoms, 1 reactive + 1 spectator)
         ref = Atoms(
             "CCOHHH",
             positions=[
-                [0.0, 0.0, 0.0],  # C0
-                [1.50, 0.0, 0.0],  # C1
-                [2.90, 0.0, 0.0],  # O2 (bonded to C1 in product)
-                [3.40, 0.80, 0.0],  # H3 (on O2)
-                [-0.50, 0.90, 0.0],  # H4 (on C0)
-                [0.0, 3.50, 0.0],  # H5 (spectator far away)
+                [0.0, 0.0, 0.0],
+                [1.50, 0.0, 0.0],
+                [2.90, 0.0, 0.0],
+                [3.40, 0.80, 0.0],
+                [-0.50, 0.90, 0.0],
+                [0.0, 3.50, 0.0],
             ],
         )
         ref.info["bonds"] = [[0, 1], [1, 2], [2, 3], [0, 4]]
 
-        # Mobile reactant: C0-C1-H4 fragment, O2-H3 fragment (unbonded to C1, overlapping), H5 spectator
+        # Mobile reactant: O2-H3 and H5 spectator deliberately overlap C0 to force steric clearance.
         mobile = Atoms(
             "CCOHHH",
             positions=[
                 [10.0, 5.0, 0.0],
                 [11.50, 5.0, 0.0],
-                [
-                    10.0,
-                    5.0,
-                    0.0,
-                ],  # deliberately placed right on top of C0 to force steric clearance!
+                [10.0, 5.0, 0.0],
                 [10.50, 5.80, 0.0],
                 [9.50, 5.90, 0.0],
-                [10.0, 5.0, 0.0],  # spectator also overlapping C0!
+                [10.0, 5.0, 0.0],
             ],
         )
-        mobile.info["bonds"] = [[0, 1], [0, 4], [2, 3]]
-        mobile.info["embedder"] = "test"
+        mobile.info.update({"bonds": [[0, 1], [0, 4], [2, 3]], "embedder": "test"})
 
         docked = dock_fragments(mobile, ref)
-        # Centroid matches reference
         np.testing.assert_allclose(
             docked.positions.mean(axis=0), ref.positions.mean(axis=0), atol=1e-10
         )
-        # Intramolecular bond lengths preserved rigidly
         assert docked.get_distance(0, 1) == pytest.approx(1.50, abs=1e-10)
         assert docked.get_distance(2, 3) == pytest.approx(mobile.get_distance(2, 3), abs=1e-10)
-        # Inter-fragment steric clashes resolved (all inter-fragment distances >= 1.45 Å)
         for i in (0, 1, 4):
             for j in (2, 3, 5):
                 assert docked.get_distance(i, j) >= 1.45 - 1e-9
 
-        # Single-atom & zero-atom / mismatch / periodic guards
+        # Empty/mismatch/periodic/zero-dir/3-frame guards + 1-heavy-atom core.
         assert len(dock_fragments(Atoms(), Atoms())) == 0
         with pytest.raises(ValueError, match="index-matched"):
             dock_fragments(Atoms("H"), Atoms("HH"))
@@ -757,34 +708,24 @@ class TestMultiFragmentDockingAndAlignEndpoints:
             dock_fragments(periodic, h2_atoms())
         with pytest.raises(ValueError, match="non-periodic"):
             align_endpoints([periodic, h2_atoms()])
-
-        # Edge cases in required_shift_along_direction
         assert (
             required_shift_along_direction(
                 np.zeros((1, 3)), [0], np.zeros((1, 3)), [1], np.zeros(3), np.ones(2), set()
             )
             == 0.0
         )
-
-        # align_endpoints with len < 2 and 3 dockable structures
         assert len(align_endpoints([ref])) == 1
-        mid = mobile.copy()
-        aligned3 = align_endpoints([mobile, mid, ref])
-        assert len(aligned3) == 3
-        assert aligned3[0].info["formed_bonds"] == [[1, 2]]
+        aligned3 = align_endpoints([mobile, mobile.copy(), ref])
+        assert len(aligned3) == 3 and aligned3[0].info["formed_bonds"] == [[1, 2]]
         assert aligned3[0].info["broken_bonds"] == []
 
-    def test_dock_fragments_1_and_2_heavy_atom_cores(self) -> None:
-        from famex.io.reaction_align import dock_fragments
-
         # 1-heavy-atom core: O-H + H (water formation)
-        ref = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
-        ref.info["bonds"] = [[0, 1], [0, 2]]
-        mob = Atoms("OHH", positions=[[5.0, 5.0, 0.0], [5.0, 5.96, 0.0], [8.0, 8.0, 0.0]])
-        mob.info["bonds"] = [[0, 1]]
-        docked = dock_fragments(mob, ref)
-        assert docked.get_distance(0, 1) == pytest.approx(0.96, abs=1e-10)
-        assert docked.get_distance(0, 2) >= 1.65 - 1e-9
+        ref_w = _water(bonds=[[0, 1], [0, 2]])
+        mob_w = Atoms("OHH", positions=[[5.0, 5.0, 0.0], [5.0, 5.96, 0.0], [8.0, 8.0, 0.0]])
+        mob_w.info["bonds"] = [[0, 1]]
+        docked_w = dock_fragments(mob_w, ref_w)
+        assert docked_w.get_distance(0, 1) == pytest.approx(0.96, abs=1e-10)
+        assert docked_w.get_distance(0, 2) >= 1.65 - 1e-9
 
 
 def test_reaction_mapping_helpers_and_atom_map_edge_cases() -> None:
@@ -861,39 +802,13 @@ def test_reaction_mapping_helpers_and_atom_map_edge_cases() -> None:
 
 
 def test_reaction_regressions_and_public_api_coverage(tmp_path) -> None:
-    """Regressions for #7-#11, #15, #37-#40, #65, #93 across famex.io.reaction*."""
+    """Regressions for reaction alignment, mapping, docking, and public IO helpers."""
     from ase.constraints import FixAtoms
 
     from famex.dock.rigid_dock import dock_reaction_endpoints_mlip
-    from famex.io.reaction import (
-        concatenate_fragments,
-        covalent_radius_for_z,
-        formula,
-        get_atom_map,
-        load_reaction_endpoints,
-        normalize_bonds,
-        perceive_bonds,
-        split_fragment_token,
-    )
-    from famex.io.reaction_align import (
-        align_endpoints,
-        dock_fragments,
-        normalize_dock_mode,
-        order_fragments_largest_first,
-    )
-    from famex.io.reaction_mapping import (
-        adjacency_lists,
-        bond_changes,
-        mapping_from_atom_maps,
-        subfragment_rmsd,
-    )
-    from famex.io.reaction_smiles import (
-        forbid_reaction_smiles_with_product,
-        is_reaction_smiles,
-    )
     from famex.potentials.mock_potential import MockCalculator
 
-    # #7, #8: dock_fragments checks length & element compatibility before empty early return
+    # dock_fragments checks length & element compatibility before empty early return
     with pytest.raises(ValueError, match="index-matched"):
         dock_fragments(Atoms(), Atoms("H"))
     with pytest.raises(ValueError, match="same elements|chemical|element|mismatch"):
@@ -902,7 +817,7 @@ def test_reaction_regressions_and_public_api_coverage(tmp_path) -> None:
             Atoms("NC", positions=[[0, 0, 0], [1.2, 0, 0]]),
         )
 
-    # #9: mapping_from_atom_maps validates formula equality
+    # mapping_from_atom_maps validates formula equality
     with pytest.raises(ValueError, match="formula"):
         mapping_from_atom_maps(
             Atoms("CH4", positions=np.zeros((5, 3))),
@@ -913,92 +828,72 @@ def test_reaction_regressions_and_public_api_coverage(tmp_path) -> None:
             [],
         )
 
-    # #10, #93: concatenate_fragments offsets constraints, preserves matching info, warns on conflicts
-    f1 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    # concatenate_fragments offsets constraints, preserves matching info, drops conflicting/stale keys
+    f1, f2 = h2_atoms(), h2_atoms()
     f1.set_constraint(FixAtoms(indices=[0]))
-    f1.info["bonds"] = [[1, 0], [0, 1]]
-    f1.info["shared_meta"] = "keep"
-    f1.info["tag"] = "A"
-    f1.info["pubchem_cid"] = 783
-    f1.info["potential_energy"] = -1.5
-    f2 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    f1.info.update(
+        {
+            "bonds": [[1, 0], [0, 1]],
+            "shared_meta": "keep",
+            "tag": "A",
+            "pubchem_cid": 783,
+            "potential_energy": -1.5,
+        }
+    )
     f2.set_constraint(FixAtoms(indices=[1]))
-    f2.info["shared_meta"] = "keep"
-    f2.info["tag"] = "B"
-    f2.info["pubchem_cid"] = 783
-    f2.info["potential_energy"] = -1.5
+    f2.info.update(
+        {"shared_meta": "keep", "tag": "B", "pubchem_cid": 783, "potential_energy": -1.5}
+    )
     combined = concatenate_fragments([f1, f2])
-    frozen = sorted(int(i) for c in combined.constraints for i in c.get_indices())
-    assert frozen == [0, 3]
+    assert sorted(int(i) for c in combined.constraints for i in c.get_indices()) == [0, 3]
     assert combined.info["shared_meta"] == "keep"
-    assert "tag" not in combined.info
-    assert "pubchem_cid" not in combined.info
-    assert "potential_energy" not in combined.info
-    single = concatenate_fragments([f1])
-    assert single.info["bonds"] == [[0, 1]]
+    assert not ({"tag", "pubchem_cid", "potential_energy"} & set(combined.info))
+    assert concatenate_fragments([f1]).info["bonds"] == [[0, 1]]
 
-    # #11: non-finite positions raise ValueError instead of returning no bonds
-    nan_atoms = Atoms("C2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]])
+    # Non-finite positions, missing calculator for mlip dock, empty RMSD, flat bonds, empty frag, atom_map
     with pytest.raises(ValueError, match="non-finite"):
-        perceive_bonds(nan_atoms)
-
-    # #15: dock_mode="mlip" without calculator raises ValueError
+        perceive_bonds(Atoms("C2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]]))
     h2a, h2b = h2_atoms(0.74), h2_atoms(1.2)
     with pytest.raises(ValueError, match="calculator"):
         align_endpoints([h2a, h2b], dock_mode="mlip", calculator=None)
-
-    # #37: subfragment_rmsd returns NaN on empty input
     assert np.isnan(subfragment_rmsd([], [], [], np.zeros((0, 3)), np.zeros((0, 3))))
-
-    # #38: normalize_bonds rejects flat int list with ValueError (not TypeError)
     with pytest.raises(ValueError, match="pair of atom indices"):
         normalize_bonds([0, 1])  # type: ignore[arg-type]
     assert normalize_bonds([(1, 0), (0, 1)]) == [(0, 1)]
-
-    # #39: order_fragments_largest_first rejects empty component
     with pytest.raises(ValueError, match="non-empty"):
         order_fragments_largest_first(["C"], [[], [0]])
     assert order_fragments_largest_first(["C", "C", "O"], [[2], [0, 1]]) == [[0, 1], [2]]
 
-    # #40: get_atom_map rejects 0 and negative values (unmapped must be None)
-    a_map = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    a_map = h2_atoms()
     a_map.info["atom_map"] = [None, 2]
     assert get_atom_map(a_map) == [None, 2]
     for bad_map in ([0, 2], [-1, 2]):
         a_map.info["atom_map"] = bad_map
         with pytest.raises(ValueError, match="Invalid atom-map"):
             get_atom_map(a_map)
-
-    # #93: bond_changes bounds-checks bond indices
-    with pytest.raises(ValueError, match="outside 0..1"):
+    with pytest.raises(ValueError, match="out of range 0..1"):
         bond_changes([0, 1], [(0, 5)], [])
 
-    # #65: direct coverage of untested public IO helpers
+    # Direct coverage of public IO helpers
     assert split_fragment_token("a.xyz::b.xyz") == ["a.xyz", "b.xyz"]
     assert split_fragment_token("O.C") == ["O.C"]
     with pytest.raises(ValueError, match="Empty fragment"):
         split_fragment_token("a.xyz::")
-    assert formula(["H", "O", "H"]) == "H2O"
-    assert covalent_radius_for_z(6) > 0.5
+    assert formula(["H", "O", "H"]) == "H2O" and covalent_radius_for_z(6) > 0.5
     assert adjacency_lists(3, [(0, 1), (1, 2)]) == [[1], [0, 2], [1]]
     assert is_reaction_smiles("O>>O") is True and is_reaction_smiles("O") is False
-    forbid_reaction_smiles_with_product(has_reaction_smiles=False, product_tokens=["O"])
     with pytest.raises(ValueError, match="Do not combine"):
-        forbid_reaction_smiles_with_product(has_reaction_smiles=True, product_tokens=["O"])
+        load_reaction_endpoints(["O>>O"], ["O"])
     assert normalize_dock_mode("MLIP") == "mlip"
     with pytest.raises(ValueError, match="Unknown dock_mode"):
         normalize_dock_mode("bogus")
 
-    # dock_reaction_endpoints_mlip with 3 endpoints and stats_out
     stats: dict[str, int] = {}
     docked3 = dock_reaction_endpoints_mlip(
-        [h2a.copy(), h2_atoms(0.95), h2b.copy()],
-        calculator=MockCalculator(),
-        stats_out=stats,
+        [h2a.copy(), h2_atoms(0.95), h2b.copy()], calculator=MockCalculator(), stats_out=stats
     )
     assert len(docked3) == 3 and "n_opt_steps" in stats
 
-    # load_reaction_endpoints return values
     r_xyz, p_xyz = tmp_path / "r.xyz", tmp_path / "p.xyz"
     h2a.write(str(r_xyz))
     h2b.write(str(p_xyz))

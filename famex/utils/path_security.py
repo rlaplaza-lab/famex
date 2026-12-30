@@ -36,6 +36,16 @@ _SAFE_TOKEN_WITH_DOT_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
 _ENCODED_TRAVERSAL_MARKERS = ("%2e", "%2f", "%5c", "%00")
 _HEX_ESCAPE_TRAVERSAL_RE = re.compile(r"\\x(?:00|2e|2f|5c)", re.IGNORECASE)
 _TILDE_COMPONENT_RE = re.compile(r"(^|[/\\])~")
+_DEFAULT_FILE_MODE = 0o666
+_FALLBACK_UMASK = 0o077
+_CACHED_PROCESS_UMASK: int | None = None
+# Leave headroom for leading '.', random suffix, and extension under 255-byte POSIX NAME_MAX.
+_MAX_TMP_PREFIX_LEN = 160
+_DARWIN_ROOT_SYMLINKS = (
+    frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
+    if sys.platform == "darwin"
+    else frozenset()
+)
 
 
 def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) -> bool:
@@ -44,18 +54,15 @@ def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) 
         path_obj = Path(path)
     except (TypeError, ValueError):
         return True
-
     path_str = os.fspath(path)
     if "\x00" in path_str:
         return True
-    if reject_parent_refs:
-        parts = (
-            set(path_obj.parts)
-            | set(PurePosixPath(path_str).parts)
-            | set(PureWindowsPath(path_str).parts)
-        )
-        if ".." in parts:
-            return True
+    if reject_parent_refs and ".." in (
+        set(path_obj.parts)
+        | set(PurePosixPath(path_str).parts)
+        | set(PureWindowsPath(path_str).parts)
+    ):
+        return True
     lowered = path_str.lower()
     return (
         any(marker in lowered for marker in _ENCODED_TRAVERSAL_MARKERS)
@@ -93,20 +100,46 @@ def validate_filename_token(
 
 
 def _shortest_unshared_tail(path_obj: Path, bases: tuple[Path | None, ...]) -> Path:
-    best: Path = path_obj
+    best = path_obj
     for candidate in bases:
         if candidate is None:
             continue
-        common_len = 0
+        common = 0
         for p_part, b_part in zip(path_obj.parts, candidate.parts, strict=False):
             if p_part != b_part:
                 break
-            common_len += 1
-        tail_parts = path_obj.parts[common_len:]
-        tail = Path(*tail_parts) if tail_parts else Path(".")
+            common += 1
+        tail = Path(*path_obj.parts[common:]) if common < len(path_obj.parts) else Path(".")
         if len(tail.parts) < len(best.parts):
             best = tail
     return best
+
+
+def _reject_symlinks(target: Path, *, action: str, target_error_msg: str) -> None:
+    """Reject a symlinked target or any symlinked parent directory."""
+    if target.is_symlink():
+        raise PathSecurityError(target_error_msg)
+    if not target.is_absolute():
+        cursor = Path.cwd()
+        for part in target.parent.parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise PathSecurityError(
+                    f"Refusing to {action} through symlinked directory: {cursor}"
+                )
+        return
+    for ancestor in target.parents:
+        if ancestor.parent == ancestor:
+            break
+        if ancestor not in _DARWIN_ROOT_SYMLINKS and ancestor.is_symlink():
+            raise PathSecurityError(f"Refusing to {action} through symlinked directory: {ancestor}")
+
+
+def _check_containment(resolved: Path, base: Path, error_msg: str) -> Path:
+    try:
+        return resolved.relative_to(base)
+    except ValueError as exc:
+        raise PathSecurityError(error_msg) from exc
 
 
 def validate_safe_path(
@@ -118,14 +151,14 @@ def validate_safe_path(
     """Validate that a path is safe and within ``base_dir`` when provided."""
     try:
         path_obj = Path(path)
-    except (TypeError, ValueError) as e:
-        raise PathSecurityError(f"Invalid path: {e}") from e
+    except (TypeError, ValueError) as exc:
+        raise PathSecurityError(f"Invalid path: {exc}") from exc
 
     path_str = str(path)
     if "\x00" in path_str:
         raise PathSecurityError("Path contains null bytes")
 
-    raw_base_obj: Path | None = None
+    raw_base: Path | None = None
     base_path: Path | None = None
     if base_dir is not None:
         try:
@@ -134,49 +167,44 @@ def validate_safe_path(
                 raise PathSecurityError("Base directory cannot be empty")
             if "\x00" in base_str:
                 raise PathSecurityError("Base directory contains null bytes")
-            raw_base_obj = Path(base_str)
-            base_path = raw_base_obj.resolve()
+            raw_base = Path(base_str)
+            base_path = raw_base.resolve()
         except PathSecurityError:
             raise
-        except (TypeError, ValueError, OSError, RuntimeError) as e:
-            raise PathSecurityError(f"Invalid base directory: {e}") from e
+        except (TypeError, ValueError, OSError, RuntimeError) as exc:
+            raise PathSecurityError(f"Invalid base directory: {exc}") from exc
 
-    effective_allow_absolute = (base_path is not None) if allow_absolute is None else allow_absolute
-    reject_parent_refs = base_path is None
-
-    check_target: Path = path_obj
-    if base_path is not None and path_obj.is_absolute():
-        check_target = _shortest_unshared_tail(path_obj, (raw_base_obj, base_path))
-
-    if has_unsafe_components(check_target, reject_parent_refs=reject_parent_refs):
-        if reject_parent_refs and ".." in check_target.parts:
+    effective_allow_abs = (base_path is not None) if allow_absolute is None else allow_absolute
+    reject_parent = base_path is None
+    check_target = (
+        _shortest_unshared_tail(path_obj, (raw_base, base_path))
+        if base_path is not None and path_obj.is_absolute()
+        else path_obj
+    )
+    if has_unsafe_components(check_target, reject_parent_refs=reject_parent):
+        if reject_parent and ".." in check_target.parts:
             raise PathSecurityError("Path contains parent-directory components")
         raise PathSecurityError(f"Unsafe path detected: {path_str}")
-
-    if not effective_allow_absolute and path_obj.is_absolute():
+    if not effective_allow_abs and path_obj.is_absolute():
         raise PathSecurityError(f"Absolute paths not allowed: {path_str}")
 
     try:
-        if base_path is not None and not path_obj.is_absolute():
-            resolved = (base_path / path_obj).resolve()
-        else:
-            resolved = path_obj.resolve()
-    except (OSError, RuntimeError) as e:
-        raise PathSecurityError(f"Cannot resolve path: {e}") from e
+        resolved = (
+            (base_path / path_obj).resolve()
+            if base_path is not None and not path_obj.is_absolute()
+            else path_obj.resolve()
+        )
+    except (OSError, RuntimeError) as exc:
+        raise PathSecurityError(f"Cannot resolve path: {exc}") from exc
 
     if must_exist and not resolved.exists():
         raise PathSecurityError(f"Path does not exist: {path_str}")
-
     if base_path is not None:
-        try:
-            resolved_rel = resolved.relative_to(base_path)
-        except ValueError as e:
-            raise PathSecurityError(
-                f"Path '{path_str}' attempts to escape base directory '{base_dir}'",
-            ) from e
+        resolved_rel = _check_containment(
+            resolved, base_path, f"Path '{path_str}' attempts to escape base directory '{base_dir}'"
+        )
         if has_unsafe_components(resolved_rel, reject_parent_refs=True):
             raise PathSecurityError(f"Unsafe path detected: {path_str}")
-
     return resolved
 
 
@@ -198,31 +226,6 @@ def reject_empty_or_dot_path(raw: str, *, label: str = "output path") -> str:
     return trimmed
 
 
-def _reject_symlinked_parents(target: Path, *, action: str) -> None:
-    """Reject symlinked parent directories for both relative and absolute paths."""
-    if not target.is_absolute():
-        cursor = Path.cwd()
-        for part in target.parent.parts:
-            cursor = cursor / part
-            if cursor.is_symlink():
-                raise PathSecurityError(
-                    f"Refusing to {action} through symlinked directory: {cursor}"
-                )
-        return
-    platform_root_symlinks = (
-        frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
-        if sys.platform == "darwin"
-        else frozenset()
-    )
-    for ancestor in target.parents:
-        if ancestor.parent == ancestor:
-            break
-        if ancestor in platform_root_symlinks:
-            continue
-        if ancestor.is_symlink():
-            raise PathSecurityError(f"Refusing to {action} through symlinked directory: {ancestor}")
-
-
 def prepare_output_file(output_file: str | Path) -> Path:
     """Validate ``output_file`` and ensure its parent directory exists."""
     prepared = validate_output_path(output_file)
@@ -234,55 +237,41 @@ def validate_output_path(output_file: str | Path) -> Path:
     """Validate output file path for security and return a normalized ``Path``."""
     try:
         raw_str = os.fspath(output_file)
-    except (TypeError, ValueError) as e:
-        raise PathSecurityError(f"Invalid output path: {e}") from e
+    except (TypeError, ValueError) as exc:
+        raise PathSecurityError(f"Invalid output path: {exc}") from exc
 
-    trimmed = reject_empty_or_dot_path(str(raw_str), label="output path")
-    output_path = Path(trimmed)
+    output_path = Path(reject_empty_or_dot_path(str(raw_str), label="output path"))
     if has_unsafe_components(output_path):
         raise PathSecurityError(f"Unsafe output path detected: {output_path}")
-
     try:
-        if output_path.is_symlink():
-            raise PathSecurityError(f"Refusing to write output through symlink: {output_path}")
-        _reject_symlinked_parents(output_path, action="write output")
+        _reject_symlinks(
+            output_path,
+            action="write output",
+            target_error_msg=f"Refusing to write output through symlink: {output_path}",
+        )
         if not output_path.is_absolute():
-            cwd_resolved = Path.cwd().resolve()
-            try:
-                (cwd_resolved / output_path.parent).resolve().relative_to(cwd_resolved)
-            except ValueError as e:
-                raise PathSecurityError(
-                    f"Unsafe output path detected (escapes working directory): {output_path}"
-                ) from e
+            cwd = Path.cwd().resolve()
+            _check_containment(
+                (cwd / output_path.parent).resolve(),
+                cwd,
+                f"Unsafe output path detected (escapes working directory): {output_path}",
+            )
     except PathSecurityError:
         raise
-    except OSError as e:
-        raise PathSecurityError(f"Invalid output path: {e}") from e
-
+    except OSError as exc:
+        raise PathSecurityError(f"Invalid output path: {exc}") from exc
     return output_path
-
-
-_DEFAULT_FILE_MODE = 0o666
-_FALLBACK_UMASK = 0o077
-_CACHED_PROCESS_UMASK: int | None = None
 
 
 def _current_process_umask() -> int:
     global _CACHED_PROCESS_UMASK
-    try:
-        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
-            if line.startswith("Umask:"):
-                return int(line.split(":", 1)[1].strip(), 8)
-    except (OSError, ValueError):
-        pass
-    if _CACHED_PROCESS_UMASK is not None:
-        return _CACHED_PROCESS_UMASK
-    with _UMASK_LOCK:
-        if _CACHED_PROCESS_UMASK is None:
-            current = os.umask(_FALLBACK_UMASK)
-            os.umask(current)
-            _CACHED_PROCESS_UMASK = current
-        return _CACHED_PROCESS_UMASK
+    if _CACHED_PROCESS_UMASK is None:
+        with _UMASK_LOCK:
+            if _CACHED_PROCESS_UMASK is None:
+                current = os.umask(_FALLBACK_UMASK)
+                os.umask(current)
+                _CACHED_PROCESS_UMASK = current
+    return _CACHED_PROCESS_UMASK
 
 
 def _resolve_target_file_mode(target: Path, symlink_error_msg: str) -> int:
@@ -293,10 +282,6 @@ def _resolve_target_file_mode(target: Path, symlink_error_msg: str) -> int:
     if stat.S_ISLNK(st.st_mode):
         raise PathSecurityError(symlink_error_msg)
     return stat.S_IMODE(st.st_mode)
-
-
-# Leave headroom for leading '.', random suffix, and extension under 255-byte POSIX NAME_MAX.
-_MAX_TMP_PREFIX_LEN = 160
 
 
 def safe_is_file(candidate: str | Path) -> bool:
@@ -353,28 +338,24 @@ def write_output_target(
 ) -> Generator[Path, None, None]:
     """Yield ``target`` (for append mode) or an atomic temp path (for replace mode)."""
     err_msg = symlink_error_msg or f"Refusing to write through symlink: {target}"
-    if append:
-        if target.is_symlink():
-            raise PathSecurityError(err_msg)
-        orig_size: int | None
-        try:
-            orig_size = target.stat().st_size
-        except OSError:
-            orig_size = None
-        try:
-            yield target
-        except BaseException:
-            if not target.is_symlink():
-                with contextlib.suppress(OSError):
-                    if orig_size is None:
-                        target.unlink(missing_ok=True)
-                    elif target.exists():
-                        with target.open("r+b") as handle:
-                            handle.truncate(orig_size)
-            raise
+    if not append:
+        with atomic_temp_path(target, suffix=suffix, symlink_error_msg=err_msg) as tmp_path:
+            yield tmp_path
         return
-    with atomic_temp_path(target, suffix=suffix, symlink_error_msg=err_msg) as tmp_path:
-        yield tmp_path
+    if target.is_symlink():
+        raise PathSecurityError(err_msg)
+    orig_size = target.stat().st_size if target.exists() else None
+    try:
+        yield target
+    except BaseException:
+        if not target.is_symlink():
+            with contextlib.suppress(OSError):
+                if orig_size is None:
+                    target.unlink(missing_ok=True)
+                elif target.exists():
+                    with target.open("r+b") as handle:
+                        handle.truncate(orig_size)
+        raise
 
 
 def atomic_write_bytes(
@@ -409,10 +390,11 @@ def validate_optional_model_path(model_path: str | None, *, must_exist: bool) ->
     if has_unsafe_components(cleaned):
         raise PathSecurityError(f"Unsafe model path detected (path traversal attempt): {cleaned}")
     target = Path(cleaned)
-    if target.is_symlink():
-        raise PathSecurityError(f"Symlink model path not allowed: {cleaned}")
-    _reject_symlinked_parents(target, action="load model")
-
+    _reject_symlinks(
+        target,
+        action="load model",
+        target_error_msg=f"Symlink model path not allowed: {cleaned}",
+    )
     resolved = validate_safe_path(
         cleaned,
         base_dir=None if target.is_absolute() else os.getcwd(),

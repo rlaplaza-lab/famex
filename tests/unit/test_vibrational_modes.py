@@ -46,16 +46,12 @@ def test_animation_scales_peak_frame_and_leaves_equilibrium_fixed(tmp_path: Path
     assert np.allclose(peak[1], 0.0)
 
 
-def test_partial_and_fixed_atoms_stay_put(tmp_path: Path) -> None:
+def test_partial_modes_leave_unlisted_atoms_fixed(tmp_path: Path) -> None:
     atoms = h2_atoms(axis="z")
     original = atoms.positions.copy()
     partial = write_vibrational_modes(
         atoms,
-        {
-            "frequencies": [800.0],
-            "normal_modes": _modes([0.0, 0.0, 4.0]),
-            "indices": [1],
-        },
+        {"frequencies": [800.0], "normal_modes": _modes([0.0, 0.0, 4.0]), "indices": [1]},
         tmp_path / "partial",
         amplitude=0.25,
         nframes=4,
@@ -63,20 +59,6 @@ def test_partial_and_fixed_atoms_stay_put(tmp_path: Path) -> None:
     partial_frames = ase_read(partial[0], index=":")
     assert np.allclose(partial_frames[1].positions[0], original[0])
     assert np.isclose(np.linalg.norm(partial_frames[1].positions[1] - original[1]), 0.25)
-
-    constrained = h2_atoms(axis="z")
-    constrained.set_constraint(FixAtoms(indices=[0]))
-    constrained_original = constrained.positions.copy()
-    fixed = write_vibrational_modes(
-        constrained,
-        {"frequencies": [500.0], "normal_modes": _modes([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])},
-        tmp_path / "fixed",
-        amplitude=0.4,
-        nframes=4,
-    )
-    fixed_frames = ase_read(fixed[0], index=":")
-    assert np.allclose(fixed_frames[1].positions[0], constrained_original[0])
-    assert np.isclose(np.linalg.norm(fixed_frames[1].positions[1] - constrained_original[1]), 0.4)
 
 
 def test_imaginary_selection_index_override_and_comment(tmp_path: Path) -> None:
@@ -163,14 +145,34 @@ def test_modes_displace_preserves_isotopes_arrays_and_info() -> None:
 def test_write_vibrational_modes_rejects_unsafe_prefix(tmp_path: Path, bad_prefix: str) -> None:
     never_dir = tmp_path / "never_created"
     valid_result = {"frequencies": [500.0], "normal_modes": _modes([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])}
-    with pytest.raises(ValueError, match="Unsafe filename_prefix"):
+    with pytest.raises(ValueError, match="Invalid filename_prefix"):
         write_vibrational_modes(
             h2_atoms(axis="z"), valid_result, never_dir, filename_prefix=bad_prefix, nframes=3
         )
     assert not never_dir.exists()
 
 
-def test_write_vibrational_modes_freezes_without_adjust_positions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("kind", "mode_col", "amplitude", "expected_peak"),
+    [
+        ("fix_atoms", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0.4, [[0.0, 0.0, 0.0], [0.0, 0.4, 0.0]]),
+        (
+            "fix_internals",
+            [0.0, 0.0, -1.0, 0.0, 0.0, 1.0],
+            0.25,
+            [[0.0, 0.0, -0.25], [0.0, 0.0, 0.25]],
+        ),
+        ("fix_cartesian", [1.0, 0.5, 2.0, 0.0, 0.0, 0.0], 0.3, [[0.0, 0.3, 0.0], [0.0, 0.0, 0.0]]),
+    ],
+)
+def test_write_vibrational_modes_constraints(
+    tmp_path: Path,
+    kind: str,
+    mode_col: list[float],
+    amplitude: float,
+    expected_peak: list[list[float]],
+) -> None:
+    """FixAtoms freezes without adjust_positions; FixInternals allows motion; FixCartesian zeroes frozen DOFs."""
     calls = 0
 
     class _CountingFixAtoms(FixAtoms):
@@ -182,48 +184,26 @@ def test_write_vibrational_modes_freezes_without_adjust_positions(tmp_path: Path
         def copy(self) -> _CountingFixAtoms:
             return self
 
-    constrained = h2_atoms(axis="z")
-    orig = constrained.positions.copy()
-    constrained.set_constraint(_CountingFixAtoms(indices=[0]))
-    valid_result = {"frequencies": [500.0], "normal_modes": _modes([0.5, 0.0, 0.0, 1.0, 0.0, 0.0])}
-    written = write_vibrational_modes(constrained, valid_result, tmp_path / "once", nframes=4)
+    atoms = h2_atoms(axis="z")
+    orig = atoms.positions.copy()
+    if kind == "fix_atoms":
+        atoms.set_constraint(_CountingFixAtoms(indices=[0]))
+    elif kind == "fix_internals":
+        atoms.set_constraint(FixInternals(bonds=[[float(atoms.get_distance(0, 1)), [0, 1]]]))
+    else:
+        atoms.set_constraint(FixCartesian(0, mask=(True, False, True)))
+    result = {"frequencies": [600.0], "normal_modes": _modes(mode_col)}
+    if kind == "fix_internals":
+        prepared = prepare_vibrational_modes(atoms, result, amplitude=amplitude, nframes=4)
+        written = write_vibrational_modes(atoms, None, tmp_path / kind, prepared=prepared)
+    else:
+        written = write_vibrational_modes(
+            atoms, result, tmp_path / kind, amplitude=amplitude, nframes=4
+        )
     assert calls == 0
-    frames = ase_read(written[0], index=":")
-    assert all(np.allclose(f.positions[0], orig[0]) for f in frames)
-
-
-def test_write_vibrational_modes_fix_internals_and_fix_cartesian(tmp_path: Path) -> None:
-    """FixInternals allows non-zero mode displacement; FixCartesian zeroes frozen DOFs."""
-    h2_int = h2_atoms(axis="z")
-    r0 = float(h2_int.get_distance(0, 1))
-    h2_int.set_constraint(FixInternals(bonds=[[r0, [0, 1]]]))
-    orig_int = h2_int.positions.copy()
-    result_int = {"frequencies": [900.0], "normal_modes": _modes([0.0, 0.0, -1.0, 0.0, 0.0, 1.0])}
-    prepared = prepare_vibrational_modes(h2_int, result_int, amplitude=0.25, nframes=4)
-    written_int = write_vibrational_modes(
-        h2_int, result_int, tmp_path / "fix_internals", prepared=prepared
+    np.testing.assert_allclose(
+        ase_read(written[0], index=":")[1].positions - orig, expected_peak, atol=1e-6
     )
-    frames_int = ase_read(written_int[0], index=":")
-    peak_int = frames_int[1].positions - orig_int
-    assert float(np.linalg.norm(peak_int, axis=1).max()) == pytest.approx(0.25, abs=1e-6)
-
-    # FixCartesian freezes x and z on atom 0, leaving only y active on atom 0.
-    h2_cart = h2_atoms(axis="z")
-    h2_cart.set_constraint(FixCartesian(0, mask=(True, False, True)))
-    orig_cart = h2_cart.positions.copy()
-    written_cart = write_vibrational_modes(
-        h2_cart,
-        {"frequencies": [600.0], "normal_modes": _modes([1.0, 0.5, 2.0, 0.0, 0.0, 0.0])},
-        tmp_path / "fix_cart",
-        amplitude=0.3,
-        nframes=4,
-    )
-    frames_cart = ase_read(written_cart[0], index=":")
-    peak_cart = frames_cart[1].positions - orig_cart
-    assert peak_cart[0, 0] == pytest.approx(0.0, abs=1e-12)
-    assert peak_cart[0, 2] == pytest.approx(0.0, abs=1e-12)
-    assert abs(peak_cart[0, 1]) == pytest.approx(0.3, abs=1e-6)
-    np.testing.assert_allclose(peak_cart[1], 0.0, atol=1e-12)
 
 
 def test_write_vibrational_modes_skips_frozen_only_mode_with_warning(
@@ -246,9 +226,8 @@ _ONE_RES = {"frequencies": [500.0], "normal_modes": _ONE_MODE}
 _TWO_RES = {"frequencies": [100.0, 200.0], "normal_modes": _TWO_MODES}
 
 
-@pytest.mark.parametrize(
-    ("result", "kwargs", "match"),
-    [
+def test_write_vibrational_modes_validation_errors(tmp_path: Path) -> None:
+    for result, kwargs, match in (
         (_ONE_RES, {"amplitude": float("nan")}, "amplitude"),
         (_ONE_RES, {"amplitude": float("inf")}, "amplitude"),
         (_ONE_RES, {"amplitude": -0.1}, "amplitude"),
@@ -271,13 +250,9 @@ _TWO_RES = {"frequencies": [100.0, 200.0], "normal_modes": _TWO_MODES}
         (_TWO_RES, {"mode_indices": [5]}, "outside 0..1"),
         ({"frequencies": [float("nan")], "normal_modes": _ONE_MODE}, {}, "non-finite frequency"),
         ({"frequencies": [100.0], "normal_modes": np.zeros((6, 1))}, {}, "zero displacement"),
-    ],
-)
-def test_write_vibrational_modes_validation_errors(
-    tmp_path: Path, result: dict, kwargs: dict, match: str
-) -> None:
-    with pytest.raises(ValueError, match=match):
-        write_vibrational_modes(h2_atoms(axis="z"), result, tmp_path, **kwargs)
+    ):
+        with pytest.raises(ValueError, match=match):
+            write_vibrational_modes(h2_atoms(axis="z"), result, tmp_path, **kwargs)
 
 
 def test_scaled_mode_validation_and_all_fixed() -> None:
@@ -285,5 +260,5 @@ def test_scaled_mode_validation_and_all_fixed() -> None:
         _scaled_mode(np.zeros(3), [], 2, 0.2, 0)
     with pytest.raises(ValueError, match="duplicate"):
         _scaled_mode(np.ones(6), [0, 0], 2, 0.2, 0)
-    zero_disp = _scaled_mode(np.ones(6), [0, 1], 2, 0.2, 0, fixed=np.array([0, 1], dtype=int))
+    zero_disp = _scaled_mode(np.ones(6), [0, 1], 2, 0.2, 0, frozen_mask=np.ones((2, 3), dtype=bool))
     assert zero_disp is None

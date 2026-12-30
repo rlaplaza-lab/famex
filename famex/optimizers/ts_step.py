@@ -13,10 +13,7 @@ from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
 
 from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA
 from famex.analysis.symmetry import unwrap_symmetry_calculator
-from famex.potentials.torchsim_batch import (
-    check_calculator_batch_support,
-    evaluate_atoms_batch_properties,
-)
+from famex.optimizers.batched_opt import BatchedMLIPEvaluator
 from famex.utils.hessian_ops import project_gradient, symmetrize_hessian
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import ZERO_NORM_TOL
@@ -51,12 +48,11 @@ _ARPACK_MIN_MAXITER = 200
 _ARPACK_DIM_MAXITER_FACTOR = 10
 _ARPACK_RETRY_MIN_NCV = 40
 _ARPACK_TOL = 1e-4
-# SciPy trlib negative sentinels enable inexact forcing sequences (interior: quadratic, boundary: superlinear).
-_TRLIB_KRYLOV_TOL_I = -2.0
-_TRLIB_KRYLOV_TOL_B = -3.0
-# Fixed relative residual tolerances for tighter NCG trust-region subproblem solves (interior / boundary).
-_TRLIB_NCG_TOL_I = 1e-8
-_TRLIB_NCG_TOL_B = 1e-6
+# SciPy trlib tolerances: negative sentinels for Krylov forcing sequence; fixed relative for NCG.
+_TRLIB_TOLS: dict[str, tuple[float, float]] = {
+    "krylov": (-2.0, -3.0),
+    "ncg": (1e-8, 1e-6),
+}
 
 __all__ = [
     "NULL_MODE_THRESHOLD",
@@ -70,7 +66,6 @@ __all__ = [
     "lowest_eigenpair",
     "make_atoms_hessp",
     "select_transition_mode",
-    "solve_trust_region_subproblem",
 ]
 
 
@@ -158,11 +153,7 @@ def _restricted_subspace_shift(
     *,
     coupled: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    """Solve RS-P-RFO minimized-subspace secular equation in shifted variable ``t = u - αλ >= 0``.
-
-    Returns ``(u, t_star)`` so ``α·λ = u - t_star`` and ``ω_i - α·λ = (ω_i - u) + t_star``
-    without subtracting ``α·λ`` from ``ω_i`` (avoiding cancellation at large ``α``).
-    """
+    """Solve RS-P-RFO minimized-subspace secular equation in shifted variable ``t = u - αλ >= 0``."""
     if len(omega_ot) == 0:
         return 0.0, 0.0
 
@@ -181,8 +172,7 @@ def _restricted_subspace_shift(
     )
 
     u = min(0.0, float(np.min(omega_c)))
-    delta_c = omega_c - u  # strictly >= 0
-    # Analytic upper bound from t * (t - u) <= alpha * ||g_c||^2 and lower bound from delta_c == 0.
+    delta_c = omega_c - u
     t_hi = _secular_root_bound(u, float(np.sum(ag2_c)))
     t_lo = _secular_root_bound(u, float(np.sum(ag2_c[delta_c == 0.0])))
     if u == 0.0 and float(np.min(omega_c)) > 0.0:
@@ -194,9 +184,7 @@ def _restricted_subspace_shift(
     t = max(t, _SECULAR_MIN_T)
 
     for _ in range(_SECULAR_MAX_ITER):
-        denom_c = delta_c + t
-        inv_d = 1.0 / denom_c
-        # phi(t) = t - u - sum(ag2_c / (delta_c + t)); strictly increasing & concave on t > 0.
+        inv_d = 1.0 / (delta_c + t)
         phi = t - u - float(np.sum(ag2_c * inv_d))
         scale = max(abs(u), t, _SECULAR_MIN_T)
         if abs(phi) <= _SECULAR_REL_TOL * scale or (t_hi - t_lo) <= _SECULAR_REL_TOL * max(
@@ -289,12 +277,7 @@ def _alpha_and_eigen_for_trust_radius(
 
     for _ in range(max_iter):
         y_cand = _restricted_prfo_eigen_step(
-            gradient_eigen,
-            eigenvalues,
-            tv_index,
-            current_alpha,
-            null_threshold,
-            target_radius=None,
+            gradient_eigen, eigenvalues, tv_index, current_alpha, null_threshold, target_radius=None
         )
         step_norm = float(np.linalg.norm(y_cand))
         best_alpha, best_y = current_alpha, y_cand
@@ -348,11 +331,9 @@ def compute_restricted_prfo_step(
     eigendecomp: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> TSStepResult:
     """RS-P-RFO step whose length stays within ``trust_radius``."""
-    if eigendecomp is not None:
-        eigenvalues, eigenvectors = eigendecomp
-    else:
-        eigenvalues, eigenvectors = np.linalg.eigh(symmetrize_hessian(hessian))
-
+    eigenvalues, eigenvectors = (
+        eigendecomp if eigendecomp is not None else np.linalg.eigh(symmetrize_hessian(hessian))
+    )
     tv_index, transition_mode, _ = select_transition_mode(eigenvalues, eigenvectors, previous_mode)
     gradient_eigen = eigenvectors.T @ gradient
     alpha_opt, y_eigen = _alpha_and_eigen_for_trust_radius(
@@ -371,15 +352,6 @@ def compute_restricted_prfo_step(
         transition_mode=transition_mode,
         alpha=alpha_opt,
     )
-
-
-def _predict_energy_change(
-    step: np.ndarray,
-    gradient: np.ndarray,
-    hessian: np.ndarray | Callable[[np.ndarray], np.ndarray],
-) -> float:
-    h_step = hessian(step) if callable(hessian) else hessian @ step
-    return float(np.dot(step, gradient) + 0.5 * np.dot(step, h_step))
 
 
 def compute_step_quality(actual_energy_change: float, predicted_energy_change: float) -> float:
@@ -403,16 +375,6 @@ def adjust_trust_radius(
     return max(0.5 * min(trust_radius, step_size), min_trust_radius)
 
 
-def _assemble_dense_hessian(hessp: HessianVectorProduct, n: int) -> np.ndarray:
-    cols = np.empty((n, n), dtype=float)
-    basis_vec = np.zeros(n, dtype=float)
-    for i in range(n):
-        basis_vec[i] = 1.0
-        cols[:, i] = hessp(basis_vec)
-        basis_vec[i] = 0.0
-    return symmetrize_hessian(cols)
-
-
 def _make_null_shifted_hessp(
     hessp: HessianVectorProduct, null_basis: np.ndarray
 ) -> HessianVectorProduct:
@@ -425,23 +387,6 @@ def _make_null_shifted_hessp(
         return np.asarray(hv_free + _NULL_SUBSPACE_SHIFT * proj_in, dtype=float)
 
     return _shifted
-
-
-def _project_unit_vector(vec: np.ndarray, null_basis: np.ndarray | None) -> np.ndarray | None:
-    out = project_gradient(vec, null_basis) if null_basis is not None else vec.copy()
-    norm = float(np.linalg.norm(out))
-    return (out / norm) if norm > ZERO_NORM_TOL else None
-
-
-def _filter_free_eigenpairs(
-    eigenvalues: np.ndarray,
-    eigenvectors: np.ndarray,
-    null_basis: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    free_cols = np.linalg.norm(null_basis.T @ eigenvectors, axis=0) < _FREE_EIGENVECTOR_NULL_TOL
-    if np.any(free_cols):
-        return eigenvalues[free_cols], eigenvectors[:, free_cols]
-    return None
 
 
 def lowest_eigenpair(
@@ -466,24 +411,23 @@ def lowest_eigenpair(
     def _dense_fallback() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if active_null is not None:
             u, s, _ = np.linalg.svd(active_null, full_matrices=True)
-            rank = int(np.sum(s > _SVD_RANK_TOL))
-            q_free = u[:, rank:]
-            if q_free.shape[1] == 0:
-                return (
-                    np.zeros((n, n), dtype=float),
-                    np.empty(0, dtype=float),
-                    np.empty((n, 0), dtype=float),
-                )
-            h_q = np.column_stack(
-                [np.asarray(hessp(q_free[:, j]), dtype=float) for j in range(q_free.shape[1])]
+            q_free = u[:, int(np.sum(s > _SVD_RANK_TOL)) :]
+        else:
+            q_free = np.eye(n, dtype=float)
+        if q_free.shape[1] == 0:
+            return (
+                np.zeros((n, n), dtype=float),
+                np.empty(0, dtype=float),
+                np.empty((n, 0), dtype=float),
             )
-            h_sub = symmetrize_hessian(q_free.T @ h_q)
-            vals, vecs_sub = np.linalg.eigh(h_sub)
-            projected = symmetrize_hessian(q_free @ h_sub @ q_free.T)
-            return projected, vals, q_free @ vecs_sub
-        assembled = _assemble_dense_hessian(hessp, n)
-        vals, vecs = np.linalg.eigh(assembled)
-        return assembled, vals, vecs
+        h_q = np.column_stack(
+            [np.asarray(hessp(q_free[:, j]), dtype=float) for j in range(q_free.shape[1])]
+        )
+        h_sub = symmetrize_hessian(q_free.T @ h_q)
+        vals, vecs_sub = np.linalg.eigh(h_sub)
+        if active_null is None:
+            return h_sub, vals, vecs_sub
+        return symmetrize_hessian(q_free @ h_sub @ q_free.T), vals, q_free @ vecs_sub
 
     dense_h: np.ndarray | None = None
     n_free = n - (active_null.shape[1] if active_null is not None else 0)
@@ -499,9 +443,15 @@ def lowest_eigenpair(
         n_pairs = min(target_pairs, max(n_free - 1, 1))
         op = LinearOperator((n, n), matvec=matvec_fn, dtype=float)
 
-        v0 = _project_unit_vector(previous, active_null) if previous is not None else None
-        if v0 is None:
-            v0 = _project_unit_vector(np.random.default_rng(0).standard_normal(n), active_null)
+        v0: np.ndarray | None = None
+        for seed in (previous, np.random.default_rng(0).standard_normal(n)):
+            if seed is None:
+                continue
+            cand = project_gradient(seed, active_null) if active_null is not None else seed.copy()
+            cand_norm = float(np.linalg.norm(cand))
+            if cand_norm > ZERO_NORM_TOL:
+                v0 = cand / cand_norm
+                break
 
         need_dense = v0 is None
         eigenvalues = np.empty(0, dtype=float)
@@ -538,9 +488,11 @@ def lowest_eigenpair(
                 )
 
         if not need_dense and active_null is not None:
-            filtered = _filter_free_eigenpairs(eigenvalues, eigenvectors, active_null)
-            if filtered is not None:
-                eigenvalues, eigenvectors = filtered
+            free_cols = (
+                np.linalg.norm(active_null.T @ eigenvectors, axis=0) < _FREE_EIGENVECTOR_NULL_TOL
+            )
+            if np.any(free_cols):
+                eigenvalues, eigenvectors = eigenvalues[free_cols], eigenvectors[:, free_cols]
             else:
                 need_dense = True
         if need_dense or not np.any(np.abs(eigenvalues) > null_threshold):
@@ -581,40 +533,6 @@ def build_image_operators(
     return image_gradient, image_hessp
 
 
-def _get_trlib_subproblem_class(subproblem: str) -> Any:
-    from scipy.optimize._trlib import get_trlib_quadratic_subproblem
-
-    if subproblem == "krylov":
-        return get_trlib_quadratic_subproblem(
-            tol_rel_i=_TRLIB_KRYLOV_TOL_I, tol_rel_b=_TRLIB_KRYLOV_TOL_B
-        )
-    if subproblem == "ncg":
-        return get_trlib_quadratic_subproblem(
-            tol_rel_i=_TRLIB_NCG_TOL_I, tol_rel_b=_TRLIB_NCG_TOL_B
-        )
-    raise ValueError(f"Unknown trust-region subproblem {subproblem!r}; expected 'krylov' or 'ncg'")
-
-
-def solve_trust_region_subproblem(
-    gradient: np.ndarray,
-    hessp: HessianVectorProduct,
-    trust_radius: float,
-    subproblem: str = "krylov",
-) -> np.ndarray:
-    """Solve a matrix-free trust-region subproblem for a quadratic model."""
-    if float(np.linalg.norm(gradient)) <= ZERO_NORM_TOL:
-        return np.zeros(len(gradient), dtype=float)
-    sub = _get_trlib_subproblem_class(subproblem)(
-        np.zeros(len(gradient)),
-        lambda _x: 0.0,
-        lambda _x: gradient,
-        None,
-        lambda _x, p: hessp(p),
-    )
-    step, _ = sub.solve(trust_radius)
-    return np.asarray(step)
-
-
 def compute_matrix_free_ts_step(
     gradient: np.ndarray,
     hessp: HessianVectorProduct | None,
@@ -632,10 +550,7 @@ def compute_matrix_free_ts_step(
         if hessp is None:
             raise ValueError("hessp is required when cached_eigenpair is not provided")
         lambda_min, mode, dense_h = lowest_eigenpair(
-            hessp,
-            len(gradient),
-            previous_mode=previous_mode,
-            null_basis=active_null,
+            hessp, len(gradient), previous_mode=previous_mode, null_basis=active_null
         )
     mode_norm = float(np.linalg.norm(mode))
     if mode_norm > ZERO_NORM_TOL:
@@ -662,12 +577,27 @@ def compute_matrix_free_ts_step(
     image_gradient, image_hessp = build_image_operators(
         tr_base_hessp, eff_gradient, lambda_min, mode
     )
-    step = solve_trust_region_subproblem(
-        image_gradient, hessp=image_hessp, trust_radius=trust_radius, subproblem=subproblem
-    )
+    if float(np.linalg.norm(image_gradient)) <= ZERO_NORM_TOL:
+        step = np.zeros(len(image_gradient), dtype=float)
+    else:
+        tols = _TRLIB_TOLS.get(subproblem)
+        if tols is None:
+            raise ValueError(
+                f"Unknown trust-region subproblem {subproblem!r}; expected 'krylov' or 'ncg'"
+            )
+        from scipy.optimize._trlib import get_trlib_quadratic_subproblem
+
+        sub = get_trlib_quadratic_subproblem(tol_rel_i=tols[0], tol_rel_b=tols[1])(
+            np.zeros(len(image_gradient)),
+            lambda _x: 0.0,
+            lambda _x: image_gradient,
+            None,
+            lambda _x, p: image_hessp(p),
+        )
+        step = np.asarray(sub.solve(trust_radius)[0])
+
     # Hard case in a convex region with gradient orthogonal to the softest mode:
-    # Krylov/NCG subspace stays strictly perpendicular to ``mode``, so pad the
-    # remaining trust radius along ``mode`` (mirroring RS-P-RFO hard-case escape).
+    # pad the remaining trust radius along ``mode`` (mirroring RS-P-RFO hard-case escape).
     if (
         lambda_min > NULL_MODE_THRESHOLD
         and mode_norm > ZERO_NORM_TOL
@@ -679,11 +609,8 @@ def compute_matrix_free_ts_step(
     if active_null is not None:
         step = project_gradient(step, active_null)
 
-    return TSStepResult(
-        step=step,
-        predicted_energy_change=_predict_energy_change(step, eff_gradient, effective_hessp),
-        transition_mode=mode,
-    )
+    predicted_de = float(np.dot(step, eff_gradient) + 0.5 * np.dot(step, effective_hessp(step)))
+    return TSStepResult(step=step, predicted_energy_change=predicted_de, transition_mode=mode)
 
 
 def make_atoms_hessp(
@@ -692,14 +619,10 @@ def make_atoms_hessp(
     delta: float = DEFAULT_FD_HESSIAN_DELTA,
 ) -> HessianVectorProduct:
     """Central finite-difference Hessian-vector product from forces."""
-    orig_calc = atoms.calc
-    raw_calc = unwrap_symmetry_calculator(orig_calc)
-    can_batch = check_calculator_batch_support(raw_calc)
-    atoms_plus: Atoms | None = atoms.copy() if can_batch else None
-    atoms_minus: Atoms | None = atoms.copy() if can_batch else None
-
     from famex.constraints import linear_frozen_mask
 
+    evaluator = BatchedMLIPEvaluator(unwrap_symmetry_calculator(atoms.calc), allow_batch=True)
+    plus_atoms, minus_atoms = atoms.copy(), atoms.copy()
     frozen_flat = linear_frozen_mask(atoms).ravel() if getattr(atoms, "constraints", None) else None
     if frozen_flat is not None and not np.any(frozen_flat):
         frozen_flat = None
@@ -711,43 +634,15 @@ def make_atoms_hessp(
             return out
         return vec
 
-    def _eval_unwrapped_forces(positions: np.ndarray) -> np.ndarray:
-        swapped = orig_calc is not None and raw_calc is not orig_calc
-        if swapped:
-            atoms.calc = raw_calc
-        try:
-            atoms.set_positions(positions)
-            return np.asarray(atoms.get_forces(), dtype=float).ravel()
-        finally:
-            if swapped:
-                atoms.calc = orig_calc
-
     def hessp(vec: np.ndarray) -> np.ndarray:
-        nonlocal can_batch
         projected = _project(np.asarray(vec, dtype=float))
         v_norm = float(np.linalg.norm(projected))
         if v_norm < ZERO_NORM_TOL:
             return np.zeros_like(projected)
         step = delta * (projected / v_norm)
-        pos_plus, pos_minus = (x + step).reshape(-1, 3), (x - step).reshape(-1, 3)
-        batched = None
-        if can_batch and atoms_plus is not None and atoms_minus is not None:
-            atoms_plus.set_positions(pos_plus)
-            atoms_minus.set_positions(pos_minus)
-            batched = evaluate_atoms_batch_properties(
-                [atoms_plus, atoms_minus], raw_calc, properties=("forces",), supports_batch=True
-            )
-            if batched is None:
-                can_batch = False
-        if batched is not None:
-            forces_plus = np.asarray(batched[0]["forces"], dtype=float).ravel()
-            forces_minus = np.asarray(batched[1]["forces"], dtype=float).ravel()
-        else:
-            try:
-                forces_plus = _eval_unwrapped_forces(pos_plus)
-                forces_minus = _eval_unwrapped_forces(pos_minus)
-            finally:
-                atoms.set_positions(x.reshape(-1, 3))
-        return _project(-(forces_plus - forces_minus) * (v_norm / (2.0 * delta)))
+        plus_atoms.set_positions((x + step).reshape(-1, 3))
+        minus_atoms.set_positions((x - step).reshape(-1, 3))
+        forces_plus, forces_minus = evaluator.evaluate_forces([plus_atoms, minus_atoms])
+        return _project(-(forces_plus.ravel() - forces_minus.ravel()) * (v_norm / (2.0 * delta)))
 
     return hessp

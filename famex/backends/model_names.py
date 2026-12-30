@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 from typing import Any
@@ -18,14 +19,12 @@ from famex.backends.constants import (
     DEFAULT_AIMNET2_MODEL,
     DEFAULT_MACE_MODEL,
     DEFAULT_MACE_SIZE,
-    DEFAULT_MOCK_MODEL,
+    DEFAULT_MODELS,
     DEFAULT_ORB_MODEL,
     DEFAULT_PET_MODEL,
     DEFAULT_PET_VERSION,
     DEFAULT_PYSCF_MODEL,
     DEFAULT_TBLITE_INITIAL_GUESS,
-    DEFAULT_TBLITE_MODEL,
-    DEFAULT_UMA_MODEL,
     normalize_backend_name,
 )
 from famex.utils.logging import VERBOSE_DEBUG_LEVEL
@@ -72,10 +71,8 @@ def parse_mace_model_name(model_name: str | None) -> tuple[str, str | None]:
     if lowered in {"mace-off", "mace-off23", "mace-off-23"}:
         return "off", DEFAULT_MACE_SIZE
     for prefix, family, valid_sizes in _MACE_PREFIX_SPECS:
-        if lowered.startswith(prefix):
-            size = lowered.removeprefix(prefix)
-            if size in valid_sizes:
-                return family, size
+        if lowered.startswith(prefix) and (size := lowered.removeprefix(prefix)) in valid_sizes:
+            return family, size
 
     raise ValueError(
         f"Unknown MACE model '{raw}'. Expected 'mace-omol-0', 'mace-mp-0' "
@@ -97,19 +94,11 @@ ORB_CANONICAL_NAMES: dict[str, str] = {
     "orbmol_v2": "orbmol-v2",
 }
 
-ORB_LOADER_ATTRS: dict[str, str] = {
-    "orb-v3-conservative-omol": "orb_v3_conservative_omol",
-    "orb-v3-conservative-inf-omat": "orb_v3_conservative_inf_omat",
-    "orb-v2": "orb_v2",
-    "orbmol-v2": "orbmol_v2",
-}
-
 
 def canonicalize_orb_model_name(model_name: str | None) -> str:
     """Resolve an Orb alias to its canonical model name."""
     raw = (model_name or "").strip() or DEFAULT_ORB_MODEL
-    canonical = ORB_CANONICAL_NAMES.get(raw.lower())
-    if canonical is None:
+    if (canonical := ORB_CANONICAL_NAMES.get(raw.lower())) is None:
         valid = ", ".join(sorted(ORB_CANONICAL_NAMES))
         raise ValueError(f"Unknown Orb model '{model_name}'. Valid models: {valid}")
     return canonical
@@ -138,9 +127,6 @@ def canonicalize_aimnet_model_name(model_name: str | None) -> str:
 
 
 # --- PET ---
-PET_SIZES: frozenset[str] = frozenset({"xs", "s", "m", "l", "xl"})
-
-
 def parse_pet_model_name(model_name: str | None) -> tuple[str, str]:
     """Parse FAMEX model_name into UPET ``(model, version)``."""
     raw = (model_name or "").strip()
@@ -185,15 +171,6 @@ def normalize_uma_dftd3_functional(dftd3_functional: str | None) -> str | None:
 _PET_CHECKPOINT_SUFFIXES: tuple[str, ...] = (".pt", ".pth", ".ckpt")
 
 
-def _is_existing_file_or_link(candidate: str) -> bool:
-    if safe_is_file(candidate):
-        return True
-    try:
-        return Path(candidate).is_symlink()
-    except (ValueError, OSError):
-        return False
-
-
 def is_pet_checkpoint_spec(candidate: str, *, must_exist: bool = False) -> bool:
     """Return True if ``candidate`` looks like a local PET checkpoint file path."""
     cleaned = candidate.strip()
@@ -207,7 +184,11 @@ def is_pet_checkpoint_spec(candidate: str, *, must_exist: bool = False) -> bool:
         return False
     if not must_exist and looks_like_path:
         return True
-    return _is_existing_file_or_link(cleaned)
+    if safe_is_file(cleaned):
+        return True
+    with contextlib.suppress(ValueError, OSError):
+        return Path(cleaned).is_symlink()
+    return False
 
 
 # PySCF verbosity 4 = INFO; FAMEX maps verbosity >= 3 to PySCF INFO (else silent 0).
@@ -238,11 +219,6 @@ def resolve_pyscf_verbosity(verbose: int) -> int:
     return _PYSCF_LOG_LEVEL if int(verbose) >= _PYSCF_VERBOSE_THRESHOLD else 0
 
 
-def resolve_orb_compile_model(compile_model: object, needs_hessian: object) -> bool:
-    """Return effective Orb ``compile_model`` flag (disabled when analytical Hessians are needed)."""
-    return bool(compile_model) and not bool(needs_hessian)
-
-
 def canonicalize_model_name(
     backend: str,
     model_name: str | None,
@@ -252,11 +228,8 @@ def canonicalize_model_name(
 ) -> str | None:
     """Return a canonical model key for calculator caching without mutating unknown names."""
     backend_key = normalize_backend_name(backend)
-
-    if backend_key == BACKEND_TBLITE:
-        return (model_name or "").strip() or DEFAULT_TBLITE_MODEL
-    if backend_key == BACKEND_UMA:
-        return (model_name or "").strip() or DEFAULT_UMA_MODEL
+    if backend_key in {BACKEND_TBLITE, BACKEND_UMA, BACKEND_MOCK}:
+        return (model_name or "").strip() or DEFAULT_MODELS[backend_key]
     if backend_key == BACKEND_MACE:
         try:
             family, size = parse_mace_model_name(model_name)
@@ -287,8 +260,6 @@ def canonicalize_model_name(
     if backend_key == BACKEND_PYSCF:
         xc, basis = parse_pyscf_model_name(model_name)
         return f"{xc.lower()}/{basis.lower()}"
-    if backend_key == BACKEND_MOCK:
-        return (model_name or "").strip() or DEFAULT_MOCK_MODEL
     return model_name
 
 
@@ -302,10 +273,7 @@ def normalize_backend_cache_kwargs(
     factory_kwargs: dict[str, Any],
 ) -> tuple[str | None, str | None, dict[str, Any]]:
     """Normalize backend cache key components ``(model_name, model_path, cache_kwargs)``."""
-    from famex.core.charge_spin import (
-        normalize_uma_task_name,
-        resolve_spin_alias_kwargs,
-    )
+    from famex.core.charge_spin import normalize_uma_task_name, resolve_spin_alias_kwargs
 
     backend_key = normalize_backend_name(backend)
     cache_model_path = model_path
@@ -317,16 +285,17 @@ def normalize_backend_cache_kwargs(
     ):
         cache_model_path = model_name.strip()
     if cache_model_path is not None:
-        validate_optional_model_path(os.fspath(cache_model_path), must_exist=False)
-        cache_model_path = os.path.abspath(os.path.normpath(os.fspath(cache_model_path)))
+        raw_path = os.fspath(cache_model_path)
+        validate_optional_model_path(raw_path, must_exist=False)
+        cache_model_path = os.path.abspath(os.path.normpath(raw_path))
 
     cache_kwargs = dict(factory_kwargs)
     for int_key in ("charge", "default_charge", "default_spin"):
-        if int_key in cache_kwargs and cache_kwargs[int_key] is not None:
-            parsed = optional_int(cache_kwargs[int_key])
-            if parsed is None:
-                raise ValueError(f"Invalid {int_key} value: {cache_kwargs[int_key]!r}")
+        if (val := cache_kwargs.get(int_key)) is not None:
+            if (parsed := optional_int(val)) is None:
+                raise ValueError(f"Invalid {int_key} value: {val!r}")
             cache_kwargs[int_key] = parsed
+
     if backend_key == BACKEND_PYSCF:
         cache_kwargs["verbose"] = resolve_pyscf_verbosity(verbose)
         cache_kwargs["density_fit"] = bool(cache_kwargs.get("density_fit", True))
@@ -334,28 +303,24 @@ def normalize_backend_cache_kwargs(
         cache_kwargs["verbose"] = resolve_tblite_verbosity(verbose)
         cache_kwargs.setdefault("initial_guess", DEFAULT_TBLITE_INITIAL_GUESS)
         for key in TBLITE_EXTRA_KWARGS:
-            if key in cache_kwargs and cache_kwargs[key] is None:
-                cache_kwargs.pop(key)
+            if cache_kwargs.get(key) is None:
+                cache_kwargs.pop(key, None)
     elif backend_key == BACKEND_ORB:
-        if resolve_orb_compile_model(
-            cache_kwargs.pop("compile_model", False),
-            cache_kwargs.pop("needs_hessian", False),
+        if bool(cache_kwargs.pop("compile_model", False)) and not bool(
+            cache_kwargs.pop("needs_hessian", False)
         ):
             cache_kwargs["compile_model"] = True
     elif backend_key == BACKEND_UMA:
         raw_task = cache_kwargs.get("task_name")
-        norm_task = normalize_uma_task_name(raw_task if isinstance(raw_task, str) else None)
-        cache_kwargs["task_name"] = norm_task
-        spin_arg = cache_kwargs.get("default_spin")
-        if spin_arg is None:
-            spin_arg = optional_int(default_spin)
-            if spin_arg is None:
+        cache_kwargs["task_name"] = normalize_uma_task_name(
+            raw_task if isinstance(raw_task, str) else None
+        )
+        if cache_kwargs.get("default_spin") is None:
+            if (spin_arg := optional_int(default_spin)) is None:
                 raise ValueError(f"Invalid default_spin value: {default_spin!r}")
-        cache_kwargs["default_spin"] = spin_arg
-        if isinstance(cache_kwargs.get("dftd3_functional"), str):
-            cache_kwargs["dftd3_functional"] = normalize_uma_dftd3_functional(
-                cache_kwargs["dftd3_functional"]
-            )
+            cache_kwargs["default_spin"] = spin_arg
+        if isinstance(dftd3 := cache_kwargs.get("dftd3_functional"), str):
+            cache_kwargs["dftd3_functional"] = normalize_uma_dftd3_functional(dftd3)
 
     resolved_mult = resolve_spin_alias_kwargs(cache_kwargs)
     cache_kwargs.pop("spin", None)
@@ -382,10 +347,9 @@ def backend_model_supports_charge_spin(
     backend_key = normalize_backend_name(backend)
     if backend_key == BACKEND_MACE:
         try:
-            family, _ = parse_mace_model_name(model_name)
+            return parse_mace_model_name(model_name)[0] == "omol"
         except ValueError:
             return False
-        return family == "omol"
     if backend_key == BACKEND_ORB:
         name = (clean_optional_str(model_name) or DEFAULT_ORB_MODEL).lower()
         return "omol" in name or "orbmol" in name
@@ -404,8 +368,6 @@ __all__ = [
     "MACE_MP_SIZES",
     "MACE_OFF_SIZES",
     "ORB_CANONICAL_NAMES",
-    "ORB_LOADER_ATTRS",
-    "PET_SIZES",
     "TBLITE_EXTRA_KWARGS",
     "UMA_DFTD3_FUNCTIONALS",
     "backend_model_supports_charge_spin",
@@ -418,7 +380,6 @@ __all__ = [
     "parse_mace_model_name",
     "parse_pet_model_name",
     "parse_pyscf_model_name",
-    "resolve_orb_compile_model",
     "resolve_pyscf_verbosity",
     "resolve_tblite_verbosity",
 ]

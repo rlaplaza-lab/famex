@@ -193,16 +193,51 @@ class TestInterpolationStrategies:
             _separate_overlapping_atoms(coords, seed=42, frozen_mask=fmask), coords
         )
 
-        # Regression: FIREBandStepper.from_kwargs validates bools and uses canonical nmin only.
-        from famex.interpolation.band_fire import FIREBandStepper
+        # prepare_band_fire_params validates bools/canonical nmin; run_interior_fire_relaxation relaxes band.
+        from famex.interpolation.band_fire import (
+            prepare_band_fire_params,
+            run_interior_fire_relaxation,
+        )
 
-        with pytest.raises(ValueError, match="dt"):
-            FIREBandStepper.from_kwargs({"dt": True})
-        with pytest.raises(ValueError, match="nmin"):
-            FIREBandStepper.from_kwargs({"nmin": True})
+        for bad_kw, match in (({"dt": True}, "dt"), ({"nmin": True}, "nmin")):
+            with pytest.raises(ValueError, match=match):
+                prepare_band_fire_params(bad_kw)
         kw = {"Nmin": 5, "nmin": 3}
-        stepper = FIREBandStepper.from_kwargs(kw)
-        assert stepper.nmin == 3 and kw == {"Nmin": 5}
+        params = prepare_band_fire_params(kw, ndim=2)
+        assert params["nmin"] == 3 and params["atom_ndim"] == 2 and kw == {"Nmin": 5}
+
+        state = [np.array([[1.0, -0.5, 0.25]])]
+        iters: list[int] = []
+        done: list[tuple[int, float]] = []
+        ok = run_interior_fire_relaxation(
+            fmax=1e-3,
+            max_steps=80,
+            interior_forces=lambda: [-2.0 * frame for frame in state],
+            interior_positions=lambda: state,
+            apply_interior_positions=lambda upd: state.__setitem__(slice(None), upd),
+            on_iteration=iters.append,
+            on_converged=lambda step, fmax: done.append((step, fmax)),
+        )
+        assert ok is True and len(iters) > 0 and len(done) == 1 and done[0][1] < 1e-3
+        np.testing.assert_allclose(state[0], 0.0, atol=1e-3)
+        assert (
+            run_interior_fire_relaxation(
+                fmax=1e-2,
+                max_steps=5,
+                interior_forces=list,
+                interior_positions=list,
+                apply_interior_positions=lambda _u: None,
+            )
+            is False
+        )
+        with pytest.raises(RuntimeError, match="Non-finite forces"):
+            run_interior_fire_relaxation(
+                fmax=1e-2,
+                max_steps=5,
+                interior_forces=lambda: [np.full((1, 3), np.nan)],
+                interior_positions=lambda: [np.zeros((1, 3))],
+                apply_interior_positions=lambda _u: None,
+            )
 
     def test_idpp_logs_warning_when_steps_exhausted_without_converging(
         self, caplog: pytest.LogCaptureFixture

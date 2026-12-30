@@ -12,18 +12,16 @@ from ase.constraints import FixAtoms
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.core.explorer import Explorer
-from famex.dock.rigid_dock import DockResult, RigidDockConfig
 from famex.io.path_manager import PathManager
 from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
+from famex.optimizers.batched_opt import BatchedMLIPEvaluator
 from famex.strategies import local as local_mod
-from famex.strategies.dock import DockMinimaStrategy
-from famex.strategies.helpers import BatchBandEvaluator, can_use_batched_lbfgs
 from famex.strategies.interpolate import (
     MultiStructureMinimaInterpolateStrategy,
     PathInterpolateStrategy,
 )
 from famex.strategies.irc import LocalIRCStrategy
-from famex.strategies.local import LocalMinimaStrategy
+from famex.strategies.local import LocalMinimaStrategy, can_use_batched_lbfgs
 from famex.strategies.neb import MultiStructureCINEBStrategy, MultiStructureNEBStrategy
 from famex.utils.profiler import PerformanceProfiler
 from tests.constants import (
@@ -43,6 +41,8 @@ from tests.helpers import (
     water_c2v_atoms,
 )
 
+_assert_opt = StandardTestAssertions.assert_optimization_result
+
 
 def _stub_irc_transition_mode(monkeypatch, strategy: LocalIRCStrategy, n_atoms: int) -> None:
     mode = np.zeros(3 * n_atoms)
@@ -53,25 +53,13 @@ def _stub_irc_transition_mode(monkeypatch, strategy: LocalIRCStrategy, n_atoms: 
     )
 
 
-class TestSingleStructureStrategies:
-    def test_strategy_run_with_frequencies(self, water_molecule):
-        explorer = Explorer(water_molecule, backend="mock")
-        initial_energy = probe_initial_energy(explorer, water_molecule)
-        result = LocalMinimaStrategy(explorer).run(
-            [water_molecule],
-            steps=15,
-            fmax=LOOSE_FMAX,
-            local_optimizer_name="BFGS",
-            calculate_frequencies=True,
-        )
-        StandardTestAssertions.assert_optimization_result(
-            result, expect_converged=True, min_steps=1, initial_energy=initial_energy
-        )
-        assert {"frequency_analysis", "is_minimum", "free_energy_correction"} <= result.keys()
-        StandardTestAssertions.assert_frequencies_valid(
-            result["frequency_analysis"]["frequencies"], expected_count=3, expected_imaginary=0
-        )
-        assert np.isfinite(result["free_energy_correction"])
+def _run_irc(
+    atoms: Atoms, *, monkeypatch=None, explorer_kwargs: dict | None = None, **run_kwargs
+) -> dict:
+    strategy = LocalIRCStrategy(Explorer(atoms, backend="mock", **(explorer_kwargs or {})))
+    if monkeypatch is not None:
+        _stub_irc_transition_mode(monkeypatch, strategy, len(atoms))
+    return strategy.run([atoms], **run_kwargs)
 
 
 class TestMultiStructureStrategies:
@@ -87,33 +75,20 @@ class TestMultiStructureStrategies:
             (PathInterpolateStrategy, "path:interpolate", "geodesic"),
             (PathInterpolateStrategy, "path:interpolate", "idpp"),
         ],
-        ids=[
-            "neb_linear",
-            "neb_geodesic",
-            "neb_idpp",
-            "cineb_geodesic",
-            "minima_interp_linear",
-            "path_linear",
-            "path_geodesic",
-            "path_idpp",
-        ],
     )
     def test_strategy_run_with_interpolation_methods(
         self, reactant_product_pair, strategy_class, expected_name, method
     ):
         reactant, product = reactant_product_pair
         strategy = strategy_class(Explorer([reactant, product], backend="mock"))
+        is_path_interp = strategy_class is PathInterpolateStrategy
         kwargs = (
             {"npoints": 5, "method": method}
-            if strategy_class is PathInterpolateStrategy
+            if is_path_interp
             else {"npoints": 5, "method": method, "steps": QUICK_STEPS, "fmax": LOOSE_FMAX}
         )
         result = strategy.run([reactant, product], **kwargs)
-        StandardTestAssertions.assert_optimization_result(
-            result,
-            expect_converged=(strategy_class is PathInterpolateStrategy),
-            min_steps=(0 if strategy_class is PathInterpolateStrategy else 1),
-        )
+        _assert_opt(result, expect_converged=is_path_interp, min_steps=0 if is_path_interp else 1)
         assert result["strategy"] == expected_name
         opt_atoms = result["optimized_atoms"]
         assert isinstance(opt_atoms, list) and len(opt_atoms) == 5
@@ -124,9 +99,7 @@ class TestMultiStructureStrategies:
         assert not np.allclose(opt_atoms[1].positions, opt_atoms[3].positions)
 
     @pytest.mark.parametrize(
-        "strategy_class",
-        [MultiStructureNEBStrategy, MultiStructureCINEBStrategy],
-        ids=["neb", "cineb"],
+        "strategy_class", [MultiStructureNEBStrategy, MultiStructureCINEBStrategy]
     )
     def test_path_strategy_validation_filtering_and_attach_failure(
         self, reactant_product_pair, strategy_class
@@ -138,13 +111,7 @@ class TestMultiStructureStrategies:
         with pytest.raises(ValueError, match="at least 3 images"):
             strategy.run([reactant, product], npoints=2, steps=QUICK_STEPS, fmax=LOOSE_FMAX)
 
-        dup_path = [
-            reactant.copy(),
-            reactant.copy(),
-            reactant.copy(),
-            product.copy(),
-            product.copy(),
-        ]
+        dup_path = [reactant.copy() for _ in range(3)] + [product.copy(), product.copy()]
         dup_path[1].positions += 0.05
         dup_path[2].positions = dup_path[1].positions.copy()
         dup_path[3].positions -= 0.05
@@ -152,10 +119,7 @@ class TestMultiStructureStrategies:
             img.calc = explorer.calculator_manager.create_and_attach_calculator(img)
 
         with (
-            patch(
-                "famex.strategies.neb_optimizer.NEBOptimizer.optimize",
-                return_value=(dup_path, True),
-            ),
+            patch("famex.strategies.neb.NEBOptimizer.optimize", return_value=(dup_path, True)),
             patch.object(
                 PathManager,
                 "filter_redundant_structures",
@@ -186,6 +150,23 @@ class TestMultiStructureStrategies:
 
 
 class TestLocalMinimaAndTSStrategies:
+    def test_strategy_run_with_frequencies(self, water_molecule):
+        explorer = Explorer(water_molecule, backend="mock")
+        initial_energy = probe_initial_energy(explorer, water_molecule)
+        result = LocalMinimaStrategy(explorer).run(
+            [water_molecule],
+            steps=15,
+            fmax=LOOSE_FMAX,
+            local_optimizer_name="BFGS",
+            calculate_frequencies=True,
+        )
+        _assert_opt(result, expect_converged=True, min_steps=1, initial_energy=initial_energy)
+        assert {"frequency_analysis", "is_minimum", "free_energy_correction"} <= result.keys()
+        StandardTestAssertions.assert_frequencies_valid(
+            result["frequency_analysis"]["frequencies"], expected_count=3, expected_imaginary=0
+        )
+        assert np.isfinite(result["free_energy_correction"])
+
     def test_local_minima_optimizers_multi_and_constraints(self, h2_molecule, water_molecule):
         explorer_h2 = Explorer(h2_molecule, backend="mock")
         strat_h2 = LocalMinimaStrategy(explorer_h2)
@@ -198,15 +179,14 @@ class TestLocalMinimaAndTSStrategies:
                 fmax=LOOSE_FMAX,
                 local_optimizer_name=optimizer,
             )
-            StandardTestAssertions.assert_optimization_result(
-                result, expect_converged=False, min_steps=1, initial_energy=initial_energy
-            )
+            _assert_opt(result, expect_converged=False, min_steps=1, initial_energy=initial_energy)
             assert len(result["optimized_atoms"]) == len(h2_molecule)
             assert not np.allclose(result["optimized_atoms"].get_positions(), init_pos)
 
-        res_multi = LocalMinimaStrategy(
-            Explorer([water_molecule, water_molecule.copy()], backend="mock")
-        ).run([water_molecule, water_molecule.copy()], steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX)
+        pair = [water_molecule, water_molecule.copy()]
+        res_multi = LocalMinimaStrategy(Explorer(pair, backend="mock")).run(
+            pair, steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX
+        )
         assert len(res_multi["optimized_atoms"]) == 2 and len(res_multi["converged"]) == 2
 
         atoms_c = water_molecule.copy()
@@ -243,9 +223,7 @@ class TestLocalMinimaAndTSStrategies:
             fmax=LOOSE_FMAX,
             local_optimizer_name="trust-krylov",
         )
-        StandardTestAssertions.assert_optimization_result(
-            result, expect_converged=True, min_steps=1, initial_energy=initial_energy
-        )
+        _assert_opt(result, expect_converged=True, min_steps=1, initial_energy=initial_energy)
         assert np.allclose(captured["kwargs"]["initial_hessian"], initial)  # type: ignore[index]
 
         with pytest.raises(TypeError, match="Unknown keyword arguments for minima:local"):
@@ -353,14 +331,14 @@ class TestMultiStructureInterpolateAndNEBOptions:
         assert sym_explorer.molecular_symmetry.should_project is True
         assert not can_use_batched_lbfgs(sym_explorer, [water_c2v.copy(), water_c2v.copy()])
 
-        # Regression: BatchBandEvaluator.for_images unwraps per-endpoint ProfilerCalculatorWrapper.
+        # Regression: BatchedMLIPEvaluator.for_images unwraps per-endpoint ProfilerCalculatorWrapper.
         shared_calc = CountingBatchCalculator()
         prof = PerformanceProfiler(device="cpu")
         imgs = [water_c2v.copy(), water_c2v.copy(), water_c2v.copy()]
         imgs[0].calc = ProfilerCalculatorWrapper(shared_calc, prof)
         imgs[1].calc = shared_calc
         imgs[2].calc = ProfilerCalculatorWrapper(shared_calc, prof)
-        ev = BatchBandEvaluator.for_images(imgs, profiler=prof)
+        ev = BatchedMLIPEvaluator.for_images(imgs, profiler=prof)
         assert ev.supports_batch is True and isinstance(ev.calculator, ProfilerCalculatorWrapper)
 
     def test_neb_and_cineb_options(self, reactant_product_pair, water_molecule):
@@ -373,9 +351,7 @@ class TestMultiStructureInterpolateAndNEBOptions:
         res_no_climb = MultiStructureCINEBStrategy(explorer).run(
             [reactant, product], npoints=5, climb=False, steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX
         )
-        StandardTestAssertions.assert_optimization_result(
-            res_no_climb, expect_converged=False, min_steps=1
-        )
+        _assert_opt(res_no_climb, expect_converged=False, min_steps=1)
         assert res_no_climb["climb"] is False and len(res_no_climb["optimized_atoms"]) == 5
 
         for cls, npts in ((MultiStructureNEBStrategy, 3), (MultiStructureCINEBStrategy, 5)):
@@ -388,11 +364,7 @@ class TestMultiStructureInterpolateAndNEBOptions:
                 fmax=LOOSE_FMAX,
                 filter_redundant=False,
             )
-            StandardTestAssertions.assert_optimization_result(
-                res,
-                expect_converged=False,
-                min_steps=1,
-            )
+            _assert_opt(res, expect_converged=False, min_steps=1)
             assert len(res["optimized_atoms"]) == npts
             calls = prof.get_summary()["calculator_calls"]
             assert calls["energy"] > 0 and calls["forces"] > 0 and calls["optimizer_steps"] >= 1
@@ -402,11 +374,9 @@ class TestLocalIRCStrategy:
     @pytest.mark.parametrize("direction", ["forward", "backward", "both"])
     def test_irc_directions(self, water_dissociation_ts_guess, direction, monkeypatch):
         atoms = water_dissociation_ts_guess.copy()
-        strategy = LocalIRCStrategy(Explorer(atoms, backend="mock"))
-        _stub_irc_transition_mode(monkeypatch, strategy, len(atoms))
-
-        result = strategy.run(
-            [atoms],
+        result = _run_irc(
+            atoms,
+            monkeypatch=monkeypatch,
             steps=QUICK_STEPS,
             step_size=0.1,
             fmax=LOOSE_FMAX,
@@ -429,10 +399,9 @@ class TestLocalIRCStrategy:
             LocalIRCStrategy(Explorer([atoms, atoms.copy()], backend="mock")).run(
                 [atoms, atoms.copy()], steps=QUICK_STEPS, step_size=0.1, fmax=LOOSE_FMAX
             )
-
         with pytest.raises(RuntimeError, match="imaginary mode"):
-            LocalIRCStrategy(Explorer(h2_equilibrium_molecule.copy(), backend="mock")).run(
-                [h2_equilibrium_molecule.copy()],
+            _run_irc(
+                h2_equilibrium_molecule.copy(),
                 steps=QUICK_STEPS,
                 step_size=0.1,
                 fmax=LOOSE_FMAX,
@@ -442,7 +411,6 @@ class TestLocalIRCStrategy:
         explorer = Explorer(atoms, backend="mock", constraints="harmonic_bond 0,1 k=10.0")
         strategy = LocalIRCStrategy(explorer)
         _stub_irc_transition_mode(monkeypatch, strategy, len(atoms))
-
         attach_calls: list[bool] = []
         orig_attach = explorer._create_and_attach_calculator
         monkeypatch.setattr(
@@ -560,7 +528,8 @@ def test_irc_mass_weighting_overshoot_constraints_and_rfo_rejection(
     )
 
     step_size = 0.38
-    result = LocalIRCStrategy(explorer=explorer).run(
+    irc = LocalIRCStrategy(explorer=explorer)
+    result = irc.run(
         [ts_atoms],
         fmax=0.01,
         steps=25,
@@ -590,7 +559,7 @@ def test_irc_mass_weighting_overshoot_constraints_and_rfo_rejection(
 
     ts_fixed = Atoms("CH", positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
     ts_fixed.set_constraint(FixAtoms(indices=[0]))
-    res_fix = LocalIRCStrategy(explorer).run(
+    res_fix = irc.run(
         [ts_fixed],
         steps=25,
         step_size=0.08,
@@ -602,16 +571,18 @@ def test_irc_mass_weighting_overshoot_constraints_and_rfo_rejection(
     assert res_fix["converged"] is True
     for frame in res_fix["forward_path"]:
         np.testing.assert_allclose(frame.positions[0], [0.0, 0.0, 0.0], atol=1e-14)
-    res_short = LocalIRCStrategy(explorer).run(
-        [ts_fixed],
-        steps=1,
-        step_size=0.02,
-        fmax=1e-4,
-        validate_ts=False,
-        direction="forward",
-        verbose=0,
+    assert (
+        irc.run(
+            [ts_fixed],
+            steps=1,
+            step_size=0.02,
+            fmax=1e-4,
+            validate_ts=False,
+            direction="forward",
+            verbose=0,
+        )["converged"]
+        is False
     )
-    assert res_short["converged"] is False
 
     water = water_c2v_atoms()
     exp_w = Explorer(water, backend="mock", device="cpu", symmetry=False, verbose=0)
@@ -672,73 +643,3 @@ def test_global_minima_forwards_tight_knobs_seed_method_and_embed_config(
         "mlip",
     )
     assert captured["embed_config"] is embed_cfg
-
-
-def test_dock_minima_honors_explorer_config_converged_and_bilateral_relax(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """DockMinimaStrategy honors Explorer.dock_config, propagates DockResult.converged, and relaxes both bilateral endpoints."""
-    dimer = Atoms("H4", positions=[[0, 0, 0], [0.74, 0, 0], [4.0, 0, 0], [4.74, 0, 0]])
-    dimer_p = dimer.copy()
-    dimer_p.positions[2:, 0] += 0.5
-
-    base_cfg = RigidDockConfig(n_poses=7, n_refine=3, max_steps=19, seed=42)
-    seen_cfg: list[RigidDockConfig] = []
-
-    def _fake_complex(atoms, *, calculator, reactive_pairs, config):
-        seen_cfg.append(config)
-        return DockResult(
-            best_atoms=atoms.copy(),
-            poses=[atoms.copy()],
-            energies=np.array([-1.0]),
-            interaction_energies=None,
-            fragment_energies=None,
-            n_screened=7,
-            n_refined=3,
-            n_opt_steps=4,
-            converged=False,
-        )
-
-    monkeypatch.setattr("famex.strategies.dock.dock_complex_mlip", _fake_complex)
-    exp_single = Explorer(
-        dimer, backend="mock", target="minima", strategy="dock", dock_config=base_cfg
-    )
-    res_single = DockMinimaStrategy(exp_single).run([dimer], fmax=0.03)
-    assert len(seen_cfg) == 1
-    assert (
-        seen_cfg[0].n_poses,
-        seen_cfg[0].n_refine,
-        seen_cfg[0].max_steps,
-        seen_cfg[0].seed,
-        seen_cfg[0].fmax,
-    ) == (7, 3, 19, 42, pytest.approx(0.03))
-    assert res_single["converged"] is False
-
-    # Bilateral multi-fragment docking with relax_docked=True relaxes both endpoints.
-    docked_r, docked_p = dimer.copy(), dimer_p.copy()
-    relaxed_r, relaxed_p = dimer.copy(), dimer_p.copy()
-    relaxed_r.positions[0, 1] = 0.25
-    relaxed_p.positions[0, 1] = -0.25
-    seen_relax_targets: list[list[Atoms]] = []
-
-    def _fake_bilateral(atoms_seq, *, calculator, config, stats_out):
-        stats_out.update({"n_screened": 4, "n_refined": 2, "n_opt_steps": 3, "converged": True})
-        return [docked_r, docked_p]
-
-    def _fake_local_run(self, atoms_list, **_kw):
-        seen_relax_targets.append(list(atoms_list))
-        return {
-            "optimized_atoms": [relaxed_r, relaxed_p],
-            "steps_taken": [5, 6],
-            "converged": [True, False],
-        }
-
-    monkeypatch.setattr("famex.strategies.dock.dock_reaction_endpoints_mlip", _fake_bilateral)
-    monkeypatch.setattr(LocalMinimaStrategy, "run", _fake_local_run)
-    exp_bi = Explorer([dimer, dimer_p], backend="mock", target="minima", strategy="dock")
-    res_bi = DockMinimaStrategy(exp_bi).run([dimer, dimer_p], relax_docked=True)
-    assert len(seen_relax_targets) == 1 and len(seen_relax_targets[0]) == 2
-    assert res_bi["converged"] is False and res_bi["steps_taken"] == 3 + 5 + 6
-    np.testing.assert_allclose(res_bi["optimized_atoms"].positions, relaxed_r.positions)
-    np.testing.assert_allclose(res_bi["docked_endpoints"][0].positions, relaxed_r.positions)
-    np.testing.assert_allclose(res_bi["docked_endpoints"][1].positions, relaxed_p.positions)

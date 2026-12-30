@@ -21,20 +21,7 @@ from famex.utils.device import (
 
 # Minimum interval (s) between psutil.cpu_percent() polls to avoid sub-ms jitter.
 _CPU_SAMPLE_INTERVAL_S = 0.01
-
-
-def _get_psutil() -> ModuleType | None:
-    """Import ``psutil`` lazily via ``deps``."""
-    return cast(ModuleType | None, deps.get("psutil"))
-
-
-def _psutil_error_types() -> tuple[type[BaseException], ...]:
-    psutil = _get_psutil()
-    base: tuple[type[BaseException], ...] = (OSError, AttributeError, RuntimeError)
-    psutil_err = getattr(psutil, "Error", None) if psutil is not None else None
-    if isinstance(psutil_err, type) and issubclass(psutil_err, BaseException):
-        return (*base, psutil_err)
-    return base
+_BASE_PSUTIL_ERRORS: tuple[type[BaseException], ...] = (OSError, AttributeError, RuntimeError)
 
 
 def _series_stats(values: list[float], initial: float, *, prefix: str = "") -> dict[str, float]:
@@ -91,6 +78,7 @@ class PerformanceProfiler:
             is_cuda_available() if (device is None or is_cuda_device(device)) else False
         )
         self._psutil_module: ModuleType | None = None
+        self._psutil_errors: tuple[type[BaseException], ...] = _BASE_PSUTIL_ERRORS
         self._process: Any = None
         self._cached_cpu_percent: float | None = None
         self._last_cpu_sample_time = self._start_time
@@ -99,7 +87,7 @@ class PerformanceProfiler:
                 proc = self._get_process_locked()
             if proc is not None:
                 proc.cpu_percent()
-        except _psutil_error_types():
+        except self._psutil_errors:
             self._process = None
 
         self._initial_memory = self._get_memory_info()
@@ -116,42 +104,37 @@ class PerformanceProfiler:
 
     def _get_process_locked(self) -> Any | None:
         """Return cached ``psutil.Process``; caller must hold ``self._lock``."""
-        psutil = _get_psutil()
+        psutil = cast(ModuleType | None, deps.get("psutil"))
         if psutil is None:
             return None
         if self._process is None or self._psutil_module is not psutil:
             self._psutil_module = psutil
+            err = getattr(psutil, "Error", None)
+            self._psutil_errors = (
+                (*_BASE_PSUTIL_ERRORS, err)
+                if isinstance(err, type) and issubclass(err, BaseException)
+                else _BASE_PSUTIL_ERRORS
+            )
             self._process = psutil.Process(os.getpid())
         return self._process
 
-    def _read_gpu_memory(self) -> tuple[float | None, float | None, float | None, int | None]:
-        """Return ``(allocated_mb, percent, reserved_mb, device_count)`` when CUDA is active."""
-        if not self._gpu_available:
-            return None, None, None, None
-        return torch_cuda_memory_stats(self._device_index)
-
-    @staticmethod
-    def _process_ram(process: Any) -> tuple[float, float]:
-        return process.memory_info().rss / BYTES_PER_MB, process.memory_percent()
-
     def _get_memory_info(self) -> MemoryInfo:
-        ram_mb = 0.0
-        ram_percent = 0.0
+        ram_mb, ram_percent = 0.0, 0.0
         try:
             with self._lock:
                 process = self._get_process_locked()
             if process is not None:
-                ram_mb, ram_percent = self._process_ram(process)
-        except _psutil_error_types():
-            ram_mb = 0.0
-            ram_percent = 0.0
-
-        gpu_mb, gpu_percent, _, _ = self._read_gpu_memory()
+                ram_mb = process.memory_info().rss / BYTES_PER_MB
+                ram_percent = process.memory_percent()
+        except self._psutil_errors:
+            ram_mb, ram_percent = 0.0, 0.0
+        gpu_mb, gpu_percent, _, _ = (
+            torch_cuda_memory_stats(self._device_index)
+            if self._gpu_available
+            else (None, None, None, None)
+        )
         return MemoryInfo(
-            ram_mb=ram_mb,
-            gpu_mb=gpu_mb,
-            ram_percent=ram_percent,
-            gpu_percent=gpu_percent,
+            ram_mb=ram_mb, gpu_mb=gpu_mb, ram_percent=ram_percent, gpu_percent=gpu_percent
         )
 
     def snapshot_memory(self) -> MemoryInfo:
@@ -184,19 +167,17 @@ class PerformanceProfiler:
             memory_snapshots = list(self._memory_snapshots)
             calculator_calls = dict(self._calculator_calls)
 
-        timing_stats = {}
-        for name, timings in timings_snapshot.items():
-            durations = [t.duration for t in timings if t.duration is not None]
-            if durations:
-                total_dur = sum(durations)
-                timing_stats[name] = {
-                    "total_time": total_dur,
-                    "count": len(durations),
-                    "avg_time": total_dur / len(durations),
-                    "min_time": min(durations),
-                    "max_time": max(durations),
-                }
-
+        timing_stats = {
+            name: {
+                "total_time": (total_dur := sum(durations)),
+                "count": len(durations),
+                "avg_time": total_dur / len(durations),
+                "min_time": min(durations),
+                "max_time": max(durations),
+            }
+            for name, timings in timings_snapshot.items()
+            if (durations := [t.duration for t in timings if t.duration is not None])
+        }
         return {
             "total_time": time.perf_counter() - self._start_time,
             "timings": timing_stats,
@@ -207,8 +188,7 @@ class PerformanceProfiler:
         }
 
     def _calculate_memory_stats(
-        self,
-        snapshots: list[tuple[float, MemoryInfo]] | None = None,
+        self, snapshots: list[tuple[float, MemoryInfo]] | None = None
     ) -> dict[str, Any]:
         if snapshots is None:
             with self._lock:
@@ -243,7 +223,8 @@ class PerformanceProfiler:
                     self._cached_cpu_percent = float(process.cpu_percent())
                     self._last_cpu_sample_time = now
                 cpu_percent = self._cached_cpu_percent
-                proc_mb, proc_pct = self._process_ram(process)
+                proc_mb = process.memory_info().rss / BYTES_PER_MB
+                proc_pct = process.memory_percent()
 
             system_memory = psutil.virtual_memory()
             stats: dict[str, Any] = {
@@ -254,15 +235,14 @@ class PerformanceProfiler:
                 "system_memory_available_mb": system_memory.available / BYTES_PER_MB,
                 "system_memory_percent": system_memory.percent,
             }
-            gpu_mb, _, gpu_reserved_mb, gpu_count = self._read_gpu_memory()
-            if gpu_mb is not None:
-                stats.update(
-                    {
-                        "gpu_memory_allocated_mb": gpu_mb,
-                        "gpu_memory_cached_mb": gpu_reserved_mb,
-                        "gpu_device_count": gpu_count,
-                    }
-                )
+            if self._gpu_available:
+                gpu_mb, _, gpu_reserved_mb, gpu_count = torch_cuda_memory_stats(self._device_index)
+                if gpu_mb is not None:
+                    stats.update(
+                        gpu_memory_allocated_mb=gpu_mb,
+                        gpu_memory_cached_mb=gpu_reserved_mb,
+                        gpu_device_count=gpu_count,
+                    )
             return stats
-        except _psutil_error_types():
+        except self._psutil_errors:
             return {"error": "Could not calculate resource stats"}

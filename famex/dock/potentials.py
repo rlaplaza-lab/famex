@@ -42,6 +42,8 @@ class DockingBiasPotential:
         clash_scale: float = DEFAULT_CLASH_SCALE,
         k_clash: float = DEFAULT_K_CLASH,
         confinement_radii: Sequence[float] | None = None,
+        positions: np.ndarray | None = None,
+        confinement_padding: float = DEFAULT_CONFINE_PADDING,
         k_confine: float = DEFAULT_K_CONFINE,
         reference_positions: np.ndarray | None = None,
         k_ref_tether: float = 0.0,
@@ -96,9 +98,24 @@ class DockingBiasPotential:
         self.k_reactive = float(k_reactive)
 
         self.k_confine = float(k_confine)
-        self.confinement_radii: np.ndarray | None = (
-            np.asarray(confinement_radii, dtype=float) if confinement_radii is not None else None
-        )
+        if confinement_radii is not None:
+            self.confinement_radii: np.ndarray | None = np.asarray(confinement_radii, dtype=float)
+        elif positions is not None:
+            pos = np.asarray(positions, dtype=np.float64)
+            if pos.ndim != 2 or pos.shape != (self.n_atoms, 3):
+                raise ValueError(f"positions shape {pos.shape} does not match ({self.n_atoms}, 3)")
+            frag_radii = [
+                float(np.max(np.linalg.norm((pts := pos[f]) - pts.mean(axis=0), axis=1)))
+                if len(f) > 1
+                else 1.5
+                for f in self.fragments
+            ]
+            r0 = frag_radii[0] if frag_radii else 1.5
+            self.confinement_radii = np.asarray(
+                [r0 + rf + float(confinement_padding) for rf in frag_radii[1:]], dtype=float
+            )
+        else:
+            self.confinement_radii = None
         expected_mob = max(len(self.fragments) - 1, 0)
         if self.confinement_radii is not None and self.confinement_radii.shape != (expected_mob,):
             raise ValueError(
@@ -119,53 +136,6 @@ class DockingBiasPotential:
             raise ValueError(
                 f"reference_positions shape {self.reference_positions.shape} does not match ({self.n_atoms}, 3)"
             )
-
-    @classmethod
-    def with_auto_confinement(
-        cls,
-        positions: np.ndarray,
-        atomic_numbers: Sequence[int],
-        fragments: Sequence[Sequence[int] | np.ndarray],
-        *,
-        padding: float = DEFAULT_CONFINE_PADDING,
-        reactive_pairs: Sequence[tuple[int, int]] = (),
-        reactive_window_scale: tuple[float, float] = DEFAULT_REACTIVE_WINDOW,
-        k_reactive: float = DEFAULT_K_REACTIVE,
-        clash_scale: float = DEFAULT_CLASH_SCALE,
-        k_clash: float = DEFAULT_K_CLASH,
-        k_confine: float = DEFAULT_K_CONFINE,
-        reference_positions: np.ndarray | None = None,
-        k_ref_tether: float = 0.0,
-    ) -> DockingBiasPotential:
-        """Build a :class:`DockingBiasPotential` computing confinement radii from fragment sizes."""
-        pos = np.asarray(positions, dtype=np.float64)
-        if pos.ndim != 2 or pos.shape != (len(atomic_numbers), 3):
-            raise ValueError(
-                f"positions shape {pos.shape} does not match ({len(atomic_numbers)}, 3)"
-            )
-        bias = cls(
-            atomic_numbers,
-            fragments,
-            reactive_pairs=reactive_pairs,
-            reactive_window_scale=reactive_window_scale,
-            k_reactive=k_reactive,
-            clash_scale=clash_scale,
-            k_clash=k_clash,
-            k_confine=k_confine,
-            reference_positions=reference_positions,
-            k_ref_tether=k_ref_tether,
-        )
-        frag_radii = [
-            float(np.max(np.linalg.norm((pts := pos[f]) - pts.mean(axis=0), axis=1)))
-            if len(f) > 1
-            else 1.5
-            for f in bias.fragments
-        ]
-        r0 = frag_radii[0] if frag_radii else 1.5
-        bias.confinement_radii = np.asarray(
-            [r0 + rf + float(padding) for rf in frag_radii[1:]], dtype=float
-        )
-        return bias
 
     def energy_grad(
         self,

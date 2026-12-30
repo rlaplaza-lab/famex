@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
@@ -29,14 +28,6 @@ _LOAD_ERROR_RULES: tuple[tuple[tuple[type[BaseException], ...], type[BaseExcepti
 _BACKEND_LOAD_EXCEPTIONS: tuple[type[BaseException], ...] = tuple(
     exc_type for catch_types, _, _ in _LOAD_ERROR_RULES for exc_type in catch_types
 )
-
-
-def callable_parameters(fn: Any) -> Mapping[str, Any]:
-    """Return ``inspect.signature(fn).parameters`` or an empty mapping if uninspectable."""
-    try:
-        return inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return {}
 
 
 def _clear_exception_tracebacks(exc: BaseException | None) -> None:

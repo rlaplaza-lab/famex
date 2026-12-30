@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +51,7 @@ from famex.optimizers.constants import (
 from famex.utils.device import resolve_backend_device
 from famex.utils.hessian_ops import rigid_tr_dof
 from famex.utils.logging import get_famex_logger, setup_famex_logging
+from famex.utils.profiler import PerformanceProfiler
 from famex.utils.validation import (
     optional_int,
     require_compatible_structures,
@@ -58,6 +59,11 @@ from famex.utils.validation import (
     require_non_periodic,
     require_positive_float,
 )
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from famex.analysis.symmetry import MolecularSymmetry
 
 logger = get_famex_logger(__name__)
 
@@ -71,7 +77,6 @@ _NO_LOCAL_OPT_NOTES: dict[str, str] = {
 
 
 def _spec_has_nonlinear_holonomic(constraints_spec: Any) -> bool:
-    """Return True if an unapplied constraint spec contains nonlinear holonomic constraints."""
     if isinstance(constraints_spec, str):
         return "fixinternals_" in constraints_spec.lower()
     if not isinstance(constraints_spec, Sequence):
@@ -84,13 +89,12 @@ def _spec_has_nonlinear_holonomic(constraints_spec: Any) -> bool:
     )
 
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
+def _extract_embed_kwargs(
+    kwargs: dict[str, Any], embedder: str, embed_config: Any
+) -> dict[str, Any]:
+    from famex.embed.api import extract_mlip_embed_kwargs
 
-    import numpy as np
-
-    from famex.analysis.symmetry import MolecularSymmetry
-    from famex.utils.profiler import PerformanceProfiler
+    return extract_mlip_embed_kwargs(kwargs, embedder=embedder, embed_config=embed_config)
 
 
 def compute_needs_hessian(
@@ -104,7 +108,6 @@ def compute_needs_hessian(
     """Whether the calculator should load Hessian-capable inference settings."""
     target_norm = (target or "minima").strip().lower()
     opt = canonicalize_optimizer_name(local_optimizer, target=target_norm)
-
     if force_finite_diff_hessian:
         return target_norm in {"ts", "minima"} and is_sella_analytical_optimizer(opt)
     if calculate_frequencies or cleanup_frequencies:
@@ -131,9 +134,7 @@ class _ManagedCalcConfig:
         self.reset_warnings = reset_warnings
 
     def __get__(self, obj: Explorer | None, _objtype: Any = None) -> Any:
-        if obj is None:
-            return self
-        return getattr(obj.calculator_manager, self.attr)
+        return self if obj is None else getattr(obj.calculator_manager, self.attr)
 
     def __set__(self, obj: Explorer, value: Any) -> None:
         obj._sync_calculator_manager(
@@ -144,68 +145,11 @@ class _ManagedCalcConfig:
 
 
 class Explorer:
-    """Explorer runs optimizations/TS searches on one or more Atoms.
+    """High-level entry point for FAMEX molecular geometry optimization, TS search, and paths.
 
-    Uses a target/strategy paradigm:
-
-    - ``target``: What you want (minima, ts, path)
-    - ``strategy``: How to get there (local, global, dock, neb, cineb, interpolate, growing_string, dhs, irc)
-
-    Parameters
-    ----------
-    atoms : Atoms or Sequence[Atoms]
-        Single ASE Atoms object or a sequence of Atoms to operate on.
-    backend : str, default "uma"
-        Calculator backend: uma, aimnet2, mace, orb, so3lr, pet, tblite, pyscf, mock
-    model_name : str, optional
-        Name of the specific model to use. If None, uses backend defaults.
-    model_path : str, optional
-        Path to a local model file (supported by ``aimnet2`` and ``pet``).
-    device : str, optional
-        Device for computations (``"cpu"``, ``"cuda"``, or ``"cuda:<index>"``).
-    task_name : str, optional
-        UMA task head (``omol``, ``omat``, ``oc20``, ...). Defaults to ``omol``.
-    dftd3_functional : str, optional
-        Optional FairChem DFT-D3(BJ) wrap for UMA (``r2scan`` or ``pbe``).
-    default_charge : int, default 0
-        Default total charge when per-structure metadata is absent.
-    default_spin : int, default 1
-        Default spin multiplicity when per-structure metadata is absent.
-    local_optimizer : str, default "default"
-        Local optimizer (``default``, ``sella``, ``sella-analytical``, ``lbfgs``,
-        ``bfgs``, ``fire``, ``trust-krylov``, ``trust-ncg``, ``trust-exact``,
-        ``newton-cg``, ``rfo``).
-    optimizer_kwargs : dict[str, Any], optional
-        Keyword arguments forwarded to the local optimizer.
-    strategy : str, default "local"
-        Strategy type (``local``, ``global``, ``dock``, ``neb``, ``cineb``,
-        ``interpolate``, ``growing_string``, ``dhs``, ``irc``).
-    target : str, default "minima"
-        Target type (``minima``, ``ts``, ``path``).
-    ts_kwargs : dict[str, Any], optional
-        Keyword arguments forwarded to transition state optimizers.
-    constraints : str or list, optional
-        Constraint specification string, list of strings, or ASE constraint list.
-    initial_hessian : np.ndarray, optional
-        Initial Hessian matrix for optimization (3N x 3N).
-    verbose : int, default 1
-        Verbosity level (0=quiet, 1=normal, 2=verbose).
-    profile : bool, default False
-        Record timing information; the summary is added to the run result.
-    force_finite_diff_hessian : bool, default False
-        Use finite-difference Hessians even when the backend has an analytical Hessian.
-    cleanup_frequencies : bool, default False
-        Run post-optimization Hessian-based frequency cleanup if imaginary count mismatches.
-    symmetry : bool, default True
-        Detect point-group symmetry with libmolsymm and symmetrize forces/Hessians.
-    point_group : str, optional
-        Enforce a specific point group (e.g. ``C2v``).
-    symmetry_tolerance : float, default 1e-3
-        libmolsymm primary geometry tolerance in Å.
-    dock_mode : str, default "geometric"
-        Multi-fragment reaction endpoint docking mode (``"geometric"`` or ``"mlip"``).
-    dock_config : RigidDockConfig, optional
-        Optional configuration object forwarded to MLIP SE(3) rigid docking.
+    Dispatches by ``(target, strategy)`` where ``target`` is ``minima`` / ``ts`` / ``path``
+    and ``strategy`` is ``local``, ``global``, ``dock``, ``neb``, ``cineb``, ``interpolate``,
+    ``growing_string``, ``dhs``, or ``irc``.
     """
 
     model_name: Any = _ManagedCalcConfig("model_name", reset_model_info=True)
@@ -243,7 +187,6 @@ class Explorer:
         dock_mode: str = "geometric",
         dock_config: Any = None,
     ) -> None:
-        """Initialize the Explorer; parameters are documented on the class."""
         if isinstance(atoms, (str, bytes, Path)):
             raise TypeError(
                 f"Explorer expects an Atoms object or sequence of Atoms, got {type(atoms).__name__}. "
@@ -280,9 +223,7 @@ class Explorer:
 
         require_positive_float("symmetry_tolerance", symmetry_tolerance)
         self._symmetry_policy = MolecularSymmetryPolicy(
-            enabled=symmetry,
-            point_group=point_group,
-            primary=symmetry_tolerance,
+            enabled=symmetry, point_group=point_group, primary=symmetry_tolerance
         )
         self.atoms_list, self.molecular_symmetry = self._build_symmetry(
             self.atoms_list,
@@ -304,15 +245,9 @@ class Explorer:
         self._device = self.calculator_manager.device
         self._profile_enabled = bool(profile)
         self.profiler: PerformanceProfiler | None = (
-            self._new_profiler(self._device) if self._profile_enabled else None
+            PerformanceProfiler(device=self._device) if self._profile_enabled else None
         )
         self.constraint_manager = ConstraintManager(constraints_spec=constraints)
-
-    @staticmethod
-    def _new_profiler(device: str) -> PerformanceProfiler:
-        from famex.utils.profiler import PerformanceProfiler
-
-        return PerformanceProfiler(device=device)
 
     def _build_symmetry(
         self,
@@ -327,8 +262,9 @@ class Explorer:
             self._symmetry_policy.enabled and self._symmetry_policy.point_group is not None
         ):
             atoms_list = [copy_atoms_preserving_charge_spin(a, copy_calc=True) for a in atoms_list]
-        sym = MolecularSymmetry(self._symmetry_policy, atoms_list=atoms_list, is_path=is_path)
-        return atoms_list, sym
+        return atoms_list, MolecularSymmetry(
+            self._symmetry_policy, atoms_list=atoms_list, is_path=is_path
+        )
 
     # --- Synchronized Configuration Properties ---
 
@@ -354,7 +290,7 @@ class Explorer:
         old_device = self._device
         self._device = resolved_device
         if self._profile_enabled and (self.profiler is None or resolved_device != old_device):
-            self.profiler = self._new_profiler(resolved_device)
+            self.profiler = PerformanceProfiler(device=resolved_device)
 
     @property
     def backend(self) -> str:
@@ -392,8 +328,6 @@ class Explorer:
         self._verbose = validated
         self.calculator_manager.verbose = validated
 
-    # --- Calculator & Constraints Management ---
-
     @property
     def constraints(self) -> str | list[Any] | None:
         """Active constraint specification configured on this Explorer."""
@@ -417,21 +351,16 @@ class Explorer:
         local_optimizer_name: str | None = None,
         stationary_point_target: str | None = None,
     ) -> bool:
-        """Decide whether the calculator should load Hessian-capable settings."""
-        cleanup = self.cleanup_frequencies if cleanup_frequencies is None else cleanup_frequencies
-        target = (
-            stationary_point_target
-            if stationary_point_target is not None
-            else (self.target or "minima")
-        )
-        opt_raw = (
-            self.local_optimizer_name if local_optimizer_name is None else local_optimizer_name
-        )
         return compute_needs_hessian(
-            target=target,
-            local_optimizer=opt_raw or "default",
+            target=stationary_point_target or self.target or "minima",
+            local_optimizer=(
+                self.local_optimizer_name if local_optimizer_name is None else local_optimizer_name
+            )
+            or "default",
             calculate_frequencies=calculate_frequencies,
-            cleanup_frequencies=cleanup,
+            cleanup_frequencies=(
+                self.cleanup_frequencies if cleanup_frequencies is None else cleanup_frequencies
+            ),
             force_finite_diff_hessian=self.force_finite_diff_hessian,
         )
 
@@ -454,40 +383,36 @@ class Explorer:
         """Apply constraints to atoms."""
         return self.constraint_manager.apply_constraints(atoms)
 
-    # --- Strategy Management ---
-
-    def _ensure_strategies_registered(self) -> None:
-        import famex.strategies  # noqa: F401
+    # --- Strategy Management & Execution ---
 
     def list_strategies(self, kind: str | None = None) -> dict[str, dict[str, Any]]:
         """List the registered strategies, optionally filtered by target."""
-        self._ensure_strategies_registered()
+        import famex.strategies  # noqa: F401
+
         all_strategies = REGISTRY.list_strategies()
         normalized_kind: str | None = None
         if kind is not None:
             if not isinstance(kind, str):
                 raise ValueError(f"Unknown strategy kind {kind!r}; expected a target name string.")
             normalized_kind = kind.strip().lower()
-            valid_targets = sorted({metadata.target for metadata in all_strategies.values()})
+            valid_targets = sorted({meta.target for meta in all_strategies.values()})
             if normalized_kind not in valid_targets:
                 raise ValueError(
                     f"Unknown strategy kind {kind!r}. Choose from: {', '.join(valid_targets)}"
                 )
-        out: dict[str, dict[str, Any]] = {}
-        for name, metadata in all_strategies.items():
-            if normalized_kind is not None and metadata.target != normalized_kind:
-                continue
-            out[name] = {
-                "type": ("multi-structure" if metadata.requires_multiple_structures else "local"),
-                "description": metadata.description,
-                "aliases": list(metadata.aliases),
+        return {
+            name: {
+                "type": "multi-structure" if meta.requires_multiple_structures else "local",
+                "description": meta.description,
+                "aliases": list(meta.aliases),
             }
-        return out
-
-    # --- Execution ---
+            for name, meta in all_strategies.items()
+            if normalized_kind is None or meta.target == normalized_kind
+        }
 
     def _resolve_strategy_name(self) -> str:
-        self._ensure_strategies_registered()
+        import famex.strategies  # noqa: F401
+
         if self.target and self.strategy:
             candidate = f"{self.target}:{self.strategy}"
             if candidate not in REGISTRY and self.strategy in REGISTRY:
@@ -503,21 +428,22 @@ class Explorer:
 
     def explain_run(self) -> dict[str, str | bool | int | None]:
         """Describe the strategy and optimizer a run would use, without running."""
-        strategy_name = self._resolve_strategy_name()
-        strategy_class = REGISTRY.get(strategy_name)
-        metadata = strategy_class.metadata
-        effective_optimizer = self.get_effective_optimizer()
-
         from famex.backends.registry import calculator_registry
 
-        invalid_reasons: list[str] = []
+        strategy_name = self._resolve_strategy_name()
+        strategy_class = REGISTRY.get(strategy_name)
+        meta = strategy_class.metadata
+        opt = self.get_effective_optimizer()
         backend_key = normalize_backend_name(self.backend)
+        uses_local_opt = meta.name not in _NO_LOCAL_OPT_NOTES or meta.name == "minima:dock"
+
+        reasons: list[str] = []
         if backend_key not in ALL_BACKENDS and not calculator_registry.is_registered(self.backend):
-            invalid_reasons.append(f"Unknown backend '{self.backend}'")
+            reasons.append(f"Unknown backend '{self.backend}'")
         if not self.atoms_list:
-            invalid_reasons.append("No structures loaded")
-        elif metadata.requires_multiple_structures and len(self.atoms_list) < 2:
-            invalid_reasons.append(
+            reasons.append("No structures loaded")
+        elif meta.requires_multiple_structures and len(self.atoms_list) < 2:
+            reasons.append(
                 f"Strategy '{strategy_name}' requires at least 2 structures, "
                 f"got {len(self.atoms_list)}"
             )
@@ -525,69 +451,56 @@ class Explorer:
             try:
                 ConstraintManager(self.constraints).apply_constraints(self.atoms_list[0].copy())
             except (ValueError, TypeError) as exc:
-                invalid_reasons.append(f"Invalid constraints: {exc}")
-        uses_local_opt = metadata.name not in _NO_LOCAL_OPT_NOTES or metadata.name == "minima:dock"
-        if uses_local_opt and effective_optimizer not in CANONICAL_LOCAL_OPTIMIZERS:
-            invalid_reasons.append(f"Unknown local optimizer '{effective_optimizer}'")
-        if metadata.target == "ts" and backend_key in FORBIDDEN_BACKENDS_FOR_TS:
-            invalid_reasons.append(f"Backend '{self.backend}' is not supported for target='ts'")
-        if (
-            uses_local_opt
-            and metadata.target == "ts"
-            and effective_optimizer in FORBIDDEN_OPTIMIZERS_FOR_TS
-        ):
-            invalid_reasons.append(
-                f"Optimizer '{effective_optimizer}' is not supported for target='ts'"
-            )
-        if (
-            uses_local_opt
-            and (metadata.target == "minima" or metadata.name == "path:irc")
-            and effective_optimizer in FORBIDDEN_OPTIMIZERS_FOR_MINIMA
-        ):
-            scope = "strategy='irc'" if metadata.name == "path:irc" else "target='minima'"
-            invalid_reasons.append(
-                f"Optimizer '{effective_optimizer}' is a TS saddle optimizer "
-                f"and is not supported for {scope}"
-            )
-        has_nonlinear_holonomic = _spec_has_nonlinear_holonomic(self.constraints) or any(
-            has_nonlinear_holonomic_constraints(atoms) for atoms in self.atoms_list
+                reasons.append(f"Invalid constraints: {exc}")
+        if meta.target == "ts" and backend_key in FORBIDDEN_BACKENDS_FOR_TS:
+            reasons.append(f"Backend '{self.backend}' is not supported for target='ts'")
+        if uses_local_opt:
+            if opt not in CANONICAL_LOCAL_OPTIMIZERS:
+                reasons.append(f"Unknown local optimizer '{opt}'")
+            elif meta.target == "ts" and opt in FORBIDDEN_OPTIMIZERS_FOR_TS:
+                reasons.append(f"Optimizer '{opt}' is not supported for target='ts'")
+            elif (
+                meta.target == "minima" or meta.name == "path:irc"
+            ) and opt in FORBIDDEN_OPTIMIZERS_FOR_MINIMA:
+                scope = "strategy='irc'" if meta.name == "path:irc" else "target='minima'"
+                reasons.append(
+                    f"Optimizer '{opt}' is a TS saddle optimizer and is not supported for {scope}"
+                )
+            elif opt in HESSIAN_OPTIMIZERS and (
+                _spec_has_nonlinear_holonomic(self.constraints)
+                or any(has_nonlinear_holonomic_constraints(a) for a in self.atoms_list)
+            ):
+                alt = (
+                    "'sella', 'sella-analytical', or harmonic restraints"
+                    if meta.target == "ts"
+                    else "'lbfgs', 'bfgs', 'fire', 'sella', 'sella-analytical', or harmonic restraints"
+                )
+                reasons.append(
+                    f"Nonlinear holonomic constraints (fixinternals_*) are not supported by "
+                    f"optimizer '{opt}'; use {alt}"
+                )
+
+        notes = (
+            "; ".join(reasons)
+            if reasons
+            else _NO_LOCAL_OPT_NOTES.get(meta.name, f"Will use {opt} optimizer")
         )
-        if uses_local_opt and has_nonlinear_holonomic and effective_optimizer in HESSIAN_OPTIMIZERS:
-            alt = (
-                "'sella', 'sella-analytical', or harmonic restraints"
-                if metadata.target == "ts"
-                else "'lbfgs', 'bfgs', 'fire', 'sella', 'sella-analytical', or harmonic restraints"
-            )
-            invalid_reasons.append(
-                f"Nonlinear holonomic constraints (fixinternals_*) are not supported by "
-                f"optimizer '{effective_optimizer}'; use {alt}"
-            )
-
-        if invalid_reasons:
-            notes = "; ".join(invalid_reasons)
-        else:
-            notes = _NO_LOCAL_OPT_NOTES.get(
-                metadata.name, f"Will use {effective_optimizer} optimizer"
-            )
-
         if (
-            not invalid_reasons
+            not reasons
             and self.dock_mode == "mlip"
-            and metadata.name != "minima:dock"
+            and meta.name != "minima:dock"
             and len(self.atoms_list) >= 2
         ):
             notes = f"{notes}; will MLIP-dock multi-fragment reaction endpoints before running"
 
         return {
-            "target": metadata.target,
-            "strategy": metadata.strategy,
+            "target": meta.target,
+            "strategy": meta.strategy,
             "strategy_key": strategy_name,
             "runner": strategy_class.__name__,
-            "valid": not invalid_reasons,
-            "strategy_type": (
-                "multi-structure" if metadata.requires_multiple_structures else "local"
-            ),
-            "description": metadata.description,
+            "valid": not reasons,
+            "strategy_type": "multi-structure" if meta.requires_multiple_structures else "local",
+            "description": meta.description,
             "notes": notes,
         }
 
@@ -603,7 +516,7 @@ class Explorer:
         if self._profile_enabled and (
             self.profiler is None or self.profiler.has_recorded_activity()
         ):
-            self.profiler = self._new_profiler(self._device)
+            self.profiler = PerformanceProfiler(device=self._device)
 
         call_kwargs = dict(kwargs)
         if record_history:
@@ -612,7 +525,7 @@ class Explorer:
         call_kwargs.setdefault("verbose", self.verbose)
         call_kwargs["calculate_frequencies"] = calculate_frequencies
         call_kwargs["cleanup_frequencies"] = (
-            cleanup_frequencies if cleanup_frequencies is not None else self.cleanup_frequencies
+            self.cleanup_frequencies if cleanup_frequencies is None else cleanup_frequencies
         )
 
         if runner is not None:
@@ -655,11 +568,13 @@ class Explorer:
             and len(self.atoms_list) >= 2
         ):
             self._maybe_mlip_dock_endpoints(
-                needs_hessian=self._needs_hessian(
+                needs_hessian=compute_needs_hessian(
+                    target=self.target or "minima",
+                    local_optimizer=call_kwargs["local_optimizer_name"] or "default",
                     calculate_frequencies=calculate_frequencies and strategy_supports_freq,
                     cleanup_frequencies=call_kwargs["cleanup_frequencies"]
                     and strategy_supports_freq,
-                    local_optimizer_name=call_kwargs["local_optimizer_name"],
+                    force_finite_diff_hessian=self.force_finite_diff_hessian,
                 )
             )
 
@@ -685,28 +600,26 @@ class Explorer:
 
         probe = copy_atoms_preserving_charge_spin(self.atoms_list[0])
         calc = self._create_and_attach_calculator(
-            probe,
-            needs_hessian=needs_hessian,
-            use_manager_symmetry=False,
+            probe, needs_hessian=needs_hessian, use_manager_symmetry=False
         )
         docked = dock_reaction_endpoints_mlip(
             self.atoms_list, calculator=calc, config=self.dock_config
         )
         self.atoms_list, self.molecular_symmetry = self._build_symmetry(
-            docked,
-            is_path=is_path_workflow(target=self.target, strategy=self.strategy),
+            docked, is_path=is_path_workflow(target=self.target, strategy=self.strategy)
         )
         self.calculator_manager.molecular_symmetry = self.molecular_symmetry
 
+    # --- Alternative Constructors & I/O ---
+
     @classmethod
     def from_file(cls, filename: str | Path, **kwargs: Any) -> Explorer:
-        """Create an :class:`Explorer` from a geometry file (uses last frame if multi-frame).
-
-        Remaining keyword arguments are forwarded to :class:`Explorer`.
-        """
+        """Create an :class:`Explorer` from a geometry file (uses last frame if multi-frame)."""
         geom = read_geometry(str(filename))
-        single_geom = coerce_single_atoms(geom, source_label=f"Explorer.from_file({filename})")
-        return cls(atoms=single_geom, **kwargs)
+        return cls(
+            atoms=coerce_single_atoms(geom, source_label=f"Explorer.from_file({filename})"),
+            **kwargs,
+        )
 
     @classmethod
     def from_smiles(
@@ -719,15 +632,10 @@ class Explorer:
         embed_config: Any = None,
         **kwargs: Any,
     ) -> Explorer:
-        """Create an :class:`Explorer` by embedding an OpenSMILES string.
+        """Create an :class:`Explorer` by embedding an OpenSMILES string."""
+        from famex.embed.api import smiles_to_atoms
 
-        Remaining keyword arguments are forwarded to :class:`Explorer`.
-        """
-        from famex.embed.api import extract_mlip_embed_kwargs, smiles_to_atoms
-
-        embed_extra = extract_mlip_embed_kwargs(
-            kwargs, embedder=embedder, embed_config=embed_config
-        )
+        embed_extra = _extract_embed_kwargs(kwargs, embedder, embed_config)
         parsed_spin = optional_int(kwargs.get("default_spin"))
         spin_kw: dict[str, Any] = (
             {"spin": parsed_spin} if parsed_spin is not None and parsed_spin >= 1 else {}
@@ -752,12 +660,7 @@ class Explorer:
         embed_config: Any = None,
         **kwargs: Any,
     ) -> Explorer:
-        """Create an :class:`Explorer` from reactant/product fragments or reaction SMILES.
-
-        ``products`` is optional when ``reactants`` is a reaction SMILES with ``>>``.
-        Remaining keyword arguments are forwarded to :class:`Explorer`.
-        """
-        from famex.embed.api import extract_mlip_embed_kwargs
+        """Create an :class:`Explorer` from reactant/product fragments or reaction SMILES."""
         from famex.io.reaction import load_reaction_endpoints
 
         reactant_tokens = (reactants,) if isinstance(reactants, str) else tuple(reactants)
@@ -766,9 +669,7 @@ class Explorer:
             if products is None
             else ((products,) if isinstance(products, str) else tuple(products))
         )
-        embed_extra = extract_mlip_embed_kwargs(
-            kwargs, embedder=embedder, embed_config=embed_config
-        )
+        embed_extra = _extract_embed_kwargs(kwargs, embedder, embed_config)
         atoms_list = load_reaction_endpoints(
             reactant_tokens,
             product_tokens,
@@ -798,16 +699,10 @@ class Explorer:
         embed_config: Any = None,
         **kwargs: Any,
     ) -> Explorer:
-        """Create an :class:`Explorer` from a PubChem compound name or CID.
-
-        Remaining keyword arguments are forwarded to :class:`Explorer`.
-        """
-        from famex.embed.api import extract_mlip_embed_kwargs
+        """Create an :class:`Explorer` from a PubChem compound name or CID."""
         from famex.io.pubchem import fetch_pubchem
 
-        embed_extra = extract_mlip_embed_kwargs(
-            kwargs, embedder=embedder, embed_config=embed_config
-        )
+        embed_extra = _extract_embed_kwargs(kwargs, embedder, embed_config)
         geom = fetch_pubchem(query, embedder=embedder, embed_kwargs=embed_extra or None)
         return cls(atoms=geom, **kwargs)
 
@@ -817,23 +712,18 @@ class Explorer:
 
         if isinstance(filename_or_geom, str | Path):
             geom: Atoms | Sequence[Atoms] = read_geometry(str(filename_or_geom))
+            source_desc = str(filename_or_geom)
         elif isinstance(filename_or_geom, Atoms):
-            geom = filename_or_geom
+            geom, source_desc = filename_or_geom, type(filename_or_geom).__name__
         else:
             raise TypeError(f"Expected str, Path, or Atoms, got {type(filename_or_geom).__name__}")
 
-        source_desc = (
-            type(filename_or_geom).__name__
-            if isinstance(filename_or_geom, Atoms)
-            else str(filename_or_geom)
-        )
         atoms_result = coerce_single_atoms(
             geom, source_label=f"Explorer.load_structure({source_desc})"
         )
         require_non_periodic(atoms_result, "Explorer.load_structure")
         new_atoms_list, new_symmetry = self._build_symmetry(
-            [atoms_result],
-            is_path=is_path_workflow(target=self.target, strategy=self.strategy),
+            [atoms_result], is_path=is_path_workflow(target=self.target, strategy=self.strategy)
         )
         self.atoms_list = new_atoms_list
         self.initial_hessian = None
@@ -844,19 +734,13 @@ class Explorer:
         return new_atoms_list[0]
 
     def save_structure(
-        self,
-        atoms: Atoms,
-        output_file: str | Path,
-        format: str | None = None,
+        self, atoms: Atoms, output_file: str | Path, format: str | None = None
     ) -> None:
         """Save structure to file."""
         write_atoms_safely(atoms, output_file, format)
 
     def save_trajectory(
-        self,
-        atoms_list: list[Atoms],
-        output_file: str | Path,
-        format: str | None = None,
+        self, atoms_list: list[Atoms], output_file: str | Path, format: str | None = None
     ) -> None:
         """Save multiple structures (trajectory) to file."""
         write_trajectory_safely(atoms_list, output_file, format)
@@ -908,41 +792,37 @@ class Explorer:
                 molecular_symmetry=molecular_symmetry,
                 use_manager_symmetry=use_manager_symmetry,
             )
-        elif want_hessian_calc and self.calculator_manager.is_managed_calculator(calc):
-            from famex.analysis.symmetry import iter_unwrapped_calculators
+            return
+        if not (want_hessian_calc and self.calculator_manager.is_managed_calculator(calc)):
+            return
+        from famex.analysis.symmetry import iter_unwrapped_calculators
 
-            raw_calc = list(iter_unwrapped_calculators(calc))[-1]
-            if not getattr(raw_calc, "needs_hessian", True):
-                from famex.backends.cache import evict_cached_calculator
-                from famex.utils.device import is_cuda_device, release_cuda_cache
+        raw_calc = list(iter_unwrapped_calculators(calc))[-1]
+        if getattr(raw_calc, "needs_hessian", True):
+            return
+        from famex.backends.cache import evict_cached_calculator
+        from famex.utils.device import is_cuda_device
 
-                was_cuda = is_cuda_device(getattr(raw_calc, "device", None)) or is_cuda_device(
-                    self._device
-                )
-                for stored in self.atoms_list:
-                    if (
-                        stored.calc is not None
-                        and list(iter_unwrapped_calculators(stored.calc))[-1] is raw_calc
-                    ):
-                        stored.calc = None
-                atoms.calc = None
-                release_for_reload = getattr(raw_calc, "_release_for_reload", None)
-                if was_cuda and callable(release_for_reload):
-                    release_for_reload()
-                    del calc, raw_calc
-                else:
-                    evict_cached_calculator(raw_calc)
-                    # Drop local strong refs before GC/CUDA cache release and reloading
-                    # (CalculatorManager._created_calculators only holds weak references).
-                    del calc, raw_calc
-                    if was_cuda:
-                        release_cuda_cache()
-                self._create_and_attach_calculator(
-                    atoms,
-                    needs_hessian=True,
-                    molecular_symmetry=molecular_symmetry,
-                    use_manager_symmetry=use_manager_symmetry,
-                )
+        was_cuda = is_cuda_device(getattr(raw_calc, "device", None)) or is_cuda_device(self._device)
+        for stored in self.atoms_list:
+            if (
+                stored.calc is not None
+                and list(iter_unwrapped_calculators(stored.calc))[-1] is raw_calc
+            ):
+                stored.calc = None
+        atoms.calc = None
+        release_for_reload = getattr(raw_calc, "_release_for_reload", None)
+        if callable(release_for_reload):
+            release_for_reload()
+        else:
+            evict_cached_calculator(raw_calc, release_cuda=was_cuda)
+        del calc, raw_calc
+        self._create_and_attach_calculator(
+            atoms,
+            needs_hessian=True,
+            molecular_symmetry=molecular_symmetry,
+            use_manager_symmetry=use_manager_symmetry,
+        )
 
     def calculate_frequencies(
         self,
@@ -967,42 +847,36 @@ class Explorer:
         validate_atoms_info_charge_spin(atoms)
 
         is_managed = any(atoms is stored for stored in self.atoms_list)
-
         method = method.strip().lower()
         if self.force_finite_diff_hessian and method in {"auto", "autoselect"}:
             method = "finite_differences"
-        want_hessian_calc = method in {"auto", "autoselect", "direct", "direct_frequencies"}
 
-        needs_fresh_sym = not is_managed or is_path_workflow(
-            target=self.target, strategy=self.strategy
-        )
-        if needs_fresh_sym:
+        if not is_managed or is_path_workflow(target=self.target, strategy=self.strategy):
             cloned_list, sym = self._build_symmetry([atoms], is_path=False, always_clone=True)
             work_atoms = cloned_list[0]
         else:
-            work_atoms = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
-            sym = self.molecular_symmetry
-
+            work_atoms, sym = (
+                copy_atoms_preserving_charge_spin(atoms, copy_calc=True),
+                self.molecular_symmetry,
+            )
         if is_managed:
             self.apply_constraints(work_atoms)
 
         self._ensure_calculator_for_hessian(
             work_atoms,
-            want_hessian_calc=want_hessian_calc,
+            want_hessian_calc=method in {"auto", "autoselect", "direct", "direct_frequencies"},
             molecular_symmetry=sym,
             use_manager_symmetry=False,
         )
-
-        if (
+        if not (
             sym.should_project
             and isinstance(work_atoms.calc, SymmetryCalculatorWrapper)
             and work_atoms.calc.molecular_symmetry is sym
         ):
-            freq_calc = work_atoms.calc
-        else:
             raw_calc = unwrap_symmetry_calculator(work_atoms.calc)
-            freq_calc = SymmetryCalculatorWrapper(raw_calc, sym) if sym.should_project else raw_calc
-            work_atoms.calc = freq_calc
+            work_atoms.calc = (
+                SymmetryCalculatorWrapper(raw_calc, sym) if sym.should_project else raw_calc
+            )
 
         explicit_nfree = (
             rigid_tr_dof(linear)
@@ -1014,47 +888,38 @@ class Explorer:
             )
             else None
         )
-        freq_analysis = FrequencyAnalysis(
+        freq = FrequencyAnalysis(
             atoms=work_atoms,
-            calculator=freq_calc,
+            calculator=work_atoms.calc,
             delta=delta,
             nfree=explicit_nfree,
             indices=indices,
             verbose=self.verbose,
             respect_constraints=True,
         )
-        hessian = freq_analysis.calculate_hessian(method=method)
-        resolved_method = freq_analysis.last_method_used or method
-        frequencies, _ = freq_analysis.diagonalize_hessian()
-        vib_frequencies = freq_analysis.get_frequencies()
-        vib_normal_modes = freq_analysis.get_normal_modes() if hessian is not None else None
-        _charge, multiplicity = extract_charge_spin_from_atoms(
-            work_atoms,
-            default_charge=self.default_charge,
-            default_spin=self.default_spin,
+        hessian = freq.calculate_hessian(method=method)
+        resolved_method = freq.last_method_used or method
+        frequencies, _ = freq.diagonalize_hessian()
+        vib_modes = freq.get_normal_modes() if hessian is not None else None
+        _, multiplicity = extract_charge_spin_from_atoms(
+            work_atoms, default_charge=self.default_charge, default_spin=self.default_spin
         )
-        if self._symmetry_policy.point_group is not None and sym.active:
-            thermo_symmetry_number: int | None = sym.symmetry_number
-            thermo_point_group: str | None = sym.resolved_point_group
-        else:
-            thermo_symmetry_number = None
-            thermo_point_group = None
-        thermo = freq_analysis.get_thermodynamic_properties(
+        use_enforced_pg = self._symmetry_policy.point_group is not None and sym.active
+        thermo = freq.get_thermodynamic_properties(
             temperature,
-            symmetry_number=thermo_symmetry_number,
-            point_group=thermo_point_group,
+            symmetry_number=sym.symmetry_number if use_enforced_pg else None,
+            point_group=sym.resolved_point_group if use_enforced_pg else None,
             symmetry_tolerance=self._symmetry_policy.primary,
             linear=linear,
             multiplicity=max(1, int(multiplicity)),
         )
-        ts_analysis = freq_analysis.is_transition_state()
-        minima_analysis = freq_analysis.is_minimum()
+        ts_analysis, minima_analysis = freq.is_transition_state(), freq.is_minimum()
 
         results: dict[str, Any] = {
-            "frequencies": vib_frequencies.tolist(),
+            "frequencies": freq.get_frequencies().tolist(),
             "all_frequencies": frequencies.tolist(),
-            "normal_modes": vib_normal_modes.tolist() if vib_normal_modes is not None else [],
-            "zero_point_energy": freq_analysis.get_zero_point_energy(),
+            "normal_modes": vib_modes.tolist() if vib_modes is not None else [],
+            "zero_point_energy": freq.get_zero_point_energy(),
             "thermodynamic_properties": thermo,
             "ts_analysis": ts_analysis,
             "minima_analysis": minima_analysis,
@@ -1064,7 +929,7 @@ class Explorer:
             "delta": delta,
             "temperature": temperature,
             "n_atoms": len(atoms),
-            "indices": list(freq_analysis.indices),
+            "indices": list(freq.indices),
         }
         if save_hessian:
             if hessian is None:
@@ -1074,7 +939,6 @@ class Explorer:
                 )
             else:
                 results["hessian"] = hessian.tolist()
-
         return results
 
 

@@ -15,19 +15,20 @@ from ase.constraints import FixAtoms, FixBondLengths
 import famex.strategies.frequency_cleanup as fc_mod
 from famex.core.explorer import Explorer
 from famex.strategies.frequency_cleanup import (
-    _apply_perturbation,
+    _apply_normalized_displacement,
     _perturb_along_modes,
-    _perturb_random,
     _resolve_cleanup_settings,
     _select_modes_to_follow,
     default_cleanup_optimizer_name,
     relevant_imaginary_count,
     run_frequency_cleanup,
     stationary_point_is_clean,
-    target_imaginary_count,
 )
-from famex.strategies.helpers import attach_step_recorder, build_optimizer_kwargs
+from famex.strategies.helpers import attach_step_recorder
+from famex.strategies.local import build_optimizer_kwargs
 from tests.helpers import CHDoubleWellCalculator, QuadraticCalculator, h2_atoms
+
+_H2_Z_MODE = np.array([0.0, 0.0, 1.0, 0.0, 0.0, -1.0]).reshape(6, 1).tolist()
 
 
 def _minima_freq(n_imag: int, *, mode: list[list[float]] | None = None) -> dict[str, Any]:
@@ -48,6 +49,7 @@ def _run_mock_cleanup(
     opt_factory: Callable[..., Any] | None = None,
     max_attempts: int = 2,
     cleanup_steps: int = 2,
+    converged: bool = True,
     prepare_kwargs: Callable[[str, Any], dict[str, Any]] | None = None,
     record_history: bool = False,
     trajectory_out: list[Atoms] | None = None,
@@ -65,15 +67,16 @@ def _run_mock_cleanup(
 
     if opt_factory is None:
         mock_opt_cls = MagicMock()
-        mock_opt_cls.return_value.run.return_value = True
+        mock_opt_cls.return_value.run.return_value = converged
+        mock_opt_cls.return_value.converged.return_value = converged
         mock_opt_cls.return_value.get_number_of_steps.return_value = cleanup_steps
         factory: Any = mock_opt_cls
     else:
         factory = opt_factory
 
     with patch(
-        "famex.strategies.frequency_cleanup.get_local_optimizer_class",
-        return_value=factory,
+        "famex.strategies.frequency_cleanup.create_local_optimizer",
+        side_effect=lambda _name, target_atoms, **kw: factory(target_atoms, **kw),
     ):
         res_atoms, freq_res, steps, summary = run_frequency_cleanup(
             atoms,
@@ -93,7 +96,6 @@ class TestFrequencyCleanupHelpers:
     def test_defaults_predicates_and_kwargs(self):
         assert default_cleanup_optimizer_name("minima") == "trust-krylov"
         assert default_cleanup_optimizer_name("ts") == "rfo"
-        assert target_imaginary_count("minima") == 0 and target_imaginary_count("ts") == 1
         assert stationary_point_is_clean({"is_minimum": True}, "minima")
         assert not stationary_point_is_clean({"is_minimum": False}, "minima")
         assert stationary_point_is_clean({"is_ts": True}, "ts")
@@ -164,19 +166,14 @@ class TestFrequencyCleanupHelpers:
 
 class TestPerturbations:
     def test_perturb_along_modes_full_subset_unmapped_and_clean_ts(self):
+        rng = np.random.default_rng(0)
         atoms = h2_atoms(axis="z")
-        mode = np.array([0.0, 0.0, 1.0, 0.0, 0.0, -1.0]).reshape(6, 1).tolist()
         start = atoms.positions.copy()
         assert _perturb_along_modes(
-            atoms,
-            {"frequencies": [-250.0], "normal_modes": mode},
-            "minima",
-            0.1,
-            np.random.default_rng(0),
+            atoms, {"frequencies": [-250.0], "normal_modes": _H2_Z_MODE}, "minima", 0.1, rng
         )
         assert not np.allclose(atoms.positions, start)
 
-        # Subset indices
         h3 = Atoms("H3", positions=[[0, 0, 0], [0, 0, 1.0], [0, 1.0, 0]])
         start_h3 = h3.positions.copy()
         assert _perturb_along_modes(
@@ -184,94 +181,96 @@ class TestPerturbations:
             {"frequencies": [-250.0], "normal_modes": [[0.0], [0.0], [1.0]], "indices": [1]},
             "minima",
             0.1,
-            np.random.default_rng(0),
+            rng,
         )
         assert np.allclose(h3.positions[0], start_h3[0]) and not np.allclose(
             h3.positions[1], start_h3[1]
         )
 
-        # Unmapped subset & clean TS return False
         assert not _perturb_along_modes(
             h2_atoms(axis="z"),
             {"frequencies": [-250.0], "normal_modes": [[0.0], [0.0], [1.0]], "indices": [0, 1]},
             "minima",
             0.1,
-            np.random.default_rng(0),
+            rng,
         )
         assert not _perturb_along_modes(
             h2_atoms(axis="z"),
             {"frequencies": [-300.0], "normal_modes": np.eye(6)[:, :1].tolist()},
             "ts",
             0.1,
-            np.random.default_rng(0),
+            rng,
         )
 
     def test_perturbations_respect_fixed_atoms_and_holonomic_bond_lengths(self):
-        # FixAtoms: both random and mode perturbations freeze atom 0
+        rng = np.random.default_rng(0)
         for kind in ("random", "mode"):
             atoms = h2_atoms(axis="z")
             atoms.set_constraint(FixAtoms(indices=[0]))
             start = atoms.positions.copy()
             if kind == "random":
-                _perturb_random(atoms, amplitude=0.2, rng=np.random.default_rng(1))
+                _apply_normalized_displacement(atoms, rng.normal(size=atoms.positions.shape), 0.2)
             else:
-                mode = np.array([0.0, 0.0, 1.0, 0.0, 0.0, -1.0]).reshape(6, 1).tolist()
                 assert _perturb_along_modes(
-                    atoms,
-                    {"frequencies": [-250.0], "normal_modes": mode},
-                    "minima",
-                    0.1,
-                    np.random.default_rng(0),
+                    atoms, {"frequencies": [-250.0], "normal_modes": _H2_Z_MODE}, "minima", 0.1, rng
                 )
             assert np.allclose(atoms.positions[0], start[0]) and not np.allclose(
                 atoms.positions[1], start[1]
             )
 
-        # Mode localized purely on fixed atom returns False and falls back to random kick on free atom
+        # Mode localized purely on fixed atom returns False; cleanup prefers mode then falls back to random
         atoms_fix = h2_atoms(axis="z")
         atoms_fix.set_constraint(FixAtoms(indices=[0]))
+        atoms_fix.calc = QuadraticCalculator(k=0.01)
         fixed_mode = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0]).reshape(6, 1).tolist()
-        freq_fixed = {"frequencies": [-250.0], "normal_modes": fixed_mode}
-        assert not _perturb_along_modes(
-            atoms_fix, freq_fixed, "minima", 0.1, np.random.default_rng(0)
-        )
+        freq_fixed = _minima_freq(1, mode=fixed_mode)
+        assert not _perturb_along_modes(atoms_fix, freq_fixed, "minima", 0.1, rng)
         start_fix = atoms_fix.positions.copy()
-        assert (
-            _apply_perturbation(atoms_fix, freq_fixed, "minima", 0.1, np.random.default_rng(0))
-            == "random"
+        _, _, _, sum_fix, _ = _run_mock_cleanup(
+            atoms_fix, [freq_fixed, _minima_freq(0)], max_attempts=1
         )
-        assert np.allclose(atoms_fix.positions[0], start_fix[0])
-        assert not np.allclose(atoms_fix.positions[1], start_fix[1])
+        assert sum_fix["attempts"][0]["perturbation"] == "random"
+        assert np.allclose(atoms_fix.positions[0], start_fix[0]) and not np.allclose(
+            atoms_fix.positions[1], start_fix[1]
+        )
+
+        for freq, expected in (
+            (_minima_freq(1, mode=_H2_Z_MODE), "mode"),
+            (_minima_freq(1), "random"),
+        ):
+            a = h2_atoms(axis="z")
+            a.calc = QuadraticCalculator(k=0.01)
+            _, _, _, s, _ = _run_mock_cleanup(a, [freq, _minima_freq(0)], max_attempts=1)
+            assert s["attempts"][0]["perturbation"] == expected
 
         # Real holonomic FixBondLengths constraint preserved exactly by ASE set_positions
         atoms_bond = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]])
         atoms_bond.set_constraint(FixBondLengths([(0, 1)]))
         initial_bond = float(atoms_bond.get_distance(0, 1))
-        _perturb_random(atoms_bond, amplitude=0.25, rng=np.random.default_rng(2))
+        _apply_normalized_displacement(
+            atoms_bond, rng.normal(size=atoms_bond.positions.shape), 0.25
+        )
         assert float(atoms_bond.get_distance(0, 1)) == pytest.approx(initial_bond, abs=1e-12)
 
-    def test_apply_perturbation_prefers_mode_then_random(self):
-        mode = np.array([0.0, 0.0, 1.0, 0.0, 0.0, -1.0]).reshape(6, 1).tolist()
-        assert (
-            _apply_perturbation(
-                h2_atoms(axis="z"),
-                {"frequencies": [-250.0], "normal_modes": mode},
-                "minima",
-                0.1,
-                np.random.default_rng(0),
-            )
-            == "mode"
-        )
-        assert (
-            _apply_perturbation(
-                h2_atoms(axis="z"),
-                {"frequencies": [], "normal_modes": []},
-                "minima",
-                0.1,
-                np.random.default_rng(0),
-            )
-            == "random"
-        )
+
+def _step_opt_factory(on_run: Callable[[Atoms, int], None] | None = None):
+    calls = {"n": 0}
+
+    def _factory(target_atoms: Atoms, **_kw: Any) -> MagicMock:
+        opt = MagicMock()
+        opt.get_number_of_steps.return_value = 1
+        opt.converged.return_value = True
+
+        def _run(*_a: Any, **_k: Any) -> bool:
+            calls["n"] += 1
+            if on_run is not None:
+                on_run(target_atoms, calls["n"])
+            return True
+
+        opt.run.side_effect = _run
+        return opt
+
+    return _factory
 
 
 class TestRunFrequencyCleanup:
@@ -280,10 +279,10 @@ class TestRunFrequencyCleanup:
         atoms.calc = QuadraticCalculator(k=0.01)
         _, freq_res, steps, summary, explorer = _run_mock_cleanup(atoms, [_minima_freq(0)])
         assert freq_res["is_minimum"] is True and steps == 0 and summary["skipped"] is True
+        assert summary["target_imaginary_count"] == 0
         explorer.calculate_frequencies.assert_called_once()
 
     def test_runs_cleanup_and_perturbs_between_attempts(self, h2_equilibrium_molecule):
-        # Single-attempt success
         atoms1 = h2_equilibrium_molecule.copy()
         atoms1.calc = QuadraticCalculator()
         res1, freq1, steps1, summary1, exp1 = _run_mock_cleanup(
@@ -292,31 +291,20 @@ class TestRunFrequencyCleanup:
         assert res1 is atoms1 and steps1 == 2 and summary1["is_clean"] is True
         assert freq1["is_minimum"] is True and exp1.calculate_frequencies.call_count == 2
 
-        # Multi-attempt with mode perturbation before attempt 2
         atoms2 = h2_equilibrium_molecule.copy()
         atoms2.calc = QuadraticCalculator()
-        mode = np.array([0.0, 0.0, 1.0, 0.0, 0.0, -1.0]).reshape(6, 1).tolist()
         positions_before_2: list[np.ndarray] = []
-        calls = {"n": 0}
-
-        def _factory(target_atoms, **_kw):
-            opt = MagicMock()
-            opt.get_number_of_steps.return_value = 1
-
-            def _run(*_a, **_k):
-                calls["n"] += 1
-                if calls["n"] == 2:
-                    positions_before_2.append(target_atoms.positions.copy())
-                return True
-
-            opt.run.side_effect = _run
-            return opt
-
         start = atoms2.positions.copy()
         _, _, _, summary2, _ = _run_mock_cleanup(
             atoms2,
-            [_minima_freq(1, mode=mode), _minima_freq(1, mode=mode), _minima_freq(0, mode=mode)],
-            opt_factory=_factory,
+            [
+                _minima_freq(1, mode=_H2_Z_MODE),
+                _minima_freq(1, mode=_H2_Z_MODE),
+                _minima_freq(0, mode=_H2_Z_MODE),
+            ],
+            opt_factory=_step_opt_factory(
+                lambda a, n: positions_before_2.append(a.positions.copy()) if n == 2 else None
+            ),
             max_attempts=2,
         )
         assert len(summary2["attempts"]) == 2
@@ -344,7 +332,6 @@ class TestRunFrequencyCleanup:
         assert explorer.calculate_frequencies.call_count == 2
         assert total_steps == 2 and freq_res["is_minimum"] is True and summary["is_clean"] is True
 
-        # Single zero-step attempt keeps converged=True and is_clean=False
         atoms2 = h2_equilibrium_molecule.copy()
         atoms2.calc = QuadraticCalculator()
         steps_seq[:] = [0]
@@ -360,29 +347,24 @@ class TestRunFrequencyCleanup:
         atoms.calc = QuadraticCalculator()
         seen_init_hess: list[bool] = []
         attempt1_pos: dict[str, np.ndarray] = {}
-        call_idx = {"n": 0}
 
-        def _factory(target_atoms, **kwargs):
+        def _move(target_atoms: Atoms, n: int) -> None:
+            pos = target_atoms.positions.copy()
+            pos[1, 0] += 0.25 if n == 1 else 0.75
+            target_atoms.set_positions(pos)
+            if n == 1:
+                attempt1_pos["pos"] = pos.copy()
+
+        inner_factory = _step_opt_factory(_move)
+
+        def _tracking_factory(target_atoms: Atoms, **kwargs: Any) -> MagicMock:
             seen_init_hess.append("initial_hessian" in kwargs)
-            opt = MagicMock()
-            opt.get_number_of_steps.return_value = 1
-
-            def _run(*_a, **_k):
-                call_idx["n"] += 1
-                pos = target_atoms.positions.copy()
-                pos[1, 0] += 0.25 if call_idx["n"] == 1 else 0.75
-                target_atoms.set_positions(pos)
-                if call_idx["n"] == 1:
-                    attempt1_pos["pos"] = pos.copy()
-                return True
-
-            opt.run.side_effect = _run
-            return opt
+            return inner_factory(target_atoms, **kwargs)
 
         res_atoms, freq_res, _, summary, _ = _run_mock_cleanup(
             atoms,
             [_minima_freq(3), _minima_freq(1), _minima_freq(2)],
-            opt_factory=_factory,
+            opt_factory=_tracking_factory,
             max_attempts=2,
             prepare_kwargs=lambda _n, _e: {"initial_hessian": np.eye(6)},
         )
@@ -396,30 +378,20 @@ class TestRunFrequencyCleanup:
         atoms2.calc = QuadraticCalculator(k=0.01)
         initial_pos = atoms2.positions.copy()
         retry_start: list[np.ndarray] = []
-        call_idx2 = {"n": 0}
-
-        def _factory2(target_atoms, **_kw):
-            opt = MagicMock()
-            opt.get_number_of_steps.return_value = 1
-            opt.converged.return_value = True
-
-            def _run(*_a, **_k):
-                call_idx2["n"] += 1
-                if call_idx2["n"] == 1:
-                    target_atoms.set_positions(initial_pos + np.array([[0, 0, 0], [5.0, 0, 0]]))
-                return True
-
-            opt.run.side_effect = _run
-            return opt
-
         with patch(
-            "famex.strategies.frequency_cleanup._apply_perturbation",
-            side_effect=lambda a, *_args: (retry_start.append(a.positions.copy()), "random")[1],
+            "famex.strategies.frequency_cleanup._apply_normalized_displacement",
+            side_effect=lambda a, *_args: (retry_start.append(a.positions.copy()), True)[1],
         ):
             _, _, _, summary2, _ = _run_mock_cleanup(
                 atoms2,
                 [_minima_freq(1), _minima_freq(3), _minima_freq(0)],
-                opt_factory=_factory2,
+                opt_factory=_step_opt_factory(
+                    lambda a, n: (
+                        a.set_positions(initial_pos + np.array([[0, 0, 0], [5.0, 0, 0]]))
+                        if n == 1
+                        else None
+                    )
+                ),
                 max_attempts=2,
             )
         assert summary2["is_clean"] is True and summary2["attempts"][1]["n_imaginary_before"] == 1
@@ -468,47 +440,53 @@ class TestRunFrequencyCleanup:
         assert [frame.info["step"] for frame in traj] == [0, 1, 2, 3, 4, 5]
 
 
-def test_frequency_cleanup_does_not_mark_unconverged_final_attempt_clean(monkeypatch) -> None:
-    atoms = h2_atoms()
-    calls = {"freq": 0}
-
-    def _fake_calc_freq(**_kwargs):
-        calls["freq"] += 1
-        imag = calls["freq"] == 1
-        return {
-            "frequencies": np.array([-200.0 if imag else 400.0]),
-            "normal_modes": np.array([[0.0], [0.0], [-0.5], [0.0], [0.0], [0.5]]),
-            "is_minimum": not imag,
-            "minima_analysis": {"n_significant_imaginary_frequencies": int(imag)},
-        }
-
-    class _UnconvergedOpt:
-        def __init__(self, *_args, **_kwargs):
-            self.nsteps = 5
-
-        def run(self, fmax=0.05, steps=10):
-            return False
-
-        def converged(self):
-            return False
-
-    monkeypatch.setattr(fc_mod, "get_local_optimizer_class", lambda *_a, **_k: _UnconvergedOpt)
-    explorer = SimpleNamespace(
-        backend="mock",
-        optimizer_kwargs={"cleanup_frequency_max_attempts": 1, "cleanup_frequency_steps": 5},
-        ts_kwargs={},
-        calculate_frequencies=_fake_calc_freq,
-    )
-    _, _, _, summary = run_frequency_cleanup(
-        atoms,
-        explorer,
-        target="minima",
-        fmax=0.05,
-        temperature=298.15,
-        verbose=0,
-        prepare_optimizer_kwargs=lambda _n, _e: {},
+def test_frequency_cleanup_does_not_mark_unconverged_final_attempt_clean() -> None:
+    _, _, _, summary, _ = _run_mock_cleanup(
+        h2_atoms(),
+        [_minima_freq(1, mode=_H2_Z_MODE), _minima_freq(0, mode=_H2_Z_MODE)],
+        max_attempts=1,
+        cleanup_steps=5,
+        converged=False,
     )
     assert summary["is_clean"] is False
+
+
+def _run_ch_cleanup(
+    saddle_atoms: Atoms,
+    calc: CHDoubleWellCalculator,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cleanup_steps: int,
+    fmax: float,
+    initial_hessian: np.ndarray | None = None,
+) -> tuple[Atoms, dict[str, Any], int, dict[str, Any]]:
+    explorer = Explorer(
+        saddle_atoms,
+        backend="mock",
+        device="cpu",
+        symmetry=False,
+        verbose=0,
+        optimizer_kwargs={
+            "cleanup_frequency_max_attempts": 1,
+            "cleanup_frequency_steps": cleanup_steps,
+        },
+    )
+    if initial_hessian is not None:
+        explorer.initial_hessian = initial_hessian
+    monkeypatch.setattr(
+        explorer, "_create_and_attach_calculator", lambda a, **_kw: setattr(a, "calc", calc) or calc
+    )
+    working = saddle_atoms.copy()
+    working.calc = calc
+    return run_frequency_cleanup(
+        working,
+        explorer,
+        target="minima",
+        fmax=fmax,
+        temperature=298.15,
+        verbose=0,
+        prepare_optimizer_kwargs=lambda n, e: build_optimizer_kwargs(n, e, target="minima"),
+    )
 
 
 def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidate(
@@ -520,31 +498,8 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
     calc = CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0)
     saddle_atoms.calc = calc
 
-    explorer = Explorer(
-        saddle_atoms,
-        backend="mock",
-        device="cpu",
-        optimizer_kwargs={"cleanup_frequency_max_attempts": 1, "cleanup_frequency_steps": 40},
-        symmetry=False,
-        verbose=0,
-    )
-    monkeypatch.setattr(
-        explorer,
-        "_create_and_attach_calculator",
-        lambda atoms, **_kw: setattr(atoms, "calc", calc) or calc,
-    )
-    working = saddle_atoms.copy()
-    working.calc = calc
-    cleaned_atoms, freq_res, steps_taken, summary = run_frequency_cleanup(
-        working,
-        explorer,
-        target="minima",
-        fmax=0.01,
-        temperature=298.15,
-        verbose=0,
-        prepare_optimizer_kwargs=lambda name, exp: build_optimizer_kwargs(
-            name, exp, target="minima"
-        ),
+    cleaned_atoms, freq_res, steps_taken, summary = _run_ch_cleanup(
+        saddle_atoms, calc, monkeypatch, cleanup_steps=40, fmax=0.01
     )
     assert summary["skipped"] is False and len(summary["attempts"]) == 1
     assert summary["attempts"][0]["perturbation"] == "mode" and steps_taken > 0
@@ -552,43 +507,23 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
     assert abs(float(cleaned_atoms.get_distance(0, 1)) - 1.5) == pytest.approx(0.5, abs=1e-2)
 
     # Unconverged 1-step attempt: no stale initial_hessian injected, input geometry preserved
-    exp_short = Explorer(
-        saddle_atoms,
-        backend="mock",
-        device="cpu",
-        optimizer_kwargs={"cleanup_frequency_max_attempts": 1, "cleanup_frequency_steps": 1},
-        symmetry=False,
-        verbose=0,
-    )
-    exp_short.initial_hessian = 99.0 * np.eye(6, dtype=float)
-    monkeypatch.setattr(
-        exp_short,
-        "_create_and_attach_calculator",
-        lambda atoms, **_kw: setattr(atoms, "calc", calc) or calc,
-    )
     observed_kwargs: list[dict] = []
-    orig_get_opt = fc_mod.get_local_optimizer_class
-
-    def _spy_get_opt(opt_name: str):
-        real_cls = orig_get_opt(opt_name)
-        return lambda target_atoms, **kw: (
+    orig_create_opt = fc_mod.create_local_optimizer
+    monkeypatch.setattr(
+        fc_mod,
+        "create_local_optimizer",
+        lambda name, target_atoms, **kw: (
             observed_kwargs.append(dict(kw)),
-            real_cls(target_atoms, **kw),
-        )[1]
-
-    monkeypatch.setattr(fc_mod, "get_local_optimizer_class", _spy_get_opt)
-    w2 = saddle_atoms.copy()
-    w2.calc = calc
-    cleaned2, _, _, summary2 = run_frequency_cleanup(
-        w2,
-        exp_short,
-        target="minima",
+            orig_create_opt(name, target_atoms, **kw),
+        )[1],
+    )
+    cleaned2, _, _, summary2 = _run_ch_cleanup(
+        saddle_atoms,
+        calc,
+        monkeypatch,
+        cleanup_steps=1,
         fmax=1e-4,
-        temperature=298.15,
-        verbose=0,
-        prepare_optimizer_kwargs=lambda name, exp: build_optimizer_kwargs(
-            name, exp, target="minima"
-        ),
+        initial_hessian=99.0 * np.eye(6, dtype=float),
     )
     assert len(observed_kwargs) == 1 and "initial_hessian" not in observed_kwargs[0]
     assert summary2["attempts"][0]["perturbation"] == "mode"
@@ -620,12 +555,19 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
         verbose=0,
         prepare_optimizer_kwargs=lambda _n, _e: {},
     )
-    assert c_steps == 0 and c_summary["skipped"] is True
+    assert (
+        c_steps == 0 and c_summary["skipped"] is True and c_summary["target_imaginary_count"] == 1
+    )
 
-    # Regression: all-fixed atoms return False from _perturb_random and stop cleanup immediately.
+    # Regression: all-fixed atoms return False from displacement and stop cleanup immediately.
     frozen = h2_equilibrium_molecule.copy()
     frozen.set_constraint(FixAtoms(indices=[0, 1]))
-    assert _perturb_random(frozen, amplitude=0.1, rng=np.random.default_rng(0)) is False
+    assert (
+        _apply_normalized_displacement(
+            frozen, np.random.default_rng(0).normal(size=frozen.positions.shape), 0.1
+        )
+        is False
+    )
     _, _, f_steps, f_summary, f_exp = _run_mock_cleanup(
         frozen, [_minima_freq(1), _minima_freq(1)], max_attempts=3, cleanup_steps=2
     )

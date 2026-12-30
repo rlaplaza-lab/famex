@@ -465,28 +465,15 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
     )
     assert len(ens_cap.conformers) == 1 and ens_cap.n_truncated >= 1
 
-
-def test_prepare_base_inputs_preserves_multifragment_and_3d_spin() -> None:
-    """Multi-fragment SMILES, 3D Geometry, and Atoms with info['mult'] honor explicit spin."""
-    from ase import Atoms
-
-    from famex.embed.conformers import _prepare_base_inputs
-    from famex.potentials.mock_potential import MockCalculator
-
+    # Multi-fragment SMILES, 3D Geometry, and Atoms with info['mult'] honor explicit spin.
     calc = MockCalculator()
-    cfg = ConformerConfig(n_conf=1, n_init=1, seed_method="pysmiles", spin=3, seed=0)
-
-    # Multi-fragment SMILES omits spin during fragment embedding but stamps template.mult.
-    tpl, _coords, _bonds, _graph = _prepare_base_inputs("[CH3].[OH]", calculator=calc, cfg=cfg)
-    assert tpl.mult == 3 and tpl.info["spin"] == 3
-
-    # 3D Geometry updates .mult and info["spin"].
-    geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]], charge=0, mult=1)
-    base_g, _c, _b, _gr = _prepare_base_inputs(geom, calculator=calc, cfg=cfg)
-    assert base_g.mult == 3 and base_g.info["spin"] == 3
-
-    # 3D Atoms carrying info["mult"] resolves cleanly without conflicting spin/mult keys.
+    cfg3 = ConformerConfig(n_conf=1, n_init=1, seed_method="pysmiles", spin=3, seed=0)
     raw = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
     raw.info["mult"] = 1
-    base_a, _c, _b, _gr = _prepare_base_inputs(raw, calculator=calc, cfg=cfg)
-    assert base_a.mult == 3 and base_a.info["spin"] == 3 and "mult" not in base_a.info
+    for inp in (
+        "[CH3].[OH]",
+        Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]], charge=0, mult=1),
+        raw,
+    ):
+        tpl, _c, _b, _gr = _prepare_base_inputs(inp, calculator=calc, cfg=cfg3)
+        assert tpl.mult == 3 and tpl.info["spin"] == 3 and "mult" not in tpl.info

@@ -44,6 +44,7 @@ from famex.optimizers.constants import (
     DOCK_MODES,
     MIN_MODE_FRAMES,
 )
+from famex.utils.path_security import validate_optional_model_path, validate_output_path
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -51,7 +52,13 @@ if TYPE_CHECKING:
     from famex.core.explorer import Explorer
     from famex.io.modes import PreparedVibrationalModes
 
-_UNSET: Any = object()
+_MISSING_FREQ_WARNING = (
+    "Warning: Frequency analysis was requested (--freq) but not found in results. "
+    "This may indicate:\n"
+    "  - The optimization failed before frequency calculation\n"
+    "  - Frequency calculation encountered an error\n"
+    "  - The strategy does not support frequency analysis"
+)
 
 CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = {
     "minima": ("local", "interpolate", "global", "dock"),
@@ -157,15 +164,25 @@ def _validate_float_option(
         raise click.BadParameter(f"{name} must be a {kind} finite number, got {value}") from exc
 
 
-def _validate_output_option(_ctx: Any, _param: Any, value: str | None) -> str | None:
-    if value is not None:
-        from famex.utils.path_security import PathSecurityError, validate_output_path
-
+def _optional_validator(
+    fn: Callable[[str], Any],
+) -> Callable[[Any, Any, str | None], str | None]:
+    def _callback(_ctx: Any, _param: Any, value: str | None) -> str | None:
+        if value is None:
+            return None
         try:
-            validate_output_path(value)
-        except PathSecurityError as exc:
+            result = fn(value)
+        except ValueError as exc:
             raise click.BadParameter(str(exc)) from exc
-    return value
+        return result if isinstance(result, str) else value
+
+    return _callback
+
+
+def _normalize_device_lazy(value: str) -> str:
+    from famex.utils.device import normalize_device
+
+    return normalize_device(value)
 
 
 def _validate_backend_option(_ctx: Any, _param: Any, value: str) -> str:
@@ -181,57 +198,65 @@ def _validate_backend_option(_ctx: Any, _param: Any, value: str) -> str:
     )
 
 
-def _validate_device_option(_ctx: Any, _param: Any, value: str | None) -> str | None:
-    if value is None:
-        return None
-    from famex.utils.device import normalize_device
-
-    try:
-        return normalize_device(value)
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from exc
-
-
-def _validate_model_path_option(_ctx: Any, _param: Any, value: str | None) -> str | None:
-    if value is not None:
-        from famex.utils.path_security import PathSecurityError, validate_optional_model_path
-
-        try:
-            validate_optional_model_path(value, must_exist=False)
-        except (PathSecurityError, ValueError) as exc:
-            raise click.BadParameter(str(exc)) from exc
-    return value
-
-
-def _warn_missing_frequency_analysis(*, write_modes: bool) -> None:
-    click.echo(
-        "Warning: Frequency analysis was requested (--freq) but not found in results. "
-        "This may indicate:\n"
-        "  - The optimization failed before frequency calculation\n"
-        "  - Frequency calculation encountered an error\n"
-        "  - The strategy does not support frequency analysis",
-        err=True,
-    )
-    if write_modes:
-        raise click.ClickException("Cannot write vibrational modes: frequency analysis is missing.")
-
-
-def _preflight_vibrational_mode_jobs(
+def _prepare_mode_jobs(
     results: dict[str, Any],
     *,
     modes_which: str,
     mode_indices: list[int] | None,
     mode_amplitude: float,
     mode_frames: int,
-) -> list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]]:
+) -> list[tuple[Atoms, PreparedVibrationalModes]]:
     """Validate frequency results and prepare vibrational-mode jobs once before writing."""
-    if results.get("frequency_analysis") is None:
-        _warn_missing_frequency_analysis(write_modes=True)
-
+    from famex.cli.cli_helpers import iter_frequency_entries
     from famex.io.modes import prepare_vibrational_modes
+    from famex.io.run_output import as_atoms_list
 
-    prepared_jobs: list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]] = []
-    for atoms, freq_dict, prefix in _vibrational_mode_jobs(results):
+    freq_analysis = results.get("frequency_analysis")
+    if freq_analysis is None:
+        click.echo(_MISSING_FREQ_WARNING, err=True)
+        raise click.ClickException("Cannot write vibrational modes: frequency analysis is missing.")
+
+    structures = as_atoms_list(results.get("optimized_atoms"))
+    if structures is None:
+        raise click.ClickException(
+            "Cannot write vibrational modes: optimized structures are missing or invalid."
+        )
+
+    valid, entries = iter_frequency_entries(freq_analysis)
+    if not valid:
+        raise click.ClickException(
+            "Cannot write vibrational modes: frequency analysis has unexpected format."
+        )
+
+    raw_jobs: list[tuple[Atoms, dict[str, Any], str]] = []
+    if isinstance(freq_analysis, dict):
+        if len(structures) != 1:
+            raise click.ClickException(
+                "Cannot write vibrational modes: expected one optimized structure."
+            )
+        raw_jobs.append((structures[0], freq_analysis, ""))
+    else:
+        if len(structures) != len(entries):
+            raise click.ClickException(
+                "Cannot write vibrational modes: frequency analyses do not match "
+                "the optimized structures."
+            )
+        for (image_index, item), atoms in zip(entries, structures, strict=True):
+            if isinstance(item, dict):
+                raw_jobs.append((atoms, item, f"image{image_index}_"))
+            else:
+                click.echo(
+                    f"Warning: Skipping vibrational modes for image {image_index}; "
+                    "frequency analysis is missing.",
+                    err=True,
+                )
+        if not raw_jobs:
+            raise click.ClickException(
+                "Cannot write vibrational modes: no frequency analysis was available."
+            )
+
+    prepared_jobs: list[tuple[Atoms, PreparedVibrationalModes]] = []
+    for atoms, freq_dict, prefix in raw_jobs:
         try:
             prepared = prepare_vibrational_modes(
                 atoms,
@@ -244,7 +269,7 @@ def _preflight_vibrational_mode_jobs(
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-        prepared_jobs.append((atoms, freq_dict, prefix, prepared))
+        prepared_jobs.append((atoms, prepared))
     return prepared_jobs
 
 
@@ -254,19 +279,14 @@ def _handle_frequency_results(
     target: str,
     calculate_frequencies: bool,
     *,
-    write_modes: bool = False,
-    modes_which: str = "all",
-    mode_indices: list[int] | None = None,
-    mode_frames: int = DEFAULT_MODE_FRAMES,
-    mode_amplitude: float = DEFAULT_MODE_AMPLITUDE,
-    preflighted_jobs: list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]]
-    | None = None,
+    mode_jobs: list[tuple[Atoms, PreparedVibrationalModes]] | None = None,
 ) -> None:
     if not calculate_frequencies:
         return
 
-    if results.get("frequency_analysis") is None:
-        _warn_missing_frequency_analysis(write_modes=write_modes)
+    freq_analysis = results.get("frequency_analysis")
+    if freq_analysis is None:
+        click.echo(_MISSING_FREQ_WARNING, err=True)
         return
 
     from famex.cli.cli_helpers import (
@@ -275,7 +295,6 @@ def _handle_frequency_results(
         save_results_json,
     )
 
-    freq_analysis = results["frequency_analysis"]
     valid, entries = iter_frequency_entries(freq_analysis)
     if not valid:
         click.echo(
@@ -283,10 +302,6 @@ def _handle_frequency_results(
             "Expected a dictionary or list of dictionaries.",
             err=True,
         )
-        if write_modes:
-            raise click.ClickException(
-                "Cannot write vibrational modes: frequency analysis has unexpected format."
-            )
         return
 
     if isinstance(freq_analysis, list) and not entries:
@@ -304,37 +319,14 @@ def _handle_frequency_results(
                 err=True,
             )
 
-    jobs: list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]] | None = None
-    if write_modes:
-        jobs = (
-            preflighted_jobs
-            if preflighted_jobs is not None
-            else _preflight_vibrational_mode_jobs(
-                results,
-                modes_which=modes_which,
-                mode_indices=mode_indices,
-                mode_amplitude=mode_amplitude,
-                mode_frames=mode_frames,
-            )
-        )
     save_results_json(results, output_path, validate_frequency=False)
-    if jobs is not None:
+    if mode_jobs:
         from famex.io.modes import modes_output_dir, write_vibrational_modes
 
         output_dir = modes_output_dir(output_path)
-        for atoms, freq_dict, prefix, prepared in jobs:
+        for atoms, prepared in mode_jobs:
             try:
-                written = write_vibrational_modes(
-                    atoms,
-                    freq_dict,
-                    output_dir,
-                    which=modes_which,
-                    mode_indices=mode_indices,
-                    amplitude=mode_amplitude,
-                    nframes=mode_frames,
-                    filename_prefix=prefix,
-                    prepared=prepared,
-                )
+                written = write_vibrational_modes(atoms, None, output_dir, prepared=prepared)
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
             for written_path in written:
@@ -357,69 +349,19 @@ def _validate_reactive_pairs_option(
     return value
 
 
-def _vibrational_mode_jobs(
-    results: dict[str, Any],
-) -> list[tuple[Atoms, dict[str, Any], str]]:
-    """Build (atoms, freq_dict, prefix) jobs or raise if modes cannot be written."""
-    from famex.cli.cli_helpers import iter_frequency_entries
-    from famex.io.run_output import as_atoms_list
-
-    structures = as_atoms_list(results.get("optimized_atoms"))
-    if structures is None:
-        raise click.ClickException(
-            "Cannot write vibrational modes: optimized structures are missing or invalid."
-        )
-
-    freq_analysis = results.get("frequency_analysis")
-    valid, entries = iter_frequency_entries(freq_analysis)
-    if not valid:
-        raise click.ClickException(
-            "Cannot write vibrational modes: frequency analysis has unexpected format."
-        )
-    if isinstance(freq_analysis, dict):
-        if len(structures) != 1:
-            raise click.ClickException(
-                "Cannot write vibrational modes: expected one optimized structure."
-            )
-        return [(structures[0], freq_analysis, "")]
-    if len(structures) != len(entries):
-        raise click.ClickException(
-            "Cannot write vibrational modes: frequency analyses do not match "
-            "the optimized structures."
-        )
-
-    jobs: list[tuple[Atoms, dict[str, Any], str]] = []
-    for (image_index, item), atoms in zip(entries, structures, strict=True):
-        if not isinstance(item, dict):
-            click.echo(
-                f"Warning: Skipping vibrational modes for image {image_index}; "
-                "frequency analysis is missing.",
-                err=True,
-            )
-            continue
-        jobs.append((atoms, item, f"image{image_index}_"))
-    if not jobs:
-        raise click.ClickException(
-            "Cannot write vibrational modes: no frequency analysis was available."
-        )
-    return jobs
-
-
 def _check_strategy_requirements(
     *,
     strategy: str,
     target: str,
-    product: str | tuple[str, ...] | None = None,
     structures_count: int = 1,
-    has_product: bool | None = None,
+    has_product: bool = False,
 ) -> None:
     """Validate strategy input requirements, raising ``BadParameter`` or echoing warnings."""
     if structures_count < 1:
         raise click.BadParameter(
             f"{strategy} strategy requires at least 1 structure, got {structures_count}"
         )
-    product_present = bool(product) if has_product is None else has_product
-    if target != "path" and strategy in _PRODUCT_REQUIRED_STRATEGIES and not product_present:
+    if target != "path" and strategy in _PRODUCT_REQUIRED_STRATEGIES and not has_product:
         raise click.BadParameter(f"--product is required for {strategy} strategy")
     if target == "path":
         if strategy in _PATH_MULTI_STRUCTURE_STRATEGIES and structures_count < 2:
@@ -447,11 +389,10 @@ def _parse_embed_config(opts: Mapping[str, Any]) -> Any:
         raise click.BadParameter(f"Invalid --embed-kw: {exc}") from exc
 
 
-def _cli_load_kwargs(opts: Mapping[str, Any], *, embed_config: Any = _UNSET) -> dict[str, Any]:
+def _cli_load_kwargs(opts: Mapping[str, Any]) -> dict[str, Any]:
     charge_explicit = _cli_param_was_explicit("default_charge")
     spin_explicit = _cli_param_was_explicit("default_spin")
     embedder = str(opts["embedder"])
-    resolved_embed_config = _parse_embed_config(opts) if embed_config is _UNSET else embed_config
     embed_kwargs: dict[str, Any] = {}
     if opts.get("seed") is not None:
         embed_kwargs["seed"] = int(opts["seed"])
@@ -463,7 +404,7 @@ def _cli_load_kwargs(opts: Mapping[str, Any], *, embed_config: Any = _UNSET) -> 
                 opts,
                 embedder=embedder,
                 dry_run=bool(opts.get("dry_run", False)),
-                embed_config=resolved_embed_config,
+                embed_config=_parse_embed_config(opts),
             )
         )
     return {
@@ -481,7 +422,7 @@ def _parse_reaction_inputs(
     inputs: tuple[str, ...], product_opts: Sequence[str]
 ) -> tuple[tuple[str, ...] | None, tuple[str, str] | None]:
     """Parse ``--product`` entries and optional single-arg reaction SMILES."""
-    from famex.io.reaction_smiles import forbid_multi_arg_reaction_smiles, split_reaction_smiles
+    from famex.io.reaction import forbid_multi_arg_reaction_smiles, split_reaction_smiles
 
     product_paths = tuple(p for p in product_opts if p) or None
     try:
@@ -515,18 +456,16 @@ def _load_two_ended_inputs(
     *,
     strategy: str,
     target: str,
-    embed_config: Any = _UNSET,
 ) -> list[Atoms]:
     """Shared minima/ts loading for reaction SMILES and ``--product`` fragments."""
-    from famex.cli.cli_helpers import load_reaction_endpoints
+    from famex.cli.cli_helpers import translate_load_errors
+    from famex.io.reaction import load_reaction_endpoints
 
     product_paths, reaction = _parse_reaction_inputs(inputs, opts["product"])
-    has_reaction_smiles = reaction is not None
     _check_strategy_requirements(
         strategy=strategy,
         target=target,
-        product=product_paths,
-        has_product=bool(product_paths) or has_reaction_smiles,
+        has_product=bool(product_paths) or reaction is not None,
     )
 
     ignore_product = strategy in {"local", "global"}
@@ -535,44 +474,12 @@ def _load_two_ended_inputs(
         if ignore_product
         else inputs
     )
-    return load_reaction_endpoints(
-        reactant_inputs,
-        product_paths if not ignore_product else None,
-        **_cli_load_kwargs(opts, embed_config=embed_config),
-    )
-
-
-def _backend_loading_context(opts: Mapping[str, Any]) -> AbstractContextManager[None]:
-    verbose = int(opts.get("verbose", 0))
-    if verbose < 2:
-        from famex.utils.ml_warnings import quiet_backend_loading
-
-        return quiet_backend_loading(opts["backend"], verbose=verbose)
-    return nullcontext()
-
-
-def _build_explorer(
-    *,
-    atoms: Any,
-    target: str,
-    strategy: str,
-    optimizer_kwargs: dict[str, Any],
-    ts_kwargs: dict[str, Any],
-    cleanup_frequencies: bool,
-    opts: Mapping[str, Any],
-) -> Explorer:
-    atoms_for_explorer = atoms[0] if isinstance(atoms, list) and len(atoms) == 1 else atoms
-    explorer_kwargs = {k: opts[k] for k in _EXPLORER_OPT_KEYS if k in opts}
-    explorer_cls = cast("type[Explorer]", globals().get("Explorer") or __getattr__("Explorer"))
-    return explorer_cls(
-        atoms=atoms_for_explorer,
-        target=target,
-        strategy=strategy,
-        optimizer_kwargs=optimizer_kwargs,
-        ts_kwargs=ts_kwargs,
-        cleanup_frequencies=cleanup_frequencies,
-        **explorer_kwargs,
-    )
+    with translate_load_errors():
+        return load_reaction_endpoints(
+            reactant_inputs,
+            product_paths if not ignore_product else None,
+            **_cli_load_kwargs(opts),
+        )
 
 
 def _validate_preflight(exp: Explorer, *, dry_run: bool) -> dict[str, Any]:
@@ -630,6 +537,40 @@ _NO_DOCK_MODE_STRATEGIES: frozenset[tuple[str, str]] = frozenset(
 )
 
 
+_LOCAL_OPT_FLAGS: tuple[tuple[str, str], ...] = (
+    ("local_optimizer", "--local-optimizer"),
+    ("optimizer_kw", "--optimizer-kw"),
+)
+_UMA_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
+    ("task_name", "--task-name"),
+    ("dftd3_functional", "--dftd3-functional"),
+)
+_MODE_OPTION_FLAGS: tuple[tuple[str, str], ...] = (
+    ("modes_which", "--modes"),
+    ("mode_indices", "--mode-index"),
+    ("mode_frames", "--mode-frames"),
+    ("mode_amplitude", "--mode-amplitude"),
+)
+_ALIASED_STRATEGY_KEYS: frozenset[str] = frozenset(
+    k for keys in _STRATEGY_PARAM_ALIASES.values() for k in keys
+)
+_STRATEGY_CHECK_PARAMS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *_STRATEGY_PARAM_ALIASES,
+            "history",
+            *(
+                k
+                for keys in _STRATEGY_RUN_KEYS.values()
+                for k in keys
+                if k not in {"temperature", "seed", "embed_config"}
+                and k not in _ALIASED_STRATEGY_KEYS
+            ),
+        )
+    )
+)
+
+
 def _allowed_cli_run_keys(target: str, strategy: str) -> set[str]:
     """Return allowed run-level keys for ``(target, strategy)`` synced with ``kwargs_policy``."""
     from famex.strategies.kwargs_policy import (
@@ -661,116 +602,53 @@ def _warn_ignored_cli_options(
     """Warn on stderr when explicitly supplied CLI flags are unused by the active command."""
     from famex.io.run_output import expected_history_tags
 
+    def _warn_explicit(pairs: Sequence[tuple[str, str]], reason: str) -> None:
+        flags = [flag for param, flag in pairs if _cli_param_was_explicit(param)]
+        if flags:
+            click.echo(f"Warning: {', '.join(flags)} ignored {reason}.", err=True)
+
     allowed = _allowed_cli_run_keys(target, strategy)
     history_supported = "record_history" in allowed or bool(expected_history_tags(target, strategy))
-    aliased_keys = {k for keys in _STRATEGY_PARAM_ALIASES.values() for k in keys}
-    params = dict.fromkeys(
-        (
-            *_STRATEGY_PARAM_ALIASES,
-            "history",
-            *(
-                k
-                for keys in _STRATEGY_RUN_KEYS.values()
-                for k in keys
-                if k not in {"temperature", "seed", "embed_config"} and k not in aliased_keys
-            ),
-        )
-    )
-    ignored = [
-        _STRATEGY_FLAG_OVERRIDES.get(p, f"--{p.replace('_', '-')}")
-        for p in params
-        if _cli_param_was_explicit(p)
-        and not (
+    strategy_ignored: list[tuple[str, str]] = [
+        (p, _STRATEGY_FLAG_OVERRIDES.get(p, f"--{p.replace('_', '-')}"))
+        for p in _STRATEGY_CHECK_PARAMS
+        if not (
             history_supported
             if p == "history"
             else any(k in allowed for k in _STRATEGY_PARAM_ALIASES.get(p, (p,)))
         )
     ]
     if (target, strategy) in _NO_LOCAL_OPT_STRATEGIES:
-        for param, flag in (
-            ("local_optimizer", "--local-optimizer"),
-            ("optimizer_kw", "--optimizer-kw"),
-        ):
-            if _cli_param_was_explicit(param):
-                ignored.append(flag)
-    if (target, strategy) in _NO_DOCK_MODE_STRATEGIES and _cli_param_was_explicit("dock_mode"):
-        ignored.append("--dock-mode")
-    if ignored:
-        click.echo(
-            f"Warning: {', '.join(ignored)} ignored by {target} '{strategy}' strategy.",
-            err=True,
-        )
+        strategy_ignored.extend(_LOCAL_OPT_FLAGS)
+    if (target, strategy) in _NO_DOCK_MODE_STRATEGIES:
+        strategy_ignored.append(("dock_mode", "--dock-mode"))
+    _warn_explicit(strategy_ignored, f"by {target} '{strategy}' strategy")
 
     if (target, strategy) == ("minima", "dock") and not (opts or {}).get("relax_docked"):
-        dock_opt_flags = [
-            flag
-            for param, flag in (
-                ("local_optimizer", "--local-optimizer"),
-                ("optimizer_kw", "--optimizer-kw"),
-            )
-            if _cli_param_was_explicit(param)
-        ]
-        if dock_opt_flags:
-            click.echo(
-                f"Warning: {', '.join(dock_opt_flags)} ignored by minima 'dock' strategy "
-                "without --relax-docked.",
-                err=True,
-            )
+        _warn_explicit(_LOCAL_OPT_FLAGS, "by minima 'dock' strategy without --relax-docked")
 
     embedder = str((opts or {}).get("embedder", DEFAULT_EMBEDDER)).strip().lower()
-    if (
-        _cli_param_was_explicit("embed_kw")
-        and embedder != "mlip"
-        and (target, strategy) != ("minima", "global")
-    ):
-        click.echo(
-            "Warning: --embed-kw ignored without --embedder mlip or minima 'global' strategy.",
-            err=True,
+    if embedder != "mlip" and (target, strategy) != ("minima", "global"):
+        _warn_explicit(
+            (("embed_kw", "--embed-kw"),),
+            "without --embedder mlip or minima 'global' strategy",
         )
 
     if dry_run and opts is not None:
         backend = str(opts.get("backend", "")).strip().lower()
         if backend != BACKEND_UMA:
-            uma_only = [
-                flag
-                for param, flag in (
-                    ("task_name", "--task-name"),
-                    ("dftd3_functional", "--dftd3-functional"),
-                )
-                if _cli_param_was_explicit(param)
-            ]
-            if uma_only:
-                click.echo(
-                    f"Warning: {', '.join(uma_only)} ignored for non-UMA backend '{backend}'.",
-                    err=True,
-                )
+            _warn_explicit(_UMA_ONLY_FLAGS, f"for non-UMA backend '{backend}'")
 
     if not write_modes:
-        ignored_mode_flags = [
-            flag
-            for param, flag in (
-                ("modes_which", "--modes"),
-                ("mode_indices", "--mode-index"),
-                ("mode_frames", "--mode-frames"),
-                ("mode_amplitude", "--mode-amplitude"),
-            )
-            if _cli_param_was_explicit(param)
-        ]
-        if ignored_mode_flags:
-            click.echo(
-                f"Warning: {', '.join(ignored_mode_flags)} ignored without --write-modes.",
-                err=True,
-            )
+        _warn_explicit(_MODE_OPTION_FLAGS, "without --write-modes")
 
-    if not (
-        calculate_frequencies or cleanup_frequencies or temperature_used
-    ) and _cli_param_was_explicit("temperature"):
+    if not (calculate_frequencies or cleanup_frequencies or temperature_used):
         enablers = (
             "--freq, --cleanup-frequencies, --write-modes, or --require-ts"
             if target == "ts"
             else "--freq, --cleanup-frequencies, or --write-modes"
         )
-        click.echo(f"Warning: --temperature ignored without {enablers}.", err=True)
+        _warn_explicit((("temperature", "--temperature"),), f"without {enablers}")
 
 
 def _filter_strategy_run_kwargs(
@@ -798,43 +676,6 @@ def _filter_strategy_run_kwargs(
     return {k: candidates[k] for k in allowed if k in candidates and candidates[k] is not None}
 
 
-def _run_optimization(exp: Explorer, strategy: str, target: str, **kwargs: Any) -> dict[str, Any]:
-    return exp.run(**_filter_strategy_run_kwargs(target, strategy, kwargs))
-
-
-def _save_run_output(
-    results: dict[str, Any],
-    input_path: str,
-    strategy: str,
-    target: str,
-    output: str | None,
-    history: bool,
-    completed_message: str,
-) -> str:
-    """Write the target's default file and, when asked, geometry history."""
-    from famex.cli.cli_helpers import input_stem
-    from famex.io.run_output import write_run_outputs
-
-    output_result = write_run_outputs(
-        results,
-        input_stem(input_path),
-        target=target,
-        strategy=strategy,
-        output=output,
-        history=history,
-    )
-    default_path = output_result.written_paths[0]
-    if output_result.frame_count > 1:
-        click.echo(
-            f"{completed_message} Saved {output_result.frame_count} images to: {default_path}"
-        )
-    else:
-        click.echo(f"{completed_message} Saved: {default_path}")
-    for extra in output_result.written_paths[1:]:
-        click.echo(f"Saved history: {extra}")
-    return default_path
-
-
 def _execute_target(
     *,
     target: str,
@@ -845,14 +686,12 @@ def _execute_target(
     opts: Mapping[str, Any],
     require_ts: bool = False,
     ts_kw: tuple[str, ...] = (),
-    embed_config: Any = _UNSET,
 ) -> None:
     """Build Explorer, run preflight/dry-run or optimization, and save outputs."""
     from famex.cli.cli_helpers import input_stem, parse_kv_pairs
     from famex.core.exceptions import FAMEXError
-    from famex.io.run_output import validate_run_output_paths
+    from famex.io.run_output import validate_run_output_paths, write_run_outputs
     from famex.utils.ml_warnings import install_runtime_ml_filters
-    from famex.utils.path_security import PathSecurityError
 
     verbose = int(opts.get("verbose", 0))
     output = opts.get("output")
@@ -886,9 +725,10 @@ def _execute_target(
         temperature_used=require_ts or (target == "minima" and strategy == "global"),
     )
 
+    stem = input_stem(input_path)
     try:
         validate_run_output_paths(
-            input_stem(input_path),
+            stem,
             target=target,
             strategy=strategy,
             output=output,
@@ -896,28 +736,39 @@ def _execute_target(
             write_modes=write_modes,
             write_json=bool(calculate_frequencies or cleanup_frequencies or require_ts),
         )
-    except (PathSecurityError, ValueError) as exc:
+    except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    resolved_embed_config = _parse_embed_config(opts) if embed_config is _UNSET else embed_config
     full_run_kwargs = {
         **opts,
-        "embed_config": resolved_embed_config,
+        "embed_config": _parse_embed_config(opts),
         "calculate_frequencies": calculate_frequencies,
         "cleanup_frequencies": cleanup_frequencies,
         "record_history": history,
     }
 
+    if verbose < 2:
+        from famex.utils.ml_warnings import quiet_backend_loading
+
+        loading_ctx: AbstractContextManager[None] = quiet_backend_loading(
+            opts["backend"], verbose=verbose
+        )
+    else:
+        loading_ctx = nullcontext()
+
     try:
-        with _backend_loading_context(opts):
-            explorer = _build_explorer(
-                atoms=atoms_list,
+        with loading_ctx:
+            explorer_cls = cast(
+                "type[Explorer]", globals().get("Explorer") or __getattr__("Explorer")
+            )
+            explorer = explorer_cls(
+                atoms=atoms_list[0] if len(atoms_list) == 1 else atoms_list,
                 target=target,
                 strategy=strategy,
                 optimizer_kwargs=optimizer_kwargs,
                 ts_kwargs=ts_kwargs,
                 cleanup_frequencies=cleanup_frequencies,
-                opts=opts,
+                **{k: opts[k] for k in _EXPLORER_OPT_KEYS if k in opts},
             )
 
             explanation = _validate_preflight(explorer, dry_run=dry_run)
@@ -933,9 +784,7 @@ def _execute_target(
                     click.echo(f"   {label}: {explanation.get(key)}")
                 return
 
-            results = _run_optimization(
-                explorer, strategy=strategy, target=target, **full_run_kwargs
-            )
+            results = explorer.run(**_filter_strategy_run_kwargs(target, strategy, full_run_kwargs))
 
         converged = results.get("converged")
         did_not_converge = (
@@ -949,36 +798,41 @@ def _execute_target(
                 err=True,
             )
 
-        modes_which_val = str(opts.get("modes_which", "all"))
-        mode_amplitude_val = float(opts.get("mode_amplitude", DEFAULT_MODE_AMPLITUDE))
-        mode_frames_val = int(opts.get("mode_frames", DEFAULT_MODE_FRAMES))
-        preflighted_mode_jobs = (
-            _preflight_vibrational_mode_jobs(
+        mode_jobs = (
+            _prepare_mode_jobs(
                 results,
-                modes_which=modes_which_val,
+                modes_which=str(opts.get("modes_which", "all")),
                 mode_indices=selected_modes,
-                mode_amplitude=mode_amplitude_val,
-                mode_frames=mode_frames_val,
+                mode_amplitude=float(opts.get("mode_amplitude", DEFAULT_MODE_AMPLITUDE)),
+                mode_frames=int(opts.get("mode_frames", DEFAULT_MODE_FRAMES)),
             )
             if write_modes
             else None
         )
 
-        out = _save_run_output(
-            results, input_path, strategy, target, output, history, completed_message
+        output_result = write_run_outputs(
+            results,
+            stem,
+            target=target,
+            strategy=strategy,
+            output=output,
+            history=history,
         )
+        out = output_result.written_paths[0]
+        if output_result.frame_count > 1:
+            click.echo(f"{completed_message} Saved {output_result.frame_count} images to: {out}")
+        else:
+            click.echo(f"{completed_message} Saved: {out}")
+        for extra in output_result.written_paths[1:]:
+            click.echo(f"Saved history: {extra}")
+
         _handle_frequency_results(
             results,
             out,
             target=target,
             calculate_frequencies=calculate_frequencies
             or (results.get("frequency_analysis") is not None),
-            write_modes=write_modes,
-            modes_which=modes_which_val,
-            mode_indices=selected_modes,
-            mode_frames=mode_frames_val,
-            mode_amplitude=mode_amplitude_val,
-            preflighted_jobs=preflighted_mode_jobs,
+            mode_jobs=mode_jobs,
         )
 
         if did_not_converge and not allow_unconverged:
@@ -989,6 +843,29 @@ def _execute_target(
         if verbose >= 2:
             raise
         raise click.ClickException(str(exc)) from exc
+
+
+def _run_two_ended_target(
+    *,
+    target: str,
+    strategy: str,
+    inputs: tuple[str, ...],
+    completed_message: str,
+    opts: Mapping[str, Any],
+    require_ts: bool = False,
+    ts_kw: tuple[str, ...] = (),
+) -> None:
+    atoms_list = _load_two_ended_inputs(inputs, opts, strategy=strategy, target=target)
+    _execute_target(
+        target=target,
+        strategy=strategy,
+        atoms_list=atoms_list,
+        input_path=inputs[0],
+        completed_message=completed_message,
+        opts=opts,
+        require_ts=require_ts,
+        ts_kw=ts_kw,
+    )
 
 
 def _flag(*decls: str, help: str, **kw: Any) -> Callable[[Any], Any]:
@@ -1017,7 +894,7 @@ def _choice_opt(
     choices: Any,
     default: str | None,
     help: str,
-    case_sensitive: bool = False,
+    case_sensitive: bool = True,
     show_default: bool | str = True,
     metavar: str | None = None,
 ) -> Callable[[Any], Any]:
@@ -1066,9 +943,8 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     ),
     _choice_opt(
         "--embedder",
-        choices=list(EMBEDDERS),
+        choices=EMBEDDERS,
         default=DEFAULT_EMBEDDER,
-        case_sensitive=True,
         help="SMILES 3D method: pysmiles (UFF distance geometry), rdkit (ETKDGv3), or mlip (DG-free MLIP homotopy)",
     ),
     _int_opt(
@@ -1088,7 +964,6 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
         "dock_mode",
         choices=DOCK_MODES,
         default="geometric",
-        case_sensitive=True,
         help="Multi-fragment reaction endpoint docking mode: geometric (fast Kabsch/hard-sphere) or mlip (differentiable SE(3) MLIP rigid docking)",
     ),
     click.option(
@@ -1102,19 +977,20 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     click.option(
         "--model-path",
         default=None,
-        callback=_validate_model_path_option,
+        callback=_optional_validator(lambda v: validate_optional_model_path(v, must_exist=False)),
         help="Path to model file (if applicable)",
     ),
     click.option(
         "--device",
         default=None,
-        callback=_validate_device_option,
+        callback=_optional_validator(_normalize_device_lazy),
         help="Device: cpu|cuda|cuda:<index>",
     ),
     _choice_opt(
         "--task-name",
-        choices=list(UMA_TASKS),
+        choices=UMA_TASKS,
         default=None,
+        case_sensitive=False,
         show_default=False,
         help=f"UMA task head: {'|'.join(UMA_TASKS)} (default: omol; ignored for non-UMA backends)",
     ),
@@ -1122,6 +998,7 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
         "--dftd3-functional",
         choices=sorted(UMA_DFTD3_FUNCTIONALS),
         default=None,
+        case_sensitive=False,
         show_default=False,
         help="Optional FairChem DFT-D3(BJ) wrap for UMA (e.g. r2scan with uma-s-1p2p1-ft-r2scan)",
     ),
@@ -1143,6 +1020,7 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
         "local_optimizer",
         choices=CANONICAL_LOCAL_OPTIMIZERS,
         default="default",
+        case_sensitive=False,
         metavar=f"[{'|'.join(CANONICAL_LOCAL_OPTIMIZERS)}]",
         help="Local optimizer: default|lbfgs|bfgs|fire|sella|sella-analytical|trust-krylov|trust-ncg|trust-exact|rfo|newton-cg (lbfgs|bfgs|fire|newton-cg are minima/IRC-only; rfo is TS-only; default=auto-select based on target)",
     ),
@@ -1214,9 +1092,8 @@ _FREQ_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     _choice_opt(
         "--modes",
         "modes_which",
-        choices=["all", "imaginary"],
+        choices=("all", "imaginary"),
         default="all",
-        case_sensitive=True,
         help="Which modes to animate when --write-modes is set. Ignored when --mode-index is given.",
     ),
     click.option(
@@ -1242,12 +1119,13 @@ _FREQ_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
 
 def _common_cli_options(
     *,
+    target: str,
+    strategy_default: str,
+    strategy_help: str,
     product_help: str,
     output_help: str,
     history_help: str,
-    steps_default: int | None,
     steps_show_default: bool | str,
-    steps_help: str,
     npoints_min: int,
     npoints_default: int | None,
     npoints_show_default: bool | str,
@@ -1262,12 +1140,19 @@ def _common_cli_options(
 
     def decorator(func: Any) -> Any:
         opts: list[Any] = [
+            _choice_opt(
+                "--strategy",
+                choices=CLI_TARGET_STRATEGIES[target],
+                default=strategy_default,
+                help=strategy_help,
+            ),
+            click.argument("inputs", nargs=-1, required=True, metavar="INPUT"),
             click.option("--product", multiple=True, help=product_help),
             click.option(
                 "--output",
                 type=click.Path(dir_okay=False),
                 default=None,
-                callback=_validate_output_option,
+                callback=_optional_validator(validate_output_path),
                 help=output_help,
             ),
             _flag("--history", help=history_help),
@@ -1275,9 +1160,9 @@ def _common_cli_options(
             _int_opt(
                 "--steps",
                 min_val=1,
-                default=steps_default,
+                default=None,
                 show_default=steps_show_default,
-                help=steps_help,
+                help="Max optimization steps. Omit to use the strategy default.",
             ),
             _int_opt(
                 "--npoints",
@@ -1287,7 +1172,11 @@ def _common_cli_options(
                 help=npoints_help,
             ),
             _choice_opt(
-                "--interp", choices=CLI_INTERP_METHODS, default=interp_default, help=interp_help
+                "--interp",
+                choices=CLI_INTERP_METHODS,
+                default=interp_default,
+                case_sensitive=False,
+                help=interp_help,
             ),
         ]
         if include_spring_constant:
@@ -1356,14 +1245,6 @@ def main() -> None:
 
 
 @main.command()
-@_choice_opt(
-    "--strategy",
-    choices=list(CLI_TARGET_STRATEGIES["minima"]),
-    default="local",
-    case_sensitive=True,
-    help="Optimization strategy: local, interpolate, global (conformer search), or dock (rigid fragment docking)",
-)
-@click.argument("inputs", nargs=-1, required=True, metavar="INPUT")
 @_int_opt(
     "--n-conf",
     min_val=1,
@@ -1385,17 +1266,15 @@ def main() -> None:
 )
 @_choice_opt(
     "--search-mode",
-    choices=["funnel", "basin_hopping"],
+    choices=("funnel", "basin_hopping"),
     default="funnel",
-    case_sensitive=True,
     help="Global conformer search mode (global strategy only)",
 )
 @_choice_opt(
     "--seed-method",
-    choices=list(EMBEDDERS),
+    choices=EMBEDDERS,
     default=None,
     show_default="mlip",
-    case_sensitive=True,
     help="Initial SMILES seeding method for global conformer search (global strategy only)",
 )
 @_int_opt(
@@ -1431,15 +1310,16 @@ def main() -> None:
     help="Follow rigid docking with unconstrained local minima relaxation (dock strategy only)",
 )
 @_common_cli_options(
+    target="minima",
+    strategy_default="local",
+    strategy_help="Optimization strategy: local, interpolate, global (conformer search), or dock (rigid fragment docking)",
     product_help=(
         "Product structure, SMILES, or fragment (repeatable). "
         "Required for interpolate; optional for dock. A reaction SMILES with >> also supplies the product."
     ),
     output_help="Output optimized XYZ path",
     history_help="Also write the optimizer step history",
-    steps_default=None,
     steps_show_default=f"{DEFAULT_OPT_STEPS} (local, interpolate); 150 (global); 80 (dock)",
-    steps_help="Max optimization steps. Omit to use the strategy default.",
     npoints_min=2,
     npoints_default=DEFAULT_PATH_NPOINTS,
     npoints_show_default=True,
@@ -1451,30 +1331,16 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
     """Minima optimization using various strategies."""
     if not opts.get("reactive_pairs"):
         opts["reactive_pairs"] = None
-    embed_config = _parse_embed_config(opts)
-    atoms_list = _load_two_ended_inputs(
-        inputs, opts, strategy=strategy, target="minima", embed_config=embed_config
-    )
-    _execute_target(
+    _run_two_ended_target(
         target="minima",
         strategy=strategy,
-        atoms_list=atoms_list,
-        input_path=inputs[0],
+        inputs=inputs,
         completed_message="Minima optimization completed.",
         opts=opts,
-        embed_config=embed_config,
     )
 
 
 @main.command()
-@_choice_opt(
-    "--strategy",
-    choices=list(CLI_TARGET_STRATEGIES["ts"]),
-    default="local",
-    case_sensitive=True,
-    help="Optimization strategy",
-)
-@click.argument("inputs", nargs=-1, required=True, metavar="INPUT")
 @_float_opt(
     "--distance-threshold",
     default=None,
@@ -1521,6 +1387,9 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
 )
 @click.option("--ts-kw", multiple=True, help="TS optimizer kwargs as key=value, repeatable")
 @_common_cli_options(
+    target="ts",
+    strategy_default="local",
+    strategy_help="Optimization strategy",
     product_help=(
         "Product structure, SMILES, or fragment (repeatable). "
         "Required for interpolate/cineb/growing_string/dhs. "
@@ -1528,12 +1397,10 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
     ),
     output_help="Output TS XYZ path",
     history_help="Also write the search path and the TS optimizer history",
-    steps_default=None,
     steps_show_default=(
         f"{DEFAULT_OPT_STEPS} (local, interpolate, cineb); "
         f"{DEFAULT_STRATEGY_STEPS} (growing_string, dhs)"
     ),
-    steps_help="Max optimization steps. Omit to use the strategy default.",
     npoints_min=3,
     npoints_default=None,
     npoints_show_default=(
@@ -1553,32 +1420,18 @@ def ts(
     **opts: Any,
 ) -> None:
     """Transition state optimization using various strategies."""
-    embed_config = _parse_embed_config(opts)
-    atoms_list = _load_two_ended_inputs(
-        inputs, opts, strategy=strategy, target="ts", embed_config=embed_config
-    )
-    _execute_target(
+    _run_two_ended_target(
         target="ts",
         strategy=strategy,
-        atoms_list=atoms_list,
-        input_path=inputs[0],
+        inputs=inputs,
         completed_message="Transition state optimization completed.",
+        opts=opts,
         require_ts=require_ts,
         ts_kw=ts_kw,
-        opts=opts,
-        embed_config=embed_config,
     )
 
 
 @main.command()
-@_choice_opt(
-    "--strategy",
-    choices=list(CLI_TARGET_STRATEGIES["path"]),
-    default="neb",
-    case_sensitive=True,
-    help="Path optimization strategy",
-)
-@click.argument("structures", nargs=-1, required=True)
 @_float_opt(
     "--step-size",
     default=DEFAULT_IRC_STEP_SIZE,
@@ -1586,11 +1439,15 @@ def ts(
 )
 @_choice_opt(
     "--direction",
-    choices=["forward", "backward", "both"],
+    choices=("forward", "backward", "both"),
     default="both",
+    case_sensitive=False,
     help="Direction to follow from TS (IRC strategy only)",
 )
 @_common_cli_options(
+    target="path",
+    strategy_default="neb",
+    strategy_help="Path optimization strategy",
     product_help=(
         "Product structure, SMILES, or fragment (repeatable). "
         "When set, positional arguments are reactant fragments and exactly two "
@@ -1599,9 +1456,7 @@ def ts(
     ),
     output_help="Output trajectory XYZ path",
     history_help="Also write the NEB iteration history or IRC forward and reverse branches",
-    steps_default=None,
     steps_show_default=f"{DEFAULT_OPT_STEPS} (neb, cineb); {DEFAULT_IRC_STEPS} (irc)",
-    steps_help="Max optimization steps. Omit to use the strategy default.",
     npoints_min=2,
     npoints_default=DEFAULT_PATH_NPOINTS,
     npoints_show_default=True,
@@ -1613,11 +1468,11 @@ def ts(
 )
 def path(
     strategy: str,
-    structures: tuple[str, ...],
+    inputs: tuple[str, ...],
     **opts: Any,
 ) -> None:
     """Reaction path optimization using various strategies."""
-    from famex.cli.cli_helpers import load_path_structures
+    from famex.cli.cli_helpers import load_path_structures, translate_load_errors
 
     if strategy in {"neb", "cineb"} and opts["npoints"] < 3:
         raise click.BadParameter(
@@ -1625,12 +1480,11 @@ def path(
             param_hint="--npoints",
         )
 
-    product_paths, reaction = _parse_reaction_inputs(structures, opts["product"])
-    embed_config = _parse_embed_config(opts)
-    load_kwargs = _cli_load_kwargs(opts, embed_config=embed_config)
+    product_paths, reaction = _parse_reaction_inputs(inputs, opts["product"])
+    load_kwargs = _cli_load_kwargs(opts)
 
     if strategy == "irc":
-        irc_structures = _strip_ignored_product(structures, reaction, product_paths, "IRC")
+        irc_structures = _strip_ignored_product(inputs, reaction, product_paths, "IRC")
         if len(irc_structures) > 1:
             _check_strategy_requirements(
                 strategy=strategy, target="path", structures_count=len(irc_structures)
@@ -1638,21 +1492,21 @@ def path(
             irc_structures = (irc_structures[0],)
         atoms_list = load_path_structures(irc_structures, last_only=True, **load_kwargs)
     elif product_paths or reaction is not None:
-        from famex.cli.cli_helpers import load_reaction_endpoints
+        from famex.io.reaction import load_reaction_endpoints
 
-        atoms_list = load_reaction_endpoints(structures, product_paths, **load_kwargs)
+        with translate_load_errors():
+            atoms_list = load_reaction_endpoints(inputs, product_paths, **load_kwargs)
     else:
-        atoms_list = load_path_structures(structures, **load_kwargs)
+        atoms_list = load_path_structures(inputs, **load_kwargs)
 
     _check_strategy_requirements(strategy=strategy, target="path", structures_count=len(atoms_list))
     _execute_target(
         target="path",
         strategy=strategy,
         atoms_list=atoms_list,
-        input_path=structures[0],
+        input_path=inputs[0],
         completed_message="Path optimization completed.",
         opts=opts,
-        embed_config=embed_config,
     )
 
 

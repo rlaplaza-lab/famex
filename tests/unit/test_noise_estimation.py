@@ -10,11 +10,11 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
 
-from famex.analysis.hessian import HessianCalculator
+from famex.analysis.hessian import HessianCalculator, richardson_error, rms_error
 from famex.analysis.noise_estimation import (
+    AdaptiveDeltaResult,
     estimate_force_noise,
     estimate_optimal_delta,
-    estimate_richardson_noise,
     search_optimal_delta,
 )
 from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
@@ -22,27 +22,27 @@ from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.potentials.mock_potential import MockCalculator
 
 
-class TestEstimateRichardsonNoise:
-    """Tests for estimate_richardson_noise function."""
+class TestRichardsonError:
+    """Tests for richardson_error and rms_error helpers."""
 
-    def test_identical_zero_and_invalid_ratio(self):
+    def test_identical_zero_perturbation_scaling_and_order_extrapolation(self):
         for h in (np.eye(6), np.zeros((6, 6))):
-            noise = estimate_richardson_noise(h, h)
+            noise = rms_error(richardson_error(h, h, 2.0, 2))
             assert isinstance(noise, float) and noise == 0.0
-        for bad_ratio in ("bad", True, 1.0, float("nan")):
-            with pytest.raises(ValueError, match="ratio"):
-                estimate_richardson_noise(np.eye(6), np.eye(6), ratio=bad_ratio)  # type: ignore[arg-type]
 
-    def test_perturbation_scaling_and_order_extrapolation(self):
         rng = np.random.default_rng(42)
         h_eye = np.eye(6)
-        small = estimate_richardson_noise(h_eye, h_eye + 0.001 * rng.standard_normal((6, 6)))
-        large = estimate_richardson_noise(h_eye, h_eye + 1.0 * rng.standard_normal((6, 6)))
+        small = rms_error(
+            richardson_error(h_eye, h_eye + 0.001 * rng.standard_normal((6, 6)), 2.0, 2)
+        )
+        large = rms_error(
+            richardson_error(h_eye, h_eye + 1.0 * rng.standard_normal((6, 6)), 2.0, 2)
+        )
         assert 1e-5 < small < 1e-2 and large > 0.1 and small < large
 
         h1, h2 = np.eye(2), np.eye(2) * 1.1
         for order, denom in ((2, 3.0), (4, 15.0), (6, 63.0)):
-            assert estimate_richardson_noise(h1, h2, order=order) == pytest.approx(
+            assert rms_error(richardson_error(h1, h2, 2.0, order)) == pytest.approx(
                 np.sqrt(0.5) * 0.1 / denom
             )
 
@@ -156,45 +156,33 @@ class TestEstimateForceNoise:
     def test_matches_raw_serial_emt_under_symmetry_fix_atoms_and_batch(self, water_c2v):
         from tests.helpers import BatchEMTCalculator
 
+        def _noise(at: Atoms, calc: object, n: int, pert: float, seed: int) -> float:
+            return estimate_force_noise(
+                at, calc, n_samples=n, perturbation_size=pert, rng=np.random.default_rng(seed)
+            )
+
         water = water_c2v.copy()
         sym = MolecularSymmetry(
             MolecularSymmetryPolicy(point_group="C2v", primary=1e-6), atoms_list=[water]
         )
         with patch.object(sym, "project_forces") as mock_proj:
-            noise_wrapped = estimate_force_noise(
-                water,
-                SymmetryCalculatorWrapper(EMT(), sym),
-                n_samples=3,
-                perturbation_size=1e-4,
-                rng=np.random.default_rng(0),
-            )
+            noise_wrapped = _noise(water, SymmetryCalculatorWrapper(EMT(), sym), 3, 1e-4, 0)
             mock_proj.assert_not_called()
-        noise_raw = estimate_force_noise(
-            water, EMT(), n_samples=3, perturbation_size=1e-4, rng=np.random.default_rng(0)
+        assert noise_wrapped == pytest.approx(
+            _noise(water, EMT(), 3, 1e-4, 0), rel=1e-12, abs=1e-12
         )
-        assert noise_wrapped == pytest.approx(noise_raw, rel=1e-12, abs=1e-12)
 
         constrained = water.copy()
         constrained.set_constraint(FixAtoms(indices=[0, 1]))
-        noise_free = estimate_force_noise(
-            water, EMT(), n_samples=5, perturbation_size=1e-3, rng=np.random.default_rng(17)
+        noise_free = _noise(water, EMT(), 5, 1e-3, 17)
+        assert noise_free > 0.0
+        assert _noise(constrained, EMT(), 5, 1e-3, 17) == pytest.approx(
+            noise_free, rel=1e-12, abs=1e-12
         )
-        noise_fixed = estimate_force_noise(
-            constrained, EMT(), n_samples=5, perturbation_size=1e-3, rng=np.random.default_rng(17)
-        )
-        assert noise_free > 0.0 and noise_fixed == pytest.approx(noise_free, rel=1e-12, abs=1e-12)
 
-        noise_batch = estimate_force_noise(
-            water.copy(),
-            BatchEMTCalculator(),
-            n_samples=3,
-            perturbation_size=1e-3,
-            rng=np.random.default_rng(11),
+        assert _noise(water.copy(), BatchEMTCalculator(), 3, 1e-3, 11) == pytest.approx(
+            _noise(water.copy(), EMT(), 3, 1e-3, 11), rel=1e-12, abs=1e-12
         )
-        noise_serial = estimate_force_noise(
-            water.copy(), EMT(), n_samples=3, perturbation_size=1e-3, rng=np.random.default_rng(11)
-        )
-        assert noise_batch == pytest.approx(noise_serial, rel=1e-12, abs=1e-12)
 
 
 class TestEstimateOptimalDelta:
@@ -237,7 +225,7 @@ class TestEstimateOptimalDelta:
         atoms = h2_equilibrium_molecule.copy()
         calc = MagicMock()
 
-        mock_compute_hessian.return_value = (np.eye(6), 0.0, np.eye(6))
+        mock_compute_hessian.return_value = np.eye(6)
         delta, noise = estimate_optimal_delta(
             atoms, calc, delta_range=(0.001, 0.05), target_noise=1e-4, max_iterations=3
         )
@@ -263,7 +251,7 @@ class TestEstimateOptimalDelta:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("Calculation failed")
-            return np.eye(6), 0.0, np.eye(6)
+            return np.eye(6)
 
         mock_compute_hessian.side_effect = _flaky
         d_rec, n_rec = estimate_optimal_delta(
@@ -284,9 +272,11 @@ class TestEstimateOptimalDelta:
         with pytest.raises(ValueError, match="0 < delta2 < delta"):
             HessianCalculator(atoms, calc, delta=0.01, richardson=True, delta2=0.02, verbose=0)
 
+        raw_asym = np.eye(6)
+        raw_asym[0, 1] = 1.5e-5
         with patch(
             "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            return_value=(np.eye(6), 1.5e-5, np.eye(6)),
+            return_value=raw_asym,
         ) as mock_compute:
             hc = HessianCalculator(
                 atoms,
@@ -298,7 +288,7 @@ class TestEstimateOptimalDelta:
                 verbose=0,
             )
             hessian = hc.calculate_numerical_hessian()
-            np.testing.assert_allclose(hessian, np.eye(6))
+            np.testing.assert_allclose(hessian, 0.5 * (raw_asym + raw_asym.T))
             assert hc.last_raw_asymmetry == pytest.approx(1.5e-5)
             # Only 2 calls in iter 1 (early exit) + 0 extra recomputations!
             assert mock_compute.call_count == 2
@@ -308,23 +298,22 @@ class TestEstimateOptimalDelta:
     ):
         # Exact ratio scaling: for H(delta) = I + c * delta^2 * I with ratio r = 1.5,
         # H(d) - H(d/r) = c * d^2 * (1 - 1/r^2), so dividing by (r^2 - 1) recovers c * (d/r)^2.
-        d = 0.02
-        r = 1.5
-        c = 10.0
+        d, r, c = 0.02, 1.5, 10.0
         h_d = np.eye(6) * (1.0 + c * d**2)
         h_small = np.eye(6) * (1.0 + c * (d / r) ** 2)
-        noise = estimate_richardson_noise(h_d, h_small, order=2, ratio=r)
+        noise = rms_error(richardson_error(h_d, h_small, r, 2))
         expected_rms = np.sqrt(np.mean(((c * (d / r) ** 2) * np.eye(6)) ** 2))
         assert noise == pytest.approx(expected_rms, rel=1e-12)
 
         # Adaptive mode (richardson=False) and estimate_optimal_delta must agree on (delta, noise)
-        # and return H(reported_delta) with matching last_raw_asymmetry.
+        # and return finalized H(reported_delta) with matching last_raw_asymmetry.
         atoms = h2_equilibrium_molecule.copy()
         calc = MockCalculator()
 
         def _delta_tagged(_atoms, _calc, delta, *_args, **_kw):
             h = np.eye(6) * float(delta)
-            return h, float(delta) * 1e-3, h
+            h[0, 1] = float(delta) * 1e-3
+            return h
 
         with patch(
             "famex.analysis.noise_estimation._compute_hessian_at_delta",
@@ -337,8 +326,17 @@ class TestEstimateOptimalDelta:
                 target_noise=10.0,
                 max_iterations=2,
             )
-            np.testing.assert_allclose(res.raw_hessian, res.hessian)
-            np.testing.assert_allclose(res.raw_hessian_half, res.hessian_half)
+            assert isinstance(res, AdaptiveDeltaResult) and len(res) == 5
+            assert AdaptiveDeltaResult._fields == (
+                "delta",
+                "half_delta",
+                "noise",
+                "raw_hessian",
+                "raw_hessian_half",
+            )
+            assert res.delta == pytest.approx(2.0 * res.half_delta)
+            np.testing.assert_allclose(np.diag(res.raw_hessian), res.delta)
+            np.testing.assert_allclose(np.diag(res.raw_hessian_half), res.half_delta)
             opt_delta, opt_noise = estimate_optimal_delta(
                 atoms,
                 calc,
@@ -360,7 +358,8 @@ class TestEstimateOptimalDelta:
             hessian = hc.calculate_numerical_hessian()
             assert hc.delta == pytest.approx(opt_delta)
             assert hc.last_estimated_noise == pytest.approx(opt_noise)
-            np.testing.assert_allclose(hessian, np.eye(6) * hc.delta)
+            expected_raw = _delta_tagged(None, None, hc.delta)
+            np.testing.assert_allclose(hessian, 0.5 * (expected_raw + expected_raw.T))
             assert hc.last_raw_asymmetry == pytest.approx(hc.delta * 1e-3)
 
     def test_optimal_delta_converges_in_truncation_and_force_noise_regimes(
@@ -372,11 +371,7 @@ class TestEstimateOptimalDelta:
         def _search(scale_fn, delta_range=(0.001, 0.05)) -> float:
             with patch(
                 "famex.analysis.noise_estimation._compute_hessian_at_delta",
-                side_effect=lambda _a, _c, d, *_args, **_kw: (
-                    np.eye(6) * scale_fn(d),
-                    0.0,
-                    np.eye(6) * scale_fn(d),
-                ),
+                side_effect=lambda _a, _c, d, *_args, **_kw: np.eye(6) * scale_fn(d),
             ):
                 delta, _ = estimate_optimal_delta(
                     atoms, calculator, delta_range=delta_range, target_noise=0.0, max_iterations=8

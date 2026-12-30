@@ -7,25 +7,28 @@ from typing import TYPE_CHECKING, Any
 from famex.utils.validation import lazy_module_getattr
 
 if TYPE_CHECKING:
-    from famex.analysis.frequency import FrequencyAnalysis
-    from famex.analysis.hessian import EnergyBasedHessianCalculator, HessianCalculator
-    from famex.analysis.noise_estimation import (
-        estimate_force_noise,
-        estimate_optimal_delta,
+    from famex.analysis.frequency import FrequencyAnalysis as FrequencyAnalysis
+    from famex.analysis.hessian import (
+        EnergyBasedHessianCalculator as EnergyBasedHessianCalculator,
     )
-    from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
-    from famex.analysis.thermodynamics import ThermodynamicProperties
-
-__all__ = [
-    "EnergyBasedHessianCalculator",
-    "FrequencyAnalysis",
-    "HessianCalculator",
-    "MolecularSymmetry",
-    "MolecularSymmetryPolicy",
-    "ThermodynamicProperties",
-    "estimate_force_noise",
-    "estimate_optimal_delta",
-]
+    from famex.analysis.hessian import (
+        HessianCalculator as HessianCalculator,
+    )
+    from famex.analysis.noise_estimation import (
+        estimate_force_noise as estimate_force_noise,
+    )
+    from famex.analysis.noise_estimation import (
+        estimate_optimal_delta as estimate_optimal_delta,
+    )
+    from famex.analysis.symmetry import (
+        MolecularSymmetry as MolecularSymmetry,
+    )
+    from famex.analysis.symmetry import (
+        MolecularSymmetryPolicy as MolecularSymmetryPolicy,
+    )
+    from famex.analysis.thermodynamics import (
+        ThermodynamicProperties as ThermodynamicProperties,
+    )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FrequencyAnalysis": ("famex.analysis.frequency", "FrequencyAnalysis"),
@@ -37,6 +40,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "MolecularSymmetryPolicy": ("famex.analysis.symmetry", "MolecularSymmetryPolicy"),
     "ThermodynamicProperties": ("famex.analysis.thermodynamics", "ThermodynamicProperties"),
 }
+
+__all__ = sorted(_LAZY_EXPORTS)  # noqa: PLE0605
 
 
 def __getattr__(name: str) -> Any:

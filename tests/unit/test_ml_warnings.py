@@ -16,8 +16,6 @@ from famex.utils.logging import is_in_quiet_context
 from famex.utils.ml_warnings import (
     VerboseFilter,
     install_runtime_ml_filters,
-    pop_ml_warnings_context,
-    push_ml_warnings_context,
     quiet_backend_loading,
     suppress_ml_warnings,
 )
@@ -180,55 +178,27 @@ class TestSuppressAndQuietContexts:
 
         assert sink.getvalue() == "hello world\n"
 
-    def test_pop_ml_warnings_context_out_of_order_and_unknown_token(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        saved_stack = list(mw._runtime_restore_stack)
-        try:
-            mw._runtime_restore_stack.clear()
-            outer = push_ml_warnings_context()
-            inner = push_ml_warnings_context()
-            pop_ml_warnings_context(outer)
-            assert mw._runtime_restore_stack[-1] is inner
-            pop_ml_warnings_context(inner)
-            pop_ml_warnings_context(outer)
-            assert mw._runtime_restore_stack == []
-
-            active = push_ml_warnings_context()
-            with caplog.at_level(logging.WARNING, logger="famex.utils.ml_warnings"):
-                pop_ml_warnings_context(inner)
-            assert any("unknown token" in r.message for r in caplog.records)
-            pop_ml_warnings_context(active)
-            assert mw._runtime_restore_stack == []
-        finally:
-            mw._runtime_restore_stack[:] = saved_stack
-
     def test_suppress_ml_warnings_repeated_and_nested(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        saved_stack = list(mw._runtime_restore_stack)
         original_hook = warnings.showwarning
         monkeypatch.setattr(mw, "_configured_quiet", None)
         monkeypatch.setattr(mw, "_pre_quiet_snapshot", None)
-        try:
-            mw._runtime_restore_stack.clear()
-            baseline_filters = list(warnings.filters)
+        baseline_filters = list(warnings.filters)
+        with suppress_ml_warnings():
+            assert warnings.showwarning is original_hook
+            assert mw._configured_quiet is True
             with suppress_ml_warnings():
                 assert warnings.showwarning is original_hook
                 assert mw._configured_quiet is True
-                with suppress_ml_warnings():
-                    assert warnings.showwarning is original_hook
-                    assert mw._configured_quiet is True
-                assert mw._configured_quiet is True
-            assert warnings.showwarning is original_hook
-            assert list(warnings.filters) == baseline_filters
-            assert mw._configured_quiet is None
+            assert mw._configured_quiet is True
+        assert warnings.showwarning is original_hook
+        assert list(warnings.filters) == baseline_filters
+        assert mw._configured_quiet is None
 
-            with suppress_ml_warnings():
-                assert mw._configured_quiet is True
-            assert list(warnings.filters) == baseline_filters
-        finally:
-            mw._runtime_restore_stack[:] = saved_stack
+        with suppress_ml_warnings():
+            assert mw._configured_quiet is True
+        assert list(warnings.filters) == baseline_filters
 
     def test_quiet_backend_loading_modes_and_nesting(self) -> None:
         assert not is_in_quiet_context()
@@ -386,38 +356,3 @@ def test_multithreaded_suppress_ml_warnings_and_handler_filter_cleanup(
             "index_reduce() is in beta", UserWarning, filename="x.py", lineno=1, module="fairchem.x"
         )
     assert not caught
-
-
-def test_quiet_warning_filters_present_detects_missing_or_shadowed_secondary_filters() -> None:
-    with suppress_ml_warnings():
-        assert mw._quiet_warning_filters_present() is True
-
-        # Removing a secondary noise filter makes _quiet_warning_filters_present() return False.
-        noise_msg, noise_cat = mw._NOISE_WARNING_SPECS[1]
-        warnings.filters[:] = [f for f in warnings.filters if mw._pattern_str(f[1]) != noise_msg]
-        assert mw._quiet_warning_filters_present() is False
-
-        # Reinstall, then remove a secondary module filter.
-        mw._install_quiet_ml_state()
-        assert mw._quiet_warning_filters_present() is True
-        mod_cat, mod_pat = mw._MODULE_WARNING_SPECS[-1]
-        warnings.filters[:] = [f for f in warnings.filters if mw._pattern_str(f[3]) != mod_pat]
-        assert mw._quiet_warning_filters_present() is False
-
-        # Reinstall, then shadow a secondary module filter with a targeted non-ignore filter.
-        mw._install_quiet_ml_state()
-        assert mw._quiet_warning_filters_present() is True
-        warnings.filterwarnings("always", category=mod_cat, module=mod_pat)
-        assert mw._quiet_warning_filters_present() is False
-
-        # Reinstall, then shadow a secondary noise filter with a targeted non-ignore filter.
-        mw._install_quiet_ml_state()
-        assert mw._quiet_warning_filters_present() is True
-        warnings.filterwarnings("always", message=noise_msg, category=noise_cat)
-        assert mw._quiet_warning_filters_present() is False
-
-        # Narrower UserWarning filter shadows Warning-category noise specs.
-        mw._install_quiet_ml_state()
-        assert mw._quiet_warning_filters_present() is True
-        warnings.filterwarnings("error", category=UserWarning)
-        assert mw._quiet_warning_filters_present() is False

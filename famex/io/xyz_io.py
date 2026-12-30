@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,7 +15,7 @@ from ase.constraints import FixAtoms, FixCartesian
 from ase.data import chemical_symbols
 from ase.io import read as ase_read
 from ase.io import write as ase_write
-from ase.io.formats import UnknownFileTypeError
+from ase.io.formats import UnknownFileTypeError, string2index
 from scipy.spatial import cKDTree
 
 from famex.constraints.constraints import (
@@ -28,7 +29,12 @@ from famex.utils.path_security import (
     prepare_output_file,
     write_output_target,
 )
-from famex.utils.validation import optional_finite_float, optional_int, require_non_periodic
+from famex.utils.validation import (
+    optional_finite_float,
+    optional_int,
+    require_finite_positions,
+    require_non_periodic,
+)
 
 if TYPE_CHECKING:
     from famex.io.geometry import Geometry
@@ -61,6 +67,7 @@ _STRUCTURED_COMMENT_KEYS: frozenset[str] = frozenset(
 )
 _EXTXYZ_HEADER_RE = re.compile(r"(?:^|\s)Properties=", re.IGNORECASE)
 _FRAME_ALIASES: dict[str, int] = {"first": 0, "last": -1}
+_SPIN_ALIAS_KEYS: tuple[str, ...] = ("spin", "mult", "multiplicity")
 
 
 def replace_comment_keys(
@@ -96,19 +103,6 @@ def _extract_free_text_comment(comment: str) -> str:
     stripped, _ = replace_comment_keys(comment, _STRUCTURED_COMMENT_KEYS)
     residual = re.sub(r"\s+", " ", stripped).strip()
     return "" if residual == "FAMEX structure" else residual
-
-
-def _raise_xyz_write_error(filename: Path | str, error: Exception, *, data_error: bool) -> None:
-    if data_error:
-        logger.debug("Failed to write XYZ file %s: data format error", filename, exc_info=error)
-        detail = "This may indicate invalid or corrupted structure data."
-    else:
-        logger.debug("Failed to write XYZ file %s: file system error", filename, exc_info=error)
-        detail = (
-            "This may be due to file system permissions, insufficient disk space, "
-            "or an invalid file path."
-        )
-    raise OSError(f"Failed to write XYZ file {filename}: {error}. {detail}") from error
 
 
 def parse_xyz_comment(comment: str) -> dict[str, Any]:
@@ -410,52 +404,44 @@ def _select_raw_xyz_comments(
 
 def _sanitize_info_value(value: Any) -> Any:
     """Sanitize ``atoms.info`` values for safe single-line extxyz serialization."""
-    from famex.core.file_io import to_json_safe
-
-    if value is None or (
-        isinstance(value, np.ndarray)
-        and np.issubdtype(value.dtype, np.number)
-        and not np.all(np.isfinite(value))
-    ):
+    if value is None:
         return None
-
-    def _clean(orig: Any, safe: Any) -> Any:
-        if safe is None:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        val = float(value)
+        return val if math.isfinite(val) else None
+    if isinstance(value, str):
+        return CTRL_CHARS_RE.sub(" ", value).strip()
+    if isinstance(value, Path):
+        return CTRL_CHARS_RE.sub(" ", str(value)).strip()
+    if isinstance(value, np.ndarray):
+        if np.issubdtype(value.dtype, np.number) and not np.all(np.isfinite(value)):
             return None
-        if isinstance(safe, str):
-            return CTRL_CHARS_RE.sub(" ", safe).strip()
-        if isinstance(safe, dict):
-            src = orig if isinstance(orig, dict) else {}
-            return {
-                CTRL_CHARS_RE.sub("_", k): cv
-                for k, v in safe.items()
-                if (cv := _clean(src.get(k), v)) is not None or src.get(k) is None
-            }
-        if isinstance(safe, list):
-            if isinstance(orig, (list, tuple)):
-                cleaned = [_clean(o, c) for o, c in zip(orig, safe, strict=True)]
-                return (
-                    None
-                    if any(c is None and o is not None for c, o in zip(cleaned, orig, strict=True))
-                    else cleaned
-                )
-            cleaned = [_clean(None, c) for c in safe]
-            return None if any(c is None for c in cleaned) else cleaned
-        return safe
-
-    return _clean(value, to_json_safe(value))
-
-
-def _parse_string_slice(index_str: str) -> slice | None:
-    if ":" not in index_str:
-        return None
-    parts = index_str.split(":")
-    if len(parts) not in (2, 3):
-        return None
-    try:
-        return slice(*(int(p) if p.strip() else None for p in parts))
-    except ValueError:
-        return None
+        return _sanitize_info_value(value.tolist())
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ck = CTRL_CHARS_RE.sub("_", str(k))
+            if v is None:
+                out[ck] = None
+            elif (cv := _sanitize_info_value(v)) is not None:
+                out[ck] = cv
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        seq = sorted(value, key=repr) if isinstance(value, (set, frozenset)) else value
+        cleaned: list[Any] = []
+        for item in seq:
+            if item is None:
+                cleaned.append(None)
+            elif (cv := _sanitize_info_value(item)) is None:
+                return None
+            else:
+                cleaned.append(cv)
+        return cleaned
+    return CTRL_CHARS_RE.sub(" ", str(value)).strip()
 
 
 def _resolve_frame_selection(
@@ -474,21 +460,74 @@ def _resolve_frame_selection(
             raise ValueError(f"Frame index {idx} out of range")
         return idx, idx, False
     if isinstance(selector, str):
-        if selector == "all" or (allow_slices and selector == ":"):
+        if selector == "all":
             return ":", slice(None), True
         if selector in _FRAME_ALIASES:
             idx = _FRAME_ALIASES[selector]
             return idx, idx, False
         if allow_slices:
-            parsed_slice = _parse_string_slice(selector)
-            if parsed_slice is not None:
-                return selector, parsed_slice, True
             try:
-                int_idx = int(selector)
-            except ValueError as exc:
+                parsed = string2index(selector)
+            except (TypeError, ValueError) as exc:
                 raise ValueError(f"Invalid frame selection: {selector}") from exc
-            return int_idx, int_idx, False
+            if isinstance(parsed, slice):
+                return selector, parsed, True
+            if isinstance(parsed, int):
+                return parsed, parsed, False
     raise ValueError(f"Invalid frame selection: {selector}")
+
+
+def _sanitize_charge_spin_dict(
+    data: dict[str, Any],
+    filename: Path,
+    *,
+    strict: bool,
+) -> tuple[int | None, int | None]:
+    """Validate/strip charge and spin aliases in ``data``, returning ``(charge, spin)``."""
+    for key in ("charge", *_SPIN_ALIAS_KEYS):
+        if data.get(key) is None:
+            data.pop(key, None)
+
+    charge: int | None = None
+    if "charge" in data:
+        raw_charge = data["charge"]
+        charge = optional_int(raw_charge)
+        if charge is None:
+            data.pop("charge")
+            if strict:
+                raise ValueError(
+                    f"XYZ validation failed for {filename}: Invalid charge: {raw_charge!r}"
+                )
+
+    min_spin = 1 if strict else 0
+    resolved_spins: list[int] = []
+    for key in _SPIN_ALIAS_KEYS:
+        if key not in data:
+            continue
+        raw_spin = data[key]
+        parsed = optional_int(raw_spin)
+        if parsed is None or parsed < min_spin:
+            data.pop(key)
+            if strict:
+                raise ValueError(
+                    f"XYZ validation failed for {filename}: "
+                    f"Invalid spin multiplicity: {raw_spin!r} (must be >= 1)"
+                )
+        else:
+            resolved_spins.append(parsed)
+
+    spin: int | None = None
+    if resolved_spins:
+        if len(set(resolved_spins)) > 1:
+            for key in _SPIN_ALIAS_KEYS:
+                data.pop(key, None)
+            if strict:
+                raise ValueError(
+                    f"XYZ validation failed for {filename}: Conflicting spin multiplicity values"
+                )
+        else:
+            spin = resolved_spins[0]
+    return charge, spin
 
 
 def _hydrate_geometry_from_frame(
@@ -500,11 +539,10 @@ def _hydrate_geometry_from_frame(
     strict: bool,
 ) -> Geometry:
     """Convert one ASE frame and its optional raw XYZ comment line into a ``Geometry``."""
+    from famex.core.charge_spin import set_explicit_charge_spin
     from famex.io.geometry import Geometry
 
-    positions = atoms.get_positions()
-    if positions.size and not np.all(np.isfinite(positions)):
-        raise ValueError(f"XYZ file {filename} contains non-finite (NaN or Inf) coordinates")
+    require_finite_positions(atoms, f"XYZ file {filename}")
 
     orig_info = dict(_atoms_info(atoms))
     is_extxyz = bool(raw_line and _EXTXYZ_HEADER_RE.search(raw_line))
@@ -524,64 +562,13 @@ def _hydrate_geometry_from_frame(
         for k in [k for k, v in orig_info.items() if v is True]:
             del orig_info[k]
     else:
-        for meta_key in ("charge", "spin", "mult", "multiplicity", "energy", "comment"):
+        for meta_key in ("charge", *_SPIN_ALIAS_KEYS, "energy", "comment"):
             if orig_info.get(meta_key) is True:
                 del orig_info[meta_key]
 
-    def _invalid_meta_error(kind: str, raw: Any) -> ValueError:
-        detail = (
-            f"Invalid charge: {raw!r}"
-            if kind == "charge"
-            else f"Invalid spin multiplicity: {raw!r} (must be >= 1)"
-        )
-        return ValueError(f"XYZ validation failed for {filename}: {detail}")
-
-    from famex.core.charge_spin import resolve_spin_aliases, set_explicit_charge_spin
-
-    for meta_key in ("charge", "spin", "mult", "multiplicity"):
-        if orig_info.get(meta_key) is None:
-            orig_info.pop(meta_key, None)
-
-    if "charge" in orig_info and optional_int(orig_info["charge"]) is None:
-        bad_charge = orig_info.pop("charge")
-        if strict:
-            raise _invalid_meta_error("charge", bad_charge)
-
-    min_spin = 1 if strict else 0
-    spin_keys = [k for k in ("spin", "mult", "multiplicity") if k in orig_info]
-    if not strict:
-        for spin_key in list(spin_keys):
-            parsed_s = optional_int(orig_info[spin_key])
-            if parsed_s is None or parsed_s < min_spin:
-                orig_info.pop(spin_key, None)
-                spin_keys.remove(spin_key)
-    if spin_keys:
-        try:
-            resolved_info_spin = resolve_spin_aliases(
-                ((k, orig_info[k]) for k in spin_keys), context=f"XYZ {filename}"
-            )
-        except ValueError as exc:
-            if strict:
-                if "Conflicting spin" in str(exc):
-                    raise ValueError(
-                        f"XYZ validation failed for {filename}: Conflicting spin multiplicity values"
-                    ) from exc
-                bad_spin = next(
-                    (orig_info[k] for k in spin_keys if optional_int(orig_info[k]) is None),
-                    orig_info[spin_keys[0]],
-                )
-                raise _invalid_meta_error("spin", bad_spin) from exc
-            for spin_key in spin_keys:
-                orig_info.pop(spin_key, None)
-            resolved_info_spin = None
-        if resolved_info_spin is not None and resolved_info_spin < min_spin:
-            if strict:
-                raise _invalid_meta_error("spin", resolved_info_spin)
-            for spin_key in spin_keys:
-                orig_info.pop(spin_key, None)
-
-    has_extxyz_charge = is_extxyz and "charge" in orig_info
-    has_extxyz_spin = is_extxyz and any(k in orig_info for k in ("spin", "mult", "multiplicity"))
+    info_charge, info_spin = _sanitize_charge_spin_dict(orig_info, filename, strict=strict)
+    has_extxyz_charge = is_extxyz and info_charge is not None
+    has_extxyz_spin = is_extxyz and info_spin is not None
 
     atoms.info = orig_info
     geom = Geometry(ase_atoms=atoms)
@@ -616,20 +603,14 @@ def _hydrate_geometry_from_frame(
         geom.energy = resolved_energy
         geom.info["energy"] = resolved_energy
 
-    if "charge" in metadata and not has_extxyz_charge:
-        charge_val = optional_int(metadata["charge"])
-        if charge_val is not None:
-            geom.charge = charge_val
-        elif strict:
-            raise _invalid_meta_error("charge", metadata["charge"])
-    if "spin" in metadata and not has_extxyz_spin:
-        spin_val = optional_int(metadata["spin"])
-        if spin_val is not None and spin_val >= 1:
-            geom.mult = spin_val
-        elif spin_val == 0 and not strict:
+    meta_charge, meta_spin = _sanitize_charge_spin_dict(metadata, filename, strict=strict)
+    if meta_charge is not None and not has_extxyz_charge:
+        geom.charge = meta_charge
+    if meta_spin is not None and not has_extxyz_spin:
+        if meta_spin >= 1:
+            geom.mult = meta_spin
+        else:
             set_explicit_charge_spin(geom, spin=0)
-        elif strict:
-            raise _invalid_meta_error("spin", metadata["spin"])
     for key in ("iteration", "image", "step", "mode", "frequency"):
         if key in metadata and key not in geom.info:
             geom.info[key] = metadata[key]
@@ -732,23 +713,23 @@ def write_xyz_with_metadata(
 
     if raw_energy is None:
         per_frame_energies: list[float | None] = [None] * len(atoms_list)
-    elif isinstance(raw_energy, Sequence) and not isinstance(raw_energy, (str, bytes)):
+    elif isinstance(raw_energy, (str, bytes)):
+        raise TypeError(
+            f"Expected numeric energy or sequence of energies, got {type(energy).__name__}"
+        )
+    elif isinstance(raw_energy, Sequence):
         if len(raw_energy) != len(atoms_list):
             raise ValueError(
                 f"Expected {len(atoms_list)} energies for {len(atoms_list)} XYZ frames, "
                 f"got {len(raw_energy)}"
             )
         per_frame_energies = list(raw_energy)
+    elif len(atoms_list) > 1:
+        raise ValueError(
+            "Pass a per-frame energy sequence (not a single scalar) when writing "
+            "multiple XYZ frames"
+        )
     else:
-        if isinstance(raw_energy, (str, bytes)):
-            raise TypeError(
-                f"Expected numeric energy or sequence of energies, got {type(energy).__name__}"
-            )
-        if len(atoms_list) > 1:
-            raise ValueError(
-                "Pass a per-frame energy sequence (not a single scalar) when writing "
-                "multiple XYZ frames"
-            )
         per_frame_energies = [raw_energy]
 
     prepared_atoms: list[Atoms] = []
@@ -834,10 +815,15 @@ def write_xyz_with_metadata(
             ase_write(str(dest_path), payload_to_write, **write_kwargs)
     except PathSecurityError:
         raise
-    except OSError as e:
-        _raise_xyz_write_error(target_path, e, data_error=False)
-    except (ValueError, TypeError, KeyError) as e:
-        _raise_xyz_write_error(target_path, e, data_error=True)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        detail = (
+            "This may be due to file system permissions, insufficient disk space, "
+            "or an invalid file path."
+            if isinstance(e, OSError)
+            else "This may indicate invalid or corrupted structure data."
+        )
+        logger.debug("Failed to write XYZ file %s", target_path, exc_info=e)
+        raise OSError(f"Failed to write XYZ file {target_path}: {e}. {detail}") from e
 
 
 __all__ = [

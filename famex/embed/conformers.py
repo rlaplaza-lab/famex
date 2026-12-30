@@ -32,14 +32,9 @@ from famex.optimizers.batched_opt import (
     relax_batch_unrestrained,
     run_batched_fire,
 )
-from famex.utils.kabsch import kabsch_rmsd, proper_rotation_about_origin
+from famex.utils.kabsch import greedy_rmsd_dedup, kabsch_rmsd
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import (
-    bond_key,
-    require_int_at_least,
-    require_non_negative_float,
-    require_positive_float,
-)
+from famex.utils.validation import bond_key, require_int_at_least, validate_fields
 
 logger = get_famex_logger(__name__)
 
@@ -130,9 +125,6 @@ class ConformerConfig:
     seed: int = 0
 
     def __post_init__(self) -> None:
-        require_int_at_least("n_conf", self.n_conf, 1)
-        if self.n_init is not None:
-            require_int_at_least("n_init", self.n_init, 1)
         if self.seed_method not in {"mlip", "pysmiles", "rdkit"}:
             raise ValueError(
                 f"Unknown seed_method {self.seed_method!r}. Choose from: mlip, pysmiles, rdkit"
@@ -141,24 +133,24 @@ class ConformerConfig:
             raise ValueError(
                 f"Unknown search_mode {self.search_mode!r}. Choose from: funnel, basin_hopping"
             )
-        require_non_negative_float("energy_window", self.energy_window)
-        require_non_negative_float("rmsd_tol", self.rmsd_tol)
-        require_non_negative_float("energy_tol", self.energy_tol)
-        require_positive_float("coarse_fmax", self.coarse_fmax)
-        require_int_at_least("coarse_steps", self.coarse_steps, 0)
-        require_int_at_least("guard_steps", self.guard_steps, 0)
-        require_positive_float("tight_fmax", self.tight_fmax)
-        require_int_at_least("tight_steps", self.tight_steps, 0)
-        if self.max_tight is not None:
-            require_int_at_least("max_tight", self.max_tight, 1)
-        require_positive_float("max_step", self.max_step)
-        require_positive_float("temperature", self.temperature)
-        require_int_at_least("max_basin_rounds", self.max_basin_rounds, 1)
-        require_int_at_least("stall_rounds", self.stall_rounds, 1)
-        require_int_at_least("basin_batch_size", self.basin_batch_size, 1)
-        if self.spin is not None:
-            require_int_at_least("spin", self.spin, 1)
-        require_int_at_least("seed", self.seed, 0)
+        validate_fields(
+            self,
+            positive_floats=("coarse_fmax", "tight_fmax", "max_step", "temperature"),
+            non_neg_floats=("energy_window", "rmsd_tol", "energy_tol"),
+            min_ints=(
+                ("n_conf", 1),
+                ("coarse_steps", 0),
+                ("guard_steps", 0),
+                ("tight_steps", 0),
+                ("max_basin_rounds", 1),
+                ("stall_rounds", 1),
+                ("basin_batch_size", 1),
+                ("seed", 0),
+            ),
+        )
+        for name in ("n_init", "max_tight", "spin"):
+            if (val := getattr(self, name)) is not None:
+                object.__setattr__(self, name, require_int_at_least(name, val, 1))
 
 
 @dataclass(frozen=True)
@@ -343,10 +335,6 @@ def symmetry_aware_rmsd(
     perms = np.asarray(automorphisms, dtype=np.intp)
     if perms.size == 0:
         return kabsch_rmsd(pa_c, pb_c)
-    if len(perms) == 1:
-        pb_p = pb_c[perms[0]]
-        diff = pb_p @ proper_rotation_about_origin(pa_c, pb_p) - pa_c
-        return float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
 
     pb_all = pb_c[perms]
     cov = np.einsum("kni,nj->kij", pb_all, pa_c)
@@ -371,19 +359,28 @@ def _latin_hypercube_angles(n_samples: int, n_dims: int, rng: np.random.Generato
     return out
 
 
-def _apply_torsion_deltas(
-    coords: np.ndarray, rot_bonds: Sequence[RotatableBond], deltas: np.ndarray
+def _perturb_coords(
+    coords: np.ndarray,
+    rot_bonds: Sequence[RotatableBond],
+    *,
+    deltas: np.ndarray | None = None,
+    rng: np.random.Generator | None = None,
+    jitter_scale: float = 0.18,
 ) -> np.ndarray:
+    """Apply torsion deltas (or Gaussian Cartesian jitter when rigid), declash, and recenter."""
     out = np.asarray(coords, dtype=np.float64).copy()
-    for bond, delta in zip(rot_bonds, deltas, strict=True):
-        if abs(float(delta)) >= 1e-6:
-            rotate_atoms(
-                out,
-                bond.branch_atoms,
-                out[bond.atom_a],
-                out[bond.atom_b] - out[bond.atom_a],
-                float(delta),
-            )
+    if deltas is not None:
+        for bond, delta in zip(rot_bonds, deltas, strict=True):
+            if abs(float(delta)) >= 1e-6:
+                rotate_atoms(
+                    out,
+                    bond.branch_atoms,
+                    out[bond.atom_a],
+                    out[bond.atom_b] - out[bond.atom_a],
+                    float(delta),
+                )
+    elif rng is not None:
+        out += rng.normal(scale=jitter_scale, size=out.shape)
     separate_clashes(out, min_dist=_CONFORMER_CLASH_MIN_DIST)
     return np.asarray(out - out.mean(axis=0), dtype=np.float64)
 
@@ -407,13 +404,10 @@ def _deduplicate_candidates(
     energy_window: float,
 ) -> tuple[list[tuple[float, np.ndarray]], int, int]:
     """Deduplicate sorted ``(energy, coords)`` entries by energy window + (dE, sym-RMSD)."""
-    from famex.utils.kabsch import greedy_rmsd_dedup
-
     if not candidates:
         return [], 0, 0
-    ordered = sorted(candidates, key=lambda item: item[0])
     return greedy_rmsd_dedup(
-        ordered,
+        sorted(candidates, key=lambda item: item[0]),
         lambda a, b: symmetry_aware_rmsd(a[1], b[1], heavy_indices, automorphisms),
         rmsd_tol,
         energy_fn=lambda item: item[0],
@@ -431,21 +425,20 @@ def _seed_pool_from_base(
     automorphisms: Sequence[np.ndarray],
 ) -> list[np.ndarray]:
     """Expand base 3D structures into ``n_init`` pre-deduplicated conformational seeds."""
-    from famex.utils.kabsch import greedy_rmsd_dedup
-
     pool = [np.asarray(c, dtype=np.float64).copy() for c in base_coords_list]
     needed = max(0, n_init - len(pool))
-    if needed > 0 and rot_bonds:
-        angles = _latin_hypercube_angles(needed, len(rot_bonds), rng)
+    if needed > 0:
+        angles = _latin_hypercube_angles(needed, len(rot_bonds), rng) if rot_bonds else None
         for i in range(needed):
             pool.append(
-                _apply_torsion_deltas(pool[i % len(base_coords_list)], rot_bonds, angles[i])
+                _perturb_coords(
+                    pool[i % len(base_coords_list)],
+                    rot_bonds,
+                    deltas=angles[i] if angles is not None else None,
+                    rng=rng,
+                    jitter_scale=0.18,
+                )
             )
-    elif needed > 0:
-        for i in range(needed):
-            cand = pool[i % len(base_coords_list)] + rng.normal(scale=0.18, size=pool[0].shape)
-            separate_clashes(cand, min_dist=_CONFORMER_CLASH_MIN_DIST)
-            pool.append(cand - cand.mean(axis=0))
 
     finite_initial = [pos for pos in pool[:n_init] if np.all(np.isfinite(pos))]
     if not finite_initial:
@@ -596,14 +589,19 @@ def _prepare_base_inputs(
 ) -> tuple[Geometry, list[np.ndarray], list[tuple[int, int]], MolGraph | None]:
     """Parse SMILES or wrap 3D ``Atoms`` into template, base coords, bonds, and optional graph."""
     eff_spin = spin if spin is not None else cfg.spin
+
+    def _seed_spin(mol: MolGraph, cand_spin: int | None) -> int | None:
+        return (
+            cand_spin
+            if (cand_spin is not None and cand_spin >= 1 and len(mol.connected_components()) == 1)
+            else None
+        )
+
     if isinstance(structure_or_smiles, str):
         smiles = structure_or_smiles.strip()
         graph = parse_smiles(smiles, add_h=True)
-        seed_spin = (
-            eff_spin if (eff_spin is not None and len(graph.connected_components()) == 1) else None
-        )
         base_geoms = _embed_smiles_seeds(
-            smiles, calculator, cfg, spin=seed_spin, embed_config=embed_config
+            smiles, calculator, cfg, spin=_seed_spin(graph, eff_spin), embed_config=embed_config
         )
         template = base_geoms[0].copy()
         if eff_spin is not None:
@@ -626,20 +624,18 @@ def _prepare_base_inputs(
     raw_smiles = base.info.get("smiles") if isinstance(getattr(base, "info", None), dict) else None
     smiles_str = raw_smiles.strip() if isinstance(raw_smiles, str) else ""
     base_symbols = list(base.get_chemical_symbols())
-    base_bonds = get_bonds(base)
+    bonds = get_bonds(base)
     if smiles_str:
         try:
             cand = parse_smiles(smiles_str, add_h=True)
             if (
                 cand.n_atoms == len(base)
                 and cand.elements == base_symbols
-                and [(i, j) for i, j, _o in cand.bonds] == base_bonds
+                and [(i, j) for i, j, _o in cand.bonds] == bonds
             ):
                 recovered_graph = cand
         except (ValueError, RuntimeError, ImportError) as exc:
             logger.debug("Could not recover MolGraph from info['smiles'] %r: %s", smiles_str, exc)
-            recovered_graph = None
-    bonds = base_bonds
     base.info["bonds"] = serialize_bonds(bonds)
     base_coords = [np.asarray(base.get_positions(), dtype=np.float64)]
     if reseed_from_smiles and recovered_graph is not None:
@@ -647,15 +643,12 @@ def _prepare_base_inputs(
 
         _c, raw_s, _c_pres, s_pres = extract_charge_spin_from_atoms(base, return_presence=True)
         resolved_s = eff_spin if eff_spin is not None else (raw_s if s_pres else None)
-        seed_spin = (
-            resolved_s
-            if resolved_s is not None
-            and resolved_s >= 1
-            and len(recovered_graph.connected_components()) == 1
-            else None
-        )
         reseeded = _embed_smiles_seeds(
-            smiles_str, calculator, cfg, spin=seed_spin, embed_config=embed_config
+            smiles_str,
+            calculator,
+            cfg,
+            spin=_seed_spin(recovered_graph, resolved_s),
+            embed_config=embed_config,
         )
         base_coords.extend(
             np.asarray(g.get_positions(), dtype=np.float64)
@@ -687,17 +680,16 @@ def _run_basin_hopping(
         kicks: list[np.ndarray] = []
         for _k in range(cfg.basin_batch_size):
             parent = survivors[int(rng.choice(len(survivors), p=probs))][1]
+            deltas: np.ndarray | None = None
             if rot_bonds:
                 deltas = np.zeros(len(rot_bonds), dtype=np.float64)
                 n_kick = min(len(rot_bonds), int(rng.integers(1, min(3, len(rot_bonds)) + 1)))
                 deltas[rng.choice(len(rot_bonds), size=n_kick, replace=False)] = rng.uniform(
                     -math.pi, math.pi, size=n_kick
                 )
-                kicks.append(_apply_torsion_deltas(parent, rot_bonds, deltas))
-            else:
-                cand = parent + rng.normal(scale=0.22, size=parent.shape)
-                separate_clashes(cand, min_dist=_CONFORMER_CLASH_MIN_DIST)
-                kicks.append(cand - cand.mean(axis=0))
+            kicks.append(
+                _perturb_coords(parent, rot_bonds, deltas=deltas, rng=rng, jitter_scale=0.22)
+            )
 
         n_gen += len(kicks)
         new_ok, r_t, r_s, r_fail, r_steps, _r_conv = _relax_and_filter_batch(

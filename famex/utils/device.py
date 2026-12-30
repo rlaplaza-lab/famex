@@ -7,16 +7,12 @@ import gc
 import re
 import sys
 import threading
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
-from famex.backends.constants import (
-    BACKEND_MOCK,
-    BACKEND_SO3LR,
-    CPU_ONLY_BACKENDS,
-)
+from famex.backends.constants import BACKEND_MOCK, BACKEND_SO3LR, CPU_ONLY_BACKENDS
 from famex.core.exceptions import ConfigurationError
 
 if TYPE_CHECKING:
@@ -25,6 +21,11 @@ if TYPE_CHECKING:
 BYTES_PER_MB: int = 1024 * 1024
 BYTES_PER_GB: int = 1024**3
 _CUDA_INDEX_PATTERN = re.compile(r"^cuda:(\d+)$")
+
+
+class _CachedProbe(Protocol):
+    def __call__(self) -> bool: ...
+    def cache_clear(self) -> None: ...
 
 
 def tensor_to_numpy(value: Any, *, dtype: Any = np.float64) -> NDArray[Any]:
@@ -53,58 +54,89 @@ def normalize_device(device: str) -> str:
         return "cuda"
     if normalized in {"cpu", "cuda"}:
         return normalized
-    match = _CUDA_INDEX_PATTERN.match(normalized)
-    if match is not None:
+    if (match := _CUDA_INDEX_PATTERN.match(normalized)) is not None:
         return f"cuda:{int(match.group(1))}"
     raise ConfigurationError(f"Unknown device: {device!r}")
 
 
-class _CudaAvailabilityProbe:
+def parse_cuda_device_index(device: str) -> int | None:
+    """Return integer CUDA device index for ``'cuda:N'``, or ``None`` otherwise."""
+    match = _CUDA_INDEX_PATTERN.match(device.strip().lower())
+    return int(match.group(1)) if match is not None else None
+
+
+_cuda_avail_lock = threading.Lock()
+_cuda_avail_state: list[Any] = [None, 0]  # [cached_bool_or_None, generation]
+
+
+def _clear_cuda_availability_cache() -> None:
+    with _cuda_avail_lock:
+        _cuda_avail_state[0] = None
+        _cuda_avail_state[1] += 1
+
+
+def _probe_cuda_available() -> bool:
     """Cache successful PyTorch CUDA checks without pinning transient errors."""
+    with _cuda_avail_lock:
+        if _cuda_avail_state[0] is not None:
+            return bool(_cuda_avail_state[0])
+        gen = _cuda_avail_state[1]
+    try:
+        from famex.backends.dependencies import deps
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cached: bool | None = None
-        self._generation: int = 0
-
-    def __call__(self) -> bool:
-        with self._lock:
-            if self._cached is not None:
-                return self._cached
-            gen = self._generation
-        try:
-            from famex.backends.dependencies import deps
-
-            if not deps.has("torch"):
-                return False
-            available = bool(deps.get("torch").cuda.is_available())
-        except (ImportError, RuntimeError, AttributeError):
+        if not deps.has("torch"):
             return False
-        with self._lock:
-            if self._generation == gen:
-                self._cached = available
-        return available
-
-    def cache_clear(self) -> None:
-        with self._lock:
-            self._generation += 1
-            self._cached = None
+        available = bool(deps.get("torch").cuda.is_available())
+    except (ImportError, RuntimeError, AttributeError):
+        return False
+    with _cuda_avail_lock:
+        if _cuda_avail_state[1] == gen:
+            _cuda_avail_state[0] = available
+    return available
 
 
-is_cuda_available = _CudaAvailabilityProbe()
+_probe_cuda_available.cache_clear = _clear_cuda_availability_cache  # type: ignore[attr-defined]
+is_cuda_available: _CachedProbe = cast(_CachedProbe, _probe_cuda_available)
 
 
-def safe_torch_cuda_int(cuda: Any, attr: str, default: int | None = None) -> int | None:
+def _cuda_int(cuda: Any, attr: str, default: int | None = None) -> int | None:
     fn = getattr(cuda, attr, None)
-    if callable(fn):
-        raw = fn()
-        if isinstance(raw, int) and not isinstance(raw, bool):
-            return raw
-    return default
+    raw = fn() if callable(fn) else None
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else default
+
+
+def _active_torch_cuda(
+    device_index: int | None = None,
+    *,
+    validate_bounds: bool = False,
+    device_label: str | None = None,
+    prefer_sys_modules: bool = False,
+) -> tuple[Any, int] | None:
+    """Return ``(torch.cuda, resolved_index)`` when PyTorch CUDA is active, else ``None``."""
+    from famex.backends.dependencies import deps
+
+    torch_mod = (
+        sys.modules["torch"] if prefer_sys_modules and "torch" in sys.modules else deps.get("torch")
+    )
+    cuda = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    is_avail = getattr(cuda, "is_available", None)
+    if cuda is None or not callable(is_avail) or not bool(is_avail()):
+        return None
+    if device_index is None:
+        return cuda, (_cuda_int(cuda, "current_device", 0) or 0)
+    raw_count = _cuda_int(cuda, "device_count")
+    if raw_count is not None and (raw_count <= 0 or device_index >= raw_count):
+        if validate_bounds:
+            label = device_label or f"cuda:{device_index}"
+            raise ConfigurationError(
+                f"Requested CUDA device '{label}' (index {device_index}), "
+                f"but PyTorch reports only {raw_count} CUDA device(s)."
+            )
+        return None
+    return cuda, device_index
 
 
 def _get_jax_module() -> Any | None:
-    """Return the JAX module via ``deps`` (with ``sys.modules`` fallback), or ``None``."""
     from famex.backends.dependencies import deps
 
     jax_mod = deps.get("jax")
@@ -112,7 +144,6 @@ def _get_jax_module() -> Any | None:
 
 
 def _get_jax_devices(jax_mod: Any | None = None, backend_name: str = "gpu") -> list[Any] | None:
-    """Return JAX devices for ``backend_name``, or ``None`` if JAX is missing or probing fails."""
     try:
         mod = _get_jax_module() if jax_mod is None else jax_mod
         return list(mod.devices(backend_name)) if mod is not None else None
@@ -152,15 +183,12 @@ def resolve_jax_device(device: str) -> Any:
 def jax_device_context(device: str | None = None, *, resolved: Any = None) -> Iterator[None]:
     """Bind JAX execution to a device string (``'cpu'``/``'cuda:N'``) or pre-resolved JAX device."""
     jax_mod = _get_jax_module()
-    if jax_mod is None:
-        yield
-        return
     target = (
         resolved
         if resolved is not None
-        else (resolve_jax_device(device) if device is not None else None)
+        else (resolve_jax_device(device) if jax_mod is not None and device is not None else None)
     )
-    if target is None:
+    if jax_mod is None or target is None:
         yield
         return
     with jax_mod.default_device(target):
@@ -171,14 +199,12 @@ def release_cuda_cache(*, run_gc: bool = True) -> None:
     """Best-effort GC + PyTorch CUDA cache release without importing torch eagerly."""
     if run_gc:
         gc.collect()
-    torch_mod = sys.modules.get("torch")
-    cuda = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+    cuda = getattr(sys.modules.get("torch"), "cuda", None)
     if cuda is None:
         return
     with contextlib.suppress(RuntimeError, AttributeError):
         if callable(getattr(cuda, "is_available", None)) and cuda.is_available():
-            empty_cache = getattr(cuda, "empty_cache", None)
-            if callable(empty_cache):
+            if callable(empty_cache := getattr(cuda, "empty_cache", None)):
                 empty_cache()
 
 
@@ -186,37 +212,20 @@ def free_cuda_memory_bytes(device: Any) -> int | None:
     """Return currently free CUDA memory in bytes for ``device``, or ``None``."""
     if not is_cuda_device(device):
         return None
-    try:
-        from famex.backends.dependencies import deps
-
-        torch_mod = deps.get("torch")
-        if torch_mod is None or not torch_mod.cuda.is_available():
-            return None
-        target = normalize_device(device) if isinstance(device, str) else device
-        free_bytes, _total_bytes = torch_mod.cuda.mem_get_info(target)
-        return int(free_bytes)
-    except (ImportError, RuntimeError, AttributeError, ValueError, TypeError):
-        return None
+    with contextlib.suppress(ImportError, RuntimeError, AttributeError, ValueError, TypeError):
+        if (active := _active_torch_cuda()) is not None:
+            target = normalize_device(device) if isinstance(device, str) else device
+            return int(active[0].mem_get_info(target)[0])
+    return None
 
 
 def is_cuda_oom(exc: BaseException) -> bool:
     """Return True if ``exc`` is a PyTorch CUDA out-of-memory error."""
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None:
-        oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
-        if oom_cls is not None and isinstance(exc, oom_cls):
-            return True
+    oom_cls = getattr(getattr(sys.modules.get("torch"), "cuda", None), "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
     msg = str(exc).lower()
     return "out of memory" in msg and ("cuda" in msg or "cublas" in msg or "cudnn" in msg)
-
-
-def _validate_torch_cuda_index(cuda: Any, device: str, idx: int) -> None:
-    raw_count = safe_torch_cuda_int(cuda, "device_count")
-    if raw_count is not None and (raw_count <= 0 or idx >= raw_count):
-        raise ConfigurationError(
-            f"Requested CUDA device '{device}' (index {idx}), "
-            f"but PyTorch reports only {raw_count} CUDA device(s)."
-        )
 
 
 def torch_cuda_device_context(device: str) -> contextlib.AbstractContextManager[Any]:
@@ -224,19 +233,10 @@ def torch_cuda_device_context(device: str) -> contextlib.AbstractContextManager[
     idx = parse_cuda_device_index(device)
     if idx is None:
         return contextlib.nullcontext()
-    from famex.backends.dependencies import deps
-
-    torch_mod = deps.get("torch")
-    cuda = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-    is_avail = getattr(cuda, "is_available", None)
-    if (
-        cuda is None
-        or not callable(getattr(cuda, "device", None))
-        or (callable(is_avail) and not bool(is_avail()))
-    ):
+    active = _active_torch_cuda(idx, validate_bounds=True, device_label=device)
+    if active is None or not callable(getattr(active[0], "device", None)):
         return contextlib.nullcontext()
-    _validate_torch_cuda_index(cuda, device, idx)
-    return cast(contextlib.AbstractContextManager[Any], cuda.device(idx))
+    return cast(contextlib.AbstractContextManager[Any], active[0].device(active[1]))
 
 
 def validate_cuda_device(device: str, *, backend: str | None = None) -> str:
@@ -247,22 +247,16 @@ def validate_cuda_device(device: str, *, backend: str | None = None) -> str:
     backend_key = (backend or "").strip().lower()
     if backend_key == BACKEND_MOCK:
         return normalized
-
-    idx = parse_cuda_device_index(normalized)
     if backend_key == BACKEND_SO3LR:
         resolve_jax_device(normalized)
         return normalized
-
     if not is_cuda_available():
         raise ConfigurationError(
             f"Requested CUDA device '{normalized}', but CUDA is not available. "
             "Use device='cpu' or omit device to fall back to CPU."
         )
-    if idx is not None:
-        from famex.backends.dependencies import deps
-
-        torch_mod = deps.get("torch")
-        _validate_torch_cuda_index(getattr(torch_mod, "cuda", None), normalized, idx)
+    if (idx := parse_cuda_device_index(normalized)) is not None:
+        _active_torch_cuda(idx, validate_bounds=True, device_label=normalized)
     return normalized
 
 
@@ -270,8 +264,7 @@ def get_optimal_device(device: str | None = None, *, backend: str | None = None)
     """Return validated ``device`` if set, otherwise auto-select ``cuda`` or ``cpu``."""
     if device is not None and device.strip():
         return validate_cuda_device(device, backend=backend)
-    backend_key = (backend or "").strip().lower()
-    if backend_key == BACKEND_SO3LR:
+    if (backend or "").strip().lower() == BACKEND_SO3LR:
         return "cuda" if bool(_get_jax_devices()) else "cpu"
     return "cuda" if is_cuda_available() else "cpu"
 
@@ -289,75 +282,25 @@ def resolve_backend_device(backend: str | None, device: str | None = None) -> st
     return get_optimal_device(device, backend=backend_key or None)
 
 
-def parse_cuda_device_index(device: str) -> int | None:
-    """Return integer CUDA device index for ``'cuda:N'``, or ``None`` otherwise."""
-    match = _CUDA_INDEX_PATTERN.match(device.strip().lower())
-    return int(match.group(1)) if match is not None else None
-
-
 def torch_cuda_memory_stats(
     device_index: int | None = None,
 ) -> tuple[float | None, float | None, float | None, int | None]:
     """Return ``(allocated_mb, percent, reserved_mb, device_count)`` when PyTorch CUDA is active."""
-    try:
-        from famex.backends.dependencies import deps
-
-        torch_mod = sys.modules["torch"] if "torch" in sys.modules else deps.get("torch")
-        if torch_mod is None or not torch_mod.cuda.is_available():
+    with contextlib.suppress(ImportError, RuntimeError, AttributeError, TypeError, ValueError):
+        active = _active_torch_cuda(device_index, prefer_sys_modules=True)
+        if active is None:
             return None, None, None, None
-        cuda = torch_mod.cuda
-        idx = (
-            device_index
-            if device_index is not None
-            else (safe_torch_cuda_int(cuda, "current_device", 0) or 0)
-        )
+        cuda, idx = active
         allocated = cuda.memory_allocated(idx)
-        gpu_mb = allocated / BYTES_PER_MB
         raw_total = getattr(cuda.get_device_properties(idx), "total_memory", 0)
-        total_mem = (
-            raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else 0
-        )
-        gpu_percent = (allocated / total_mem) * 100 if total_mem > 0 else None
+        total = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else 0
         return (
-            gpu_mb,
-            gpu_percent,
+            allocated / BYTES_PER_MB,
+            (allocated / total) * 100 if total > 0 else None,
             cuda.memory_reserved(idx) / BYTES_PER_MB,
-            safe_torch_cuda_int(cuda, "device_count"),
+            _cuda_int(cuda, "device_count"),
         )
-    except (ImportError, RuntimeError, AttributeError, TypeError, ValueError):
-        return None, None, None, None
-
-
-def _torch_cuda_info(device_index: int | None = None) -> tuple[bool, str | None, int | None]:
-    try:
-        from famex.backends.dependencies import deps
-
-        if not deps.has("torch"):
-            return False, None, None
-        cuda = deps.get("torch").cuda
-        if not cuda.is_available():
-            return False, None, None
-        if device_index is None:
-            idx = safe_torch_cuda_int(cuda, "current_device", 0) or 0
-        else:
-            raw_count = safe_torch_cuda_int(cuda, "device_count")
-            if raw_count is not None and device_index >= raw_count:
-                return False, None, None
-            idx = device_index
-        return True, cuda.get_device_name(idx), cuda.get_device_properties(idx).total_memory
-    except (ImportError, RuntimeError, AttributeError, AssertionError, ValueError):
-        return False, None, None
-
-
-def _jax_gpu_info(device_index: int | None = None) -> tuple[bool, str | None, int | None]:
-    gpus = _get_jax_devices()
-    if not gpus:
-        return False, None, None
-    idx = 0 if device_index is None else device_index
-    if idx >= len(gpus):
-        return False, None, None
-    gpu = gpus[idx]
-    return True, str(getattr(gpu, "device_kind", None) or gpu), None
+    return None, None, None, None
 
 
 def get_device_info(device: str, *, backend: str | None = None) -> dict[str, Any]:
@@ -369,15 +312,30 @@ def get_device_info(device: str, *, backend: str | None = None) -> dict[str, Any
         "gpu_name": None,
         "gpu_memory": None,
     }
-    if device.startswith("cuda"):
-        device_index = parse_cuda_device_index(device)
-        if (backend or "").strip().lower() == BACKEND_SO3LR:
-            available, gpu_name, memory = _jax_gpu_info(device_index)
-        else:
-            available, gpu_name, memory = _torch_cuda_info(device_index)
-            if not available and backend is None:
-                available, gpu_name, memory = _jax_gpu_info(device_index)
-        info["cuda_available"] = available
-        info["gpu_name"] = gpu_name
-        info["gpu_memory"] = memory
+    if not device.startswith("cuda"):
+        return info
+    device_index = parse_cuda_device_index(device)
+    backend_key = (backend or "").strip().lower()
+    if backend_key != BACKEND_SO3LR:
+        with contextlib.suppress(
+            ImportError, RuntimeError, AttributeError, AssertionError, ValueError
+        ):
+            from famex.backends.dependencies import deps
+
+            if deps.has("torch") and (active := _active_torch_cuda(device_index)) is not None:
+                cuda, idx = active
+                info.update(
+                    cuda_available=True,
+                    gpu_name=cuda.get_device_name(idx),
+                    gpu_memory=cuda.get_device_properties(idx).total_memory,
+                )
+                return info
+    if backend_key == BACKEND_SO3LR or backend is None:
+        gpus = _get_jax_devices()
+        idx = 0 if device_index is None else device_index
+        if gpus and idx < len(gpus):
+            info.update(
+                cuda_available=True,
+                gpu_name=str(getattr(gpus[idx], "device_kind", None) or gpus[idx]),
+            )
     return info

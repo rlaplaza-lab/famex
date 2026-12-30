@@ -14,16 +14,15 @@ from famex.constraints import project_holonomic_tangent
 from famex.constraints.constraints import HarmonicBondASEConstraint
 from famex.core.explorer import Explorer
 from famex.interpolation.band_fire import (
-    FIREBandStepper,
     compute_neb_forces,
     energy_weighted_spring_constants,
     normalize_flat_tangent,
+    prepare_band_fire_params,
     run_interior_fire_relaxation,
-    unflatten_band_positions,
 )
+from famex.optimizers.batched_opt import fire_step_batch
 from famex.potentials.mock_potential import MockCalculator
-from famex.strategies.neb import MultiStructureNEBStrategy
-from famex.strategies.neb_optimizer import NEBOptimizer
+from famex.strategies.neb import MultiStructureNEBStrategy, NEBOptimizer
 from tests.helpers import ConstantForceCalculator, QuadraticCalculator
 
 
@@ -178,12 +177,11 @@ class TestNEBOptimizerAndFIRE:
     def test_fire_relaxation_zero_step_and_final_step_convergence(self):
         reported0: list[int] = []
         assert run_interior_fire_relaxation(
-            FIREBandStepper(),
             fmax=0.1,
             max_steps=5,
             interior_forces=lambda: [np.zeros((2, 3))],
-            interior_positions_flat=lambda: np.zeros(6),
-            apply_interior_positions_flat=lambda _p: None,
+            interior_positions=lambda: [np.zeros((2, 3))],
+            apply_interior_positions=lambda _p: None,
             on_converged=lambda step, _f: reported0.append(step),
         )
         assert reported0 == [0]
@@ -196,67 +194,85 @@ class TestNEBOptimizerAndFIRE:
             return [np.array([[1.0 if evals["n"] == 1 else 0.01, 0.0, 0.0], [0.0, 0.0, 0.0]])]
 
         assert run_interior_fire_relaxation(
-            FIREBandStepper(),
             fmax=0.05,
             max_steps=1,
             interior_forces=_forces,
-            interior_positions_flat=lambda: np.zeros(6),
-            apply_interior_positions_flat=lambda _p: None,
+            interior_positions=lambda: [np.zeros((2, 3))],
+            apply_interior_positions=lambda _p: None,
             on_converged=lambda step, fmax_val: reported1.append((step, fmax_val)),
         )
         assert evals["n"] == 2 and reported1 == [(1, pytest.approx(0.01))]
 
     def test_band_fire_stepper_edge_cases_and_holonomic_tangent_projection(self):
-        with pytest.raises(ValueError, match="ndim must be >= 1"):
-            FIREBandStepper(ndim=0)
+        with pytest.raises(ValueError, match="ndim must be an integer >= 1"):
+            prepare_band_fire_params(ndim=0)
 
-        stepper = FIREBandStepper(
-            dt=0.1, dtmax=0.5, maxstep=10.0, nmin=2, finc=1.5, fdec=0.5, astart=0.2, fa=0.9
+        v = np.zeros((1, 6), dtype=np.float64)
+        v_init = np.array([False])
+        kw = prepare_band_fire_params(
+            {
+                "dt": 0.1,
+                "dtmax": 0.5,
+                "maxstep": 10.0,
+                "nmin": 2,
+                "finc": 1.5,
+                "fdec": 0.5,
+                "astart": 0.2,
+                "fa": 0.9,
+            }
         )
-        pos = np.zeros((2, 3), dtype=np.float64)
-        downhill_f = np.array([[1.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+        dt_arr, alpha_arr, npos_arr = (
+            np.array([kw.pop("dt")]),
+            np.array([kw["astart"]]),
+            np.array([0]),
+        )
+        downhill_f = np.array([[1.0, 0.0, 0.0, 0.5, 0.0, 0.0]], dtype=np.float64)
         for _ in range(5):
-            pos = stepper.step(pos, downhill_f).reshape(2, 3)
+            v, _ = fire_step_batch(downhill_f, v, v_init, dt_arr, alpha_arr, npos_arr, **kw)
         assert (
-            stepper.dt == pytest.approx(0.15)
-            and stepper.a == pytest.approx(0.18)
-            and stepper.nsteps == 4
+            float(dt_arr[0]) == pytest.approx(0.15)
+            and float(alpha_arr[0]) == pytest.approx(0.18)
+            and int(npos_arr[0]) == 4
         )
 
-        _ = stepper.step(pos, -downhill_f)
+        v, _ = fire_step_batch(-downhill_f, v, v_init, dt_arr, alpha_arr, npos_arr, **kw)
         assert (
-            stepper.nsteps == 0
-            and stepper.a == pytest.approx(0.2)
-            and stepper.dt == pytest.approx(0.075)
+            int(npos_arr[0]) == 0
+            and float(alpha_arr[0]) == pytest.approx(0.2)
+            and float(dt_arr[0]) == pytest.approx(0.075)
         )
-        assert stepper.v is not None
-        np.testing.assert_allclose(stepper.v, stepper.dt * (-downhill_f))
+        np.testing.assert_allclose(v, float(dt_arr[0]) * (-downhill_f))
 
-        clip_stepper = FIREBandStepper(dt=0.2, maxstep=0.05)
-        clipped = clip_stepper.step(
-            np.zeros((2, 3)), np.array([[100.0, 0.0, 0.0], [0.0, 50.0, 0.0]])
-        ).reshape(2, 3)
-        atom_disps = np.linalg.norm(clipped, axis=1)
+        clip_kw = prepare_band_fire_params({"dt": 0.2, "maxstep": 0.05})
+        dt_clip = np.array([clip_kw.pop("dt")])
+        _, clipped = fire_step_batch(
+            np.array([[100.0, 0.0, 0.0, 0.0, 50.0, 0.0]]),
+            np.zeros((1, 6)),
+            np.array([False]),
+            dt_clip,
+            np.array([clip_kw["astart"]]),
+            np.array([0]),
+            **clip_kw,
+        )
+        atom_disps = np.linalg.norm(clipped.reshape(2, 3), axis=1)
         assert float(np.max(atom_disps)) == pytest.approx(0.05) and atom_disps[0] / atom_disps[
             1
         ] == pytest.approx(2.0)
 
-        state = np.array([0.1, -0.05, 0.0], dtype=np.float64)
+        state = np.array([[0.1, -0.05, 0.0]], dtype=np.float64)
         assert run_interior_fire_relaxation(
-            FIREBandStepper(dt=0.2, maxstep=0.1),
             fmax=1e-3,
             max_steps=60,
-            interior_forces=lambda: [(-2.0 * state).reshape(1, 3)],
-            interior_positions_flat=lambda: state.copy(),
-            apply_interior_positions_flat=lambda new_p: state.__setitem__(slice(None), new_p),
+            interior_forces=lambda: [-2.0 * state],
+            interior_positions=lambda: [state.copy()],
+            apply_interior_positions=lambda new_p: state.__setitem__(slice(None), new_p[0]),
+            fire_params=prepare_band_fire_params({"dt": 0.2, "maxstep": 0.1}),
         )
         assert np.linalg.norm(state) < 1e-3
 
         np.testing.assert_array_equal(
             normalize_flat_tangent(np.array([1e-14, 0.0, 0.0])), np.zeros(3)
         )
-        with pytest.raises(ValueError, match="Expected"):
-            unflatten_band_positions(np.zeros(5), n_images=2, shape=(1, 3))
         with pytest.raises(ValueError, match="finite"):
             compute_neb_forces(
                 [np.zeros((2, 3)), np.ones((2, 3)), 2.0 * np.ones((2, 3))],

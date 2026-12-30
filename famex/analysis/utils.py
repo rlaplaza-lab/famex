@@ -10,7 +10,6 @@ from ase import Atoms
 from numpy.typing import NDArray
 
 from famex.analysis.physics_constants import (
-    DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
     DEFAULT_SOFT_CONSTRAINT_FD_DELTA,
     HESSIAN_ASYMMETRY_WARN_THRESHOLD,
     HIGH_FORCE_NOISE_THRESHOLD,
@@ -130,43 +129,6 @@ def validate_adaptive_delta_params(
     require_positive_int("max_iterations", max_iterations)
     require_non_negative_float("target_noise", target_noise)
     return lo, hi
-
-
-def evaluate_batch_forces(
-    atoms_list: Sequence[Atoms],
-    calculator: Any,
-    *,
-    chunk_size: int = DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
-) -> list[NDArray[np.float64]]:
-    """Evaluate forces for ``atoms_list`` in chunks via ``calculator.calculate_batch``."""
-    chunk = require_positive_int("chunk_size", chunk_size)
-    items = list(atoms_list)
-    if not items:
-        return []
-    raw_results: list[Any] = []
-    for start in range(0, len(items), chunk):
-        raw_results.extend(
-            calculator.calculate_batch(items[start : start + chunk], properties=["forces"])
-        )
-    if len(raw_results) != len(items):
-        raise RuntimeError(
-            f"Batch evaluation returned {len(raw_results)} results, expected {len(items)}"
-        )
-    forces_list: list[NDArray[np.float64]] = []
-    for idx, entry in enumerate(raw_results):
-        raw_forces = entry.get("forces") if isinstance(entry, dict) else None
-        if raw_forces is None:
-            raise RuntimeError(f"Missing forces in batch result {idx}")
-        arr = np.asarray(raw_forces, dtype=np.float64)
-        expected_shape = (len(items[idx]), 3)
-        if arr.shape != expected_shape:
-            raise RuntimeError(
-                f"Batch result {idx} forces shape {arr.shape} != expected {expected_shape}"
-            )
-        if not np.all(np.isfinite(arr)):
-            raise RuntimeError(f"Calculator returned non-finite forces in batch result {idx}")
-        forces_list.append(arr)
-    return forces_list
 
 
 _GET_PROPERTY_RAISE = object()
@@ -449,7 +411,6 @@ __all__ = [
     "compute_soft_constraint_hessian",
     "displaced_atoms",
     "embed_sub_hessian",
-    "evaluate_batch_forces",
     "get_calculator_property",
     "has_calculator_property",
     "unconstrained_atoms_copy",
