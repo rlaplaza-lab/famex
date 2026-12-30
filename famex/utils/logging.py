@@ -38,7 +38,6 @@ class FAMEXFormatter(logging.Formatter):
 
 
 def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
-
     # <=0=WARNING, 1=INFO; anything higher (incl. CLI -vvv) → DEBUG
     log_level = (
         logging.WARNING if verbosity <= 0 else (logging.INFO if verbosity == 1 else logging.DEBUG)
