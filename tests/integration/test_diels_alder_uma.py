@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from famex.backends.availability import is_backend_available
 from famex.core.explorer import Explorer
 from famex.io.geometry import read_geometry
 from famex.io.reaction import align_endpoints, load_complex, split_reaction_smiles
+from tests.helpers import requires_backend
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "diels_alder"
 REACTANT_XYZ = DATA_DIR / "reactant.xyz"
@@ -23,10 +23,7 @@ DIELS_ALDER_RXN_MAPPED = (
     "[CH2:1]=[CH:2][CH:3]=[CH2:4].[CH2:5]=[CH2:6]>>[CH2:1]1[CH2:6][CH2:5][CH2:4][CH:3]=[CH:2]1"
 )
 
-requires_uma = pytest.mark.skipif(
-    not is_backend_available("uma"),
-    reason="UMA backend not available",
-)
+requires_uma = requires_backend("uma")
 
 
 def _opt_minima(atoms, *, fmax: float = 0.05, steps: int = 200):
@@ -49,7 +46,6 @@ def _opt_minima(atoms, *, fmax: float = 0.05, steps: int = 200):
 @pytest.mark.integration
 def test_diels_alder_from_smiles_mapping_and_minima():
     """Assemble unmapped DA from SMILES, dock poses, and optimize both ends with UMA."""
-    pytest.importorskip("pysmiles")
     left, right = split_reaction_smiles(DIELS_ALDER_RXN)
     assert left is not None and right is not None
 
@@ -120,6 +116,7 @@ def test_diels_alder_from_xyz_fixtures():
         symmetry=False,
     )
     result = explorer.run(fmax=0.1, steps=80)
+    assert result["converged"] is True
     ts = result["optimized_atoms"]
     assert len(ts) == 16
 
@@ -141,23 +138,26 @@ def test_diels_alder_from_xyz_fixtures():
         symmetry=False,
     )
     path_result = path_explorer.run(npoints=9, method="geodesic")
-    trajectory = path_result.get("trajectory") or path_result.get("optimized_atoms")
-    assert trajectory is not None
-    frames = trajectory if isinstance(trajectory, list) else [trajectory]
-    assert len(frames) >= 2
+    frames = path_result["optimized_atoms"]
+    assert isinstance(frames, list) and len(frames) == 9
 
 
-@requires_uma
-@pytest.mark.slow
 @pytest.mark.integration
-def test_diels_alder_cli_xyz_load():
-    """CLI accepts the XYZ fixture pair without requiring pysmiles."""
+@pytest.mark.parametrize(
+    "input_args",
+    [
+        [str(REACTANT_XYZ), "--product", str(PRODUCT_XYZ)],
+        [DIELS_ALDER_RXN],
+    ],
+    ids=["xyz_pair", "reaction_smiles"],
+)
+def test_diels_alder_cli_dry_run(input_args: list[str]):
+    """CLI accepts both XYZ fixture pair and reaction SMILES in dry-run mode."""
     from click.testing import CliRunner
 
     from famex.cli import main
 
-    runner = CliRunner()
-    xyz = runner.invoke(
+    res = CliRunner().invoke(
         main,
         [
             "ts",
@@ -167,36 +167,10 @@ def test_diels_alder_cli_xyz_load():
             "--backend",
             "uma",
             "--no-symmetry",
-            str(REACTANT_XYZ),
-            "--product",
-            str(PRODUCT_XYZ),
+            *input_args,
         ],
     )
-    assert xyz.exit_code == 0, xyz.output
-
-
-@requires_uma
-@pytest.mark.slow
-@pytest.mark.integration
-def test_diels_alder_cli_smiles_dry_run():
-    """CLI accepts the reaction SMILES when pysmiles is available."""
-    pytest.importorskip("pysmiles")
-    from click.testing import CliRunner
-
-    from famex.cli import main
-
-    runner = CliRunner()
-    smiles = runner.invoke(
-        main,
-        [
-            "ts",
-            "--strategy",
-            "interpolate",
-            "--dry-run",
-            "--backend",
-            "uma",
-            "--no-symmetry",
-            DIELS_ALDER_RXN,
-        ],
-    )
-    assert smiles.exit_code == 0, smiles.output
+    assert res.exit_code == 0, res.output
+    assert "Dry-run analysis" in res.output
+    assert "Target: ts" in res.output
+    assert "Strategy: interpolate" in res.output

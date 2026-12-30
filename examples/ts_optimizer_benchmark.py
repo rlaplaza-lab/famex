@@ -6,31 +6,114 @@ Trust-radius tuning (RFO and SciPy TS optimizers):
   max_trust_radius   Upper cap in Å (RFO default 0.06; trust-krylov 0.15; others 0.3)
   min_trust_radius   Lower cap in Å (default 0.001)
   alpha              RFO metric scaling (default 1.0)
-Pass via Explorer ts_kwargs or --ts-kw trust_radius=0.05 max_trust_radius=0.15.
+Pass via Explorer ts_kwargs or --ts-kw trust_radius=0.05 --ts-kw max_trust_radius=0.15.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import sys
 import time
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from ase import Atoms
 from ase.io import read
 
-from famex.example_utils import (
-    FAMEXExampleInterface,
-    benchmark_optimization,
-    create_standard_epilog,
+from famex import Explorer
+from famex.analysis.frequency import FrequencyAnalysis
+from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA, STANDARD_TEMPERATURE_K
+from famex.backends.availability import (
+    filter_available_backends,
+    get_available_ml_backends,
+    is_backend_available,
 )
-from famex.optimizers.constants import max_atomic_force
+from famex.backends.registry import create_calculator
+from famex.core.charge_spin import extract_charge_spin_from_atoms
+from famex.core.file_io import atomic_write_json, write_atoms_safely
+from famex.optimizers.constants import TRUST_REGION_TS_OPTIMIZERS, max_atomic_force
+from famex.utils.device import (
+    normalize_device,
+    resolve_backend_device,
+)
+from famex.utils.logging import get_famex_logger, setup_famex_logging
 
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
+logger = get_famex_logger(__name__)
+_PHASE_TIMING_KEYS = (
+    "initialization",
+    "structure_loading",
+    "single_energy_first",
+    "single_energy_second",
+    "single_forces",
+    "optimization",
+    "frequency_analysis",
+)
+
+
+def _slug(value: Any, fallback: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value)).strip("_-") or fallback
+
+
+def split_backend_spec(spec: str, fallback_model: str | None = None) -> tuple[str, str | None]:
+    backend, _, model = spec.strip().partition(":")
+    return backend.strip(), model.strip() or fallback_model
+
+
+def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[list[str], str | None]:
+    available = get_available_ml_backends()
+    if not available:
+        return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
+    if not requested:
+        return available, None
+    filtered = [
+        s.strip()
+        for s in requested
+        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+    ]
+    return (
+        (filtered, None)
+        if filtered
+        else ([], f"Requested backend(s) {requested} unavailable. Installed: {available}.")
+    )
+
+
+def _prepare_ts_initial_hessian(
+    *,
+    structure: Atoms,
+    backend: str,
+    model_name: str | None,
+    device: str,
+    force_finite_diff_hessian: bool,
+    verbose: int,
+) -> Any | None:
+    try:
+        charge, multiplicity = extract_charge_spin_from_atoms(structure)
+        temp_calc = create_calculator(
+            backend=backend,
+            model_name=model_name,
+            model_path=None,
+            device=device,
+            default_charge=charge,
+            default_spin=multiplicity,
+            needs_hessian=not force_finite_diff_hessian,
+        )
+        structure.calc = temp_calc
+        try:
+            freq_analysis = FrequencyAnalysis(atoms=structure, calculator=temp_calc, verbose=0)
+            return freq_analysis.require_hessian(
+                method="finite_differences" if force_finite_diff_hessian else "auto"
+            )
+        finally:
+            structure.calc = None
+    except Exception as exc:
+        if verbose >= 1:
+            logger.warning("Failed to compute initial Hessian: %s. Continuing without it.", exc)
+        return None
+
 
 BH28_DATASET_DIR = Path(__file__).parent / "bh28_benchmark" / "bh28_dataset"
 Z93_DATASET_DIR = Path(__file__).parent / "zimmermann93_benchmark" / "zimmermann93_dataset"
@@ -74,23 +157,7 @@ TRUST_SWEEP_STRUCTURES = [
     ("PXBH_3", BH28_DATASET_DIR / "PXBH_3_ts.xyz"),
 ]
 
-HESSIAN_BASED_OPTIMIZERS = frozenset(
-    {
-        "rfo",
-        "trust-krylov",
-        "trustkrylov",
-        "trust_krylov",
-        "trust-ncg",
-        "trustncg",
-        "trust_ncg",
-        "trust-exact",
-        "trustexact",
-        "trust_exact",
-        "newton-cg",
-        "newtoncg",
-        "newton_cg",
-    }
-)
+HESSIAN_BASED_OPTIMIZERS = TRUST_REGION_TS_OPTIMIZERS
 
 FMAX_TWO_ENDED = 0.05
 MAX_STEPS_TWO_ENDED = 300
@@ -163,7 +230,7 @@ def benchmark_ts_optimizer(
     optimizer: str,
     device: str | None = None,
     model_name: str | None = None,
-    verbose: bool = True,
+    verbose: int | bool = 1,
     calculate_frequencies: bool = True,
     hessian_update_freq: int | None = None,
     trust_radius: float | None = None,
@@ -184,28 +251,165 @@ def benchmark_ts_optimizer(
         explicit_hessian_update_freq=explicit_hessian_update_freq,
     )
 
-    return benchmark_optimization(
-        backend=backend,
-        optimizer=optimizer,
-        device=device,
-        model_name=model_name,
-        verbose=verbose,
-        test_ts=True,
-        create_structure_func=create_structure_func or create_ts_structure,
-        suitable_optimizers=[
-            "sella",
-            "sella-analytical",
-            "rfo",
-            "trust-krylov",
-            "trust-ncg",
-            "trust-exact",
-        ],
-        calculate_frequencies=calculate_frequencies,
-        ts_kwargs=ts_kwargs,
-        force_finite_diff_hessian=force_finite_diff_hessian,
-        save_optimized_structure=save_optimized_structure,
-        structure_label=structure_label,
-    )
+    base_backend, resolved_model = split_backend_spec(backend, model_name)
+    resolved_device = resolve_backend_device(base_backend, device)
+    if verbose:
+        logger.info("Using device: %s", resolved_device)
+
+    results: dict[str, Any] = {
+        "backend": backend,
+        "optimizer": optimizer,
+        "device": resolved_device,
+        "model_name": resolved_model,
+        "test_ts": True,
+        "available": False,
+        "error": None,
+        "timings": {},
+        "optimization_results": {},
+        "frequency_results": {},
+    }
+    try:
+        if not is_backend_available(base_backend):
+            results["error"] = f"Backend '{base_backend}' is not available (dependencies missing)"
+            return results
+        if optimizer.lower() not in {o.lower() for o in LOCAL_OPTIMIZERS_DEFAULT}:
+            results["error"] = (
+                f"Optimizer {optimizer} not suitable for TS optimization. "
+                f"Suitable: {', '.join(LOCAL_OPTIMIZERS_DEFAULT)}"
+            )
+            return results
+        results["available"] = True
+        structure = (create_structure_func or create_ts_structure)()
+        initial_hessian = _prepare_ts_initial_hessian(
+            structure=structure,
+            backend=base_backend,
+            model_name=resolved_model,
+            device=resolved_device,
+            force_finite_diff_hessian=force_finite_diff_hessian,
+            verbose=int(verbose),
+        )
+
+        t0 = time.perf_counter()
+        explorer = Explorer(
+            atoms=structure,
+            backend=base_backend,
+            model_name=resolved_model,
+            device=resolved_device,
+            default_charge=0,
+            default_spin=1,
+            local_optimizer=optimizer,
+            target="ts",
+            strategy="local",
+            profile=True,
+            verbose=int(verbose),
+            ts_kwargs=ts_kwargs,
+            force_finite_diff_hessian=force_finite_diff_hessian,
+            initial_hessian=initial_hessian,
+        )
+        results["timings"]["initialization"] = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        explorer._create_and_attach_calculator(
+            explorer.atoms_list[0], needs_hessian=not force_finite_diff_hessian
+        )
+        results["timings"]["structure_loading"] = time.perf_counter() - t1
+
+        atoms = explorer.atoms_list[0]
+        ts0 = time.perf_counter()
+        atoms.get_potential_energy()
+        results["timings"]["single_energy_first"] = time.perf_counter() - ts0
+        if atoms.calc is not None and hasattr(atoms.calc, "reset"):
+            atoms.calc.reset()
+        ts1 = time.perf_counter()
+        atoms.get_potential_energy()
+        results["timings"]["single_energy_second"] = results["timings"]["single_energy"] = (
+            time.perf_counter() - ts1
+        )
+        ts2 = time.perf_counter()
+        forces = atoms.get_forces()
+        results["timings"]["single_forces"] = time.perf_counter() - ts2
+        results["single_point_max_force"] = max_atomic_force(forces)
+
+        t2 = time.perf_counter()
+        run_results = explorer.run(fmax=0.005, steps=100)
+        opt_time = time.perf_counter() - t2
+        steps_taken = run_results.get("steps_taken", 0)
+        optimized_atoms = run_results.get("optimized_atoms", explorer.atoms_list[0])
+        results["timings"]["optimization"] = opt_time
+        results["timings"]["avg_time_per_step"] = (
+            opt_time / steps_taken
+            if isinstance(steps_taken, int | float) and steps_taken > 0
+            else None
+        )
+        results["optimization_results"] = {
+            "converged": bool(run_results.get("converged", False)),
+            "final_energy": float(optimized_atoms.get_potential_energy()),
+            "max_force": max_atomic_force(np.asarray(optimized_atoms.get_forces())),
+            "steps_taken": steps_taken,
+        }
+        if save_optimized_structure and isinstance(optimized_atoms, Atoms):
+            safe_label = _slug(structure_label or optimizer, "optimizer")
+            safe_backend = _slug(base_backend, "backend")
+            xyz_path = Path.cwd() / f"{safe_backend}_{safe_label}_ts.xyz"
+            write_atoms_safely(optimized_atoms, str(xyz_path))
+            results["optimization_results"]["structure_file"] = str(xyz_path)
+        if isinstance(run_results, dict) and "performance" in run_results:
+            results["performance"] = run_results["performance"]
+
+        t3 = time.perf_counter()
+        freq_results: dict[str, Any] = {}
+        if calculate_frequencies:
+            try:
+                freq_results = explorer.calculate_frequencies(
+                    atoms=optimized_atoms if isinstance(optimized_atoms, Atoms) else None,
+                    delta=DEFAULT_FD_HESSIAN_DELTA,
+                    method="finite_differences" if force_finite_diff_hessian else "auto",
+                    temperature=STANDARD_TEMPERATURE_K,
+                    save_hessian=False,
+                )
+            except Exception as exc:
+                if verbose >= 1:
+                    logger.warning("Frequency analysis failed: %s", exc)
+        results["timings"]["frequency_analysis"] = (
+            time.perf_counter() - t3 if calculate_frequencies else 0.0
+        )
+        raw_freqs = freq_results.get("frequencies", []) if freq_results else []
+        freqs_list = (
+            raw_freqs.tolist() if isinstance(raw_freqs, np.ndarray) else list(raw_freqs or [])
+        )
+        raw_all = freq_results.get("all_frequencies", []) if freq_results else []
+        all_list = raw_all.tolist() if isinstance(raw_all, np.ndarray) else list(raw_all or [])
+        has_freq = bool(calculate_frequencies and freq_results)
+        is_ts = bool(freq_results.get("is_ts", False)) if has_freq else False
+        ts_analysis = freq_results.get("ts_analysis", {}) if has_freq else {}
+        n_imag = (
+            ts_analysis.get("n_imaginary_frequencies", 0) if isinstance(ts_analysis, dict) else 0
+        )
+        results["frequency_results"] = {
+            "n_frequencies": len(freqs_list),
+            "frequencies": freqs_list[:10],
+            "all_frequencies": all_list[:20],
+            "zero_point_energy": freq_results.get("zero_point_energy", 0.0)
+            if freq_results
+            else 0.0,
+            "method_used": freq_results.get("method_used", "unknown")
+            if freq_results
+            else "not_calculated",
+            "is_transition_state": is_ts,
+            "is_valid_result": is_ts and (n_imag == 1),
+            "n_imaginary_frequencies": n_imag,
+            "result_type": "TS",
+            "ts_analysis": ts_analysis,
+        }
+        results["timings"]["total"] = sum(
+            results["timings"][k]
+            for k in _PHASE_TIMING_KEYS
+            if results["timings"].get(k) is not None
+        )
+    except Exception as exc:
+        logger.exception("benchmark_ts_optimizer failed for %s/%s", backend, optimizer)
+        results["error"] = str(exc)
+    return results
 
 
 def _optimizer_kwargs_for_two_ended(
@@ -213,8 +417,6 @@ def _optimizer_kwargs_for_two_ended(
     trust_radius: float | None = None,
     max_trust_radius: float | None = None,
 ) -> dict[str, Any]:
-    if optimizer == "sella":
-        return {"internal": True, "order": 1}
     if optimizer == "rfo":
         return {
             "hessian_update_freq": 1,
@@ -244,24 +446,27 @@ def _run_two_ended(
     strategy: str,
     optimizer: str,
     backend: str,
-    device: str,
+    device: str | None,
     model_name: str | None,
     fmax: float,
     steps: int,
     npoints: int,
 ) -> dict[str, Any]:
-    from famex import Explorer
-
+    base_backend, resolved_model = split_backend_spec(backend, model_name)
     explorer = Explorer(
         atoms=[reactant.copy(), product.copy()],
-        backend=backend,
-        model_name=model_name,
+        backend=base_backend,
+        model_name=resolved_model,
         device=device,
         target="ts",
         strategy=strategy,
         local_optimizer=optimizer,
         verbose=0,
-        ts_kwargs=_optimizer_kwargs_for_two_ended(optimizer) if optimizer != "sella" else None,
+        ts_kwargs=(
+            _optimizer_kwargs_for_two_ended(optimizer)
+            if optimizer not in {"sella", "sella-analytical"}
+            else None
+        ),
     )
 
     start = time.perf_counter()
@@ -293,7 +498,7 @@ def _run_two_ended(
         )
     elapsed = time.perf_counter() - start
 
-    opt_atoms = result.get("optimized_atoms", result.get("ts_structure"))
+    opt_atoms = result.get("optimized_atoms")
     if isinstance(opt_atoms, list):
         opt_atoms = opt_atoms[0]
     if not isinstance(opt_atoms, Atoms):
@@ -319,7 +524,7 @@ def _should_show_backend(results: dict[str, Any]) -> bool:
     backend = results.get("backend", "").lower()
     if backend == "mock":
         return False
-    return results.get("available", False)
+    return bool(results.get("available", False)) and not results.get("error")
 
 
 def print_bh28_summary(results_list: list[dict[str, Any]]) -> None:
@@ -454,16 +659,10 @@ def print_frequency_analysis_summary(results_list: list[dict[str, Any]]) -> None
                 all_freqs = ts_analysis.get("all_frequencies", [])
 
             if all_freqs:
-                filtered_freqs = [f for f in all_freqs if abs(f) > 10.0]
-                if not filtered_freqs and all_freqs:
-                    filtered_freqs = all_freqs
-                frequencies = sorted(
-                    filtered_freqs,
-                    key=lambda x: (
-                        abs(x) >= 0 if isinstance(x, complex) else x >= 0,
-                        abs(x) if isinstance(x, complex) else x,
-                    ),
-                )
+                filtered_freqs = [float(f) for f in all_freqs if abs(float(f)) > 10.0]
+                if not filtered_freqs:
+                    filtered_freqs = [float(f) for f in all_freqs]
+                frequencies = sorted(filtered_freqs, key=lambda x: (x >= 0, x))
             else:
                 frequencies = []
 
@@ -566,33 +765,6 @@ def print_optimizer_summary(results_list: list[dict[str, Any]]) -> None:
             f"{backend:<12} {optimizer:<15} {status:<10} {timings.get('total', 0):<12.3f} {steps_str:<10} "
             f"{time_per_step:<12.6f} {energy_str:<15} {force_str:<12} {valid_str:<10}"
         )
-
-
-def print_performance_summary(results_list: list[dict[str, Any]]) -> None:
-    """Print comprehensive performance profiler data."""
-    has_performance_data = any(
-        results.get("available") and "performance" in results for results in results_list
-    )
-    if not has_performance_data:
-        return
-
-    all_sections = set()
-    for results in results_list:
-        if results.get("available") and "performance" in results:
-            perf = results["performance"]
-            timings = perf.get("timings", {})
-            all_sections.update(timings.keys())
-
-    if not all_sections:
-        return
-
-    for section in sorted(all_sections):
-        for results in results_list:
-            if results.get("available") and "performance" in results:
-                perf = results["performance"]
-                timings = perf.get("timings", {})
-                if section in timings:
-                    pass
 
 
 def _run_trust_radius_sweep(
@@ -719,7 +891,7 @@ def _collect_structures(
         structures.extend((reaction, reaction) for reaction in _bh28_reactions(True, False))
     elif bh28_subset:
         structures.extend((reaction, reaction) for reaction in _bh28_reactions(False, True))
-    if not full_bh28 and not bh28_subset or not skip_example and (full_bh28 or bh28_subset):
+    if not skip_example or (not full_bh28 and not bh28_subset):
         structures.append((None, "A_C_A_B_A_C_ts"))
     return structures
 
@@ -825,12 +997,14 @@ def print_param_sweep_summary(rows: list[dict[str, Any]]) -> None:
         )
         trust_r = stats["trust_radius"]
         max_tr = stats["max_trust_radius"]
+        trust_str = f"{trust_r:.2f}" if trust_r is not None else "default"
+        max_tr_str = f"{max_tr:.2f}" if max_tr is not None else "default"
         avg_steps = sum(stats["steps"]) / len(stats["steps"]) if stats["steps"] else 0.0
         avg_time = sum(stats["times"]) / len(stats["times"]) if stats["times"] else 0.0
         print(
             f"{stats['optimizer']:<16} {hess_label:<10} "
-            f"{(trust_r if trust_r is not None else 0.0):<8.2f} "
-            f"{(max_tr if max_tr is not None else 0.0):<8.2f} "
+            f"{trust_str:<8} "
+            f"{max_tr_str:<8} "
             f"{stats['valid']}/{stats['total']:<8} "
             f"{stats['converged']}/{stats['total']:<8} "
             f"{avg_steps:<10.1f} {avg_time:<12.1f}"
@@ -877,10 +1051,16 @@ def recommend_param_defaults(rows: list[dict[str, Any]]) -> list[dict[str, Any]]
         )
         avg_steps = sum(best["steps"]) / len(best["steps"]) if best["steps"] else 0.0
         avg_time = sum(best["times"]) / len(best["times"]) if best["times"] else 0.0
+        best_tr_str = (
+            f"{best['trust_radius']:.2f}" if best["trust_radius"] is not None else "default"
+        )
+        best_max_tr_str = (
+            f"{best['max_trust_radius']:.2f}" if best["max_trust_radius"] is not None else "default"
+        )
         print(
             f"{optimizer:<16} {hess_label:<10} "
-            f"{(best['trust_radius'] if best['trust_radius'] is not None else 0.0):<8.2f} "
-            f"{(best['max_trust_radius'] if best['max_trust_radius'] is not None else 0.0):<8.2f} "
+            f"{best_tr_str:<8} "
+            f"{best_max_tr_str:<8} "
             f"{best['valid']}/{best['total']:<8} "
             f"{avg_steps:<10.1f} {avg_time:<12.1f}"
         )
@@ -999,13 +1179,39 @@ def _run_param_sweep(
 
 def main() -> int:
     """Run the unified TS optimizer comparison benchmark."""
-    interface = FAMEXExampleInterface(
-        name="TS Optimizer Benchmark",
+    start_time = time.time()
+    parser = argparse.ArgumentParser(
         description="Unified transition state optimizer comparison (local + two-ended)",
-        epilog=create_standard_epilog("ts_optimizer_benchmark.py"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python ts_optimizer_benchmark.py\n"
+            "  python ts_optimizer_benchmark.py --backends uma,aimnet2\n"
+        ),
     )
-
-    parser = interface.create_parser()
+    parser.add_argument(
+        "--backends",
+        type=str,
+        help="Comma-separated list of backends to test (default: all available ML backends)",
+    )
+    parser.add_argument(
+        "--device",
+        type=normalize_device,
+        default=None,
+        help="Device to use for calculations: cpu, cuda, or cuda:<index> (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--verbose",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="Verbosity level: 0=quiet, 1=normal (default), 2=verbose",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        help="Output file for results (default: ts_optimizer_benchmark_results.json)",
+    )
 
     parser.add_argument(
         "--optimizers",
@@ -1027,8 +1233,8 @@ def main() -> int:
     parser.add_argument(
         "--hessian-update-freq",
         type=int,
-        default=5,
-        help="Hessian update frequency for Hessian-based optimizers (default: 5)",
+        default=1,
+        help="Hessian update frequency for Hessian-based optimizers (default: 1)",
     )
     parser.add_argument(
         "--hessian-sweep",
@@ -1096,23 +1302,25 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    interface.print_header()
-    interface.setup_logging(args.verbose)
+    setup_famex_logging(verbosity=args.verbose)
+    logger.info("=" * 80)
+    logger.info("FAMEX TS Optimizer Benchmark")
+    logger.info("=" * 80)
 
     requested = [b.strip() for b in args.backends.split(",")] if args.backends else None
-    _, available_backends = interface.select_backend(
-        requested_backends=requested,
-        verbose=args.verbose,
-    )
+    available_backends, err = _select_backends(requested, verbose=args.verbose)
     if not available_backends:
-        interface.print_error(
-            "No available backends found. Please install at least one ML backend:\n"
-            "  - MACE: pip install mace-torch\n"
-            "  - UMA: pip install fairchem-core\n"
-            "  - AIMNet2: pip install torch\n"
-            "  - SO3LR: git clone"
-            " https://github.com/general-molecular-simulations/so3lr.git"
-            " && cd so3lr && pip install ."
+        logger.error(
+            "\n%s",
+            err
+            or (
+                "No available backends found. Please install at least one backend extra, e.g.:\n"
+                "  - UMA: pip install famex[uma]\n"
+                "  - AIMNet2: pip install famex[aimnet]\n"
+                "  - MACE: pip install famex[mace]\n"
+                "  - PET: pip install famex[pet]\n"
+                "  - Orb: pip install famex[orb]"
+            ),
         )
         return 1
 
@@ -1122,19 +1330,21 @@ def main() -> int:
         ts_optimizers = [opt for opt in requested_optimizers if opt in valid_optimizers]
         invalid_opts = [opt for opt in requested_optimizers if opt not in valid_optimizers]
         if invalid_opts:
-            interface.print_warning(
-                f"Invalid optimizers ignored: {', '.join(invalid_opts)}. "
-                f"Valid options: {', '.join(valid_optimizers)}"
+            logger.warning(
+                "\nInvalid optimizers ignored: %s. Valid options: %s",
+                ", ".join(invalid_opts),
+                ", ".join(valid_optimizers),
             )
     else:
         ts_optimizers = list(LOCAL_OPTIMIZERS_DEFAULT)
 
     if not ts_optimizers:
-        interface.print_error("No valid TS optimizers specified!")
+        logger.error("\nNo valid TS optimizers specified!")
         return 1
 
-    interface.print_backend_summary(available_backends, "Benchmarking Backends")
-    device = interface.get_device_info(args.device)
+    device = args.device
+    logger.info("Using device: %s", device or "auto-detect")
+    output_file = args.output or "ts_optimizer_benchmark_results.json"
 
     structure_label = "single example"
     if args.full_bh28:
@@ -1142,10 +1352,11 @@ def main() -> int:
     elif args.bh28_subset:
         structure_label = "BH28 subset (6 reactions)"
 
-    config = {
-        "Device": device,
+    logger.info("\nConfiguration:")
+    for key, value in {
+        "Device": device or "auto-detect",
         "Model": args.model_name or "backend default",
-        "Output": args.output or interface.get_default_output_file(),
+        "Output": output_file,
         "Verbose": args.verbose,
         "Test Types": "Transition State Optimization",
         "Structures": structure_label,
@@ -1153,8 +1364,8 @@ def main() -> int:
         "Trust sweep": args.trust_sweep,
         "Param sweep": args.param_sweep,
         "Two-ended": args.two_ended or args.two_ended_only,
-    }
-    interface.print_configuration(config)
+    }.items():
+        logger.info("  %s: %s", key, value)
 
     all_results: dict[str, Any] = {
         "backend": available_backends[0] if len(available_backends) == 1 else available_backends,
@@ -1170,7 +1381,7 @@ def main() -> int:
     run_local = not args.two_ended_only and not args.trust_sweep and not args.param_sweep
 
     if args.param_sweep and not args.full_bh28 and not args.bh28_subset:
-        interface.print_error("--param-sweep requires --full-bh28 or --bh28-subset")
+        logger.error("\n--param-sweep requires --full-bh28 or --bh28-subset")
         return 1
 
     if args.trust_sweep and not args.two_ended_only:
@@ -1207,9 +1418,14 @@ def main() -> int:
 
     if run_local:
         structures = _collect_structures(args.full_bh28, args.bh28_subset, args.skip_example)
+        interrupted = False
 
         for backend in available_backends:
+            if interrupted:
+                break
             for optimizer in ts_optimizers:
+                if interrupted:
+                    break
                 hessian_freqs = _hessian_freqs_for_optimizer(
                     optimizer,
                     args.hessian_sweep,
@@ -1217,6 +1433,8 @@ def main() -> int:
                 )
 
                 for hessian_freq in hessian_freqs:
+                    if interrupted:
+                        break
                     for reaction, structure_label_name in structures:
                         optimizer_name = optimizer
                         if optimizer in HESSIAN_BASED_OPTIMIZERS and args.hessian_sweep:
@@ -1238,6 +1456,9 @@ def main() -> int:
                                 verbose=args.verbose,
                                 calculate_frequencies=args.freq,
                                 hessian_update_freq=hessian_freq,
+                                explicit_hessian_update_freq=(
+                                    args.hessian_sweep and optimizer in HESSIAN_BASED_OPTIMIZERS
+                                ),
                                 force_finite_diff_hessian=args.force_finite_diff_hessian,
                                 save_optimized_structure=args.save_xyz,
                                 structure_label=label,
@@ -1249,6 +1470,7 @@ def main() -> int:
                                 results["reaction"] = reaction
                             results_list.append(results)
                         except KeyboardInterrupt:
+                            interrupted = True
                             break
                         except Exception as e:
                             results_list.append(
@@ -1273,7 +1495,6 @@ def main() -> int:
             print_bh28_summary(results_list)
         print_frequency_analysis_summary(results_list)
         print_optimizer_summary(results_list)
-        print_performance_summary(results_list)
 
     if args.two_ended or args.two_ended_only:
         for backend in available_backends:
@@ -1287,8 +1508,9 @@ def main() -> int:
             )
         print_two_ended_summary(all_results["two_ended"])
 
-    interface.save_results(all_results, args.output or interface.get_default_output_file())
-    interface.print_success()
+    atomic_write_json(output_file, all_results)
+    logger.info("\nCompleted successfully!")
+    logger.info("Total time: %.1f seconds", time.time() - start_time)
     return 0
 
 

@@ -11,12 +11,12 @@ Transition states use ``--ts-optimizer`` (default ``SELLA``; also accepts ``rfo`
 Reference: A. Karton, J. Phys. Chem. A 2019, 123, 6720-6729
 """
 
+import argparse
 import json
 import logging
 import os
 import sys
 import time
-import warnings
 from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
@@ -26,16 +26,35 @@ from ase import Atoms
 from ase.io import read
 
 from famex import Explorer
-from famex.backends.availability import filter_available_backends as filter_backends
-from famex.example_utils import (
-    FAMEXExampleInterface,
-    create_standard_epilog,
-    setup_example_environment,
-)
+from famex.backends.availability import filter_available_backends, get_available_ml_backends
+from famex.core.file_io import atomic_write_json
 from famex.io.path_manager import PathManager
+from famex.utils.device import normalize_device
+from famex.utils.logging import setup_famex_logging
 
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
+
+def split_backend_spec(spec: str, fallback_model: str | None = None) -> tuple[str, str | None]:
+    backend, _, model = spec.strip().partition(":")
+    return backend.strip(), model.strip() or fallback_model
+
+
+def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[list[str], str | None]:
+    available = get_available_ml_backends()
+    if not available:
+        return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
+    if not requested:
+        return available, None
+    filtered = [
+        s.strip()
+        for s in requested
+        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+    ]
+    return (
+        (filtered, None)
+        if filtered
+        else ([], f"Requested backend(s) {requested} unavailable. Installed: {available}.")
+    )
+
 
 # Suppress verbose logging from dependencies early
 logging.getLogger("jax").setLevel(logging.WARNING)
@@ -89,7 +108,7 @@ class BH28Benchmark:
 
         self.dataset_dir = dataset_path
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         self.minima_optimizer = minima_optimizer
         self.ts_optimizer = ts_optimizer
         self.device = device
@@ -161,70 +180,19 @@ class BH28Benchmark:
         ts_file = f"{reaction_name}_ts.xyz"
         return self.load_structure(ts_file)
 
-    def get_available_backends(self) -> list[str]:
-        """Get list of available FAMEX backends (excluding mock)."""
-        # Use the centralized backend availability system
-        from famex.backends.availability import get_available_ml_backends
-
-        return get_available_ml_backends()
-
-    def filter_available_backends(
-        self,
-        requested_backends: list[str],
-        verbose: bool = False,
-    ) -> list[str]:
-        """Filter requested backends to only available ones."""
-        return filter_backends(requested_backends, verbose=verbose)
-
-    def print_backend_summary(self, backends: list[str], title: str = "Available Backends") -> None:
-        """Print a formatted summary of backends."""
-
     def optimize_structures(
         self,
         reactions: list[str],
         backends: list[str],
-        verbose: bool = False,
         backend_models: dict[str, str] | None = None,
     ) -> dict:
-        """Optimize all structures (minima and TS) for given reactions and backends.
-
-        Parameters
-        ----------
-        reactions : list[str]
-            List of reaction names to process
-        backends : list[str]
-            List of backend names (can include backend:model format)
-        verbose : bool
-            Verbosity flag
-        backend_models : dict[str, str] | None
-            Mapping of backend -> model_name. If None, extracted from backends list
-            if they use backend:model format, otherwise uses defaults.
-        """
+        """Optimize all structures (minima and TS) for given reactions and backends."""
         results = {}
 
-        # Parse backend:model format if backend_models not provided
-        if backend_models is None:
-            backend_models = {}
-            parsed_backends = []
-            for backend in backends:
-                if ":" in backend:
-                    parts = backend.split(":", 1)
-                    parsed_backends.append(parts[0])
-                    backend_models[parts[0]] = parts[1]
-                else:
-                    parsed_backends.append(backend)
-            backends = parsed_backends
-
-        for backend in backends:
-            # Create a result key that includes model info if present
-            model_name = backend_models.get(backend)
-            result_key = backend
-            if model_name:
-                # For tblite, model_name is the method (e.g., GFN2-xTB)
-                if backend.lower() == "tblite":
-                    result_key = f"{backend}:{model_name}"
-                else:
-                    result_key = f"{backend}:{model_name}"
+        for raw_backend in backends:
+            backend, inline_model = split_backend_spec(raw_backend)
+            model_name = inline_model or (backend_models.get(backend) if backend_models else None)
+            result_key = f"{backend}:{model_name}" if model_name else backend
 
             backend_results = {}
 
@@ -248,13 +216,6 @@ class BH28Benchmark:
                             "reactant_n_atoms": [len(r) for r in reactants],
                             "total_reactant_atoms": sum(len(r) for r in reactants),
                         }
-
-                        # Brief molecular information
-                        reactant_info = [r.get_chemical_formula() for r in reactants]
-                        if len(reactant_info) > 1:
-                            pass
-                        else:
-                            pass
 
                         # 1. Optimize reactant minima
                         minima_start = time.perf_counter()
@@ -291,16 +252,9 @@ class BH28Benchmark:
                                 )
                             opt_time = time.perf_counter() - opt_start
 
-                            # Handle result from Explorer.run() method
-                            # The run() method returns a dictionary with standardized results
-                            if isinstance(result, dict):
-                                optimized = result.get("optimized_atoms", reactant)
-                                steps_taken = result.get("steps_taken", None)
-                                reactant_converged = bool(result.get("converged", False))
-                            else:
-                                optimized = result
-                                steps_taken = None
-                                reactant_converged = True
+                            optimized = result.get("optimized_atoms", reactant)
+                            steps_taken = result.get("steps_taken", None)
+                            reactant_converged = bool(result.get("converged", False))
                             all_minima_converged = all_minima_converged and reactant_converged
 
                             if steps_taken:
@@ -404,16 +358,9 @@ class BH28Benchmark:
 
                             ts_time = time.perf_counter() - ts_start
 
-                            # Handle TS result from Explorer.run() method
-                            # The run() method returns a dictionary with standardized results
-                            if isinstance(ts_result, dict):
-                                ts_atoms_opt = ts_result.get("optimized_atoms", ts_atoms)
-                                ts_steps = ts_result.get("steps_taken", None)
-                                ts_conv = bool(ts_result.get("converged", False))
-                            else:
-                                ts_atoms_opt = ts_result
-                                ts_steps = None
-                                ts_conv = True
+                            ts_atoms_opt = ts_result.get("optimized_atoms", ts_atoms)
+                            ts_steps = ts_result.get("steps_taken", None)
+                            ts_conv = bool(ts_result.get("converged", False))
 
                             # TS energy calculation timing (backend-dependent)
                             ts_energy_start = time.perf_counter()
@@ -667,69 +614,84 @@ class BH28Benchmark:
         return analysis
 
     def _convert_to_serializable(self, obj):
-        """Recursively convert objects to JSON-serializable format."""
+        """Convert ASE Atoms objects inside nested containers before JSON serialization."""
         if isinstance(obj, dict):
             return {key: self._convert_to_serializable(value) for key, value in obj.items()}
         if isinstance(obj, list):
             return [self._convert_to_serializable(item) for item in obj]
-        if isinstance(obj, np.ndarray):
-            return obj.tolist()
-        if isinstance(obj, np.integer | np.floating):
-            return obj.item()
-        if hasattr(obj, "get_chemical_formula"):  # ASE Atoms object
+        if hasattr(obj, "get_chemical_formula"):
             return {
                 "formula": obj.get_chemical_formula(),
                 "positions": obj.positions.tolist(),
                 "symbols": obj.get_chemical_symbols(),
             }
-        if isinstance(obj, int | float | str | bool) or obj is None:
-            return obj
-        return str(obj)
+        return obj
 
     def save_results(self, filename: str = "bh28_benchmark_results.json") -> None:
-        """Save all results to JSON file."""
-        output_file = self.output_dir / filename
-        serializable_results = self._convert_to_serializable(self.results)
+        """Save all results to JSON file atomically."""
+        atomic_write_json(self.output_dir / filename, self._convert_to_serializable(self.results))
 
-        with open(output_file, "w") as f:
-            json.dump(serializable_results, f, indent=2)
+    def print_analysis(self, analysis: dict) -> None:
+        """Print barrier-height error statistics per backend."""
+        from ase.units import kcal, mol
+
+        if not analysis:
+            print("No benchmark analysis available.")
+            return
+        ev_to_kcal = mol / kcal
+        print(f"\n{'Backend':<24} {'N':<5} {'MAE (kcal/mol)':<16} {'RMSE':<10} {'Max Err':<10}")
+        print("-" * 70)
+        for key, stats in analysis.items():
+            barrier_stats = stats.get("barrier_statistics", {}) if isinstance(stats, dict) else {}
+            n_ok = int(barrier_stats.get("barrier_successful", 0) or 0)
+            if not n_ok:
+                print(f"{key:<24} {'0':<5} {'N/A':<16} {'N/A':<10} {'N/A':<10}")
+                continue
+            print(
+                f"{key:<24} {n_ok:<5} "
+                f"{float(barrier_stats.get('mae', 0.0)) * ev_to_kcal:<16.3f} "
+                f"{float(barrier_stats.get('rmse', 0.0)) * ev_to_kcal:<10.3f} "
+                f"{float(barrier_stats.get('max_error', 0.0)) * ev_to_kcal:<10.3f}"
+            )
 
     def run_benchmark(
         self,
         backends: list[str],
         reactions: list[str],
-        verbose: bool = False,
         backend_models: dict[str, str] | None = None,
     ):
         """Run the complete benchmark suite."""
-        start_time = time.time()
-
-        # Optimize all structures and calculate barriers
-        self.optimize_structures(
-            reactions, backends, verbose=verbose, backend_models=backend_models
-        )
-
-        # Analyze performance
-        self.analyze_performance(backends)
-
-        # Save results
+        self.optimize_structures(reactions, backends, backend_models=backend_models)
+        analysis = self.analyze_performance(list(self.results.keys()))
+        self.print_analysis(analysis)
         self.save_results()
-
-        time.time() - start_time
-
         return self.results
 
 
-@setup_example_environment
 def main() -> int:
     """Run the benchmark."""
-    interface = FAMEXExampleInterface(
-        name="BH28 Benchmark",
-        description="Chemical Accuracy Evaluation",
-        epilog=create_standard_epilog("bh28_benchmark.py", quick=True),
+    parser = argparse.ArgumentParser(
+        description="BH28 Benchmark: Chemical Accuracy Evaluation",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-
-    parser = interface.create_parser()
+    parser.add_argument(
+        "--backends",
+        type=str,
+        help="Comma-separated list of backends to test (default: all available ML backends)",
+    )
+    parser.add_argument(
+        "--device",
+        type=normalize_device,
+        default=None,
+        help="Device to use for calculations: cpu, cuda, or cuda:<index> (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--verbose",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="Verbosity level: 0=quiet, 1=normal (default), 2=verbose",
+    )
 
     # Add benchmark-specific arguments
     parser.add_argument(
@@ -771,34 +733,45 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-
-    # Get device from args (provided by FAMEXExampleInterface)
-    device = getattr(args, "device", None)
-
-    # Set up logging based on verbosity level
-    interface.setup_logging(args.verbose)
+    start_time = time.time()
+    setup_famex_logging(verbosity=args.verbose)
 
     # Initialize benchmark
     benchmark = BH28Benchmark(
         output_dir=args.output_dir,
         minima_optimizer=args.minima_optimizer,
         ts_optimizer=args.ts_optimizer,
-        device=device,
+        device=args.device,
     )
 
-    interface.print_header("Chemical Accuracy Evaluation")
+    print("BH28 Benchmark: Chemical Accuracy Evaluation")
+    print("=" * 60)
+
+    requested = [b.strip() for b in args.backends.split(",")] if args.backends else None
+    if args.analyze:
+        results_file = Path(args.output_dir) / "bh28_benchmark_results.json"
+        if not results_file.exists():
+            print(f"ERROR: No existing results found at {results_file}", file=sys.stderr)
+            return 1
+        with open(results_file) as f:
+            benchmark.results = json.load(f)
+        target_keys = (
+            [k for k in requested if k in benchmark.results]
+            if requested
+            else list(benchmark.results.keys())
+        ) or list(benchmark.results.keys())
+        analysis = benchmark.analyze_performance(target_keys)
+        benchmark.print_analysis(analysis)
+        print(f"\nBH28 Benchmark completed successfully in {time.time() - start_time:.2f}s.")
+        return 0
 
     # Determine backends to test
-    requested = [b.strip() for b in args.backends.split(",")] if args.backends else None
-    _backend, backends = interface.select_backend(
-        requested_backends=requested,
-        verbose=args.verbose,
-    )
+    backends, error_message = _select_backends(requested, verbose=args.verbose)
     if not backends:
-        interface.print_error("No ML backends available!")
+        print(f"ERROR: {error_message or 'No ML backends available!'}", file=sys.stderr)
         return 1
 
-    interface.print_backend_summary(backends, "Benchmarking Backends")
+    print(f"Benchmarking Backends ({len(backends)}): {', '.join(backends)}")
 
     # Determine reactions to test
     if args.quicker:
@@ -813,45 +786,16 @@ def main() -> int:
     # Validate reactions
     invalid_reactions = [r for r in reactions if r not in benchmark.reference_barriers]
     if invalid_reactions:
-        interface.print_error(f"Invalid reactions: {invalid_reactions}")
+        print(f"ERROR: Invalid reactions: {invalid_reactions}", file=sys.stderr)
         return 1
 
-    # Print configuration
-    config = {
-        "Reactions": len(reactions),
-        "Output": args.output_dir,
-        "Verbose": args.verbose,
-    }
-    interface.print_configuration(config)
+    print(
+        f"Configuration: Reactions={len(reactions)}, Output={args.output_dir}, Verbose={args.verbose}"
+    )
 
-    if args.analyze:
-        # Load existing results and analyze
-        results_file = Path(args.output_dir) / "bh28_benchmark_results.json"
-        if results_file.exists():
-            with open(results_file) as f:
-                benchmark.results = json.load(f)
-            benchmark.analyze_performance(backends)
-        else:
-            interface.print_error(f"No existing results found at {results_file}")
-            return 1
-    else:
-        # Parse backend:model format
-        backend_models = {}
-        parsed_backends = []
-        for backend in backends:
-            if ":" in backend:
-                parts = backend.split(":", 1)
-                parsed_backends.append(parts[0])
-                backend_models[parts[0]] = parts[1]
-            else:
-                parsed_backends.append(backend)
+    benchmark.run_benchmark(backends, reactions)
 
-        # Run full benchmark
-        benchmark.run_benchmark(
-            parsed_backends, reactions, verbose=args.verbose, backend_models=backend_models
-        )
-
-    interface.print_success()
+    print(f"\nBH28 Benchmark completed successfully in {time.time() - start_time:.2f}s.")
     return 0
 
 

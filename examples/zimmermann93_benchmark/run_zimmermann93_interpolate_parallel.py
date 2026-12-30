@@ -61,10 +61,7 @@ DEFAULT_INTERP = "idpp"
 
 
 def discover_reactions() -> list[str]:
-    reactions = []
-    for p in sorted(DATASET.glob("reaction_*_reactant.*")):
-        reactions.append(p.stem.replace("_reactant", ""))
-    return reactions
+    return [p.stem.replace("_reactant", "") for p in sorted(DATASET.glob("reaction_*_reactant.*"))]
 
 
 def result_key(backend: str) -> str:
@@ -74,14 +71,14 @@ def result_key(backend: str) -> str:
 
 def load_done(backend: str) -> set[str]:
     done: set[str] = set()
-    _env, model, outdir = BACKEND_SPEC[backend]
+    _env, _model, outdir = BACKEND_SPEC[backend]
     canon = BENCHMARK_ROOT / outdir / "zimmermann93_interpolate_results.json"
     key = result_key(backend)
     if canon.exists():
         try:
             data = json.loads(canon.read_text())
-            for candidate in (key, backend, f"{backend}:{model}" if model else None):
-                if candidate and isinstance(data.get(candidate), dict):
+            for candidate in (key, backend):
+                if isinstance(data.get(candidate), dict):
                     done.update(k for k in data[candidate] if k.startswith("reaction_"))
         except (json.JSONDecodeError, OSError):
             pass
@@ -243,7 +240,7 @@ def run_backend(
             for i, chunk in enumerate(chunks)
         }
         for fut in as_completed(futures):
-            backend_name, wid, rc, log_path = fut.result()
+            _backend_name, wid, rc, log_path = fut.result()
             status = "OK" if rc == 0 else f"FAIL({rc})"
             print(f"  worker {wid} {status}  log={log_path}")
             if rc != 0:
@@ -342,7 +339,7 @@ def main() -> int:
     elapsed = time.time() - t0
     print(f"\nAll backends finished in {elapsed / 3600:.2f} h  failures={failed_total}")
     for b in backends:
-        done = load_done(b)
+        done = load_done(b) & set(reactions)
         print(f"  {b}: {len(done)}/{len(reactions)} reactions")
     return 1 if failed_total else 0
 

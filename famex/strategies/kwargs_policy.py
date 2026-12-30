@@ -5,6 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from famex.optimizers.constants import FIRE_DEFAULTS
+from famex.utils.logging import get_famex_logger
+
+logger = get_famex_logger(__name__)
+
 # Injected by Explorer.run for every strategy; ignored when unused.
 EXPLORER_INJECTED_KEYS: frozenset[str] = frozenset(
     {
@@ -12,8 +17,31 @@ EXPLORER_INJECTED_KEYS: frozenset[str] = frozenset(
         "verbose",
         "calculate_frequencies",
         "cleanup_frequencies",
-        "temperature",
         "record_history",
+    }
+)
+
+# Default values for behavioral feature flags injected by Explorer.run;
+# non-default values dropped by a strategy emit a warning.
+EXPLORER_INJECTED_DEFAULTS: dict[str, Any] = {
+    "calculate_frequencies": False,
+    "cleanup_frequencies": False,
+    "record_history": False,
+}
+
+# Single source of truth for strategies that do not consume frequency or history flags.
+FREQUENCY_UNSUPPORTED_STRATEGIES: frozenset[str] = frozenset(
+    {
+        "path:interpolate",
+        "path:neb",
+        "path:cineb",
+        "path:irc",
+    }
+)
+RECORD_HISTORY_UNSUPPORTED_STRATEGIES: frozenset[str] = frozenset(
+    {
+        "path:interpolate",
+        "path:irc",
     }
 )
 
@@ -27,20 +55,11 @@ LOCAL_OPTIMIZATION_RUN_KEYS: frozenset[str] = frozenset(
     }
 )
 
-NEB_OPTIMIZER_KEYS: frozenset[str] = frozenset(
-    {
-        "dt",
-        "maxstep",
-        "dtmax",
-        "Nmin",
-        "finc",
-        "fdec",
-        "astart",
-        "fa",
-        "record_history",
-        "spring_constant_lower",
-    }
-)
+NEB_OPTIMIZER_KEYS: frozenset[str] = frozenset(FIRE_DEFAULTS) | {
+    "Nmin",
+    "record_history",
+    "spring_constant_lower",
+}
 
 NEB_FILTER_KEYS: frozenset[str] = frozenset(
     {
@@ -50,42 +69,10 @@ NEB_FILTER_KEYS: frozenset[str] = frozenset(
     }
 )
 
-GSM_RUN_KEYS: frozenset[str] = frozenset(
-    {
-        "npoints",
-        "max_images",
-        "fmax",
-        "steps",
-        "perp_thresh",
-        "perp_thresh_relaxed",
-        "reparam_every",
-        "reparam_every_full",
-        "optimize_endpoints",
-        "refine_ts",
-        "local_optimizer_name",
-        "reparam_check",
-        "distance_threshold",
-        "step_size",
-        "temperature",
-        "record_history",
-        "cleanup_frequencies",
-        "ts_refinement_fmax",
-        "ts_refinement_steps",
-        "ts_refinement_candidates",
-    }
-)
-
-TS_GUESS_RUN_KEYS: frozenset[str] = frozenset(
-    {
-        "local_optimizer_name",
-        "record_history",
-        "verbose",
-        "temperature",
-        "cleanup_frequencies",
-        "require_ts",
-        "initial_hessian",
-    }
-)
+LOCAL_TS_FORWARD_KEYS: frozenset[str] = LOCAL_OPTIMIZATION_RUN_KEYS - {
+    "local_optimizer_name",
+    "record_history",
+}
 
 IRC_RUN_KEYS: frozenset[str] = frozenset(
     {
@@ -95,42 +82,83 @@ IRC_RUN_KEYS: frozenset[str] = frozenset(
     }
 )
 
-DHS_RUN_KEYS: frozenset[str] = frozenset(
+DHS_RUN_KEYS: frozenset[str] = LOCAL_OPTIMIZATION_RUN_KEYS | {
+    "max_macro_steps",
+    "ts_refinement_steps",
+    "ts_refinement_fmax",
+}
+
+TS_INTERPOLATE_RUN_KEYS: frozenset[str] = LOCAL_OPTIMIZATION_RUN_KEYS | frozenset(
     {
-        "record_history",
-        "max_macro_steps",
-        "local_optimizer_name",
-        "verbose",
-        "temperature",
         "ts_refinement_steps",
-        "require_ts",
-        "initial_hessian",
+        "ts_refinement_fmax",
     }
 )
 
+CONFORMER_CONFIG_FIELDS: tuple[str, ...] = (
+    "n_conf",
+    "n_init",
+    "seed_method",
+    "search_mode",
+    "energy_window",
+    "rmsd_tol",
+    "energy_tol",
+    "coarse_fmax",
+    "coarse_steps",
+    "guard_steps",
+    "tight_fmax",
+    "tight_steps",
+    "max_tight",
+    "max_step",
+    "preserve_topology",
+    "preserve_stereo",
+    "include_polar_h",
+    "max_basin_rounds",
+    "stall_rounds",
+    "basin_batch_size",
+    "spin",
+    "seed",
+)
 
-def inject_initial_hessian(
-    opt_kwargs: dict[str, Any],
-    explorer: Any,
-    *,
-    optimizer_name: str | None = None,
-    allowed_optimizers: frozenset[str] | None = None,
-) -> None:
-    """Copy ``explorer.initial_hessian`` into ``opt_kwargs`` when supported.
+GLOBAL_MINIMA_RUN_KEYS: frozenset[str] = frozenset(
+    {
+        *CONFORMER_CONFIG_FIELDS,
+        "embed_config",
+        "record_history",
+        "temperature",
+        "verbose",
+    }
+)
 
-    When ``optimizer_name`` and ``allowed_optimizers`` are supplied, the
-    initial Hessian is only injected if ``optimizer_name`` is in
-    ``allowed_optimizers`` (case-insensitive).
-    """
-    if (
-        optimizer_name is not None
-        and allowed_optimizers is not None
-        and optimizer_name.lower() not in allowed_optimizers
-    ):
-        return
-    initial_hessian = getattr(explorer, "initial_hessian", None)
-    if initial_hessian is not None:
-        opt_kwargs.setdefault("initial_hessian", initial_hessian)
+DOCK_CONFIG_FIELDS: tuple[str, ...] = (
+    "n_poses",
+    "n_refine",
+    "max_step",
+    "reactive_window_scale",
+    "k_reactive",
+    "clash_scale",
+    "k_clash",
+    "k_confine",
+    "confinement_padding",
+    "k_ref_tether",
+    "polish_unbiased",
+    "polish_steps",
+    "rmsd_tol",
+    "compute_interaction_energy",
+    "seed",
+)
+
+DOCK_MINIMA_RUN_KEYS: frozenset[str] = frozenset(
+    {
+        *DOCK_CONFIG_FIELDS,
+        "reactive_pairs",
+        "relax_docked",
+        "record_history",
+        "temperature",
+        "verbose",
+        "local_optimizer_name",
+    }
+)
 
 
 def pick_pass_through_kwargs(kwargs: Mapping[str, Any], allowed: frozenset[str]) -> dict[str, Any]:
@@ -145,10 +173,19 @@ def reject_unknown_kwargs(
     context: str = "run",
     ignore: frozenset[str] = EXPLORER_INJECTED_KEYS,
 ) -> None:
-    """Raise ``TypeError`` when ``kwargs`` contains keys outside ``allowed``."""
+    """Raise ``TypeError`` when ``kwargs`` contains keys outside ``allowed``.
+
+    Logs a warning for each ignored Explorer-injected key whose value differs
+    from the Explorer default so unsupported options are not silently swallowed.
+    """
     unknown = sorted(set(kwargs) - allowed - ignore)
     if unknown:
         raise TypeError(f"Unknown keyword arguments for {context}: {unknown}")
+    dropped_injected = sorted((set(kwargs) & ignore) - allowed)
+    for key in dropped_injected:
+        value = kwargs[key]
+        if key in EXPLORER_INJECTED_DEFAULTS and value != EXPLORER_INJECTED_DEFAULTS[key]:
+            logger.warning("Ignoring unsupported option %s=%r for %s", key, value, context)
 
 
 def take_allowed_kwargs(
@@ -163,15 +200,21 @@ def take_allowed_kwargs(
 
 
 __all__ = [
+    "CONFORMER_CONFIG_FIELDS",
     "DHS_RUN_KEYS",
+    "DOCK_CONFIG_FIELDS",
+    "DOCK_MINIMA_RUN_KEYS",
+    "EXPLORER_INJECTED_DEFAULTS",
     "EXPLORER_INJECTED_KEYS",
-    "GSM_RUN_KEYS",
+    "FREQUENCY_UNSUPPORTED_STRATEGIES",
+    "GLOBAL_MINIMA_RUN_KEYS",
     "IRC_RUN_KEYS",
     "LOCAL_OPTIMIZATION_RUN_KEYS",
+    "LOCAL_TS_FORWARD_KEYS",
     "NEB_FILTER_KEYS",
     "NEB_OPTIMIZER_KEYS",
-    "TS_GUESS_RUN_KEYS",
-    "inject_initial_hessian",
+    "RECORD_HISTORY_UNSUPPORTED_STRATEGIES",
+    "TS_INTERPOLATE_RUN_KEYS",
     "pick_pass_through_kwargs",
     "reject_unknown_kwargs",
     "take_allowed_kwargs",

@@ -1,30 +1,28 @@
 from __future__ import annotations
 
-import sys
+from collections.abc import Iterator
 from pathlib import Path
 
+import numpy as np
 import pytest
+from ase import Atoms
 
-# Add the parent directory to Python path so tests can import famex modules
-root_dir = Path(__file__).parent.parent
-sys.path.insert(0, str(root_dir))
+from tests.constants import CORE_IMPORT_MODULES
+from tests.helpers import h2_atoms, water_c2v_atoms
 
-
-# ============================================================================
-# Pytest Marker Registration
-# ============================================================================
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_IGNORED_ROOT_ENTRIES = frozenset({".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache"})
 
 
-def pytest_configure(config):
-    """Register custom pytest markers."""
-    config.addinivalue_line(
-        "markers",
-        "requires_backend(name): mark test as requiring a specific backend (e.g., 'uma', 'mace')",
-    )
+@pytest.fixture(scope="session", autouse=True)
+def _require_core_dependencies() -> None:
+    """Fail fast if any declared core dependency is missing from the test environment."""
+    import importlib.util
 
+    missing = [mod for mod in CORE_IMPORT_MODULES if importlib.util.find_spec(mod) is None]
+    if missing:
+        pytest.fail(f"Missing declared core dependencies: {', '.join(missing)}")
 
-# Import test utilities after path setup
-from tests.helpers import MoleculeFactory  # noqa: E402
 
 # ============================================================================
 # Common Test Fixtures
@@ -34,52 +32,68 @@ from tests.helpers import MoleculeFactory  # noqa: E402
 @pytest.fixture
 def water_molecule():
     """Water molecule with distorted geometry."""
-    return MoleculeFactory.get_water_distorted()
+    return Atoms(
+        ["O", "H", "H"],
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [-0.3, 1.3, 0.0],
+        ],
+    )
 
 
 @pytest.fixture
 def water_c2v():
     """C2v water geometry centered on the z principal axis."""
-    return MoleculeFactory.get_water_c2v()
+    return water_c2v_atoms()
 
 
 @pytest.fixture
 def h2_molecule():
-    """H2 molecule with stretched bond."""
-    return MoleculeFactory.get_h2_stretched()
+    """H2 molecule with stretched bond (equilibrium ~0.74 Å)."""
+    return h2_atoms(2.0)
 
 
 @pytest.fixture
 def methane_molecule():
     """Methane molecule with realistic equilibrium tetrahedral geometry (C-H ~1.087 Å)."""
-    return MoleculeFactory.get_methane_equilibrium()
+    return Atoms(
+        ["C", "H", "H", "H", "H"],
+        positions=[
+            [0.0000000000, 0.0000000000, 0.0000000000],
+            [1.0870000000, 0.0000000000, 0.0000000000],
+            [-0.3623333220, -1.0248334322, -0.0000000000],
+            [-0.3623333220, 0.5124167161, -0.8875317869],
+            [-0.3623333220, 0.5124167161, 0.8875317869],
+        ],
+    )
 
 
 @pytest.fixture
 def h2_equilibrium_molecule():
     """H2 molecule at equilibrium geometry (bond length ~0.74 Å)."""
-    return MoleculeFactory.get_h2_equilibrium()
+    return h2_atoms()
 
 
 @pytest.fixture
 def h2o_molecule():
     """Water molecule at equilibrium geometry."""
-    return MoleculeFactory.get_h2o_equilibrium()
+    from ase.build import molecule
+
+    return molecule("H2O")
 
 
 @pytest.fixture
 def harmonic_atoms():
-    """Return simple H2 molecule for harmonic oscillator tests."""
-    from ase import Atoms
-
-    return Atoms(symbols="HH", positions=[[0.5, 0.0, 0.0], [-0.5, 0.0, 0.0]])
+    """Return origin-centered H2 molecule for harmonic oscillator tests."""
+    return h2_atoms(1.0, centered=True)
 
 
 @pytest.fixture
-def reactant_product_pair():
+def reactant_product_pair(water_molecule):
     """Pair of reactant and product structures for path testing."""
-    reactant = MoleculeFactory.get_water_distorted()
-    product = MoleculeFactory.get_water_distorted()
+    reactant = water_molecule.copy()
+    product = water_molecule.copy()
     pos = product.get_positions()
     pos[1, 0] += 0.2
     product.set_positions(pos)
@@ -89,7 +103,14 @@ def reactant_product_pair():
 @pytest.fixture
 def water_dissociation_ts_guess():
     """Water dissociation TS guess (H2O -> H + OH)."""
-    return MoleculeFactory.get_water_dissociation_ts_guess()
+    return Atoms(
+        "H2O",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [-0.5, 0.8, 0.0],
+        ],
+    )
 
 
 @pytest.fixture
@@ -129,87 +150,54 @@ def h2o_molecule_with_mock(h2o_molecule, mock_backend):
 @pytest.fixture
 def h2o_molecule_perturbed_with_mock(h2o_molecule, mock_backend):
     """Perturbed H2O molecule with mock calculator (standard test setup)."""
-    atoms = MoleculeFactory.get_perturbed_molecule(h2o_molecule, seed=42, magnitude=0.05)
+    atoms = h2o_molecule.copy()
+    rng = np.random.RandomState(42)
+    atoms.positions += rng.normal(0, 0.05, atoms.positions.shape)
     atoms.calc = mock_backend
     return atoms
 
 
 @pytest.fixture
-def water_molecule_with_mock(water_molecule, mock_backend):
-    """Water molecule with distorted geometry and mock calculator."""
-    atoms = water_molecule.copy()
-    atoms.calc = mock_backend
-    return atoms
-
-
-@pytest.fixture
-def clear_famex_logger():
-    """Clear FAMEX logger handlers before test, restore logger/ase/ml_warnings state after."""
+def clear_famex_logger(_isolate_global_caches):
+    """Clear FAMEX logger handlers before test; relies on ``_isolate_global_caches`` for restore."""
     import logging
 
-    from famex.utils.ml_warnings import pop_ml_warnings_context, push_ml_warnings_context
-
-    ml_token = push_ml_warnings_context()
     logger = logging.getLogger("famex")
     ase_logger = logging.getLogger("ase")
-    original_handlers = logger.handlers[:]
-    original_level = logger.level
-    original_propagate = logger.propagate
     original_ase_level = ase_logger.level
-
     logger.handlers.clear()
 
     try:
         yield logger
     finally:
-        logger.handlers[:] = original_handlers
-        logger.level = original_level
-        logger.propagate = original_propagate
         ase_logger.level = original_ase_level
-        pop_ml_warnings_context(ml_token)
 
 
 @pytest.fixture(autouse=True)
-def _isolate_global_caches(
-    request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Prevent unit/security tests from touching ~/.famex or leaking global singleton state."""
-    if request.node.get_closest_marker("integration") or request.node.get_closest_marker("slow"):
-        yield
-        return
+def _isolate_global_caches(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Isolate global logger, warning, caches, and repo-root hygiene across every test."""
     import logging
 
     import famex.backends.availability as avail_mod
     import famex.backends.cache as cache_mod
     import famex.backends.dependencies as deps_mod
-    import famex.potentials.aimnet2_potential as aimnet2_mod
     import famex.potentials.torchsim_batch as tsb_mod
-    from famex.backends.cache import ModelCache
     from famex.utils.ml_warnings import _apply_ml_runtime, _capture_ml_runtime
 
+    root_before = {
+        p.name
+        for p in _REPO_ROOT.iterdir()
+        if p.name not in _IGNORED_ROOT_ENTRIES and not p.name.startswith(".coverage")
+    }
     ml_snapshot = _capture_ml_runtime()
     famex_logger = logging.getLogger("famex")
     saved_handlers = famex_logger.handlers[:]
     saved_level = famex_logger.level
     saved_propagate = famex_logger.propagate
     famex_logger.propagate = True
-    lazy_model_cache: ModelCache | None = None
 
-    def _get_isolated_model_cache() -> ModelCache:
-        nonlocal lazy_model_cache
-        if lazy_model_cache is None:
-            isolated_dir = tmp_path_factory.mktemp("isolated_model_cache")
-            lazy_model_cache = ModelCache(cache_dir=str(isolated_dir))
-        return lazy_model_cache
-
-    monkeypatch.setattr(cache_mod, "_calculator_cache", None)
-    monkeypatch.setattr(cache_mod, "_model_cache", None)
-    monkeypatch.setattr(cache_mod, "_get_model_cache", _get_isolated_model_cache)
-    monkeypatch.setattr(cache_mod, "_unified_cache", None)
-    monkeypatch.setattr(aimnet2_mod, "_CLOSED_SHELL_MULT_WARNED", False)
-    monkeypatch.setattr(tsb_mod, "_SINGLE_FORWARD_BYTES_CACHE", tsb_mod.OrderedDict())
+    monkeypatch.setattr(cache_mod, "_calculator_cache", cache_mod.CalculatorCache())
+    monkeypatch.setattr(tsb_mod, "_SINGLE_FORWARD_BYTES_CACHE", tsb_mod.weakref.WeakKeyDictionary())
     monkeypatch.setattr(deps_mod.deps, "_availability_cache", {})
     deps_mod.deps.clear_failed_cache()
     avail_mod._checker.clear_cache()
@@ -220,22 +208,11 @@ def _isolate_global_caches(
         famex_logger.level = saved_level
         famex_logger.propagate = saved_propagate
         _apply_ml_runtime(ml_snapshot)
-
-
-@pytest.fixture
-def famex_caplog(caplog):
-    """Expose FAMEX logs to caplog after ``setup_famex_logging``.
-
-    ``setup_famex_logging`` sets ``famex.propagate = False``. On pytest 8
-    (Kaggle GPU images), caplog only attaches to the root logger, so FAMEX
-    records never appear in ``caplog.records`` unless propagation is on.
-    """
-    import logging
-
-    famex_logger = logging.getLogger("famex")
-    previous = famex_logger.propagate
-    famex_logger.propagate = True
-    try:
-        yield caplog
-    finally:
-        famex_logger.propagate = previous
+        root_after = {
+            p.name
+            for p in _REPO_ROOT.iterdir()
+            if p.name not in _IGNORED_ROOT_ENTRIES and not p.name.startswith(".coverage")
+        }
+        stray = sorted(root_after - root_before)
+        if stray:
+            pytest.fail(f"Test left stray files/directories in repo root: {stray}")

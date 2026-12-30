@@ -14,29 +14,13 @@ logger = get_famex_logger(__name__)
 
 
 class StrategyRegistry:
-    """Registry for strategy classes.
-
-    Manages registration and lookup of strategy classes by name or alias.
-    """
+    """Registry mapping strategy names and aliases to :class:`BaseStrategy` subclasses."""
 
     def __init__(self) -> None:
-        """Initialize empty registry."""
         self._strategies: dict[str, type[BaseStrategy]] = {}
 
     def register(self, strategy_class: type[BaseStrategy]) -> None:
-        """Register strategy by class.
-
-        Parameters
-        ----------
-        strategy_class : type[BaseStrategy]
-            Strategy class to register
-
-        Raises
-        ------
-        StrategyError
-            If strategy class is missing metadata or an alias collides
-
-        """
+        """Register ``strategy_class`` under its canonical name and aliases."""
         if not hasattr(strategy_class, "metadata"):
             msg = f"Strategy class {strategy_class.__name__} missing metadata"
             raise StrategyError(msg)
@@ -57,29 +41,9 @@ class StrategyRegistry:
             self._strategies[key] = strategy_class
 
     def get(self, strategy_name: str) -> type[BaseStrategy]:
-        """Get strategy by name or alias.
-
-        Parameters
-        ----------
-        strategy_name : str
-            Strategy name (e.g., "minima:local") or alias (e.g., "neb")
-
-        Returns
-        -------
-        type[BaseStrategy]
-            Strategy class
-
-        Raises
-        ------
-        StrategyNotFoundError
-            If strategy not found
-
-        """
+        """Return the registered strategy class for ``strategy_name`` or alias."""
         if strategy_name not in self._strategies:
-            available = sorted(
-                {name for name, cls in self._strategies.items() if name == cls.metadata.name}
-            )
-            raise StrategyNotFoundError(strategy_name, available)
+            raise StrategyNotFoundError(strategy_name, sorted(self.list_strategies()))
         logger.debug(
             "Retrieved strategy '%s': %s",
             strategy_name,
@@ -87,38 +51,22 @@ class StrategyRegistry:
         )
         return self._strategies[strategy_name]
 
+    def __len__(self) -> int:
+        return len(self.list_strategies())
+
+    def __contains__(self, strategy_name: object) -> bool:
+        return isinstance(strategy_name, str) and strategy_name in self._strategies
+
     def list_strategies(
         self,
         target: str | None = None,
-        strategy: str | None = None,
     ) -> dict[str, StrategyMetadata]:
-        """List all registered strategies, optionally filtered.
-
-        Parameters
-        ----------
-        target : str, optional
-            Filter by target type ("minima", "ts", "path")
-        strategy : str, optional
-            Filter by strategy type ("local", "neb", "cineb", etc.)
-
-        Returns
-        -------
-        dict[str, StrategyMetadata]
-            Dictionary mapping strategy names to metadata
-
-        """
-        seen = set()
-        result = {}
+        """Return registered strategies keyed by canonical name, optionally filtered by ``target``."""
+        result: dict[str, StrategyMetadata] = {}
         for cls in self._strategies.values():
             meta = cls.metadata
-            if meta.name not in seen:
-                # Apply filters if specified
-                if target is not None and meta.target != target:
-                    continue
-                if strategy is not None and meta.strategy != strategy:
-                    continue
-                result[meta.name] = meta
-                seen.add(meta.name)
+            if target is None or meta.target == target:
+                result.setdefault(meta.name, meta)
         return result
 
 

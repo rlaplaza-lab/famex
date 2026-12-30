@@ -1,29 +1,86 @@
 #!/usr/bin/env python3
 """Compare finite-difference Hessian schemes, backend analytical methods, and adaptive step sizes."""
 
+import argparse
 import sys
 import time
-import warnings
 from typing import Any
 
 import numpy as np
 from ase import Atoms
 
-from famex.analysis.frequency import FrequencyAnalysis, HessianCalculator
-from famex.analysis.hessian_energy import EnergyBasedHessianCalculator
+from famex.analysis.frequency import FrequencyAnalysis
+from famex.analysis.hessian import EnergyBasedHessianCalculator, HessianCalculator
 from famex.analysis.noise_estimation import estimate_force_noise, estimate_optimal_delta
-from famex.example_utils import (
-    FAMEXExampleInterface,
-    create_methane_molecule,
-    create_standard_epilog,
-    create_water_molecule,
-    get_calculator_for_backend,
-    setup_example_environment,
+from famex.backends.availability import (
+    filter_available_backends,
+    get_available_ml_backends,
+    is_backend_available,
 )
+from famex.backends.registry import create_calculator
+from famex.core.file_io import atomic_write_json
+from famex.utils.device import (
+    normalize_device,
+    resolve_backend_device,
+)
+from famex.utils.hessian_ops import frequencies_from_hessian
+from famex.utils.logging import get_famex_logger, setup_famex_logging
 
-# Suppress warnings for cleaner output
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
+logger = get_famex_logger(__name__)
+
+
+def _create_water_molecule() -> Atoms:
+    return Atoms("OHH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.24, 0.93, 0.0]])
+
+
+def _create_methane_molecule() -> Atoms:
+    return Atoms(
+        "CHHHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.09, 0.0, 0.0],
+            [-0.36, 1.03, 0.0],
+            [-0.36, -0.51, 0.89],
+            [-0.36, -0.51, -0.89],
+        ],
+    )
+
+
+def _select_backends(
+    requested: list[str] | None, *, preferred: list[str] | None = None, verbose: int = 1
+) -> tuple[list[str], str | None]:
+    available = get_available_ml_backends()
+    if not available:
+        return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
+    if not requested:
+        return [next((b for b in (preferred or ()) if b in available), available[0])], None
+    filtered = [
+        s.strip()
+        for s in requested
+        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+    ]
+    return (
+        (filtered, None)
+        if filtered
+        else ([], f"Requested backend(s) {requested} unavailable. Installed: {available}.")
+    )
+
+
+def _get_calculator_for_backend(
+    backend: str, device: str | None = None, *, needs_hessian: bool = True
+) -> Any:
+    base, _, model = backend.strip().partition(":")
+    base = base.strip()
+    if not is_backend_available(base):
+        raise RuntimeError(f"Backend '{base}' is not available")
+    return create_calculator(
+        backend=base,
+        model_name=model.strip() or None,
+        device=resolve_backend_device(base, device),
+        default_charge=0,
+        default_spin=1,
+        needs_hessian=needs_hessian,
+    )
 
 
 class HarmonicCalculator:
@@ -60,31 +117,6 @@ def compute_finite_difference_hessian(
         verbose=0,
     )
     return hessian_calc.calculate_numerical_hessian()
-
-
-def compute_frequencies_from_hessian(
-    hessian: np.ndarray,
-    masses: np.ndarray,
-) -> np.ndarray:
-    """Compute vibrational frequencies (cm^-1) from Hessian using ASE's convention."""
-    import ase.units as units
-
-    # Mass-weighted Hessian
-    mass_matrix = np.kron(np.diag(1.0 / np.sqrt(masses)), np.eye(3))
-    Hmw = mass_matrix @ hessian @ mass_matrix
-
-    # Eigenvalues of mass-weighted Hessian (omega^2)
-    omega2, _ = np.linalg.eigh(Hmw)
-
-    # h * nu in eV
-    s = units._hbar * 1e10 / np.sqrt(units._e * units._amu)
-    hnu_eV = s * np.sqrt(np.clip(omega2, 0.0, None))
-
-    # Carry sign for imaginary modes
-    sign = np.sign(omega2)
-    frequencies_cm = (sign * hnu_eV) / units.invcm
-
-    return frequencies_cm
 
 
 def compute_metrics(
@@ -134,17 +166,14 @@ def _free_tr_dof(n_atoms: int, positions: np.ndarray | None = None) -> int:
 
 def analyze_frequencies(
     hessian: np.ndarray,
-    masses: np.ndarray,
-    label: str = "",
-    positions: np.ndarray | None = None,
+    atoms: Atoms,
 ) -> dict[str, float]:
     """Analyze frequencies from Hessian."""
-    _ = label
-    frequencies = compute_frequencies_from_hessian(hessian, masses)
+    frequencies, _modes = frequencies_from_hessian(hessian, atoms, project_tr=False)
 
     # Drop the nfree translational/rotational modes closest to 0.0 cm^-1 so imaginary TS
     # modes and linear molecules are preserved rather than sliced off by index.
-    nfree = min(_free_tr_dof(len(masses), positions=positions), len(frequencies))
+    nfree = min(_free_tr_dof(len(atoms), positions=atoms.get_positions()), len(frequencies))
     keep_idx = np.sort(np.argsort(np.abs(frequencies))[nfree:])
     vib_freqs = frequencies[keep_idx]
 
@@ -196,21 +225,22 @@ def compare_backend_methods(
     for delta in step_sizes:
         if verbose:
             print(f"\n  Computing FD Hessian with delta={delta} Å...")
-        start = time.time()
+        start = time.perf_counter()
         fd_hessian = compute_finite_difference_hessian(atoms, delta=delta)
-        fd_time = time.time() - start
+        fd_time = time.perf_counter() - start
         fd_results[delta] = {"hessian": fd_hessian, "time": fd_time}
         if verbose:
             print(f"    Time: {fd_time:.3f} s")
 
     # Test Richardson extrapolation
-    if verbose and 0.01 in step_sizes and 0.005 in step_sizes:
-        print("\n  Computing Richardson extrapolation (delta=0.01, delta2=0.005)...")
-        start = time.time()
+    if 0.01 in step_sizes and 0.005 in step_sizes:
+        if verbose:
+            print("\n  Computing Richardson extrapolation (delta=0.01, delta2=0.005)...")
+        start = time.perf_counter()
         H_richardson = HessianCalculator(
             atoms, atoms.calc, delta=0.01, method="central", richardson=True, verbose=0
         ).calculate_numerical_hessian()
-        richardson_time = time.time() - start
+        richardson_time = time.perf_counter() - start
         fd_results["richardson"] = {"hessian": H_richardson, "time": richardson_time}
         if verbose:
             print(f"    Time: {richardson_time:.3f} s")
@@ -222,83 +252,41 @@ def compare_backend_methods(
     if verbose:
         print(f"\n  Using FD(delta={reference_delta}) as reference")
 
-    # Test analytical methods
-    import inspect
+    results: dict[str, dict[str, Any]] = {}
+    method_name = "analytical"
+    if verbose:
+        print(f"\n{method_name}:")
+        print("-" * 80)
 
-    sig = inspect.signature(atoms.calc.get_hessian)
-    params = list(sig.parameters.keys())
-    supports_method_param = "method" in params
-
-    if supports_method_param:
-        # UMA only supports FairChem's Hessian task (method='auto').
-        method_candidates = ["auto"]
-        methods_to_test = [
-            (method_name, symmetrize)
-            for method_name in method_candidates
-            for symmetrize in (True, False)
-        ]
-    else:
-        # MACE-style: no method/symmetrize parameters
-        methods_to_test = [(None, None)]
-
-    results = {}
-    masses = atoms.get_masses()
-
-    for method, symmetrize in methods_to_test:
-        if method is None:
-            method_name = "analytical"
-        else:
-            method_name = f"{method}_sym={symmetrize}"
+    start = time.perf_counter()
+    try:
+        analytical_hessian = atoms.calc.get_hessian(atoms)
+        analytical_time = time.perf_counter() - start
+    except Exception as e:
         if verbose:
-            print(f"\n{method_name}:")
-            print("-" * 80)
+            print(f"  ERROR: {e}")
+        results[method_name] = {"error": str(e)}
+        return results
 
-        # Compute analytical Hessian
-        start = time.time()
-        try:
-            if method is None:
-                analytical_hessian = atoms.calc.get_hessian(atoms)
-            else:
-                analytical_hessian = atoms.calc.get_hessian(
-                    atoms, method=method, symmetrize=symmetrize
-                )
-            analytical_time = time.time() - start
-        except Exception as e:
-            if verbose:
-                print(f"  ERROR: {e}")
-            results[method_name] = {"error": str(e)}
-            continue
-
-        # Compute metrics against best FD reference
-        metrics = compute_metrics(analytical_hessian, reference_hessian, verbose=verbose)
-
-        # Also compute metrics against Richardson if available
-        richardson_metrics = None
-        if "richardson" in fd_results:
-            richardson_metrics = compute_metrics(
-                analytical_hessian, fd_results["richardson"]["hessian"], verbose=False
-            )
-
-        # Analyze frequencies
-        freq_stats = analyze_frequencies(
-            analytical_hessian,
-            masses,
-            method_name,
-            positions=atoms.get_positions(),
-        )
-
-        results[method_name] = {
-            "metrics": metrics,
-            "richardson_metrics": richardson_metrics,
-            "freq_stats": freq_stats,
-            "time": analytical_time,
-            "speedup_vs_fd": fd_results[reference_delta]["time"] / analytical_time,
-        }
-
-        if verbose:
-            print(
-                f"\n  Timing: {analytical_time:.3f} s (speedup vs FD: {results[method_name]['speedup_vs_fd']:.2f}x)"
-            )
+    metrics = compute_metrics(analytical_hessian, reference_hessian, verbose=verbose)
+    richardson_metrics = (
+        compute_metrics(analytical_hessian, fd_results["richardson"]["hessian"], verbose=False)
+        if "richardson" in fd_results
+        else None
+    )
+    freq_stats = analyze_frequencies(analytical_hessian, atoms)
+    speedup = (
+        fd_results[reference_delta]["time"] / analytical_time if analytical_time > 0.0 else 0.0
+    )
+    results[method_name] = {
+        "metrics": metrics,
+        "richardson_metrics": richardson_metrics,
+        "freq_stats": freq_stats,
+        "time": analytical_time,
+        "speedup_vs_fd": speedup,
+    }
+    if verbose:
+        print(f"\n  Timing: {analytical_time:.3f} s (speedup vs FD: {speedup:.2f}x)")
 
     return results
 
@@ -327,7 +315,7 @@ def benchmark_fd_schemes(atoms: Atoms, delta: float = 0.05) -> dict[str, dict[st
     ]
 
     for scheme_name, method, richardson, adaptive in schemes:
-        start_time = time.time()
+        start_time = time.perf_counter()
         try:
             hc = HessianCalculator(
                 atoms,
@@ -336,11 +324,11 @@ def benchmark_fd_schemes(atoms: Atoms, delta: float = 0.05) -> dict[str, dict[st
                 method=method,
                 richardson=richardson,
                 adaptive_delta=adaptive,
-                max_iterations=3 if adaptive else None,
+                max_iterations=3,
                 verbose=0,
             )
             hessian = hc.calculate_numerical_hessian()
-            elapsed = time.time() - start_time
+            elapsed = time.perf_counter() - start_time
             error = np.max(np.abs(hessian - hessian_analytical))
             results[scheme_name] = {
                 "max_error": float(error),
@@ -350,17 +338,17 @@ def benchmark_fd_schemes(atoms: Atoms, delta: float = 0.05) -> dict[str, dict[st
         except Exception as e:
             results[scheme_name] = {
                 "max_error": float("inf"),
-                "time": time.time() - start_time,
+                "time": time.perf_counter() - start_time,
                 "success": False,
                 "error": str(e),
             }
 
     # Energy-based FD
-    start_time = time.time()
+    start_time = time.perf_counter()
     try:
         ebc = EnergyBasedHessianCalculator(atoms, calc, delta=delta, verbose=0)
         hessian_energy = ebc.calculate_energy_hessian()
-        elapsed = time.time() - start_time
+        elapsed = time.perf_counter() - start_time
         error = np.max(np.abs(hessian_energy - hessian_analytical))
         results["Energy-based FD"] = {
             "max_error": float(error),
@@ -370,7 +358,7 @@ def benchmark_fd_schemes(atoms: Atoms, delta: float = 0.05) -> dict[str, dict[st
     except Exception as e:
         results["Energy-based FD"] = {
             "max_error": float("inf"),
-            "time": time.time() - start_time,
+            "time": time.perf_counter() - start_time,
             "success": False,
             "error": str(e),
         }
@@ -382,14 +370,14 @@ def benchmark_adaptive_features(atoms: Atoms, calc, verbose: bool = False) -> di
     """Benchmark adaptive Hessian features."""
     results = {}
 
-    # Autoselect
+    # Autoselect Hessian method
     if verbose:
         print("\nTesting autoselect method...")
-    start_time = time.time()
+    start_time = time.perf_counter()
     try:
         freq_analysis = FrequencyAnalysis(atoms, calc, verbose=0)
-        hessian = freq_analysis.calculate_hessian(method="autoselect")
-        elapsed = time.time() - start_time
+        hessian = freq_analysis.require_hessian(method="autoselect")
+        elapsed = time.perf_counter() - start_time
         symmetry_error = np.max(np.abs(hessian - hessian.T))
         results["autoselect"] = {
             "success": True,
@@ -402,7 +390,6 @@ def benchmark_adaptive_features(atoms: Atoms, calc, verbose: bool = False) -> di
     # Adaptive delta
     if verbose:
         print("\nTesting adaptive delta selection...")
-    start_time = time.time()
     try:
         hc_fixed = HessianCalculator(atoms, calc, delta=0.01, adaptive_delta=False, verbose=0)
         hessian_fixed = hc_fixed.calculate_numerical_hessian()
@@ -568,13 +555,6 @@ def print_recommendations(results_list: list[dict[str, Any]]) -> None:
         print(f"\n★ Best Backend Method: {best_backend_method}")
         print(f"  Average RMS error: {avg_rms:.6f} eV/Å²")
 
-        # Parse method name for recommendation
-        if "_sym=" in best_backend_method:
-            parts = best_backend_method.split("/")[1].split("_sym=")
-            method = parts[0]
-            symmetrize = parts[1] == "True"
-            print(f"\nRecommended default: method='{method}', symmetrize={symmetrize}")
-
 
 # ============================================================================
 # Main benchmark function
@@ -603,9 +583,9 @@ def benchmark_hessian(
     try:
         # Create test molecule
         if molecule == "water":
-            atoms = create_water_molecule()
+            atoms = _create_water_molecule()
         elif molecule == "methane":
-            atoms = create_methane_molecule()
+            atoms = _create_methane_molecule()
         else:
             raise ValueError(f"Unknown molecule: {molecule}")
 
@@ -618,12 +598,7 @@ def benchmark_hessian(
 
         # Backend method comparison (if mode is 'backend' or 'both' and backend is available)
         if mode in ["backend", "both"] and backend:
-            if not get_calculator_for_backend(backend, device=device):
-                result["error"] = f"Backend {backend} not available"
-                return result
-
-            # Set up calculator
-            calc = get_calculator_for_backend(backend, device=device)
+            calc = _get_calculator_for_backend(backend, device=device, needs_hessian=True)
             calc.ensure_loaded()
             atoms.calc = calc
 
@@ -653,16 +628,43 @@ def benchmark_hessian(
 # ============================================================================
 
 
-@setup_example_environment
 def main() -> int:
     """Run the Hessian benchmark."""
-    interface = FAMEXExampleInterface(
-        name="Hessian Benchmark",
-        description="Hessian Method Comparison and Analysis",
-        epilog=create_standard_epilog("hessian_benchmark.py", quick=True),
-    )
+    start_time = time.time()
 
-    parser = interface.create_parser()
+    parser = argparse.ArgumentParser(
+        description="Hessian Method Comparison and Analysis",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python hessian_benchmark.py\n"
+            "  python hessian_benchmark.py --backends uma,aimnet2\n"
+            "  python hessian_benchmark.py --quick\n"
+        ),
+    )
+    parser.add_argument(
+        "--backends",
+        type=str,
+        help="Comma-separated list of backends to test (default: uma if available, else first available ML backend)",
+    )
+    parser.add_argument(
+        "--device",
+        type=normalize_device,
+        default=None,
+        help="Device to use for calculations: cpu, cuda, or cuda:<index> (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--verbose",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="Verbosity level: 0=quiet, 1=normal (default), 2=verbose",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        help="Output file for results (default: hessian_benchmark_results.json)",
+    )
     parser.add_argument(
         "--mode",
         choices=["fd", "backend", "both"],
@@ -681,22 +683,20 @@ def main() -> int:
     )
 
     args = parser.parse_args()
+    setup_famex_logging(verbosity=args.verbose)
+    logger.info("=" * 80)
+    logger.info("FAMEX Hessian Benchmark")
+    logger.info("=" * 80)
 
-    interface.print_header()
-    interface.setup_logging(args.verbose)
-
-    # Backend handling
     requested = [b.strip() for b in args.backends.split(",")] if args.backends else None
-    backend, available_backends = interface.select_backend(
-        requested_backends=requested,
-        preferred_backends=["uma"],
-        verbose=args.verbose,
-    )
+    selected_backends, err = _select_backends(requested, preferred=["uma"], verbose=args.verbose)
+    if requested and not selected_backends:
+        logger.error("\n%s", err or "Requested backend(s) unavailable")
+        return 1
 
-    # Get device info
-    device = interface.get_device_info(args.device)
+    device = args.device
+    logger.info("Using device: %s", device or "auto-detect")
 
-    # Determine molecules to test
     if args.quick:
         molecules = ["water"]
     elif args.molecules:
@@ -704,69 +704,74 @@ def main() -> int:
     else:
         molecules = ["water", "methane"]
 
-    config = {
-        "Backend": backend or "none (FD only)",
-        "Device": device,
+    logger.info("\nConfiguration:")
+    for key, value in {
+        "Backends": ", ".join(selected_backends) if selected_backends else "none (FD only)",
+        "Device": device or "auto-detect",
         "Mode": args.mode,
         "Molecules": ", ".join(molecules),
         "Verbose": args.verbose,
-    }
-    interface.print_configuration(config)
+    }.items():
+        logger.info("  %s: %s", key, value)
 
-    # Run benchmarks
     results_list = []
-    total_tests = len(molecules) * (len(available_backends) if backend else 1)
+    n_fd_runs = len(molecules) if args.mode in ["fd", "both"] else 0
+    n_backend_runs = (
+        len(molecules) * len(selected_backends) if args.mode in ["backend", "both"] else 0
+    )
+    total_tests = n_fd_runs + n_backend_runs
     current_test = 0
 
     try:
-        # FD schemes (no backend needed)
         if args.mode in ["fd", "both"]:
             for molecule in molecules:
                 current_test += 1
                 if args.verbose >= 1:
                     print(f"\n[{current_test}/{total_tests}] Testing FD schemes for {molecule}...")
-                result = benchmark_hessian(
-                    backend=None,
-                    molecule=molecule,
-                    mode="fd",
-                    device=device,
-                    verbose=args.verbose >= 2,
+                results_list.append(
+                    benchmark_hessian(
+                        backend=None,
+                        molecule=molecule,
+                        mode="fd",
+                        device=device,
+                        verbose=args.verbose >= 2,
+                    )
                 )
-                results_list.append(result)
 
-        # Backend methods
-        if args.mode in ["backend", "both"] and backend:
-            for molecule in molecules:
-                current_test += 1
-                if args.verbose >= 1:
-                    print(f"\n[{current_test}/{total_tests}] Testing {backend}/{molecule}...")
-                result = benchmark_hessian(
-                    backend=backend,
-                    molecule=molecule,
-                    mode="backend",
-                    device=device,
-                    verbose=args.verbose >= 2,
-                )
-                results_list.append(result)
+        if args.mode in ["backend", "both"] and selected_backends:
+            for active_backend in selected_backends:
+                for molecule in molecules:
+                    current_test += 1
+                    if args.verbose >= 1:
+                        print(
+                            f"\n[{current_test}/{total_tests}] Testing {active_backend}/{molecule}..."
+                        )
+                    results_list.append(
+                        benchmark_hessian(
+                            backend=active_backend,
+                            molecule=molecule,
+                            mode="backend",
+                            device=device,
+                            verbose=args.verbose >= 2,
+                        )
+                    )
 
-        # Print summaries
         if args.mode in ["fd", "both"]:
             print_fd_scheme_summary(results_list)
         if args.mode in ["backend", "both"]:
             print_backend_method_summary(results_list)
         print_recommendations(results_list)
 
-        # Save results
-        interface.save_results(results_list, args.output or interface.get_default_output_file())
-
-        interface.print_success()
+        atomic_write_json(args.output or "hessian_benchmark_results.json", results_list)
+        logger.info("\nCompleted successfully!")
+        logger.info("Total time: %.1f seconds", time.time() - start_time)
         return 0
 
     except KeyboardInterrupt:
         print("\nInterrupted by user")
         return 1
     except Exception as e:
-        interface.print_error(f"Error: {e}")
+        logger.error("\nError: %s", e)
         import traceback
 
         traceback.print_exc()

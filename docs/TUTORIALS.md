@@ -1,6 +1,6 @@
 # Tutorials
 
-**Defaults:** CLI and `Explorer` use UMA (`uma-s-1p2`, task `omol`). Examples below often pass `--backend aimnet2`, which needs only `torch` for the default checkpoint (`famex[aimnet]` for `aimnet2-2025` / `nse` / `rxn`). Checkpoints and UMA tasks: [User Guide](USER_GUIDE.md#default-models). Target and strategy names: [Core Concepts](USER_GUIDE.md#core-concepts).
+**Defaults:** CLI and `Explorer` use UMA (`uma-s-1p2`, task `omol`). Examples below often pass `--backend aimnet2` (`pip install famex[aimnet]`). Checkpoints and UMA tasks: [User Guide](USER_GUIDE.md#default-models). Target and strategy names: [Core Concepts](USER_GUIDE.md#core-concepts).
 
 ## Basic Optimization
 
@@ -10,7 +10,7 @@
 
 ```bash
 famex minima --strategy local molecule.xyz --fmax 0.05
-# torch only:
+# or with AIMNet2 (pip install famex[aimnet]):
 famex minima --strategy local molecule.xyz --backend aimnet2 --fmax 0.05
 ```
 
@@ -26,13 +26,13 @@ explorer.save_structure(result["optimized_atoms"], "optimized.xyz")
 
 ### From SMILES
 
-Install one embedder, or both. `pysmiles` is the default. Pass SMILES directly to `minima`, `ts`, or `path`; coordinates are built internally before optimization.
+`pysmiles` is installed with `famex` as the default distance-geometry embedder; `--embedder rdkit` uses optional RDKit ETKDGv3; `--embedder mlip` skips distance geometry entirely and embeds directly on the active MLIP potential energy surface via staged graph-restraint homotopy. Pass SMILES directly to `minima`, `ts`, or `path`.
 
 ```bash
-pip install famex[smiles]   # default distance geometry
 pip install famex[rdkit]    # optional ETKDGv3
 famex minima --strategy local "CCO" --backend aimnet2 --fmax 0.05
 famex minima --strategy local "CCO" --embedder rdkit --backend aimnet2 --fmax 0.05
+famex minima --strategy local "CCO" --embedder mlip --backend aimnet2 --fmax 0.05
 ```
 
 ```python
@@ -40,11 +40,13 @@ import famex
 
 geom = famex.smiles_to_atoms("CCO")
 rdkit_geom = famex.smiles_to_atoms("CCO", embedder="rdkit")
-explorer = famex.Explorer.from_smiles("CCO", backend="aimnet2", target="minima", strategy="local")
+explorer = famex.Explorer.from_smiles(
+    "CCO", backend="aimnet2", target="minima", strategy="local", embedder="mlip"
+)
 result = explorer.run(fmax=0.05, steps=1000)
 ```
 
-Embedding only builds a starting guess — always minimize afterward. Limitations and embedder details: [User Guide](USER_GUIDE.md#structure-inputs-file-smiles-pubchem).
+Distance-geometry embedders (`pysmiles`, `rdkit`) only build a starting guess — always minimize afterward. `--embedder mlip` relaxes on the MLIP PES during embedding and can still be tightly polished with `minima:local`. Limitations and embedder details: [User Guide](USER_GUIDE.md#structure-inputs-file-smiles-pubchem).
 
 ### From PubChem
 
@@ -59,7 +61,9 @@ famex minima --strategy local cid:2244 --backend aimnet2 --fmax 0.05
 import famex
 
 geom = famex.Geometry.from_pubchem("aspirin")
-explorer = famex.Explorer.from_pubchem("aspirin", backend="aimnet2", target="minima", strategy="local")
+explorer = famex.Explorer.from_pubchem(
+    "aspirin", backend="aimnet2", target="minima", strategy="local"
+)
 ```
 
 ### Optimizers
@@ -73,22 +77,22 @@ explorer = famex.Explorer.from_pubchem("aspirin", backend="aimnet2", target="min
   - Use when
 * - `default`
   - Auto-select
-  - `lbfgs` for minima/path, `rfo` for TS
+  - `lbfgs` for minima and IRC endpoint polishing, `rfo` for TS (ignored by `path` NEB/CI-NEB/interpolate)
 * - `lbfgs`
   - First-order
-  - Large systems, default for minima
+  - Large systems, default for minima (minima/IRC-only; rejected for TS)
 * - `bfgs`
   - First-order
-  - General purpose
+  - General purpose for minima/IRC (rejected for TS)
 * - `fire`
   - First-order
-  - Fast initial relaxation
+  - Fast initial relaxation (minima/IRC-only; rejected for TS)
 * - `sella`
   - Second-order
-  - Transition states, finite-difference Hessian
+  - Transition states (or minima), finite-difference Hessian
 * - `sella-analytical`
   - Second-order
-  - Transition states when the backend has an analytical Hessian
+  - Transition states (or minima) when the backend has an analytical Hessian
 * - `trust-krylov`
   - Second-order
   - When Hessians are cheap
@@ -100,10 +104,10 @@ explorer = famex.Explorer.from_pubchem("aspirin", backend="aimnet2", target="min
   - Trust-region with exact Hessian
 * - `newton-cg`
   - Second-order
-  - Newton–CG method (minima only)
+  - Newton–CG method (minima/IRC-only; rejected for TS)
 * - `rfo`
   - Second-order
-  - Restricted-step partitioned RFO for TS. The trust radius sets the step length
+  - Restricted-step partitioned RFO for TS (TS-only; rejected for minima/IRC). The trust radius sets the step length
 ```
 
 ### Convergence
@@ -123,6 +127,53 @@ famex minima --strategy local molecule.xyz --fmax 0.01 --steps 2000
 
 ```bash
 famex minima --strategy interpolate reactant.xyz --product product.xyz --npoints 11
+```
+
+### Global Conformer Search (`minima:global`)
+
+Search low-energy conformers with batched MLIP relaxation, symmetry-aware heavy-atom RMSD deduplication, topology/stereo filtering, and Boltzmann weighting:
+
+```bash
+famex minima --strategy global "CCCC" --backend aimnet2 --n-conf 10 --search-mode funnel
+famex minima --strategy global "OCCN" --backend aimnet2 --search-mode basin_hopping --energy-window 0.25
+```
+
+```python
+import famex
+
+explorer = famex.Explorer.from_smiles(
+    "CCCC", backend="aimnet2", target="minima", strategy="global"
+)
+result = explorer.run(n_conf=10, energy_window=0.25, rmsd_tol=0.25)
+lowest = result["optimized_atoms"]
+ensemble = result["conformers"]
+weights = result["boltzmann_weights"]
+```
+
+### Rigid Fragment Docking (`minima:dock`)
+
+Optimize the relative translation and orientation (SE(3)) of two or more rigid covalent fragments directly on the MLIP PES — either for standalone non-covalent complexes or guided by a reaction product:
+
+```bash
+# Non-covalent complex (e.g. water dimer)
+famex minima --strategy dock "O.O" --backend aimnet2 --n-refine 8
+
+# Reaction-guided pre-reactive complex + optional full relaxation
+famex minima --strategy dock "C=CC=C.C=C>>C1CCC=CC1" --backend aimnet2 --relax-docked
+```
+
+```python
+import famex
+
+explorer = famex.Explorer.from_reaction(
+    "C=CC=C.C=C>>C1CCC=CC1",
+    backend="aimnet2",
+    target="minima",
+    strategy="dock",
+    embedder="mlip",
+)
+result = explorer.run(n_refine=8, relax_docked=True)
+docked = result["optimized_atoms"]
 ```
 
 ## Transition State Search
@@ -160,6 +211,9 @@ Omitting `--npoints` and `--steps` uses 15 images and 200 steps, the same defaul
 ```bash
 famex ts --strategy growing_string reactant.xyz --product product.xyz --npoints 20 --step-size 0.1
 famex ts --strategy growing_string reactant.xyz --product product.xyz --require-ts --freq
+
+# End-to-end bimolecular TS directly from reaction SMILES with MLIP embedding and SE(3) docking:
+famex ts --strategy growing_string "C=CC=C.C=C>>C1CCC=CC1" --embedder mlip --dock-mode mlip --backend aimnet2 --require-ts --freq
 ```
 
 See also `examples/growing_string.py`.
@@ -240,9 +294,6 @@ famex path --strategy neb reactant.xyz product.xyz --npoints 11
 
 # IRC from TS
 famex path --strategy irc ts.xyz --direction both
-
-# Model cache
-famex cache info
 ```
 
 Python equivalents are in the sections above. More scripts: [`examples/README.md`](https://github.com/rlaplaza-lab/famex/tree/main/examples).

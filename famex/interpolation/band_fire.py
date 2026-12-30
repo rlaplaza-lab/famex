@@ -8,31 +8,83 @@ strategy or potential modules into coordinate interpolation.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 
-from famex.optimizers.constants import NEB_LOWER_SPRING_RATIO, max_atomic_force
+from famex.constraints.constraints import CONSTRAINT_TANGENT_NORM_FLOOR
+from famex.optimizers.batched_opt import fire_step_batch, validate_fire_params
+from famex.optimizers.constants import (
+    FIRE_DEFAULTS,
+    NEB_LOWER_SPRING_RATIO,
+    ZERO_NORM_TOL,
+    max_atomic_force,
+)
+from famex.utils.validation import require_non_negative_float
 
-FIRE_BAND_DEFAULTS: dict[str, float | int] = {
-    "dt": 0.1,
-    "maxstep": 0.2,
-    "dtmax": 1.0,
-    "nmin": 5,
-    "finc": 1.1,
-    "fdec": 0.5,
-    "astart": 0.1,
-    "fa": 0.99,
-}
+_TANGENT_ZERO_NORM_TOL = 1e-30
 
 
-def normalize_flat_tangent(tangent: np.ndarray, *, eps: float = 1e-10) -> np.ndarray:
-    """Flatten ``tangent`` and return a unit vector, or the flat vector if ``norm <= eps``."""
+def resolve_neb_spring_bounds(
+    k_u: float,
+    k_l: float | None = None,
+    *,
+    upper_name: str = "k_u",
+    lower_name: str = "k_l",
+) -> tuple[float, float]:
+    """Validate and return ``(k_u, k_l)`` for energy-weighted NEB springs."""
+    upper = require_non_negative_float(upper_name, k_u)
+    lower = (
+        NEB_LOWER_SPRING_RATIO * upper
+        if k_l is None
+        else require_non_negative_float(lower_name, k_l)
+    )
+    if lower > upper:
+        raise ValueError(
+            f"Lower spring constant {lower_name}={lower!r} must not exceed {upper_name}={upper!r}"
+        )
+    return upper, lower
+
+
+def normalize_flat_tangent(
+    tangent: np.ndarray, *, eps: float = CONSTRAINT_TANGENT_NORM_FLOOR
+) -> np.ndarray:
+    """Flatten ``tangent`` and return a unit vector, or zeros if ``norm <= eps``."""
     tangent_flat = np.asarray(tangent, dtype=float).ravel()
     norm = float(np.linalg.norm(tangent_flat))
     if norm > eps:
         return cast(np.ndarray, tangent_flat / norm)
-    return tangent_flat
+    return np.zeros_like(tangent_flat)
+
+
+def flatten_band_positions(positions: Sequence[np.ndarray]) -> np.ndarray:
+    """Concatenate interior image coordinate arrays into a 1D float vector."""
+    if not positions:
+        return np.empty(0, dtype=np.float64)
+    return np.concatenate([np.asarray(pos, dtype=np.float64).ravel() for pos in positions])
+
+
+def unflatten_band_positions(
+    flat: np.ndarray,
+    n_images: int,
+    shape: tuple[int, ...],
+) -> list[np.ndarray]:
+    """Split a flat 1D vector back into ``n_images`` arrays of ``shape``."""
+    ncoords = int(np.prod(shape))
+    arr = np.asarray(flat, dtype=np.float64).reshape(-1)
+    expected = n_images * ncoords
+    if arr.size != expected:
+        raise ValueError(
+            f"Expected {expected} coordinates for {n_images} images of shape {shape}, got {arr.size}"
+        )
+    return [arr[idx * ncoords : (idx + 1) * ncoords].reshape(shape) for idx in range(n_images)]
+
+
+def _as_finite_energies(energies: Sequence[float] | np.ndarray) -> np.ndarray:
+    energies_arr = np.asarray(energies, dtype=float)
+    if not np.all(np.isfinite(energies_arr)):
+        raise ValueError("NEB energies must be finite")
+    return energies_arr
 
 
 def energy_weighted_spring_constants(
@@ -40,14 +92,18 @@ def energy_weighted_spring_constants(
     k_u: float,
     k_l: float | None = None,
 ) -> np.ndarray:
-    """ORCA energy-weighted spring constants (length ``nimages - 1``)."""
-    energies_arr = np.asarray(energies, dtype=float)
+    """ORCA energy-weighted spring constants (length ``nimages - 1``).
+
+    Follows ORCA (Ásgeirsson et al., JCTC 2021): ``k_u`` is applied at the
+    barrier top and ``k_l`` in low-energy / flat regions to concentrate images
+    around the transition state.
+    """
+    energies_arr = _as_finite_energies(energies)
     n_springs = len(energies_arr) - 1
     if n_springs < 1:
         return np.array([], dtype=float)
 
-    if k_l is None:
-        k_l = NEB_LOWER_SPRING_RATIO * k_u
+    k_u, k_l = resolve_neb_spring_bounds(k_u, k_l)
 
     e_max = float(np.max(energies_arr))
     e_ref = float(max(energies_arr[0], energies_arr[-1]))
@@ -55,25 +111,21 @@ def energy_weighted_spring_constants(
     e_pair = np.maximum(energies_arr[:-1], energies_arr[1:])
 
     k_values = np.full(n_springs, float(k_l), dtype=float)
-    if denom > 1e-12:
+    if denom > ZERO_NORM_TOL:
         above = e_pair > e_ref
         alpha = (e_max - e_pair[above]) / denom
         k_values[above] = (1.0 - alpha) * k_u + alpha * k_l
     return k_values
 
 
-def improved_tangent(
-    positions: Sequence[np.ndarray],
-    energies: Sequence[float] | np.ndarray,
-    i: int,
+def _tangent_from_springs(
+    spring1: np.ndarray,
+    spring2: np.ndarray,
+    e_im1: float,
+    e_i: float,
+    e_ip1: float,
 ) -> np.ndarray:
-    """Return normalized improved NEB tangent at interior image ``i`` (ASE)."""
-    energies_arr = np.asarray(energies, dtype=float)
-    spring1 = np.asarray(positions[i] - positions[i - 1], dtype=float).ravel()
-    spring2 = np.asarray(positions[i + 1] - positions[i], dtype=float).ravel()
-
-    e_im1, e_i, e_ip1 = energies_arr[i - 1], energies_arr[i], energies_arr[i + 1]
-
+    """Compute normalized improved NEB tangent from adjacent spring displacement vectors."""
     if e_ip1 > e_i > e_im1:
         tangent = spring2.copy()
     elif e_ip1 < e_i < e_im1:
@@ -86,10 +138,37 @@ def improved_tangent(
         else:
             tangent = spring2 * deltavmin + spring1 * deltavmax
 
-    norm = np.linalg.norm(tangent)
-    if norm < 1e-12:
-        return np.zeros_like(tangent)
+    norm = float(np.linalg.norm(tangent))
+    if norm < _TANGENT_ZERO_NORM_TOL:
+        chord = spring1 + spring2
+        chord_norm = float(np.linalg.norm(chord))
+        if chord_norm < ZERO_NORM_TOL:
+            return np.zeros_like(tangent)
+        return cast(np.ndarray, chord / chord_norm)
     return cast(np.ndarray, tangent / norm)
+
+
+def improved_tangent(
+    positions: Sequence[np.ndarray],
+    energies: Sequence[float] | np.ndarray,
+    i: int,
+) -> np.ndarray:
+    """Return normalized improved NEB tangent at interior image ``i`` (ASE)."""
+    energies_arr = _as_finite_energies(energies)
+    nimages = len(positions)
+    if len(energies_arr) != nimages:
+        raise ValueError(f"Expected {nimages} energies to match positions, got {len(energies_arr)}")
+    if i <= 0 or i >= nimages - 1:
+        raise IndexError(f"Interior image index i must satisfy 1 <= i <= {nimages - 2}, got {i}")
+    spring1 = np.asarray(positions[i] - positions[i - 1], dtype=float).ravel()
+    spring2 = np.asarray(positions[i + 1] - positions[i], dtype=float).ravel()
+    return _tangent_from_springs(
+        spring1,
+        spring2,
+        float(energies_arr[i - 1]),
+        float(energies_arr[i]),
+        float(energies_arr[i + 1]),
+    )
 
 
 def compute_neb_forces(
@@ -107,24 +186,27 @@ def compute_neb_forces(
     """
     nimages = len(positions)
     if nimages < 3:
-        msg = "NEB requires at least 3 images"
-        raise ValueError(msg)
+        raise ValueError("NEB requires at least 3 images")
 
-    energies_arr = np.asarray(energies, dtype=float)
+    energies_arr = _as_finite_energies(energies)
+    if len(energies_arr) != nimages:
+        raise ValueError(f"Expected {nimages} energies, got {len(energies_arr)}")
+    if len(true_forces) != nimages:
+        raise ValueError(f"Expected {nimages} force arrays, got {len(true_forces)}")
 
-    if isinstance(k, (float, int)):
-        k_arr = np.full(nimages - 1, float(k), dtype=float)
+    if np.ndim(k) == 0:
+        k_val = require_non_negative_float("k", float(np.asarray(k, dtype=float).item()))
+        k_arr = np.full(nimages - 1, k_val, dtype=float)
     else:
         k_arr = np.asarray(k, dtype=float).reshape(-1)
         if len(k_arr) != nimages - 1:
-            msg = f"Expected {nimages - 1} spring constants, got {len(k_arr)}"
-            raise ValueError(msg)
+            raise ValueError(f"Expected {nimages - 1} spring constants, got {len(k_arr)}")
+        if not np.all(np.isfinite(k_arr)) or np.any(k_arr < 0.0):
+            raise ValueError("NEB spring constants k must be finite and non-negative")
 
     pos_arr = np.asarray(positions, dtype=float)
-    spring_lengths = np.linalg.norm(
-        (pos_arr[1:] - pos_arr[:-1]).reshape(nimages - 1, -1),
-        axis=1,
-    )
+    diffs = (pos_arr[1:] - pos_arr[:-1]).reshape(nimages - 1, -1)
+    spring_lengths = np.linalg.norm(diffs, axis=1)
 
     climbing_image: int | None = None
     if climb:
@@ -137,7 +219,13 @@ def compute_neb_forces(
     for i in range(1, nimages - 1):
         force = np.asarray(true_forces[i], dtype=float)
         force_flat = force.ravel()
-        tangent = improved_tangent(positions, energies_arr, i)
+        tangent = _tangent_from_springs(
+            diffs[i - 1],
+            diffs[i],
+            float(energies_arr[i - 1]),
+            float(energies_arr[i]),
+            float(energies_arr[i + 1]),
+        )
         if tangent_projector is not None:
             tangent = tangent_projector(i, tangent)
         tangential_force = float(np.vdot(force_flat, tangent))
@@ -155,72 +243,115 @@ def compute_neb_forces(
     return neb_forces, climbing_image
 
 
-class _FIREBandStepper:
+class FIREBandStepper:
     """FIRE on concatenated interior-image coordinates (ASE FIRE defaults)."""
 
     def __init__(
         self,
         *,
         ndim: int = 3,
-        dt: float = float(FIRE_BAND_DEFAULTS["dt"]),
-        maxstep: float = float(FIRE_BAND_DEFAULTS["maxstep"]),
-        dtmax: float = float(FIRE_BAND_DEFAULTS["dtmax"]),
-        nmin: int = int(FIRE_BAND_DEFAULTS["nmin"]),
-        finc: float = float(FIRE_BAND_DEFAULTS["finc"]),
-        fdec: float = float(FIRE_BAND_DEFAULTS["fdec"]),
-        astart: float = float(FIRE_BAND_DEFAULTS["astart"]),
-        fa: float = float(FIRE_BAND_DEFAULTS["fa"]),
+        dt: float = float(FIRE_DEFAULTS["dt"]),
+        maxstep: float = float(FIRE_DEFAULTS["maxstep"]),
+        dtmax: float = float(FIRE_DEFAULTS["dtmax"]),
+        dtmin: float = float(FIRE_DEFAULTS["dtmin"]),
+        nmin: int = int(FIRE_DEFAULTS["nmin"]),
+        finc: float = float(FIRE_DEFAULTS["finc"]),
+        fdec: float = float(FIRE_DEFAULTS["fdec"]),
+        astart: float = float(FIRE_DEFAULTS["astart"]),
+        fa: float = float(FIRE_DEFAULTS["fa"]),
     ) -> None:
-        if ndim < 1:
-            raise ValueError(f"ndim must be >= 1, got {ndim}")
+        if isinstance(ndim, bool) or not isinstance(ndim, (int, np.integer)) or int(ndim) < 1:
+            raise ValueError(f"ndim must be >= 1, got {ndim!r}")
         self.ndim = int(ndim)
-        self.dt = dt
-        self.maxstep = maxstep
-        self.dtmax = dtmax
-        self.nmin = nmin
-        self.finc = finc
-        self.fdec = fdec
-        self.astart = astart
-        self.fa = fa
-        self.a = astart
+        (
+            self.dt,
+            self.maxstep,
+            self.dtmax,
+            self.dtmin,
+            self.nmin,
+            self.finc,
+            self.fdec,
+            self.astart,
+            self.fa,
+        ) = validate_fire_params(
+            dt=dt,
+            max_step=maxstep,
+            dtmax=dtmax,
+            dtmin=dtmin,
+            nmin=nmin,
+            finc=finc,
+            fdec=fdec,
+            astart=astart,
+            fa=fa,
+        )
+        self.a = self.astart
         self.nsteps = 0
         self.v: np.ndarray | None = None
 
-    def step(self, positions: np.ndarray, forces: np.ndarray) -> np.ndarray:
-        f = np.asarray(forces, dtype=float).reshape(-1, self.ndim)
-        r = np.asarray(positions, dtype=float).reshape(-1, self.ndim)
-
-        if self.v is None:
-            self.v = np.zeros_like(f)
+    @classmethod
+    def from_kwargs(cls, kwargs: dict[str, Any], *, ndim: int = 3) -> FIREBandStepper:
+        """Pop FIRE keyword arguments from ``kwargs`` and construct a stepper."""
+        has_upper = "Nmin" in kwargs
+        has_lower = "nmin" in kwargs
+        if has_upper and has_lower:
+            upper_val = kwargs.pop("Nmin")
+            lower_val = kwargs.pop("nmin")
+            if upper_val != lower_val:
+                raise ValueError(
+                    f"Conflicting FIRE arguments: Nmin={upper_val!r} and nmin={lower_val!r}"
+                )
+            nmin_val = upper_val
+        elif has_upper:
+            nmin_val = kwargs.pop("Nmin")
         else:
-            vf = float(np.vdot(f, self.v))
-            if vf > 0.0:
-                v_norm = np.sqrt(float(np.vdot(self.v, self.v)))
-                f_norm = np.sqrt(float(np.vdot(f, f)))
-                if f_norm > 1e-16 and v_norm > 1e-16:
-                    self.v = (1.0 - self.a) * self.v + self.a * f / f_norm * v_norm
-                if self.nsteps > self.nmin:
-                    self.dt = min(self.dt * self.finc, self.dtmax)
-                    self.a *= self.fa
-                self.nsteps += 1
-            else:
-                self.v[:] = 0.0
-                self.a = self.astart
-                self.dt *= self.fdec
-                self.nsteps = 0
+            nmin_val = kwargs.pop("nmin", FIRE_DEFAULTS["nmin"])
+        return cls(
+            ndim=ndim,
+            dt=kwargs.pop("dt", FIRE_DEFAULTS["dt"]),
+            maxstep=kwargs.pop("maxstep", FIRE_DEFAULTS["maxstep"]),
+            dtmax=kwargs.pop("dtmax", FIRE_DEFAULTS["dtmax"]),
+            dtmin=kwargs.pop("dtmin", FIRE_DEFAULTS["dtmin"]),
+            nmin=nmin_val,
+            finc=kwargs.pop("finc", FIRE_DEFAULTS["finc"]),
+            fdec=kwargs.pop("fdec", FIRE_DEFAULTS["fdec"]),
+            astart=kwargs.pop("astart", FIRE_DEFAULTS["astart"]),
+            fa=kwargs.pop("fa", FIRE_DEFAULTS["fa"]),
+        )
 
-        self.v = self.v + self.dt * f
-        dr = self.dt * self.v
-        # Cap so the largest single-atom displacement is maxstep (not the
-        # Euclidean norm of the whole band, which shrinks steps as N grows).
-        max_atom = float(np.max(np.linalg.norm(dr, axis=1))) if dr.size > 0 else 0.0
-        if max_atom > self.maxstep:
-            dr = self.maxstep * dr / max_atom
-        return np.asarray((r + dr).ravel(), dtype=np.float64)
+    def step(self, positions: np.ndarray, forces: np.ndarray) -> np.ndarray:
+        f = np.asarray(forces, dtype=float).reshape(1, -1)
+        r = np.asarray(positions, dtype=float).reshape(1, -1)
+        v_init = np.array([self.v is not None], dtype=bool)
+        v_cur = np.zeros_like(f) if self.v is None else self.v.reshape(1, -1).copy()
+        dt_arr = np.array([self.dt], dtype=np.float64)
+        a_arr = np.array([self.a], dtype=np.float64)
+        npos_arr = np.array([self.nsteps], dtype=np.int64)
+        v_next, disp = fire_step_batch(
+            f,
+            v_cur,
+            v_init,
+            dt_arr,
+            a_arr,
+            npos_arr,
+            max_step=self.maxstep,
+            dtmax=self.dtmax,
+            dtmin=self.dtmin,
+            nmin=self.nmin,
+            finc=self.finc,
+            fdec=self.fdec,
+            astart=self.astart,
+            fa=self.fa,
+            atom_ndim=self.ndim,
+        )
+        self.v = v_next.reshape(-1, self.ndim)
+        self.dt = float(dt_arr[0])
+        self.a = float(a_arr[0])
+        self.nsteps = int(npos_arr[0])
+        return np.asarray((r + disp).ravel(), dtype=np.float64)
 
 
 def run_interior_fire_relaxation(
-    fire: _FIREBandStepper,
+    fire: FIREBandStepper,
     *,
     fmax: float,
     max_steps: int,
@@ -231,17 +362,23 @@ def run_interior_fire_relaxation(
     on_converged: Callable[[int, float], None] | None = None,
 ) -> bool:
     """FIRE relaxation of band interior images until force convergence."""
-    took_step = False
-    for step in range(max_steps):
+
+    def _evaluate_forces() -> tuple[np.ndarray, float] | None:
         forces = list(interior_forces())
         if not forces:
-            return False
-
+            return None
         flat_forces = np.concatenate([np.asarray(force, dtype=float).ravel() for force in forces])
         if not np.all(np.isfinite(flat_forces)):
             raise RuntimeError("Non-finite forces encountered during band FIRE relaxation")
-
         max_force = max(max_atomic_force(force) for force in forces)
+        return flat_forces, max_force
+
+    took_step = False
+    for step in range(max_steps):
+        evaluated = _evaluate_forces()
+        if evaluated is None:
+            return False
+        flat_forces, max_force = evaluated
         if max_force < fmax:
             if on_converged is not None:
                 on_converged(step, max_force)
@@ -253,18 +390,13 @@ def run_interior_fire_relaxation(
         if on_iteration is not None:
             on_iteration(step + 1)
 
-    if took_step:
-        forces = list(interior_forces())
-        if forces:
-            flat_forces = np.concatenate(
-                [np.asarray(force, dtype=float).ravel() for force in forces]
-            )
-            if not np.all(np.isfinite(flat_forces)):
-                raise RuntimeError("Non-finite forces encountered during band FIRE relaxation")
-            max_force = max(max_atomic_force(force) for force in forces)
+    if took_step or max_steps <= 0:
+        evaluated = _evaluate_forces()
+        if evaluated is not None:
+            _, max_force = evaluated
             if max_force < fmax:
                 if on_converged is not None:
-                    on_converged(max_steps, max_force)
+                    on_converged(max(max_steps, 0), max_force)
                 return True
 
     return False

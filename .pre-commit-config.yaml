@@ -2,7 +2,7 @@ repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.14.5
     hooks:
-      - id: ruff
+      - id: ruff-check
         args: [--fix]
       - id: ruff-format
 
@@ -10,6 +10,7 @@ repos:
     rev: v1.18.2
     hooks:
       - id: mypy
+        language_version: python3.12
         files: ^famex/
         args: [--config-file=pyproject.toml, --no-incremental]
         additional_dependencies:
@@ -17,9 +18,8 @@ repos:
           - numpy>=2.0.0
           - click>=8.0.0
           - requests>=2.25.0
-          - scipy-stubs>=1.14.0
+          - scipy-stubs>=1.14.0; python_version>='3.12'
           - types-requests
-          - types-tqdm
           - types-psutil
 
   - repo: https://github.com/pre-commit/pre-commit-hooks

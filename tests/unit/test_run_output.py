@@ -4,17 +4,21 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from ase import Atoms
 
 from famex.core.explorer import Explorer
 from famex.io.modes import modes_output_dir
 from famex.io.run_output import (
+    _normalize_stem,
     default_output_name,
     history_output_name,
     select_default_frames,
     write_run_outputs,
 )
 from famex.io.xyz_io import read_xyz_with_metadata
+from famex.utils.path_security import PathSecurityError
+from tests.helpers import h2_atoms
 
 
 def test_default_names_drop_local_and_keep_strategy() -> None:
@@ -46,7 +50,7 @@ def test_history_names_append_tag_to_last_token() -> None:
 
 
 def test_ts_default_is_the_single_saddle_not_the_band() -> None:
-    saddle = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]])
+    saddle = h2_atoms(0.8, axis="z")
     band = [saddle, saddle.copy(), saddle.copy()]
     result = {"optimized_atoms": saddle, "trajectory": band, "search_path": band}
 
@@ -56,8 +60,7 @@ def test_ts_default_is_the_single_saddle_not_the_band() -> None:
 
 
 def test_path_default_is_the_end_to_end_trajectory() -> None:
-    reactant = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.7]])
-    product = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]])
+    reactant, product = h2_atoms(0.7, axis="z"), h2_atoms(1.4, axis="z")
     path = [reactant, product]
     result = {"optimized_atoms": reactant, "trajectory": path}
 
@@ -65,7 +68,7 @@ def test_path_default_is_the_end_to_end_trajectory() -> None:
 
 
 def test_write_run_outputs_places_history_beside_custom_output(tmp_path) -> None:
-    saddle = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]])
+    saddle = h2_atoms(0.8, axis="z")
     saddle.info = {"charge": 0, "spin": 1}
     step = saddle.copy()
     step.info = {"charge": 0, "spin": 1, "step": 0}
@@ -92,15 +95,28 @@ def test_write_run_outputs_places_history_beside_custom_output(tmp_path) -> None
     assert output_result.written_paths[0] == str(custom)
     assert output_result.frame_count == 1
     assert custom.exists()
-    assert (tmp_path / "water.ts.growing_string_trajectory.xyz").exists()
-    assert (tmp_path / "water.ts.growing_string_path.xyz").exists()
-    frames = read_xyz_with_metadata(tmp_path / "water.ts.growing_string_path.xyz", frame="all")
+    assert (tmp_path / "custom_trajectory.xyz").exists()
+    assert (tmp_path / "custom_path.xyz").exists()
+    frames = read_xyz_with_metadata(tmp_path / "custom_path.xyz", frame="all")
     assert isinstance(frames, list)
     assert len(frames) == 2
 
+    # Second run on the same input stem with a different --output does not collide.
+    custom2 = tmp_path / "custom_run2.xyz"
+    write_run_outputs(
+        result,
+        str(tmp_path / "water"),
+        target="ts",
+        strategy="growing_string",
+        output=str(custom2),
+        history=True,
+    )
+    assert (tmp_path / "custom_run2_trajectory.xyz").exists()
+    assert (tmp_path / "custom_trajectory.xyz").exists()
+
 
 def test_write_run_outputs_accepts_path_and_nested_dir(tmp_path) -> None:
-    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    atoms = h2_atoms(axis="z")
     nested = tmp_path / "deep" / "nested" / "out.xyz"
     result = write_run_outputs(
         {"optimized_atoms": atoms},
@@ -114,13 +130,18 @@ def test_write_run_outputs_accepts_path_and_nested_dir(tmp_path) -> None:
 
 
 def test_irc_history_writes_only_branches_that_exist(tmp_path) -> None:
-    ts = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.9]])
+    from famex.io.run_output import validate_run_output_paths
+
+    ts = h2_atoms(0.9, axis="z")
     forward = [ts.copy()]
+    out = tmp_path / "ts.path.irc.xyz"
+    validate_run_output_paths("ts", target="path", strategy="irc", output=out, history=True)
     result = {
         "optimized_atoms": ts,
         "trajectory": [ts, *forward],
         "forward_path": forward,
         "backward_path": [],
+        "optimization_trajectory": [ts.copy(), ts.copy()],
     }
 
     output_result = write_run_outputs(
@@ -128,13 +149,14 @@ def test_irc_history_writes_only_branches_that_exist(tmp_path) -> None:
         "ts",
         target="path",
         strategy="irc",
-        output=str(tmp_path / "ts.path.irc.xyz"),
+        output=str(out),
         history=True,
     )
 
-    assert (tmp_path / "ts.path.irc.xyz").exists()
+    assert out.exists()
     assert (tmp_path / "ts.path.irc_forward.xyz").exists()
     assert not (tmp_path / "ts.path.irc_reverse.xyz").exists()
+    assert not (tmp_path / "ts.path.irc_trajectory.xyz").exists()
     assert len(output_result.written_paths) == 2
     assert output_result.frame_count == 2
 
@@ -159,65 +181,46 @@ def test_record_history_local_minima_keeps_more_than_the_final_structure(
 
 
 def test_path_default_falls_back_to_optimized_when_trajectory_is_none() -> None:
-    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    atoms = h2_atoms(axis="z")
     result = {"optimized_atoms": atoms, "trajectory": None}
     assert select_default_frames(result, "path") == [atoms]
 
 
-def test_write_vibrational_modes_security_validation_and_single_constraint_apply(
-    tmp_path: Path,
-) -> None:
-    import numpy as np
-    import pytest
+def test_write_run_outputs_with_custom_output_and_special_char_input_dir(tmp_path: Path) -> None:
+    atoms = h2_atoms(axis="z")
+    custom_out = tmp_path / "safe_out" / "result.xyz"
+    res = write_run_outputs(
+        {"optimized_atoms": atoms, "optimization_trajectory": [atoms, atoms.copy()]},
+        "/tmp/dir$special/../weird/water",
+        target="minima",
+        strategy="local",
+        output=custom_out,
+        history=True,
+    )
+    assert custom_out.exists()
+    hist_path = custom_out.parent / "result_trajectory.xyz"
+    assert hist_path.exists()
+    assert res.written_paths == [str(custom_out), str(hist_path)]
 
-    from famex.io.modes import write_vibrational_modes
 
-    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
-    valid_modes = np.array([[1.0], [0.0], [0.0], [0.0], [0.0], [0.0]])
-    valid_result = {"frequencies": [500.0], "normal_modes": valid_modes}
+def test_run_output_blocks_traversal_in_public_name_helpers() -> None:
+    with pytest.raises(PathSecurityError, match="Unsafe output stem"):
+        default_output_name("../../etc/passwd", "minima", "local")
+    with pytest.raises(PathSecurityError, match="Unsafe output stem"):
+        history_output_name("../../etc/passwd", "minima", "local", "opt")
+    with pytest.raises(PathSecurityError, match="Unsafe output stem"):
+        _normalize_stem("foo/.")
+    from famex.io.run_output import results_json_path, validate_run_output_paths
 
-    for bad_prefix in ("../evil_", "sub/dir_", "sub\\dir_", "bad\x00_"):
-        with pytest.raises(ValueError, match="Unsafe filename_prefix"):
-            write_vibrational_modes(
-                atoms, valid_result, tmp_path, filename_prefix=bad_prefix, nframes=3
+    for trailing in ("run/", "nested/dir/", "dir\\"):
+        with pytest.raises(PathSecurityError, match="trailing path separator"):
+            results_json_path(trailing)
+        with pytest.raises(PathSecurityError, match="trailing path separator"):
+            validate_run_output_paths(
+                "stem",
+                target="minima",
+                strategy="local",
+                output=trailing,
+                history=False,
+                write_json=True,
             )
-
-    for bad_amp in (float("nan"), float("inf"), -0.1, 0.0):
-        with pytest.raises(ValueError, match="amplitude"):
-            write_vibrational_modes(atoms, valid_result, tmp_path, amplitude=bad_amp, nframes=3)
-
-    bad_mode_vec = valid_modes.copy()
-    bad_mode_vec[0, 0] = np.nan
-    with pytest.raises(ValueError, match="non-finite"):
-        write_vibrational_modes(
-            atoms,
-            {"frequencies": [500.0], "normal_modes": bad_mode_vec},
-            tmp_path,
-            nframes=3,
-        )
-
-    with pytest.raises(ValueError, match="does not match"):
-        write_vibrational_modes(
-            atoms,
-            {"frequencies": [500.0], "normal_modes": np.zeros((0, 1)), "indices": []},
-            tmp_path,
-            nframes=3,
-        )
-
-    from ase.constraints import FixAtoms
-
-    calls = 0
-
-    class _CountingFixAtoms(FixAtoms):
-        def adjust_positions(self, atoms: Atoms, new: np.ndarray) -> None:
-            nonlocal calls
-            calls += 1
-            super().adjust_positions(atoms, new)
-
-        def copy(self) -> _CountingFixAtoms:
-            return self
-
-    constrained = atoms.copy()
-    constrained.set_constraint(_CountingFixAtoms(indices=[0]))
-    write_vibrational_modes(constrained, valid_result, tmp_path / "once", nframes=4)
-    assert calls == 4

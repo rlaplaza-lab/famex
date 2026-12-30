@@ -6,10 +6,10 @@ Equivalent CLI::
     famex path --strategy irc example_files/A_C_A_B_A_C_ts.xyz --direction both
 """
 
+import math
 from pathlib import Path
 
 from ase import Atoms
-from ase.io import read
 
 import famex
 
@@ -20,14 +20,13 @@ OUTPUT = HERE / "irc_path.xyz"
 
 def _stored_energy(atoms: Atoms) -> float:
     energy = atoms.info.get("potential_energy")
-    if not isinstance(energy, int | float):
-        raise SystemExit("IRC frame is missing a potential energy")
+    if isinstance(energy, bool) or not isinstance(energy, int | float) or not math.isfinite(energy):
+        raise SystemExit("IRC frame is missing a finite potential energy")
     return float(energy)
 
 
 def main() -> None:
-    ts = read(TS)
-    explorer = famex.Explorer(atoms=ts, target="path", strategy="irc")
+    explorer = famex.Explorer.from_file(TS, target="path", strategy="irc")
     result = explorer.run(steps=50, step_size=0.1, fmax=0.05, direction="both")
     trajectory = result["trajectory"]
     if not isinstance(trajectory, list) or len(trajectory) <= 2:

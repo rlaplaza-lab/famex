@@ -23,16 +23,16 @@ BENCH_SCRIPT = Path(__file__).resolve().parent / "bh28_minima_optimizer_benchmar
 BENCHMARK_ROOT = REPO_ROOT / "benchmark_runs"
 LOG_ROOT = BENCHMARK_ROOT / "logs" / "bh28_minima_optimizer_parallel"
 
-# backend -> (conda env, optional model-name, results subdirectory)
-BACKEND_SPEC: dict[str, tuple[str, str | None, str]] = {
-    "aimnet2": ("famex-aimnet2", None, "aimnet2"),
-    "uma": ("famex-uma", None, "uma"),
-    "mace": ("famex-mace", None, "mace"),
+# backend -> (conda env, optional model-name)
+BACKEND_SPEC: dict[str, tuple[str, str | None]] = {
+    "aimnet2": ("famex-aimnet2", None),
+    "uma": ("famex-uma", None),
+    "mace": ("famex-mace", None),
 }
 
 
 def run_backend(backend: str, device: str, optimizers: str | None) -> int:
-    env, model, outdir = BACKEND_SPEC[backend]
+    env, model = BACKEND_SPEC[backend]
     LOG_ROOT.mkdir(parents=True, exist_ok=True)
     log_path = LOG_ROOT / f"{backend}.log"
     cmd = [
@@ -65,7 +65,7 @@ def run_backend(backend: str, device: str, optimizers: str | None) -> int:
 
 
 def merge_backend(backend: str) -> int:
-    env, model, _outdir = BACKEND_SPEC[backend]
+    env, model = BACKEND_SPEC[backend]
     cmd = [
         "conda",
         "run",

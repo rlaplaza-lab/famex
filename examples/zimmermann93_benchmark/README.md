@@ -1,6 +1,6 @@
-# Zimmermann-93 Growing-String TS Benchmark
+# Zimmermann-93 Two-Ended TS Benchmark
 
-Two-ended growing-string transition-state search on a subset of the Zimmermann-93 dataset.
+Two-ended growing-string and interpolation (`--strategy interpolate`) transition-state search on a subset of the Zimmermann-93 dataset.
 
 ## Usage
 
@@ -11,13 +11,15 @@ python zimmermann93_benchmark.py
 python zimmermann93_benchmark.py --quick
 python zimmermann93_benchmark.py --quicker
 python zimmermann93_benchmark.py --backends uma,mace
+python zimmermann93_benchmark.py --strategy interpolate --interp idpp --steps 500
 python zimmermann93_benchmark.py --merge-only
 ```
 
-From the repo root, the parallel runner writes `benchmark_runs/{backend}/zimmermann93_benchmark_results.json`, shards under `benchmark_runs/zimmermann93_shards/`, and logs under `benchmark_runs/logs/zimmermann93_parallel/`:
+From the repo root, the parallel runners write under `benchmark_runs/`:
 
 ```bash
 python examples/zimmermann93_benchmark/run_zimmermann93_parallel.py
+python examples/zimmermann93_benchmark/run_zimmermann93_interpolate_parallel.py
 ```
 
 The single-process script still defaults to `benchmark_results/zimmermann93_benchmark_results.json` in the working directory.
@@ -25,12 +27,14 @@ The single-process script still defaults to `benchmark_results/zimmermann93_benc
 ### Command Line Options
 
 - `--backends`: Comma-separated list of backends to test
-- `--quick`: Run on a representative subset of reactions for faster testing
-- `--quicker`: Run a single reaction
-- `--device`: Device to use for calculations ("cpu" or "cuda")
-- `--output-dir`: Directory for results (default: `benchmark_results/`). The canonical file is `zimmermann93_benchmark_results.json`
-- `--merge-only`: Merge per-reaction shards into the canonical results file and exit
-- `--npoints`: Number of nodes on the growing string (default: 11)
+- `--strategy`: Two-ended TS strategy (`growing_string` or `interpolate`; default `growing_string`)
+- `--interp`: Interpolation method when `--strategy interpolate` (`idpp`, `geodesic`, `linear`; default `idpp`)
+- `--fmax`, `--steps`, `--npoints`: Convergence threshold, max steps, and image count (default: `0.01`, `300`, `11`)
+- `--model-name`: Optional checkpoint override (e.g. `uma-s-1p2`)
+- `--quick` / `--quicker` / `--reactions`: Subset or explicit reaction list
+- `--device`: Device to use for calculations (`cpu`, `cuda`, or `cuda:<index>`)
+- `--output-dir`, `--shard-dir`, `--canonical-results`: Output and resume-shard paths
+- `--shards-only`, `--merge-only`, `--skip-existing` / `--no-skip-existing`: Shard resume and merge controls
 
 ## Dataset
 

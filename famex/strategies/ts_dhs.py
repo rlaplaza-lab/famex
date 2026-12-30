@@ -7,59 +7,56 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from famex.constraints import linear_frozen_mask
+from famex.constraints import (
+    apply_holonomic_force_constraints,
+    linear_frozen_mask,
+    project_holonomic_perpendicular_force,
+)
+from famex.constraints.constraints import CONSTRAINT_HOLONOMIC_MAX_SWEEPS
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import (
+    DEFAULT_DHS_CONSTRAIN_STEPS,
     DEFAULT_DHS_DIST_TOL,
     DEFAULT_DHS_LARGE_STEP,
     DEFAULT_DHS_SMALL_STEP,
     DEFAULT_DHS_SWITCH_THRESH,
+    DEFAULT_DHS_TRUST_RADIUS,
     DEFAULT_FMAX,
     DEFAULT_STRATEGY_STEPS,
-    DEFAULT_TS_REFINEMENT_STEPS,
+    ZERO_NORM_TOL,
+    max_atomic_force,
 )
-from famex.optimizers.messages import max_atomic_force
 from famex.strategies.helpers import (
     copy_labeled_frame,
-    refine_ts_guess_workflow,
+    prepare_ts_run,
+    profiler_section,
+    run_ts_refinement,
 )
-from famex.strategies.kwargs_policy import DHS_RUN_KEYS, take_allowed_kwargs
-from famex.strategies.neb_optimizer import apply_holonomic_force_constraints
-from famex.strategies.ts import LocalTSStrategy
-from famex.strategies.utils import StrategyUtils
+from famex.strategies.kwargs_policy import DHS_RUN_KEYS
 from famex.utils.logging import get_famex_logger
+from famex.utils.validation import (
+    require_int_at_least,
+    require_non_negative_float,
+    require_positive_float,
+    resolve_optional_param,
+)
 
 logger = get_famex_logger(__name__)
+
+_DHS_MAX_BACKTRACKS = 8
+_DHS_TARGET_DIST_FLOOR = 1e-8
+_DHS_INIT_STEP_SCALE = 0.1
+_DHS_STEP_GROWTH_FACTOR = 1.5
+_DHS_SPHERE_REL_TOL = 1e-10
+_DHS_MIN_TRIAL_STEP = 1e-7
+_DHS_ENERGY_TOL = 1e-12
 
 
 def _euclidean_distance(a: Atoms, b: Atoms) -> float:
     return float(np.linalg.norm(a.positions - b.positions))
-
-
-def _project_orthogonal_to_vector(force: np.ndarray, vector: np.ndarray) -> np.ndarray:
-    vec = vector.ravel()
-    norm = float(np.linalg.norm(vec))
-    if norm < 1e-12:
-        return np.asarray(force, dtype=float).copy()
-    unit = vec / norm
-    f = np.asarray(force, dtype=float).ravel()
-    return np.asarray((f - float(np.dot(f, unit)) * unit).reshape(force.shape), dtype=np.float64)
-
-
-def _constrained_tangential_force(
-    atoms: Atoms,
-    forces: np.ndarray,
-    radial_vec: np.ndarray,
-) -> np.ndarray:
-    active_forces = np.asarray(forces, dtype=float).copy()
-    active_radial = np.asarray(radial_vec, dtype=float).copy()
-    apply_holonomic_force_constraints(atoms, active_forces)
-    apply_holonomic_force_constraints(atoms, active_radial)
-    tangential = _project_orthogonal_to_vector(active_forces, active_radial)
-    apply_holonomic_force_constraints(atoms, tangential)
-    return tangential
 
 
 def _distance_constrained_minimize_with_steps(
@@ -67,110 +64,98 @@ def _distance_constrained_minimize_with_steps(
     pivot: Atoms,
     *,
     fmax: float = DEFAULT_FMAX,
-    max_steps: int = 50,
-    trust_radius: float = 0.1,
-) -> tuple[bool, int]:
-    """Minimize ``atoms`` at fixed Euclidean distance from ``pivot``, returning ``(ok, steps)``."""
-    if trust_radius <= 0:
-        msg = f"trust_radius must be positive, got {trust_radius}"
-        raise ValueError(msg)
-
+    max_steps: int = DEFAULT_DHS_CONSTRAIN_STEPS,
+    trust_radius: float = DEFAULT_DHS_TRUST_RADIUS,
+) -> tuple[bool, int, float, np.ndarray]:
+    """Minimize ``atoms`` at fixed Euclidean distance from ``pivot``, returning ``(ok, steps, E, F)``."""
     target_dist = _euclidean_distance(atoms, pivot)
-    if target_dist < 1e-8:
-        return True, 0
+    forces = np.asarray(atoms.get_forces(), dtype=float)
+    energy = float(atoms.get_potential_energy())
+    if target_dist < _DHS_TARGET_DIST_FLOOR:
+        return True, 0, energy, forces
 
     pivot_pos = pivot.positions.copy()
     frozen_mask = linear_frozen_mask(atoms)
-    step_scale = 0.1
-    min_step_scale = 1e-6
-    max_backtracks = 8
+    step_scale = _DHS_INIT_STEP_SCALE
     micro_steps = 0
 
-    forces = np.asarray(atoms.get_forces(), dtype=float)
-    energy = float(atoms.get_potential_energy())
-
     for _ in range(max_steps):
-        tangential = _constrained_tangential_force(atoms, forces, atoms.positions - pivot_pos)
+        if not (np.isfinite(energy) and bool(np.all(np.isfinite(forces)))):
+            return False, micro_steps, energy, forces
+        tangential = project_holonomic_perpendicular_force(
+            atoms, forces, atoms.positions - pivot_pos
+        )
         if max_atomic_force(tangential) < fmax:
-            return True, micro_steps
+            return True, micro_steps, energy, forces
 
         tangential_norm = float(np.linalg.norm(tangential))
-        if tangential_norm < 1e-12:
-            return True, micro_steps
+        if tangential_norm < ZERO_NORM_TOL:
+            return True, micro_steps, energy, forces
 
         base_pos = atoms.positions.copy()
         accepted = False
-        trial_scale = step_scale
+        trial_scale = min(step_scale, trust_radius / tangential_norm)
+        radial_frozen = np.where(frozen_mask, base_pos - pivot_pos, 0.0)
+        frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
+        rem_sq = target_dist * target_dist - frozen_sq
+        if rem_sq < -ZERO_NORM_TOL:
+            raise ValueError(
+                f"Frozen atoms already exceed target distance {target_dist:.4f} Å "
+                f"(frozen_norm={float(np.sqrt(frozen_sq)):.4f} Å)"
+            )
+        target_free_norm = float(np.sqrt(max(0.0, rem_sq)))
 
-        for _bt in range(max_backtracks):
+        for _bt in range(_DHS_MAX_BACKTRACKS):
             step = trial_scale * tangential
-            step_norm = float(np.linalg.norm(step))
-            if step_norm > trust_radius:
-                step = step * (trust_radius / step_norm)
 
             atoms.set_positions(base_pos + step)
-            for _proj_iter in range(8):
+            projected_ok = False
+            sphere_tol = _DHS_SPHERE_REL_TOL * max(1.0, target_dist)
+            for _proj_iter in range(CONSTRAINT_HOLONOMIC_MAX_SWEEPS):
                 radial = atoms.positions - pivot_pos
-                radial_frozen = np.where(frozen_mask, radial, 0.0)
                 radial_free = np.where(frozen_mask, 0.0, radial)
-                frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
                 free_norm = float(np.linalg.norm(radial_free))
-                if free_norm <= 1e-12:
+                if free_norm <= ZERO_NORM_TOL:
+                    projected_ok = (
+                        abs(_euclidean_distance(atoms, pivot) - target_dist) <= sphere_tol
+                    )
                     break
-                target_free_dist = float(np.sqrt(max(0.0, target_dist * target_dist - frozen_sq)))
                 projected_pos = (
-                    pivot_pos + radial_frozen + radial_free * (target_free_dist / free_norm)
+                    pivot_pos + radial_frozen + radial_free * (target_free_norm / free_norm)
                 )
                 atoms.set_positions(projected_pos)
-                if abs(_euclidean_distance(atoms, pivot) - target_dist) <= 1e-10 * max(
-                    1.0, target_dist
-                ):
+                if abs(_euclidean_distance(atoms, pivot) - target_dist) <= sphere_tol:
+                    projected_ok = True
                     break
+
+            if not projected_ok:
+                trial_scale *= 0.5
+                if trial_scale * tangential_norm < _DHS_MIN_TRIAL_STEP:
+                    break
+                continue
 
             trial_forces = np.asarray(atoms.get_forces(), dtype=float)
             trial_energy = float(atoms.get_potential_energy())
-
             if (
                 np.isfinite(trial_energy)
                 and np.all(np.isfinite(trial_forces))
-                and trial_energy <= energy + 1e-12
+                and trial_energy <= energy + _DHS_ENERGY_TOL
             ):
-                energy = trial_energy
-                forces = trial_forces
-                step_scale = min(1.0, trial_scale * 1.5)
+                energy, forces = trial_energy, trial_forces
+                step_scale = min(1.0, trial_scale * _DHS_STEP_GROWTH_FACTOR)
                 accepted = True
                 micro_steps += 1
                 break
-
             trial_scale *= 0.5
-            if trial_scale < min_step_scale:
+            if trial_scale * tangential_norm < _DHS_MIN_TRIAL_STEP:
                 break
 
         if not accepted:
             atoms.set_positions(base_pos)
-            return False, micro_steps
+            return False, micro_steps, energy, forces
 
-    tangential = _constrained_tangential_force(atoms, forces, atoms.positions - pivot_pos)
-    return max_atomic_force(tangential) < fmax, micro_steps
-
-
-def distance_constrained_minimize(
-    atoms: Atoms,
-    pivot: Atoms,
-    *,
-    fmax: float = DEFAULT_FMAX,
-    max_steps: int = 50,
-    trust_radius: float = 0.1,
-) -> bool:
-    """Minimize ``atoms`` at fixed Euclidean distance from ``pivot``."""
-    converged, _steps = _distance_constrained_minimize_with_steps(
-        atoms,
-        pivot,
-        fmax=fmax,
-        max_steps=max_steps,
-        trust_radius=trust_radius,
-    )
-    return converged
+    tangential = project_holonomic_perpendicular_force(atoms, forces, atoms.positions - pivot_pos)
+    return max_atomic_force(tangential) < fmax, micro_steps, energy, forces
 
 
 class MultiStructureTSDHSStrategy(BaseStrategy):
@@ -185,12 +170,6 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         requires_multiple_structures=True,
     )
 
-    @staticmethod
-    def _pair_energies(left: Atoms, right: Atoms) -> tuple[float, float]:
-        """Evaluate both bracket energies without computing forces."""
-        energies = PathManager.path_energies([left, right], image_label="dhs")
-        return float(energies[0]), float(energies[1])
-
     def run(
         self,
         atoms_list: list[Atoms],
@@ -199,165 +178,151 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         validate_ts: bool = False,
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
+        require_ts: bool | None = None,
         dist_tol: float = DEFAULT_DHS_DIST_TOL,
         large_step: float = DEFAULT_DHS_LARGE_STEP,
         small_step: float = DEFAULT_DHS_SMALL_STEP,
         switch_thresh: float = DEFAULT_DHS_SWITCH_THRESH,
-        constrain_fmax: float = DEFAULT_FMAX,
-        constrain_steps: int = 50,
-        trust_radius: float = 0.1,
+        constrain_fmax: float | None = None,
+        constrain_steps: int = DEFAULT_DHS_CONSTRAIN_STEPS,
+        trust_radius: float = DEFAULT_DHS_TRUST_RADIUS,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        self.validate_inputs(atoms_list)
         if len(atoms_list) != 2:
-            msg = f"DHS requires exactly 2 structures, got {len(atoms_list)}"
-            raise ValueError(msg)
-        if large_step <= 0 or small_step <= 0:
-            msg = f"DHS step sizes must be positive, got large_step={large_step}, small_step={small_step}"
-            raise ValueError(msg)
-        if trust_radius <= 0:
-            msg = f"trust_radius must be positive, got {trust_radius}"
-            raise ValueError(msg)
-        if dist_tol < 0:
-            msg = f"dist_tol must be non-negative, got {dist_tol}"
-            raise ValueError(msg)
-
-        explorer_obj: Any = self.explorer
-        left, right = PathManager.prepare_constrained_endpoints(explorer_obj, atoms_list)
-        if explorer_obj is not None:
-            PathManager.attach_calculators(explorer_obj, [left, right])
-            StrategyUtils.ensure_charge_spin_info(left)
-            StrategyUtils.ensure_charge_spin_info(right)
-
-        run_extra = take_allowed_kwargs(kwargs, DHS_RUN_KEYS, context="ts:dhs")
-
-        logger.info(
-            "DHS start: dist=%.4f Å",
-            _euclidean_distance(left, right),
+            self.validate_inputs(atoms_list)
+            raise ValueError(f"DHS requires exactly 2 structures, got {len(atoms_list)}")
+        constrain_steps = require_int_at_least("constrain_steps", constrain_steps, 0)
+        large_step = require_positive_float("large_step", large_step)
+        small_step = require_positive_float("small_step", small_step)
+        switch_thresh = require_non_negative_float("switch_thresh", switch_thresh)
+        trust_radius = require_positive_float("trust_radius", trust_radius)
+        dist_tol = require_non_negative_float("dist_tol", dist_tol)
+        setup = prepare_ts_run(
+            self,
+            atoms_list,
+            fmax=fmax,
+            steps=steps,
+            kwargs=kwargs,
+            allowed_keys=DHS_RUN_KEYS,
+            context="ts:dhs",
+        )
+        constrain_fmax_val = resolve_optional_param(
+            constrain_fmax, setup.fmax, require_positive_float, "constrain_fmax"
+        )
+        max_macro = resolve_optional_param(
+            setup.run_extra.get("max_macro_steps"),
+            setup.steps,
+            require_int_at_least,
+            "max_macro_steps",
         )
 
-        max_macro = int(run_extra.get("max_macro_steps", steps))
-        record_history = bool(run_extra.get("record_history", False))
-        converged_bracket = False
+        left, right = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
+        if self.explorer is not None:
+            PathManager.attach_calculators(self.explorer, [left, right])
+        if self.profiler is not None:
+            wrap_calculator_with_profiler(left, self.profiler)
+            wrap_calculator_with_profiler(right, self.profiler)
+
+        init_dist = _euclidean_distance(left, right)
+        logger.info("DHS start: dist=%.4f Å", init_dist)
+        record_history = setup.record_history
+        converged_bracket = init_dist <= dist_tol
         search_path: list[Atoms] = []
 
         def _record_bracket(iteration: int) -> None:
-            if not record_history:
-                return
-            search_path.append(copy_labeled_frame(left, iteration=iteration, image=0))
-            search_path.append(copy_labeled_frame(right, iteration=iteration, image=1))
+            if record_history:
+                search_path.append(copy_labeled_frame(left, iteration=iteration, image=0))
+                search_path.append(copy_labeled_frame(right, iteration=iteration, image=1))
 
+        if self.profiler is not None:
+            self.profiler.snapshot_memory()
         _record_bracket(0)
-        left_energy, right_energy = self._pair_energies(left, right)
+        energies = PathManager.path_energies([left, right], image_label="dhs")
+        left_energy, right_energy = float(energies[0]), float(energies[1])
+        if not (np.isfinite(left_energy) and np.isfinite(right_energy)):
+            raise RuntimeError(
+                f"DHS initial bracket returned non-finite energies: ({left_energy}, {right_energy})"
+            )
         dhs_steps = 0
 
-        for macro in range(max_macro):
-            dist = _euclidean_distance(left, right)
-            if dist <= dist_tol:
-                converged_bracket = True
-                logger.info("DHS converged at distance %.4f Å", dist)
-                break
+        with profiler_section(self.profiler, "dhs_bracket"):
+            for macro in range(max_macro):
+                dist = _euclidean_distance(left, right)
+                if dist <= dist_tol:
+                    converged_bracket = True
+                    logger.info("DHS converged at distance %.4f Å", dist)
+                    break
 
-            step_size = large_step if dist > switch_thresh else small_step
-            move_left = left_energy <= right_energy
-            moving, pivot = (left, right) if move_left else (right, left)
+                step_size = large_step if dist > switch_thresh else small_step
+                move_left = left_energy <= right_energy
+                moving, pivot = (left, right) if move_left else (right, left)
 
-            direction = (pivot.positions - moving.positions).copy()
-            apply_holonomic_force_constraints(moving, direction)
-            direction_norm = float(np.linalg.norm(direction))
-            if direction_norm < 1e-12:
-                converged_bracket = dist <= dist_tol
-                break
-            actual_step = min(step_size, 0.5 * direction_norm)
-            moving.set_positions(moving.positions + direction * (actual_step / direction_norm))
+                direction = (pivot.positions - moving.positions).copy()
+                apply_holonomic_force_constraints(moving, direction)
+                direction_norm = float(np.linalg.norm(direction))
+                if direction_norm < ZERO_NORM_TOL:
+                    break
+                actual_step = min(step_size, 0.5 * direction_norm)
+                pre_macro_pos = moving.positions.copy()
+                moving.set_positions(moving.positions + direction * (actual_step / direction_norm))
 
-            constrained_ok, micro_steps = _distance_constrained_minimize_with_steps(
-                moving,
-                pivot,
-                fmax=constrain_fmax,
-                max_steps=constrain_steps,
-                trust_radius=min(actual_step, trust_radius),
-            )
-            dhs_steps += 1 + micro_steps
-            updated_forces = np.asarray(moving.get_forces(), dtype=float)
-            updated_energy = float(moving.get_potential_energy())
-            forces_finite = np.isfinite(updated_energy) and bool(
-                np.all(np.isfinite(updated_forces))
-            )
-            if move_left:
-                left_energy = updated_energy
-            else:
-                right_energy = updated_energy
-
-            dist_after = _euclidean_distance(left, right)
-            if not forces_finite:
-                logger.warning(
-                    "DHS encountered non-finite energy/forces at macro step %d; "
-                    "stopping bracket search",
-                    macro + 1,
+                constrained_ok, micro_steps, updated_energy, updated_forces = (
+                    _distance_constrained_minimize_with_steps(
+                        moving,
+                        pivot,
+                        fmax=constrain_fmax_val,
+                        max_steps=constrain_steps,
+                        trust_radius=min(actual_step, trust_radius),
+                    )
                 )
-                converged_bracket = False
-                break
-            if not constrained_ok:
-                if dist_after >= dist - 1e-12:
+                step_inc = 1 + micro_steps
+                dhs_steps += step_inc
+                if self.profiler is not None:
+                    self.profiler.increment_call("optimizer_steps", step_inc)
+                if not (np.isfinite(updated_energy) and bool(np.all(np.isfinite(updated_forces)))):
+                    moving.set_positions(pre_macro_pos)
                     logger.warning(
-                        "DHS constrained minimization stalled without reducing distance at "
-                        "macro step %d; stopping bracket search",
+                        "DHS encountered non-finite energy/forces at macro step %d; stopping",
                         macro + 1,
                     )
                     converged_bracket = False
                     break
-                logger.debug(
-                    "DHS constrained minimization reached step limit at macro step %d "
-                    "(dist %.4f -> %.4f Å); continuing bracket search",
-                    macro + 1,
-                    dist,
-                    dist_after,
-                )
-            _record_bracket(macro + 1)
-            logger.info(
-                "DHS macro %d: dist=%.4f Å",
-                macro + 1,
-                dist_after,
-            )
-            if dist_after <= dist_tol:
-                converged_bracket = True
-                logger.info("DHS converged at distance %.4f Å", dist_after)
-                break
+                dist_after = _euclidean_distance(left, right)
+                if dist_after >= dist - ZERO_NORM_TOL:
+                    if dist_after > dist:
+                        moving.set_positions(pre_macro_pos)
+                    logger.warning(
+                        "DHS bracket stalled at macro step %d (constrained_ok=%s); stopping",
+                        macro + 1,
+                        constrained_ok,
+                    )
+                    converged_bracket = False
+                    break
+                if move_left:
+                    left_energy = updated_energy
+                else:
+                    right_energy = updated_energy
+                _record_bracket(macro + 1)
+                logger.info("DHS macro %d: dist=%.4f Å", macro + 1, dist_after)
+                if dist_after <= dist_tol:
+                    converged_bracket = True
+                    logger.info("DHS converged at distance %.4f Å", dist_after)
+                    break
 
         ts_guess = left if left_energy >= right_energy else right
-        local_optimizer_name = str(run_extra.get("local_optimizer_name", "rfo"))
-        refinement_steps = int(run_extra.get("ts_refinement_steps", DEFAULT_TS_REFINEMENT_STEPS))
-        ts_run_kwargs: dict[str, Any] = {
-            k: v
-            for k, v in run_extra.items()
-            if k
-            not in {
-                "local_optimizer_name",
-                "max_macro_steps",
-                "ts_refinement_steps",
-                "record_history",
-            }
-        }
-        if cleanup_frequencies is not None:
-            ts_run_kwargs["cleanup_frequencies"] = cleanup_frequencies
-
-        return refine_ts_guess_workflow(
+        return run_ts_refinement(
             self,
+            setup,
             ts_guess,
-            fmax=fmax,
-            steps=refinement_steps,
-            local_optimizer_name=local_optimizer_name,
             calculate_frequencies=calculate_frequencies,
             validate_ts=validate_ts,
-            ts_run_kwargs=ts_run_kwargs,
+            cleanup_frequencies=cleanup_frequencies,
+            require_ts=require_ts,
             prepare_result_kwargs={
                 "dhs_distance": _euclidean_distance(left, right),
                 "dhs_converged": converged_bracket,
             },
-            record_history=record_history,
-            search_path=search_path if record_history and search_path else None,
-            ts_strategy_cls=LocalTSStrategy,
+            search_path=search_path,
             initial_steps_taken=dhs_steps,
         )
 

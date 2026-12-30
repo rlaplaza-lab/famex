@@ -13,12 +13,12 @@ Valid TS (``ts_success``):
     not affect success.
 """
 
+import argparse
 import json
 import logging
 import os
 import sys
 import time
-import warnings
 from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
@@ -28,18 +28,49 @@ from ase import Atoms
 from ase.io import read
 
 from famex import Explorer
-from famex.backends.availability import filter_available_backends as filter_backends
-from famex.example_utils import (
-    FAMEXExampleInterface,
-    create_standard_epilog,
-    release_cuda_memory,
-    setup_example_environment,
-)
+from famex.backends.availability import filter_available_backends, get_available_ml_backends
+from famex.backends.cache import clear_all_caches
+from famex.core.file_io import atomic_write_json
 from famex.optimizers.constants import max_atomic_force
+from famex.utils.device import normalize_device, release_cuda_cache
 from famex.utils.kabsch import kabsch_rmsd
+from famex.utils.logging import setup_famex_logging
 
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
+
+def split_backend_spec(spec: str, fallback_model: str | None = None) -> tuple[str, str | None]:
+    backend, _, model = spec.strip().partition(":")
+    return backend.strip(), model.strip() or fallback_model
+
+
+def release_cuda_memory() -> None:
+    """Drop cached calculators and return free blocks to the CUDA allocator."""
+    clear_all_caches()
+    try:
+        import torch
+
+        if torch.cuda.is_available() and hasattr(torch, "_dynamo"):
+            torch._dynamo.reset()
+    except ImportError:
+        pass
+    release_cuda_cache(run_gc=True)
+
+
+def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[list[str], str | None]:
+    available = get_available_ml_backends()
+    if not available:
+        return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
+    if not requested:
+        return available, None
+    filtered = [
+        s.strip()
+        for s in requested
+        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+    ]
+    return (
+        (filtered, None)
+        if filtered
+        else ([], f"Requested backend(s) {requested} unavailable. Installed: {available}.")
+    )
 
 
 # Quiet noisy backends
@@ -133,46 +164,18 @@ class Maiti30Benchmark:
 
     @staticmethod
     def _to_serializable(obj: object) -> object:
-        """Convert numpy / ASE objects into JSON-safe types."""
-        try:
-            from ase import Atoms as _Atoms
-
-            if isinstance(obj, _Atoms):
-                return {
-                    "formula": obj.get_chemical_formula(),
-                    "positions": obj.get_positions().tolist(),
-                    "symbols": obj.get_chemical_symbols(),
-                }
-        except Exception:
-            pass
-
-        if hasattr(obj, "get_positions") and callable(obj.get_positions):
-            try:
-                pos = obj.get_positions()
-                return {"positions": np.array(pos).tolist()}
-            except Exception:
-                pass
-
-        if isinstance(obj, complex):
+        """Convert ASE Atoms and complex values inside nested containers before JSON write."""
+        if isinstance(obj, Atoms):
+            return {
+                "formula": obj.get_chemical_formula(),
+                "positions": obj.get_positions().tolist(),
+                "symbols": obj.get_chemical_symbols(),
+            }
+        if isinstance(obj, complex | np.complexfloating):
             return {"real": float(obj.real), "imag": float(obj.imag), "_type": "complex"}
-        if isinstance(obj, np.complexfloating):
-            return {"real": float(obj.real), "imag": float(obj.imag), "_type": "complex"}
-        if isinstance(obj, np.ndarray):
-            return [Maiti30Benchmark._to_serializable(item) for item in obj.tolist()]
-        if isinstance(obj, np.integer | np.floating):
-            return float(obj)
-        try:
-            if isinstance(obj, np.bool_):
-                return bool(obj)
-        except Exception:
-            pass
-        if obj is None:
-            return None
         if isinstance(obj, dict):
             return {k: Maiti30Benchmark._to_serializable(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [Maiti30Benchmark._to_serializable(i) for i in obj]
-        if isinstance(obj, tuple):
+        if isinstance(obj, list | tuple):
             return [Maiti30Benchmark._to_serializable(i) for i in obj]
         return obj
 
@@ -199,11 +202,7 @@ class Maiti30Benchmark:
     def _iter_shard_files(self, result_key: str):
         """Yield shard JSON paths for a result key (flat or nested layouts)."""
         safe_key = result_key.replace(":", "_")
-        candidates = [
-            self.shard_dir,
-            self.shard_dir / safe_key,
-            self.shard_dir / result_key.split(":")[0],
-        ]
+        candidates = [self.shard_dir, self.shard_dir / safe_key]
         seen: set[Path] = set()
         for directory in candidates:
             if not directory.is_dir():
@@ -245,13 +244,14 @@ class Maiti30Benchmark:
     def save_shard(self, result_key: str, reaction: str, reaction_data: dict) -> Path:
         """Write one reaction result to a shard file for crash-safe resume."""
         path = self._shard_path(result_key, reaction)
-        payload = {
-            "reaction": reaction,
-            "result_key": result_key,
-            "result": self._to_serializable(reaction_data),
-        }
-        with open(path, "w") as f:
-            json.dump(payload, f, indent=2)
+        atomic_write_json(
+            path,
+            {
+                "reaction": reaction,
+                "result_key": result_key,
+                "result": self._to_serializable(reaction_data),
+            },
+        )
         return path
 
     def load_structure(self, filename: str, reaction_name: str | None = None) -> Atoms:
@@ -277,24 +277,6 @@ class Maiti30Benchmark:
         ts_file = f"{reaction_name}_ts.xyz"
         return self.load_structure(ts_file, reaction_name)
 
-    def get_available_backends(self) -> list[str]:
-        """Get list of available ML backends (excluding mock)."""
-        # Use the centralized backend availability system
-        from famex.backends.availability import get_available_ml_backends
-
-        return get_available_ml_backends()
-
-    def filter_available_backends(
-        self,
-        requested_backends: list[str],
-        verbose: bool = False,
-    ) -> list[str]:
-        """Filter requested backends to only available ones."""
-        return filter_backends(requested_backends, verbose=verbose)
-
-    def print_backend_summary(self, backends: list[str], title: str = "Available Backends") -> None:
-        """Print a formatted summary of backends."""
-
     def run_benchmark(
         self,
         backends: list[str],
@@ -302,7 +284,6 @@ class Maiti30Benchmark:
         npoints: int = 11,
         fmax: float = 0.01,
         steps: int = 300,
-        verbose: bool = False,
         device: str | None = None,
         model_name: str | None = None,
         skip_existing: bool = True,
@@ -314,15 +295,13 @@ class Maiti30Benchmark:
         total_tests = len(backends) * len(reactions)
         current_test = 0
 
-        for backend in backends:
-            per_backend_model = None
-            if backend_models and backend in backend_models:
-                per_backend_model = backend_models[backend]
-            elif model_name:
-                per_backend_model = model_name
-            # Support backend:model shorthand in the backends list
-            if ":" in backend and per_backend_model is None:
-                backend, per_backend_model = backend.split(":", 1)
+        for backend_spec in backends:
+            backend, inline_model = split_backend_spec(backend_spec)
+            per_backend_model = (
+                inline_model
+                or (backend_models.get(backend) if backend_models else None)
+                or model_name
+            )
 
             result_key = self._result_key(backend, per_backend_model)
             existing = {}
@@ -374,8 +353,6 @@ class Maiti30Benchmark:
                                     break
                                 except (json.JSONDecodeError, OSError):
                                     continue
-                        else:
-                            pass
                         if reaction in backend_results:
                             continue
 
@@ -434,16 +411,9 @@ class Maiti30Benchmark:
                         opt_time = time.perf_counter() - opt_start
                         reaction_data["timings"]["optimization"] = opt_time
 
-                        # Handle TS result from Explorer.run() method
-                        # The run() method returns a dictionary with standardized results
-                        if isinstance(ts_result, dict):
-                            ts_opt_atoms = ts_result.get("optimized_atoms", reactant)
-                            ts_success = bool(ts_result.get("converged", False))
-                            steps_taken = ts_result.get("steps_taken", 0)
-                        else:
-                            ts_opt_atoms = ts_result
-                            ts_success = True
-                            steps_taken = 0
+                        ts_opt_atoms = ts_result.get("optimized_atoms", reactant)
+                        ts_success = bool(ts_result.get("converged", False))
+                        steps_taken = ts_result.get("steps_taken", 0)
 
                         # Calculate average time per step
                         avg_time_per_step = opt_time / steps_taken if steps_taken > 0 else None
@@ -571,16 +541,13 @@ class Maiti30Benchmark:
 
                         reaction_data.update(
                             {
-                                "ts_result": ts_result,
                                 "ts_success": is_valid_ts,
                                 "ts_rmsd_to_reference": rmsd,
                                 "success": is_valid_ts,
                                 "is_first_order_saddle": is_first_order_saddle,
                                 "n_imaginary_frequencies": n_imaginary,
-                                "validation_errors": validation_errors
-                                if validation_errors
-                                else None,
-                                "soft_warnings": soft_warnings if soft_warnings else None,
+                                "validation_errors": validation_errors or None,
+                                "soft_warnings": soft_warnings or None,
                                 "strings_met": strings_met_flag,
                             },
                         )
@@ -632,29 +599,35 @@ class Maiti30Benchmark:
             converged_count = 0
             ts_verified_count = 0
 
-            for data in backend_data.values():
-                if isinstance(data, dict) and not data.get("skipped"):
-                    if not data.get("success", True):
-                        failed_count += 1
-                    else:
-                        opt_results = data.get("optimization_results", {})
-                        if opt_results.get("converged"):
-                            converged_count += 1
-                            successful_ts.append(data)
-                            freq_results = data.get("frequency_results", {})
-                            if freq_results.get("is_transition_state"):
-                                ts_verified_count += 1
+            for rxn_key, data in backend_data.items():
+                if rxn_key.startswith("_") or not isinstance(data, dict) or data.get("skipped"):
+                    continue
+                if not data.get("success", False):
+                    failed_count += 1
+                else:
+                    opt_results = data.get("optimization_results", {})
+                    if opt_results.get("converged"):
+                        converged_count += 1
+                        successful_ts.append(data)
+                        freq_results = data.get("frequency_results", {})
+                        if freq_results.get("is_transition_state"):
+                            ts_verified_count += 1
 
             # Calculate statistics
             total_reactions = len(
-                [r for r in backend_data.values() if isinstance(r, dict) and not r.get("skipped")],
+                [
+                    r
+                    for k, r in backend_data.items()
+                    if not k.startswith("_") and isinstance(r, dict) and not r.get("skipped")
+                ],
             )
 
             if successful_ts:
                 rmsds = [
                     data["ts_rmsd_to_reference"]
                     for data in successful_ts
-                    if not np.isnan(data["ts_rmsd_to_reference"])
+                    if data.get("ts_rmsd_to_reference") is not None
+                    and not np.isnan(data["ts_rmsd_to_reference"])
                 ]
 
                 ts_stats = {
@@ -689,10 +662,19 @@ class Maiti30Benchmark:
 
     def save_results(self, filename: str = "maiti30_benchmark_results.json") -> None:
         out = self.output_dir / filename
-        serializable = self._to_serializable(self.results)
-        with open(out, "w") as f:
-            json.dump(serializable, f, indent=2)
+        atomic_write_json(out, self._to_serializable(self.results))
         print(f"Results saved to {out}", flush=True)
+
+    def print_analysis(self, analysis: dict) -> None:
+        """Print per-backend TS success and RMSD statistics."""
+        for key, payload in analysis.items():
+            stats = payload.get("ts_statistics", {})
+            print(
+                f"  {key}: {stats.get('ts_verified', 0)}/{stats.get('total_reactions', 0)} "
+                f"verified TS (converged={stats.get('converged', 0)}, "
+                f"failed={stats.get('failed', 0)})",
+                flush=True,
+            )
 
     def merge_shards_into_canonical(
         self,
@@ -701,9 +683,9 @@ class Maiti30Benchmark:
     ) -> Path:
         """Merge shards + existing canonical JSON into one results file.
 
-        Figure loaders expect a bare backend key (``uma``, ``mace``, ``aimnet2``).
+        Figure loaders expect a bare backend key (``uma``, ``mace``, ``orb``).
         Default-model runs therefore write under that bare name. Model-suffixed
-        keys (``uma:uma-s-1p1``) are stored under the full key.
+        keys (``uma:uma-s-1p2``) are stored under the full key.
         """
         out = canonical_path or (self.output_dir / "maiti30_benchmark_results.json")
         merged: dict[str, dict] = {}
@@ -723,22 +705,35 @@ class Maiti30Benchmark:
         else:
             merged[write_key] = existing
 
-        with open(out, "w") as f:
-            json.dump(self._to_serializable(merged), f, indent=2)
+        atomic_write_json(out, self._to_serializable(merged))
         print(f"Merged {len(existing)} reactions into {out} [{write_key}]", flush=True)
         return out
 
 
-@setup_example_environment
 def main() -> int:
     """Run the benchmark."""
-    interface = FAMEXExampleInterface(
-        name="Maiti-30 Benchmark",
-        description="Two-Ended Transition State Search",
-        epilog=create_standard_epilog("maiti30_benchmark.py", quick=True),
+    parser = argparse.ArgumentParser(
+        description="Maiti-30 Benchmark: Two-Ended Transition State Search",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-
-    parser = interface.create_parser()
+    parser.add_argument(
+        "--backends",
+        type=str,
+        help="Comma-separated list of backends to test (default: all available ML backends)",
+    )
+    parser.add_argument(
+        "--device",
+        type=normalize_device,
+        default=None,
+        help="Device to use for calculations: cpu, cuda, or cuda:<index> (default: auto-detect)",
+    )
+    parser.add_argument(
+        "--verbose",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="Verbosity level: 0=quiet, 1=normal (default), 2=verbose",
+    )
 
     # Add benchmark-specific arguments
     parser.add_argument(
@@ -774,7 +769,7 @@ def main() -> int:
     parser.add_argument(
         "--model-name",
         default=None,
-        help="Optional model name passed to Explorer (e.g. uma-s-1p1, mace-off23)",
+        help="Optional model name passed to Explorer (e.g. uma-s-1p2, mace-omol-0)",
     )
     parser.add_argument(
         "--skip-existing",
@@ -823,9 +818,8 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-
-    # Set up logging based on verbosity level
-    interface.setup_logging(args.verbose)
+    start_time = time.time()
+    setup_famex_logging(verbosity=args.verbose)
 
     # Initialize benchmark
     benchmark = Maiti30Benchmark(
@@ -834,19 +828,17 @@ def main() -> int:
         shard_dir=args.shard_dir,
     )
 
-    interface.print_header("Two-Ended Transition State Search")
+    print("Maiti-30 Benchmark: Two-Ended Transition State Search")
+    print("=" * 60)
 
     # Determine backends to test
     requested = [b.strip() for b in args.backends.split(",")] if args.backends else None
-    _backend, backends = interface.select_backend(
-        requested_backends=requested,
-        verbose=args.verbose,
-    )
+    backends, error_message = _select_backends(requested, verbose=args.verbose)
     if not backends:
-        interface.print_error("No ML backends available!")
+        print(f"ERROR: {error_message or 'No ML backends available!'}", file=sys.stderr)
         return 1
 
-    interface.print_backend_summary(backends, "Benchmarking Backends")
+    print(f"Benchmarking Backends ({len(backends)}): {', '.join(backends)}")
 
     canonical = (
         Path(args.canonical_results)
@@ -856,9 +848,10 @@ def main() -> int:
 
     if args.merge_only:
         for backend in backends:
-            result_key = f"{backend}:{args.model_name}" if args.model_name else backend
+            base_b, resolved_model = split_backend_spec(backend, args.model_name)
+            result_key = f"{base_b}:{resolved_model}" if resolved_model else base_b
             benchmark.merge_shards_into_canonical(result_key, canonical)
-        interface.print_success("Merge complete")
+        print(f"\nMerge complete in {time.time() - start_time:.2f}s.")
         return 0
 
     if args.quicker:
@@ -874,26 +867,16 @@ def main() -> int:
         r for r in reactions if (benchmark.dataset_dir / f"{r}_reactant.xyz").exists() is False
     ]
     if invalid_rxn:
-        interface.print_error(f"Invalid reactions: {invalid_rxn}")
+        print(f"ERROR: Invalid reactions: {invalid_rxn}", file=sys.stderr)
         return 1
 
-    # Print configuration
-    device = interface.get_device_info(args.device)
-    config = {
-        "NPoints": args.npoints,
-        "Force max": args.fmax,
-        "Max steps": args.steps,
-        "Device": device,
-        "Model": args.model_name or "backend default",
-        "Skip existing": args.skip_existing,
-        "Verbose": args.verbose,
-        "Output": args.output_dir,
-        "Shards": str(benchmark.shard_dir),
-        "Canonical": str(canonical),
-        "Reactions": len(reactions),
-        "FD Hessian": args.force_finite_diff_hessian,
-    }
-    interface.print_configuration(config)
+    device = args.device
+    print(
+        f"Configuration: NPoints={args.npoints}, Force max={args.fmax}, Max steps={args.steps}, "
+        f"Device={device or 'auto-detect'}, Model={args.model_name or 'backend default'}, "
+        f"Skip existing={args.skip_existing}, Reactions={len(reactions)}, "
+        f"FD Hessian={args.force_finite_diff_hessian}"
+    )
 
     benchmark.run_benchmark(
         backends,
@@ -901,7 +884,6 @@ def main() -> int:
         npoints=args.npoints,
         fmax=args.fmax,
         steps=args.steps,
-        verbose=args.verbose,
         device=device,
         model_name=args.model_name,
         skip_existing=args.skip_existing,
@@ -911,17 +893,16 @@ def main() -> int:
 
     # Analyze performance
     result_keys = list(benchmark.results.keys())
-    benchmark.analyze_performance(result_keys)
+    analysis = benchmark.analyze_performance(result_keys)
+    benchmark.print_analysis(analysis)
 
     if args.shards_only:
         print("Shards-only mode: skipping canonical overwrite (use --merge-only later)")
     else:
-        # Save this run's results and merge shards into the canonical file
-        benchmark.save_results()
         for key in result_keys:
             benchmark.merge_shards_into_canonical(key, canonical)
 
-    interface.print_success()
+    print(f"\nMaiti-30 Benchmark completed successfully in {time.time() - start_time:.2f}s.")
     return 0
 
 

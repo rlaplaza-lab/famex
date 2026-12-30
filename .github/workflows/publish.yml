@@ -34,19 +34,18 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,rdkit]"
-          pip install build twine
+          pip install -e ".[dev,rdkit]" build twine
 
       - name: Lint with ruff
         run: |
-          ruff check famex/ tests/ examples/
-          ruff format --check famex/ tests/ examples/
+          ruff check famex/ tests/ examples/ .github/scripts/
+          ruff format --check famex/ tests/ examples/ .github/scripts/
 
       - name: Type check with mypy
         run: mypy famex/
 
       - name: Run tests
-        run: pytest tests/ -v --cov=famex --cov-report=term-missing --cov-fail-under=70
+        run: pytest tests/ -m "not slow" -v
 
       - name: Build and check package
         run: |

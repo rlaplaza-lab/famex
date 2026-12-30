@@ -6,10 +6,6 @@ Equivalent CLI::
     famex minima --strategy local "CCO" --freq
     famex minima --strategy local pubchem:aspirin --freq
     famex minima --strategy local cid:2244 --freq
-
-Requires an embedder for SMILES (and for PubChem when no 3D conformer exists)::
-
-    pip install famex[smiles]
 """
 
 import math
@@ -30,7 +26,10 @@ def _require_frequencies(frequency_analysis: Any) -> None:
     usable = (
         isinstance(frequencies, list)
         and len(frequencies) > 0
-        and all(isinstance(value, int | float) and math.isfinite(value) for value in frequencies)
+        and all(
+            not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value)
+            for value in frequencies
+        )
     )
     if not usable:
         raise SystemExit("Frequency analysis did not return finite frequencies")

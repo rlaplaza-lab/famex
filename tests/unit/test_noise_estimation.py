@@ -7,488 +7,277 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.emt import EMT
+from ase.constraints import FixAtoms
 
+from famex.analysis.hessian import HessianCalculator
 from famex.analysis.noise_estimation import (
     estimate_force_noise,
     estimate_optimal_delta,
     estimate_richardson_noise,
+    search_optimal_delta,
 )
+from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
+from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.potentials.mock_potential import MockCalculator
 
 
 class TestEstimateRichardsonNoise:
     """Tests for estimate_richardson_noise function."""
 
-    def test_identical_hessians(self):
-        """Test that identical Hessians give zero noise."""
-        hessian = np.eye(6)  # 2 atoms, 6 DOF
-        noise = estimate_richardson_noise(hessian, hessian)
-        assert noise == 0.0
+    def test_identical_zero_and_invalid_ratio(self):
+        for h in (np.eye(6), np.zeros((6, 6))):
+            noise = estimate_richardson_noise(h, h)
+            assert isinstance(noise, float) and noise == 0.0
+        for bad_ratio in ("bad", True, 1.0, float("nan")):
+            with pytest.raises(ValueError, match="ratio"):
+                estimate_richardson_noise(np.eye(6), np.eye(6), ratio=bad_ratio)  # type: ignore[arg-type]
 
-    def test_small_difference(self):
-        """Test with small difference between Hessians."""
+    def test_perturbation_scaling_and_order_extrapolation(self):
         rng = np.random.default_rng(42)
-        hessian1 = np.eye(6)
-        hessian2 = np.eye(6) + 0.001 * rng.standard_normal((6, 6))
-        noise = estimate_richardson_noise(hessian1, hessian2)
-        assert noise > 0
-        assert noise < 1.0  # Should be small
+        h_eye = np.eye(6)
+        small = estimate_richardson_noise(h_eye, h_eye + 0.001 * rng.standard_normal((6, 6)))
+        large = estimate_richardson_noise(h_eye, h_eye + 1.0 * rng.standard_normal((6, 6)))
+        assert 1e-5 < small < 1e-2 and large > 0.1 and small < large
 
-    def test_large_difference(self):
-        """Test with large difference between Hessians."""
-        rng = np.random.default_rng(43)
-        hessian1 = np.eye(6)
-        hessian2 = np.eye(6) + 1.0 * rng.standard_normal((6, 6))
-        noise = estimate_richardson_noise(hessian1, hessian2)
-        assert noise > 0
-        assert noise > 0.1  # Should be larger than small difference case
-
-    def test_different_sizes(self):
-        """Test with different sized Hessians."""
-        rng = np.random.default_rng(44)
-        hessian1 = np.eye(9)  # 3 atoms
-        hessian2 = np.eye(9) + 0.01 * rng.standard_normal((9, 9))
-        noise = estimate_richardson_noise(hessian1, hessian2)
-        assert noise >= 0
-
-    def test_richardson_extrapolation_logic(self):
-        """Test that Richardson extrapolation matches order-dependent 2^p formula."""
-        hessian1 = np.array([[1.0, 0.0], [0.0, 1.0]])
-        hessian2 = np.array([[1.1, 0.0], [0.0, 1.1]])
-        # Order 2 (central): |H2 - (4*H2 - H1)/3| = |H2 - H1| / 3 = 0.1/3 on diag (2 of 4 entries)
-        noise_p2 = estimate_richardson_noise(hessian1, hessian2, order=2)
-        assert noise_p2 == pytest.approx(np.sqrt(0.5) * 0.1 / 3.0)
-        # Order 4 (5-point): |H2 - (16*H2 - H1)/15| = |H2 - H1| / 15
-        noise_p4 = estimate_richardson_noise(hessian1, hessian2, order=4)
-        assert noise_p4 == pytest.approx(np.sqrt(0.5) * 0.1 / 15.0)
-        # Order 6 (7-point): |H2 - (64*H2 - H1)/63| = |H2 - H1| / 63
-        noise_p6 = estimate_richardson_noise(hessian1, hessian2, order=6)
-        assert noise_p6 == pytest.approx(np.sqrt(0.5) * 0.1 / 63.0)
-
-    def test_zero_hessian(self):
-        """Test with zero Hessian."""
-        hessian = np.zeros((6, 6))
-        noise = estimate_richardson_noise(hessian, hessian)
-        assert noise == 0.0
-
-    def test_returns_float(self):
-        """Test that function returns a float."""
-        hessian = np.eye(6)
-        noise = estimate_richardson_noise(hessian, hessian)
-        assert isinstance(noise, float)
+        h1, h2 = np.eye(2), np.eye(2) * 1.1
+        for order, denom in ((2, 3.0), (4, 15.0), (6, 63.0)):
+            assert estimate_richardson_noise(h1, h2, order=order) == pytest.approx(
+                np.sqrt(0.5) * 0.1 / denom
+            )
 
 
 class TestEstimateForceNoise:
     """Tests for estimate_force_noise function."""
 
-    def test_no_noise_calculator(self, h2_equilibrium_molecule):
-        """Test with a deterministic calculator (no noise)."""
+    def test_deterministic_noisy_smooth_and_indices_force_noise(self, h2_equilibrium_molecule):
         atoms = h2_equilibrium_molecule.copy()
-
-        # Mock calculator that returns constant forces
-        calculator = MagicMock()
-        calculator.get_forces = MagicMock(
-            return_value=np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
-        )
-
-        # With no noise, small perturbations should give very small noise estimate
-        noise = estimate_force_noise(atoms, calculator, n_samples=3, perturbation_size=1e-6)
-        assert noise >= 0
-        assert noise < 1e-3  # Should be very small for deterministic calculator
-
-    def test_noisy_calculator(self, h2_equilibrium_molecule):
-        """Test with a noisy calculator."""
-        atoms = h2_equilibrium_molecule.copy()
-
-        # Mock calculator that returns noisy forces (seeded for reproducibility)
-        calculator = MagicMock()
         base_forces = np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
+
+        det_calc = MagicMock(get_forces=MagicMock(return_value=base_forces))
+        assert estimate_force_noise(
+            atoms, det_calc, n_samples=3, perturbation_size=1e-6
+        ) == pytest.approx(0.0, abs=1e-15)
+
         rng = np.random.default_rng(7)
-
-        def noisy_forces(atoms=None):
-            return base_forces + rng.normal(0, 0.01, base_forces.shape)
-
-        calculator.get_forces = MagicMock(side_effect=noisy_forces)
-
+        noisy_calc = MagicMock(
+            get_forces=MagicMock(
+                side_effect=lambda _a=None: base_forces + rng.normal(0, 0.01, base_forces.shape)
+            )
+        )
         noise = estimate_force_noise(
+            atoms, noisy_calc, n_samples=5, perturbation_size=1e-5, rng=np.random.default_rng(8)
+        )
+        assert 0.003 < noise < 0.025
+
+        # Linear force response H·δ must cancel under symmetric ±δ sampling.
+        smooth = estimate_force_noise(
             atoms,
-            calculator,
+            MockCalculator(force_constant=30.0),
             n_samples=5,
             perturbation_size=1e-5,
-            rng=np.random.default_rng(8),
+            rng=np.random.default_rng(0),
         )
-        assert noise > 0
-        assert noise < 1.0  # But not too large
+        assert isinstance(smooth, float) and smooth < 1e-6
 
-    def test_with_indices(self):
-        """Test that indices parameter works correctly."""
-        atoms = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
+        # indices restricts both perturbations and noise evaluation.
+        water = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
+        rng_w = np.random.default_rng(9)
 
-        calculator = MagicMock()
-        calculator.get_forces = MagicMock(
-            return_value=np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.05], [0.0, 0.0, -0.05]]),
+        def _noisy_atom2(_a=None):
+            f = np.zeros((3, 3))
+            f[2] = rng_w.normal(0.0, 0.05, size=3)
+            return f
+
+        w_calc = MagicMock(get_forces=MagicMock(side_effect=_noisy_atom2))
+        assert estimate_force_noise(
+            water, w_calc, n_samples=3, indices=[0, 1], rng=np.random.default_rng(1)
+        ) == pytest.approx(0.0, abs=1e-15)
+        assert (
+            estimate_force_noise(
+                water, w_calc, n_samples=3, indices=[0, 1, 2], rng=np.random.default_rng(1)
+            )
+            > 1e-3
         )
 
-        # Test with subset of indices
-        noise = estimate_force_noise(atoms, calculator, n_samples=3, indices=[0, 1])
-        assert noise >= 0
-
-    def test_all_samples_fail(self, h2_equilibrium_molecule):
-        """Test that RuntimeError is raised when all samples fail."""
+    def test_sample_failures_perturbation_scaling_and_validation(self, h2_equilibrium_molecule):
         atoms = h2_equilibrium_molecule.copy()
+        ref = np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
 
-        calculator = MagicMock()
-        # First call (reference) succeeds, but all perturbation samples fail
-        call_count = 0
+        def _make_calc(fail_until: int) -> MagicMock:
+            calls = 0
 
-        def failing_forces(atoms=None):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # Reference forces - succeed
-                return np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
-            else:
-                # All perturbation samples fail
-                raise RuntimeError("Calculation failed")
+            def _forces(_atoms=None):
+                nonlocal calls
+                calls += 1
+                if 1 < calls <= fail_until:
+                    raise RuntimeError("Calculation failed")
+                return ref
 
-        calculator.get_forces = MagicMock(side_effect=failing_forces)
+            return MagicMock(get_forces=MagicMock(side_effect=_forces))
 
         with pytest.raises(RuntimeError, match="All force noise samples failed"):
-            estimate_force_noise(atoms, calculator, n_samples=3)
-
-    def test_some_samples_fail(self, h2_equilibrium_molecule):
-        """Test that function continues when some samples fail."""
-        atoms = h2_equilibrium_molecule.copy()
-
-        calculator = MagicMock()
-        call_count = 0
-
-        def sometimes_fail(atoms=None):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # Reference forces - succeed
-                return np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
-            elif call_count <= 3:
-                # First two perturbation samples fail
-                raise RuntimeError("Failed")
-            else:
-                # Remaining samples succeed
-                return np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
-
-        calculator.get_forces = MagicMock(side_effect=sometimes_fail)
-
-        # Should succeed with remaining samples
-        noise = estimate_force_noise(atoms, calculator, n_samples=5)
-        assert noise >= 0
-
-    def test_different_perturbation_sizes(self, h2_equilibrium_molecule):
-        """Test with different perturbation sizes."""
-        atoms = h2_equilibrium_molecule.copy()
-
-        calculator = MagicMock()
-        calculator.get_forces = MagicMock(
-            return_value=np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
+            estimate_force_noise(atoms.copy(), _make_calc(100), n_samples=3)
+        assert estimate_force_noise(atoms.copy(), _make_calc(3), n_samples=5) == pytest.approx(
+            0.0, abs=1e-15
         )
 
-        noise_small = estimate_force_noise(atoms, calculator, n_samples=3, perturbation_size=1e-6)
-        noise_large = estimate_force_noise(atoms, calculator, n_samples=3, perturbation_size=1e-4)
+        # perturbation_size scales actual atomic displacements.
+        base_pos = atoms.get_positions().copy()
 
-        assert noise_small >= 0
-        assert noise_large >= 0
+        def _measure_max_disp(pert_size: float) -> float:
+            seen: list[float] = []
 
-    def test_smooth_potential_not_flagged_as_noisy(self, h2_equilibrium_molecule):
-        """Linear force response H·δ must cancel under symmetric ±δ sampling."""
-        atoms = h2_equilibrium_molecule.copy()
-        noise = estimate_force_noise(
-            atoms, MockCalculator(force_constant=30.0), n_samples=5, perturbation_size=1e-5
-        )
-        assert noise < 1e-4
+            def _get_forces(a=None):
+                seen.append(float(np.max(np.abs(a.get_positions() - base_pos))))
+                return np.zeros((2, 3))
 
-    def test_returns_float(self, h2_equilibrium_molecule):
-        """Test that function returns a float."""
-        atoms = h2_equilibrium_molecule.copy()
+            noise = estimate_force_noise(
+                atoms,
+                MagicMock(get_forces=MagicMock(side_effect=_get_forces)),
+                n_samples=3,
+                perturbation_size=pert_size,
+                rng=np.random.default_rng(0),
+            )
+            assert noise == pytest.approx(0.0, abs=1e-15)
+            return max(seen[1:])
 
-        calculator = MagicMock()
-        calculator.get_forces = MagicMock(
-            return_value=np.array([[0.0, 0.0, 0.1], [0.0, 0.0, -0.1]])
-        )
+        assert _measure_max_disp(1e-4) == pytest.approx(100.0 * _measure_max_disp(1e-6), rel=1e-9)
 
-        noise = estimate_force_noise(atoms, calculator, n_samples=2)
-        assert isinstance(noise, float)
-
-    def test_parameter_and_finiteness_validation(self, h2_equilibrium_molecule):
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
-        calculator.get_forces = MagicMock(return_value=np.zeros((2, 3)))
-
+        zero_calc = MagicMock(get_forces=MagicMock(return_value=np.zeros((2, 3))))
         with pytest.raises(ValueError, match="n_samples"):
-            estimate_force_noise(atoms, calculator, n_samples=0)
+            estimate_force_noise(atoms, zero_calc, n_samples=0)
         with pytest.raises(ValueError, match="perturbation_size"):
-            estimate_force_noise(atoms, calculator, perturbation_size=0.0)
-
-        nan_calc = MagicMock()
-        nan_calc.get_forces = MagicMock(return_value=np.full((2, 3), np.nan))
+            estimate_force_noise(atoms, zero_calc, perturbation_size=0.0)
+        nan_calc = MagicMock(get_forces=MagicMock(return_value=np.full((2, 3), np.nan)))
         with pytest.raises(RuntimeError, match="non-finite"):
             estimate_force_noise(atoms, nan_calc, n_samples=2)
 
-    def test_unwraps_symmetry_wrapper(self):
-        from ase.calculators.emt import EMT
+    def test_matches_raw_serial_emt_under_symmetry_fix_atoms_and_batch(self, water_c2v):
+        from tests.helpers import BatchEMTCalculator
 
-        from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
-        from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
-
-        water = Atoms(
-            "OHH",
-            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
-        )
+        water = water_c2v.copy()
         sym = MolecularSymmetry(
-            MolecularSymmetryPolicy(point_group="C2v", primary=1e-6),
-            atoms_list=[water],
+            MolecularSymmetryPolicy(point_group="C2v", primary=1e-6), atoms_list=[water]
         )
-        wrapped = SymmetryCalculatorWrapper(EMT(), sym)
-        noise = estimate_force_noise(
-            water,
-            wrapped,
-            n_samples=3,
-            perturbation_size=1e-4,
-            rng=np.random.default_rng(0),
+        with patch.object(sym, "project_forces") as mock_proj:
+            noise_wrapped = estimate_force_noise(
+                water,
+                SymmetryCalculatorWrapper(EMT(), sym),
+                n_samples=3,
+                perturbation_size=1e-4,
+                rng=np.random.default_rng(0),
+            )
+            mock_proj.assert_not_called()
+        noise_raw = estimate_force_noise(
+            water, EMT(), n_samples=3, perturbation_size=1e-4, rng=np.random.default_rng(0)
         )
-        assert np.isfinite(noise)
-        assert noise >= 0.0
+        assert noise_wrapped == pytest.approx(noise_raw, rel=1e-12, abs=1e-12)
 
-    def test_unconstrained_under_fix_atoms(self):
-        from ase.calculators.emt import EMT
-        from ase.constraints import FixAtoms
-
-        water = Atoms(
-            "OHH",
-            positions=[[0.0, 0.0, 0.1173], [0.0, 0.7572, -0.4692], [0.0, -0.7572, -0.4692]],
-        )
         constrained = water.copy()
         constrained.set_constraint(FixAtoms(indices=[0, 1]))
-
         noise_free = estimate_force_noise(
-            water,
-            EMT(),
-            n_samples=5,
-            perturbation_size=1e-3,
-            rng=np.random.default_rng(17),
+            water, EMT(), n_samples=5, perturbation_size=1e-3, rng=np.random.default_rng(17)
         )
         noise_fixed = estimate_force_noise(
-            constrained,
-            EMT(),
-            n_samples=5,
-            perturbation_size=1e-3,
-            rng=np.random.default_rng(17),
+            constrained, EMT(), n_samples=5, perturbation_size=1e-3, rng=np.random.default_rng(17)
         )
-        assert noise_free > 0.0
-        assert noise_fixed == pytest.approx(noise_free, rel=1e-12, abs=1e-12)
+        assert noise_free > 0.0 and noise_fixed == pytest.approx(noise_free, rel=1e-12, abs=1e-12)
+
+        noise_batch = estimate_force_noise(
+            water.copy(),
+            BatchEMTCalculator(),
+            n_samples=3,
+            perturbation_size=1e-3,
+            rng=np.random.default_rng(11),
+        )
+        noise_serial = estimate_force_noise(
+            water.copy(), EMT(), n_samples=3, perturbation_size=1e-3, rng=np.random.default_rng(11)
+        )
+        assert noise_batch == pytest.approx(noise_serial, rel=1e-12, abs=1e-12)
 
 
 class TestEstimateOptimalDelta:
     """Tests for estimate_optimal_delta function."""
 
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"delta_range": (0.05, 0.001)}, "Invalid delta_range"),
+            ({"delta_range": (0.01, 0.01)}, "Invalid delta_range"),
+            ({"delta_range": (-0.01, 0.05)}, "Invalid delta_range"),
+            ({"delta_range": (0.0, 0.05)}, "Invalid delta_range"),
+            ({"max_iterations": 0}, "max_iterations"),
+            ({"method": "invalid_method", "max_iterations": 1}, "Unknown method"),
+            ({"n_workers": 0}, "n_workers"),
+            ({"n_workers": -1}, "n_workers"),
+            ({"n_workers": True}, "n_workers"),
+        ],
+    )
+    def test_invalid_search_parameters_raise_value_error(
+        self, h2_equilibrium_molecule, kwargs, match
+    ):
+        with pytest.raises(ValueError, match=match):
+            estimate_optimal_delta(h2_equilibrium_molecule.copy(), MagicMock(), **kwargs)
+
+    def test_search_optimal_delta_rejects_empty_and_periodic_upfront(self, h2_equilibrium_molecule):
+        with pytest.raises(ValueError, match="at least one atom"):
+            search_optimal_delta(Atoms(), MagicMock())
+        periodic = h2_equilibrium_molecule.copy()
+        periodic.set_cell([10.0, 10.0, 10.0])
+        periodic.set_pbc(True)
+        with pytest.raises(ValueError, match="non-periodic"):
+            search_optimal_delta(periodic, MagicMock())
+
     @patch("famex.analysis.noise_estimation._compute_hessian_at_delta")
-    def test_basic_functionality(self, mock_compute_hessian, h2_equilibrium_molecule):
-        """Test basic functionality with mock Hessian calculations."""
+    def test_convergence_failures_indices_and_methods(
+        self, mock_compute_hessian, h2_equilibrium_molecule
+    ):
+        """Early exit on target_noise, transient/total failure handling, indices & method forwarding."""
         atoms = h2_equilibrium_molecule.copy()
+        calc = MagicMock()
 
-        # Mock calculator
-        calculator = MagicMock()
-
-        # Mock Hessian calculations that return different noise levels (seeded)
-        rng = np.random.default_rng(123)
-
-        def mock_hessian(delta, noise_level):
-            hessian = np.eye(6) + noise_level * rng.standard_normal((6, 6)) * 1e-6
-            return hessian
-
-        call_count = 0
-
-        def compute_side_effect(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            # First call (larger delta) - more noise
-            # Second call (smaller delta) - less noise
-            if call_count % 2 == 1:
-                return mock_hessian(0.01, 1.0)
-            else:
-                return mock_hessian(0.005, 0.1)
-
-        mock_compute_hessian.side_effect = compute_side_effect
-
+        mock_compute_hessian.return_value = (np.eye(6), 0.0)
         delta, noise = estimate_optimal_delta(
-            atoms,
-            calculator,
-            delta_range=(0.001, 0.05),
-            method="central",
-            max_iterations=2,
+            atoms, calc, delta_range=(0.001, 0.05), target_noise=1e-4, max_iterations=3
         )
+        assert 0.001 <= delta <= 0.025 and noise == 0.0 and mock_compute_hessian.call_count == 2
 
-        assert delta > 0
-        assert noise >= 0
-        assert isinstance(delta, float)
-        assert isinstance(noise, float)
+        for method in ("central", "5point", "7point"):
+            mock_compute_hessian.reset_mock()
+            d_m, _ = estimate_optimal_delta(atoms, calc, method=method, max_iterations=1)
+            assert d_m > 0 and mock_compute_hessian.call_count == 2
+            assert all(call.args[3] == method for call in mock_compute_hessian.call_args_list)
 
-    def test_invalid_delta_range(self, h2_equilibrium_molecule):
-        """Test that invalid delta_range and max_iterations raise ValueError."""
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
-
-        with pytest.raises(ValueError, match="Invalid delta_range"):
-            estimate_optimal_delta(atoms, calculator, delta_range=(0.05, 0.001))
-
-        with pytest.raises(ValueError, match="Invalid delta_range"):
-            estimate_optimal_delta(atoms, calculator, delta_range=(0.01, 0.01))
-
-        with pytest.raises(ValueError, match="Invalid delta_range"):
-            estimate_optimal_delta(atoms, calculator, delta_range=(-0.01, 0.05))
-
-        with pytest.raises(ValueError, match="Invalid delta_range"):
-            estimate_optimal_delta(atoms, calculator, delta_range=(0.0, 0.05))
-
-        with pytest.raises(ValueError, match="max_iterations"):
-            estimate_optimal_delta(atoms, calculator, max_iterations=0)
-
-    def test_invalid_method(self, h2_equilibrium_molecule):
-        """Test that invalid method raises ValueError."""
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
-
-        with pytest.raises(ValueError, match="Unknown method"):
-            estimate_optimal_delta(atoms, calculator, method="invalid_method", max_iterations=1)
-
-    @patch("famex.analysis.noise_estimation._compute_hessian_at_delta")
-    def test_convergence_to_target(self, mock_compute_hessian, h2_equilibrium_molecule):
-        """Test that function converges when target noise is reached."""
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
-
-        # Mock Hessians that give low noise
-        low_noise_hessian = np.eye(6)
-
-        def compute_side_effect(*args, **kwargs):
-            return low_noise_hessian
-
-        mock_compute_hessian.side_effect = compute_side_effect
-
-        delta, noise = estimate_optimal_delta(
-            atoms,
-            calculator,
-            delta_range=(0.001, 0.05),
-            target_noise=1e-4,
-            max_iterations=3,
+        water = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
+        mock_compute_hessian.reset_mock()
+        d_idx, _ = estimate_optimal_delta(
+            water, calc, delta_range=(0.001, 0.05), indices=[0, 1], max_iterations=1
         )
+        assert d_idx > 0 and mock_compute_hessian.call_count == 2
+        assert all(call.args[4] == [0, 1] for call in mock_compute_hessian.call_args_list)
 
-        assert delta > 0
-        assert noise == 0.0
-        # Must exit early on first iteration once target_noise is met (2 Hessian evals, not 6)
-        assert mock_compute_hessian.call_count == 2
+        calls = {"n": 0}
 
-    @patch("famex.analysis.noise_estimation._compute_hessian_at_delta")
-    def test_raises_when_all_iterations_fail(self, mock_compute_hessian, h2_equilibrium_molecule):
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
-        mock_compute_hessian.side_effect = RuntimeError("always fails")
-
-        with pytest.raises(RuntimeError, match="All adaptive delta iterations failed"):
-            estimate_optimal_delta(
-                atoms,
-                calculator,
-                delta_range=(0.02, 0.05),
-                max_iterations=2,
-            )
-
-    @patch("famex.analysis.noise_estimation._compute_hessian_at_delta")
-    def test_handles_calculation_failures(self, mock_compute_hessian, h2_equilibrium_molecule):
-        """Test that function handles calculation failures gracefully."""
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
-
-        # First call fails, second succeeds
-        call_count = 0
-
-        def compute_side_effect(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
+        def _flaky(*_a, **_kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
                 raise RuntimeError("Calculation failed")
-            return np.eye(6)
+            return np.eye(6), 0.0
 
-        mock_compute_hessian.side_effect = compute_side_effect
-
-        delta, noise = estimate_optimal_delta(
-            atoms,
-            calculator,
-            delta_range=(0.001, 0.05),
-            max_iterations=2,
+        mock_compute_hessian.side_effect = _flaky
+        d_rec, n_rec = estimate_optimal_delta(
+            atoms, calc, delta_range=(0.001, 0.05), max_iterations=2
         )
+        assert 0.001 <= d_rec <= 0.05 and n_rec == pytest.approx(0.0, abs=1e-15)
 
-        # Should still return a result (may use default)
-        assert delta > 0
-        assert noise >= 0
-
-    def test_with_indices(self):
-        """Test that indices parameter is passed correctly."""
-        atoms = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
-        calculator = MagicMock()
-
-        with patch("famex.analysis.noise_estimation._compute_hessian_at_delta") as mock_compute:
-            mock_compute.return_value = np.eye(9)  # 3 atoms
-
-            delta, noise = estimate_optimal_delta(
-                atoms,
-                calculator,
-                delta_range=(0.001, 0.05),
-                indices=[0, 1],
-                max_iterations=1,
-            )
-
-            assert delta > 0
-            # Check that indices were passed to the compute function
-            assert mock_compute.called
-
-    @patch("famex.analysis.noise_estimation._compute_hessian_at_delta")
-    def test_method_selection(self, mock_compute_hessian, h2_equilibrium_molecule):
-        """Test that correct method is selected."""
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
-        mock_compute_hessian.return_value = np.eye(6)
-
-        # Test central method
-        delta1, _ = estimate_optimal_delta(
-            atoms,
-            calculator,
-            method="central",
-            max_iterations=1,
-        )
-
-        # Test 5point method
-        delta2, _ = estimate_optimal_delta(
-            atoms,
-            calculator,
-            method="5point",
-            max_iterations=1,
-        )
-
-        # Test 7point method
-        delta3, _ = estimate_optimal_delta(
-            atoms,
-            calculator,
-            method="7point",
-            max_iterations=1,
-        )
-
-        assert delta1 > 0
-        assert delta2 > 0
-        assert delta3 > 0
+        mock_compute_hessian.side_effect = RuntimeError("always fails")
+        with pytest.raises(RuntimeError, match="All adaptive delta iterations failed"):
+            estimate_optimal_delta(atoms, calc, delta_range=(0.02, 0.05), max_iterations=2)
 
     def test_adaptive_hessian_reuses_best_hessian_and_rejects_bad_delta2(
         self, h2_equilibrium_molecule
     ):
-        from famex.analysis.hessian import HessianCalculator
-
         atoms = h2_equilibrium_molecule.copy()
         calc = MockCalculator()
 
@@ -497,7 +286,7 @@ class TestEstimateOptimalDelta:
 
         with patch(
             "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            return_value=np.eye(6),
+            return_value=(np.eye(6), 1.5e-5),
         ) as mock_compute:
             hc = HessianCalculator(
                 atoms,
@@ -510,72 +299,87 @@ class TestEstimateOptimalDelta:
             )
             hessian = hc.calculate_numerical_hessian()
             np.testing.assert_allclose(hessian, np.eye(6))
+            assert hc.last_raw_asymmetry == pytest.approx(1.5e-5)
             # Only 2 calls in iter 1 (early exit) + 0 extra recomputations!
             assert mock_compute.call_count == 2
+
+    def test_richardson_noise_uses_actual_step_ratio_and_adaptive_returns_matching_hessian(
+        self, h2_equilibrium_molecule
+    ):
+        # Exact ratio scaling: for H(delta) = I + c * delta^2 * I with ratio r = 1.5,
+        # H(d) - H(d/r) = c * d^2 * (1 - 1/r^2), so dividing by (r^2 - 1) recovers c * (d/r)^2.
+        d = 0.02
+        r = 1.5
+        c = 10.0
+        h_d = np.eye(6) * (1.0 + c * d**2)
+        h_small = np.eye(6) * (1.0 + c * (d / r) ** 2)
+        noise = estimate_richardson_noise(h_d, h_small, order=2, ratio=r)
+        expected_rms = np.sqrt(np.mean(((c * (d / r) ** 2) * np.eye(6)) ** 2))
+        assert noise == pytest.approx(expected_rms, rel=1e-12)
+
+        # Adaptive mode (richardson=False) and estimate_optimal_delta must agree on (delta, noise)
+        # and return H(reported_delta) with matching last_raw_asymmetry.
+        atoms = h2_equilibrium_molecule.copy()
+        calc = MockCalculator()
+
+        def _delta_tagged(_atoms, _calc, delta, *_args, **_kw):
+            return np.eye(6) * float(delta), float(delta) * 1e-3
+
+        with patch(
+            "famex.analysis.noise_estimation._compute_hessian_at_delta",
+            side_effect=_delta_tagged,
+        ):
+            opt_delta, opt_noise = estimate_optimal_delta(
+                atoms,
+                calc,
+                delta_range=(0.005, 0.05),
+                target_noise=10.0,
+                max_iterations=2,
+            )
+            hc = HessianCalculator(
+                atoms,
+                calc,
+                delta=0.01,
+                adaptive_delta=True,
+                richardson=False,
+                delta_range=(0.005, 0.05),
+                target_noise=10.0,
+                max_iterations=2,
+                verbose=0,
+            )
+            hessian = hc.calculate_numerical_hessian()
+            assert hc.delta == pytest.approx(opt_delta)
+            assert hc.last_estimated_noise == pytest.approx(opt_noise)
+            np.testing.assert_allclose(hessian, np.eye(6) * hc.delta)
+            assert hc.last_raw_asymmetry == pytest.approx(hc.delta * 1e-3)
 
     def test_optimal_delta_converges_in_truncation_and_force_noise_regimes(
         self, h2_equilibrium_molecule
     ):
-        """Golden-section search must reach both lower and upper halves of delta_range."""
-        atoms = h2_equilibrium_molecule.copy()
-        calculator = MagicMock()
+        """Golden-section search reaches truncation, noise, and interior optima within delta_range."""
+        atoms, calculator = h2_equilibrium_molecule.copy(), MagicMock()
 
-        # 1. Truncation-dominated regime: H(delta) = I + c * delta^2 * I
-        def _truncation_hessian(_atoms, _calc, delta, _method, _indices, n_workers=None):
-            return np.eye(6) * (1.0 + 100.0 * delta**2)
+        def _search(scale_fn, delta_range=(0.001, 0.05)) -> float:
+            with patch(
+                "famex.analysis.noise_estimation._compute_hessian_at_delta",
+                side_effect=lambda _a, _c, d, *_args, **_kw: (np.eye(6) * scale_fn(d), 0.0),
+            ):
+                delta, _ = estimate_optimal_delta(
+                    atoms, calculator, delta_range=delta_range, target_noise=0.0, max_iterations=8
+                )
+            return delta
 
-        with patch(
-            "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            side_effect=_truncation_hessian,
-        ):
-            delta_trunc, _ = estimate_optimal_delta(
-                atoms,
-                calculator,
-                delta_range=(0.001, 0.05),
-                method="central",
-                target_noise=0.0,
-                max_iterations=8,
-            )
-        assert 0.001 <= delta_trunc < 0.003
+        # 1. Truncation-dominated regime: H(delta) = I + c * delta^2 * I -> half_delta near min_delta
+        assert 0.001 <= _search(lambda d: 1.0 + 100.0 * d**2) < 0.003
 
-        # 2. Force-noise-dominated regime: H(delta) = I + (sigma / delta) * I
-        #    Must explore the upper half of delta_range (regression in f192553 never updated low).
-        def _noise_hessian(_atoms, _calc, delta, _method, _indices, n_workers=None):
-            return np.eye(6) * (1.0 + 1e-4 / delta)
+        # 2. Force-noise-dominated regime: fine step approaches max_delta/2 so coarse_delta <= max_delta
+        fine_default = _search(lambda d: 1.0 + 1e-4 / d)
+        assert 0.015 < fine_default <= 0.025
+        fine_custom = _search(lambda d: 1.0 + 1e-4 / d, (0.01, 0.04))
+        assert 0.015 < fine_custom <= 0.020
+        with pytest.raises(ValueError, match="2 \\* min_delta"):
+            _search(lambda d: 1.0 + 1e-4 / d, (0.01, 0.018))
 
-        with patch(
-            "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            side_effect=_noise_hessian,
-        ):
-            delta_noisy, _ = estimate_optimal_delta(
-                atoms,
-                calculator,
-                delta_range=(0.001, 0.05),
-                method="central",
-                target_noise=0.0,
-                max_iterations=8,
-            )
-        assert 0.03 < delta_noisy <= 0.05
-
-        # 3. Interior U-shaped optimum: error ~ a*delta^2 + b/delta minimized near delta*=0.015
-        #    For Richardson |H(delta/2) - H(delta)|:
-        #    H(delta) = I + (a*delta^2 - b/delta) * I gives |H(d/2) - H(d)| = |0.75*a*d^2 + b/d|
-        a = 100.0
-        b = 0.75 * a * 2.0 * (0.015**3)
-
-        def _u_shaped_hessian(_atoms, _calc, delta, _method, _indices, n_workers=None):
-            return np.eye(6) * (1.0 + a * delta**2 - b / delta)
-
-        with patch(
-            "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            side_effect=_u_shaped_hessian,
-        ):
-            delta_opt, _ = estimate_optimal_delta(
-                atoms,
-                calculator,
-                delta_range=(0.001, 0.05),
-                method="central",
-                target_noise=0.0,
-                max_iterations=8,
-            )
-        assert 0.010 <= delta_opt <= 0.022
+        # 3. Interior U-shaped optimum: |H(2h) - H(h)| = 3*a*h^2 + b/(2h), minimized at h* = 0.015
+        a, b = 100.0, 12.0 * 100.0 * (0.015**3)
+        assert 0.010 <= _search(lambda d: 1.0 + a * d**2 - b / d) <= 0.022

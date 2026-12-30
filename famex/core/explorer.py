@@ -1,12 +1,8 @@
-"""Core Explorer class for FAMEX molecular geometry optimization.
-
-This module provides the main Explorer class that serves as the primary
-interface for molecular geometry optimization using ASE and SELLA optimizers
-combined with machine learning potentials.
-"""
+"""Core Explorer class for FAMEX molecular geometry optimization."""
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,40 +14,83 @@ from famex.analysis.physics_constants import (
     DEFAULT_SYMMETRY_TOLERANCE,
     STANDARD_TEMPERATURE_K,
 )
-from famex.analysis.symmetry import (
-    MolecularSymmetry,
-    MolecularSymmetryPolicy,
-    is_path_workflow,
+from famex.backends.constants import (
+    ALL_BACKENDS,
+    BACKEND_UMA,
+    DEFAULT_EMBEDDER,
+    FORBIDDEN_BACKENDS_FOR_TS,
+    normalize_backend_name,
 )
-from famex.backends.constants import BACKEND_UMA, DEFAULT_EMBEDDER
+from famex.constraints import (
+    has_nonlinear_holonomic_constraints,
+    is_nonlinear_holonomic_constraint,
+)
 from famex.core.calculator_manager import CalculatorManager
-from famex.core.charge_spin import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    copy_atoms_preserving_charge_spin,
+    extract_charge_spin_from_atoms,
+    validate_atoms_info_charge_spin,
+)
 from famex.core.constraint_manager import ConstraintManager
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.core.registry import REGISTRY
-from famex.io.geometry import Geometry, read_geometry
-from famex.io.modes import write_vibrational_modes
-from famex.io.reaction import load_reaction_endpoints
-from famex.optimizers.constants import DEFAULT_MODE_AMPLITUDE, DEFAULT_MODE_FRAMES
-from famex.strategies.helpers import (
-    FORBIDDEN_BACKENDS_FOR_TS,
+from famex.io.geometry import Geometry, coerce_single_atoms, read_geometry
+from famex.optimizers.constants import (
+    CANONICAL_LOCAL_OPTIMIZERS,
+    DEFAULT_MODE_AMPLITUDE,
+    DEFAULT_MODE_FRAMES,
+    FORBIDDEN_OPTIMIZERS_FOR_MINIMA,
     FORBIDDEN_OPTIMIZERS_FOR_TS,
-    RFO_OPTIMIZER_ALIASES,
-    SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES,
-    SELLA_ANALYTICAL_ALIASES,
-    TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES,
+    HESSIAN_OPTIMIZERS,
+    SADDLE_DENSE_HESSIAN_OPTIMIZERS,
+    TRUST_MINIMA_HESSIAN_OPTIMIZERS,
+    canonicalize_optimizer_name,
+    is_sella_analytical_optimizer,
 )
 from famex.utils.device import resolve_backend_device
-from famex.utils.logging import get_famex_logger
-from famex.utils.profiler import PerformanceProfiler
-from famex.utils.validation import require_compatible_structures
+from famex.utils.logging import get_famex_logger, setup_famex_logging
+from famex.utils.validation import (
+    require_compatible_structures,
+    require_int_at_least,
+    require_non_periodic,
+    require_positive_float,
+)
 
 logger = get_famex_logger(__name__)
+_STRATEGIES_IMPORT_ERROR: BaseException | None = None
+
+_NO_LOCAL_OPT_NOTES: dict[str, str] = {
+    "path:interpolate": "Path interpolation only (no local optimizer)",
+    "path:neb": "Will use Band FIRE path optimizer",
+    "path:cineb": "Will use Band FIRE path optimizer",
+    "minima:global": "Will run global conformer search (batched MLIP funnel)",
+    "minima:dock": "Will run differentiable SE(3) MLIP rigid docking",
+}
+
+
+def _spec_has_nonlinear_holonomic(constraints_spec: Any) -> bool:
+    """Return True if an unapplied constraint spec contains nonlinear holonomic constraints."""
+    if isinstance(constraints_spec, str):
+        return "fixinternals_" in constraints_spec.lower()
+    if not isinstance(constraints_spec, Sequence):
+        return False
+    return any(
+        "fixinternals_" in item.lower()
+        if isinstance(item, str)
+        else is_nonlinear_holonomic_constraint(item)
+        for item in constraints_spec
+    )
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     import numpy as np
+
+    from famex.analysis.symmetry import MolecularSymmetry
+    from famex.utils.profiler import PerformanceProfiler
 
 
 def compute_needs_hessian(
@@ -64,17 +103,44 @@ def compute_needs_hessian(
 ) -> bool:
     """Whether the calculator should load Hessian-capable inference settings."""
     target_norm = (target or "minima").strip().lower()
-    opt = (local_optimizer or "").strip().lower()
+    opt = canonicalize_optimizer_name(local_optimizer, target=target_norm)
 
     if force_finite_diff_hessian:
-        return target_norm == "ts" and opt in SELLA_ANALYTICAL_ALIASES
-
+        return target_norm in {"ts", "minima"} and is_sella_analytical_optimizer(opt)
     if calculate_frequencies or cleanup_frequencies:
         return True
-
-    if target_norm == "ts" and opt in SADDLE_DENSE_HESSIAN_OPTIMIZER_ALIASES:
+    if target_norm == "ts" and opt in SADDLE_DENSE_HESSIAN_OPTIMIZERS:
         return True
-    return target_norm == "minima" and opt in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
+    return target_norm == "minima" and (
+        opt in TRUST_MINIMA_HESSIAN_OPTIMIZERS or is_sella_analytical_optimizer(opt)
+    )
+
+
+class _ManagedCalcConfig:
+    """Descriptor forwarding an Explorer config field to ``self.calculator_manager``."""
+
+    def __init__(
+        self,
+        attr: str,
+        *,
+        reset_model_info: bool = False,
+        reset_warnings: bool = False,
+    ) -> None:
+        self.attr = attr
+        self.reset_model_info = reset_model_info
+        self.reset_warnings = reset_warnings
+
+    def __get__(self, obj: Explorer | None, _objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return getattr(obj.calculator_manager, self.attr)
+
+    def __set__(self, obj: Explorer, value: Any) -> None:
+        obj._sync_calculator_manager(
+            reset_model_info=self.reset_model_info,
+            reset_warnings=self.reset_warnings,
+            **{self.attr: value},
+        )
 
 
 class Explorer:
@@ -83,77 +149,43 @@ class Explorer:
     Uses a target/strategy paradigm:
 
     - ``target``: What you want (minima, ts, path)
-    - ``strategy``: How to get there (local, neb, cineb, interpolate, growing_string, dhs, irc)
+    - ``strategy``: How to get there (local, global, dock, neb, cineb, interpolate, growing_string, dhs, irc)
 
     Parameters
     ----------
     atoms : Atoms or Sequence[Atoms]
         Single ASE Atoms object or a sequence of Atoms to operate on.
-        For multi-structure strategies (NEB, CI-NEB), provide multiple structures.
     backend : str, default "uma"
         Calculator backend: uma, aimnet2, mace, orb, so3lr, pet, tblite, pyscf, mock
     model_name : str, optional
         Name of the specific model to use. If None, uses backend defaults.
     model_path : str, optional
-        Path to a local model file (supported by ``aimnet2`` and ``pet``;
-        ignored with a warning for other backends).
+        Path to a local model file (supported by ``aimnet2`` and ``pet``).
     device : str, optional
-        Device for computations ("cpu" or "cuda"). For MLIP backends, defaults
-        to CUDA when available. TBLite and PySCF are CPU-only and raise if CUDA
-        is requested.
+        Device for computations (``"cpu"``, ``"cuda"``, or ``"cuda:<index>"``).
     task_name : str, optional
-        UMA task head (``omol``, ``omat``, ``oc20``, …). Ignored for other backends.
-        Defaults to ``omol`` when using UMA.
+        UMA task head (``omol``, ``omat``, ``oc20``, ...). Defaults to ``omol``.
     dftd3_functional : str, optional
         Optional FairChem DFT-D3(BJ) wrap for UMA (``r2scan`` or ``pbe``).
     default_charge : int, default 0
-        Default total charge used when per-structure metadata is not available.
+        Default total charge when per-structure metadata is absent.
     default_spin : int, default 1
-        Default spin multiplicity used when per-structure metadata is not available.
-        For non-``omol`` UMA tasks, prefer ``0`` (FairChem materials/catalysis heads).
+        Default spin multiplicity when per-structure metadata is absent.
     local_optimizer : str, default "default"
-        Local optimizer for geometry optimization. If "default", auto-selects based
-        on target: "rfo" for TS searches, "lbfgs" for minima/path optimizations.
-        Options:
-
-        - ``default``: Auto-select based on target (default)
-        - ``sella``: SELLA optimizer
-        - ``sella-analytical``: SELLA optimizer with analytical Hessians
-        - ``lbfgs``: L-BFGS optimizer
-        - ``bfgs``: BFGS optimizer
-        - ``fire``: FIRE optimizer
-        - ``trust-krylov``: Trust-region with Krylov subspace
-        - ``trust-ncg``: Trust-region with nonlinear CG
-        - ``trust-exact``: Trust-region with exact Hessian (TS: dense RS-P-RFO)
-        - ``newton-cg``: Newton-CG method (minima only; not supported for target="ts")
-        - ``rfo``: Rational Function Optimization for TS
+        Local optimizer (``default``, ``sella``, ``sella-analytical``, ``lbfgs``,
+        ``bfgs``, ``fire``, ``trust-krylov``, ``trust-ncg``, ``trust-exact``,
+        ``newton-cg``, ``rfo``).
     optimizer_kwargs : dict[str, Any], optional
         Keyword arguments forwarded to the local optimizer.
     strategy : str, default "local"
-        Strategy type for optimization. Options:
-
-        - ``local``: Direct local optimization
-        - ``neb``: Nudged Elastic Band
-        - ``cineb``: Climbing Image NEB
-        - ``interpolate``: Path interpolation only
-        - ``growing_string``: Growing string method
-        - ``dhs``: Dewar–Healy–Stewart bracket method
-        - ``irc``: Intrinsic Reaction Coordinate
+        Strategy type (``local``, ``global``, ``dock``, ``neb``, ``cineb``,
+        ``interpolate``, ``growing_string``, ``dhs``, ``irc``).
     target : str, default "minima"
-        Target type for optimization. Options:
-
-        - ``minima``: Find local minimum
-        - ``ts``: Find transition state
-        - ``path``: Find reaction pathway
+        Target type (``minima``, ``ts``, ``path``).
     ts_kwargs : dict[str, Any], optional
         Keyword arguments forwarded to transition state optimizers.
     constraints : str or list, optional
-        Constraint specification:
-
-        - String: ``"fix 0,1,2"``
-        - List: ``[FixAtoms(indices=[0, 1, 2])]``
-
-        Dict form is not supported (``NotImplementedError``).
+        Constraint specification string, list of strings, or ASE constraint list.
     initial_hessian : np.ndarray, optional
         Initial Hessian matrix for optimization (3N x 3N).
     verbose : int, default 1
@@ -161,34 +193,27 @@ class Explorer:
     profile : bool, default False
         Record timing information; the summary is added to the run result.
     force_finite_diff_hessian : bool, default False
-        Use finite-difference Hessians for TS optimizers and frequency
-        calculations even when the backend has an analytical Hessian.
+        Use finite-difference Hessians even when the backend has an analytical Hessian.
     cleanup_frequencies : bool, default False
-        After local optimization, compute frequencies and, if the structure has
-        the wrong number of imaginary frequencies (0 for minima, 1 for TS), run a
-        Hessian-based cleanup optimization until it does or the attempt limit is
-        reached.
+        Run post-optimization Hessian-based frequency cleanup if imaginary count mismatches.
     symmetry : bool, default True
-        Detect point-group symmetry with libmolsymm and symmetrize forces /
-        Hessians. Set ``False`` to disable. Path workflows only activate when
-        endpoints share the same point group and principal axis.
+        Detect point-group symmetry with libmolsymm and symmetrize forces/Hessians.
     point_group : str, optional
-        Enforce this point group (e.g. ``C2v``). Projects input geometries onto
-        the group within ``symmetry_tolerance``, or raises ``ValueError`` if
-        incompatible.
+        Enforce a specific point group (e.g. ``C2v``).
     symmetry_tolerance : float, default 1e-3
         libmolsymm primary geometry tolerance in Å.
-
-    Notes
-    -----
-    - Structure ``charge``/``spin`` attributes override defaults.
-    - Use :meth:`list_strategies` to discover available strategies.
-    - Calculator creation and caching handled automatically.
-    - See the `target`/`strategy` matrix in the User Guide's Core Concepts
-      section, and the Tutorials, for usage examples.
+    dock_mode : str, default "geometric"
+        Multi-fragment reaction endpoint docking mode (``"geometric"`` or ``"mlip"``).
+    dock_config : RigidDockConfig, optional
+        Optional configuration object forwarded to MLIP SE(3) rigid docking.
     """
 
-    # --- Initialization ---
+    model_name: Any = _ManagedCalcConfig("model_name", reset_model_info=True)
+    model_path: Any = _ManagedCalcConfig("model_path", reset_model_info=True)
+    default_charge: Any = _ManagedCalcConfig("default_charge", reset_warnings=True)
+    default_spin: Any = _ManagedCalcConfig("default_spin", reset_warnings=True)
+    task_name: Any = _ManagedCalcConfig("task_name", reset_model_info=True, reset_warnings=True)
+    dftd3_functional: Any = _ManagedCalcConfig("dftd3_functional", reset_model_info=True)
 
     def __init__(
         self,
@@ -204,7 +229,7 @@ class Explorer:
         strategy: str | None = "local",
         target: str | None = "minima",
         ts_kwargs: dict[str, Any] | None = None,
-        constraints: str | list | None = None,
+        constraints: str | list[Any] | None = None,
         initial_hessian: np.ndarray | None = None,
         verbose: int = 1,
         profile: bool = False,
@@ -215,6 +240,8 @@ class Explorer:
         symmetry: bool = True,
         point_group: str | None = None,
         symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
+        dock_mode: str = "geometric",
+        dock_config: Any = None,
     ) -> None:
         """Initialize the Explorer; parameters are documented on the class."""
         if isinstance(atoms, (str, bytes, Path)):
@@ -222,32 +249,17 @@ class Explorer:
                 f"Explorer expects an Atoms object or sequence of Atoms, got {type(atoms).__name__}. "
                 "Use Explorer.from_file() to load a structure from a path."
             )
-        if isinstance(atoms, Atoms):
-            self.atoms_list: list[Atoms] = [atoms]
-        else:
-            self.atoms_list = list(atoms)
-
+        self.atoms_list: list[Atoms] = [atoms] if isinstance(atoms, Atoms) else list(atoms)
+        for struct in self.atoms_list:
+            require_non_periodic(struct, "Explorer")
         if len(self.atoms_list) > 1:
-            labels = [f"structure {i}" for i in range(len(self.atoms_list))]
-            require_compatible_structures(self.atoms_list, labels)
+            require_compatible_structures(
+                self.atoms_list, [f"structure {i}" for i in range(len(self.atoms_list))]
+            )
 
         self._requested_device: str | None = device
-        self._backend = backend
-        self._model_name = model_name
-        self._model_path = model_path
-        self._device = resolve_backend_device(backend, device)
-        self._default_charge = default_charge
-        self._default_spin = default_spin
-        self._task_name = task_name
-        self._dftd3_functional = dftd3_functional
+        self._backend = backend.strip()
         self._verbose = verbose
-
-        # Initialize performance profiler if requested
-        self._profile_enabled = bool(profile)
-        self.profiler = PerformanceProfiler() if self._profile_enabled else None
-
-        from famex.utils.logging import setup_famex_logging
-
         setup_famex_logging(verbosity=verbose)
 
         self.local_optimizer_name = (local_optimizer or "default").strip().lower()
@@ -257,35 +269,31 @@ class Explorer:
         self.ts_kwargs = dict(ts_kwargs or {})
         self.force_finite_diff_hessian = force_finite_diff_hessian
         self.cleanup_frequencies = cleanup_frequencies
-        if self.force_finite_diff_hessian:
-            if self.target == "ts":
-                self.ts_kwargs.setdefault("hessian_method", "finite_differences")
-            elif (
-                self.target in ("minima", "")
-                and self._get_effective_optimizer() in TRUST_MINIMA_HESSIAN_OPTIMIZER_ALIASES
-            ):
-                self.optimizer_kwargs.setdefault("hessian_method", "finite_differences")
-
         self.initial_hessian = initial_hessian
 
+        from famex.io.reaction_align import normalize_dock_mode
+
+        self.dock_mode = normalize_dock_mode(dock_mode)
+        self.dock_config = dock_config
+
+        from famex.analysis.symmetry import MolecularSymmetryPolicy, is_path_workflow
+
+        require_positive_float("symmetry_tolerance", symmetry_tolerance)
         self._symmetry_policy = MolecularSymmetryPolicy(
             enabled=symmetry,
             point_group=point_group,
             primary=symmetry_tolerance,
         )
-        if self._symmetry_policy.enabled and self._symmetry_policy.point_group is not None:
-            self.atoms_list = [self._clone_input_atoms(a) for a in self.atoms_list]
-        self.molecular_symmetry = MolecularSymmetry(
-            self._symmetry_policy,
-            atoms_list=self.atoms_list,
+        self.atoms_list, self.molecular_symmetry = self._build_symmetry(
+            self.atoms_list,
             is_path=is_path_workflow(target=self.target, strategy=self.strategy),
         )
 
         self.calculator_manager = CalculatorManager(
-            backend=backend,
+            backend=self._backend,
             model_name=model_name,
             model_path=model_path,
-            device=self._device,
+            device=device,
             default_charge=default_charge,
             default_spin=default_spin,
             verbose=verbose,
@@ -293,22 +301,39 @@ class Explorer:
             dftd3_functional=dftd3_functional,
             molecular_symmetry=self.molecular_symmetry,
         )
-        self.constraint_manager = ConstraintManager(
-            constraints_spec=constraints,
+        self._device = self.calculator_manager.device
+        self._profile_enabled = bool(profile)
+        self.profiler: PerformanceProfiler | None = (
+            self._new_profiler(self._device) if self._profile_enabled else None
         )
+        self.constraint_manager = ConstraintManager(constraints_spec=constraints)
+
+    @staticmethod
+    def _new_profiler(device: str) -> PerformanceProfiler:
+        from famex.utils.profiler import PerformanceProfiler
+
+        return PerformanceProfiler(device=device)
 
     @staticmethod
     def _clone_input_atoms(atoms: Atoms) -> Atoms:
         """Clone an input ``Atoms`` or ``Geometry`` before in-place symmetry projection."""
-        copied: Atoms = atoms.copy()
-        if atoms.calc is not None:
-            copied.calc = atoms.calc
-        if not isinstance(atoms, Geometry):
-            own_dict = getattr(atoms, "__dict__", {})
-            for attr in ("charge", "mult", "_charge_explicit", "_mult_explicit"):
-                if attr in own_dict:
-                    setattr(copied, attr, getattr(atoms, attr))
-        return copied
+        return copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
+
+    def _build_symmetry(
+        self,
+        atoms_list: list[Atoms],
+        *,
+        is_path: bool,
+        always_clone: bool = False,
+    ) -> tuple[list[Atoms], MolecularSymmetry]:
+        from famex.analysis.symmetry import MolecularSymmetry
+
+        if always_clone or (
+            self._symmetry_policy.enabled and self._symmetry_policy.point_group is not None
+        ):
+            atoms_list = [self._clone_input_atoms(a) for a in atoms_list]
+        sym = MolecularSymmetry(self._symmetry_policy, atoms_list=atoms_list, is_path=is_path)
+        return atoms_list, sym
 
     # --- Synchronized Configuration Properties ---
 
@@ -319,25 +344,22 @@ class Explorer:
         reset_warnings: bool = False,
         **updates: Any,
     ) -> None:
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            for key, val in updates.items():
-                setattr(cm, key, val)
-            if reset_model_info:
-                cm._model_info_printed = False
-            if reset_warnings:
-                cm.reset_structure_warnings()
-            managed_ids = {id(c) for c in cm._created_calculators}
-            if managed_ids:
-                from famex.analysis.symmetry import unwrap_symmetry_calculator
+        cm = self.calculator_manager
+        for key, val in updates.items():
+            setattr(cm, key, val)
+        if reset_model_info:
+            cm._model_info_printed = False
+        if reset_warnings:
+            cm.reset_structure_warnings()
+        for atoms in self.atoms_list:
+            if cm.is_managed_calculator(atoms.calc):
+                atoms.calc = None
 
-                for atoms in getattr(self, "atoms_list", []):
-                    calc = getattr(atoms, "calc", None)
-                    if calc is not None and (
-                        id(calc) in managed_ids
-                        or id(unwrap_symmetry_calculator(calc)) in managed_ids
-                    ):
-                        atoms.calc = None
+    def _set_device_and_profiler(self, resolved_device: str) -> None:
+        old_device = self._device
+        self._device = resolved_device
+        if self._profile_enabled and (self.profiler is None or resolved_device != old_device):
+            self.profiler = self._new_profiler(resolved_device)
 
     @property
     def backend(self) -> str:
@@ -345,28 +367,13 @@ class Explorer:
 
     @backend.setter
     def backend(self, value: str) -> None:
-        resolved_device = resolve_backend_device(value, self._requested_device)
-        self._backend = value
-        self._device = resolved_device
-        self._sync_calculator_manager(backend=value, device=resolved_device, reset_model_info=True)
-
-    @property
-    def model_name(self) -> str | None:
-        return self._model_name
-
-    @model_name.setter
-    def model_name(self, value: str | None) -> None:
-        self._model_name = value
-        self._sync_calculator_manager(model_name=value, reset_model_info=True)
-
-    @property
-    def model_path(self) -> str | None:
-        return self._model_path
-
-    @model_path.setter
-    def model_path(self, value: str | None) -> None:
-        self._model_path = value
-        self._sync_calculator_manager(model_path=value, reset_model_info=True)
+        cleaned = value.strip()
+        resolved_device = resolve_backend_device(cleaned, self._requested_device)
+        self._backend = cleaned
+        self._set_device_and_profiler(resolved_device)
+        self._sync_calculator_manager(
+            backend=cleaned, device=resolved_device, reset_model_info=True, reset_warnings=True
+        )
 
     @property
     def device(self) -> str:
@@ -376,44 +383,8 @@ class Explorer:
     def device(self, value: str | None) -> None:
         resolved = resolve_backend_device(self._backend, value)
         self._requested_device = value
-        self._device = resolved
+        self._set_device_and_profiler(resolved)
         self._sync_calculator_manager(device=resolved, reset_model_info=True)
-
-    @property
-    def default_charge(self) -> int:
-        return self._default_charge
-
-    @default_charge.setter
-    def default_charge(self, value: int) -> None:
-        self._default_charge = value
-        self._sync_calculator_manager(default_charge=value, reset_warnings=True)
-
-    @property
-    def default_spin(self) -> int:
-        return self._default_spin
-
-    @default_spin.setter
-    def default_spin(self, value: int) -> None:
-        self._default_spin = value
-        self._sync_calculator_manager(default_spin=value, reset_warnings=True)
-
-    @property
-    def task_name(self) -> str | None:
-        return self._task_name
-
-    @task_name.setter
-    def task_name(self, value: str | None) -> None:
-        self._task_name = value
-        self._sync_calculator_manager(task_name=value, reset_model_info=True, reset_warnings=True)
-
-    @property
-    def dftd3_functional(self) -> str | None:
-        return self._dftd3_functional
-
-    @dftd3_functional.setter
-    def dftd3_functional(self, value: str | None) -> None:
-        self._dftd3_functional = value
-        self._sync_calculator_manager(dftd3_functional=value, reset_model_info=True)
 
     @property
     def verbose(self) -> int:
@@ -421,10 +392,10 @@ class Explorer:
 
     @verbose.setter
     def verbose(self, value: int) -> None:
-        self._verbose = value
-        cm = getattr(self, "calculator_manager", None)
-        if cm is not None:
-            cm.verbose = value
+        validated = require_int_at_least("verbose", value, 0)
+        setup_famex_logging(verbosity=validated)
+        self._verbose = validated
+        self.calculator_manager.verbose = validated
 
     # --- Calculator & Constraints Management ---
 
@@ -435,17 +406,13 @@ class Explorer:
 
     @constraints.setter
     def constraints(self, value: str | list[Any] | None) -> None:
-        self.constraint_manager.constraints_spec = value
-        for atoms in self.atoms_list:
-            self.constraint_manager.apply_constraints(atoms)
+        self.constraint_manager.set_spec_for_atoms(value, self.atoms_list)
 
-    def _get_effective_optimizer(self) -> str:
+    def get_effective_optimizer(self) -> str:
         """Get effective optimizer name after applying defaults."""
-        if self.local_optimizer_name != "default":
-            return self.local_optimizer_name
-        if self.target == "ts":
-            return "rfo"
-        return "lbfgs"
+        return canonicalize_optimizer_name(
+            self.local_optimizer_name, target=self.target or "minima"
+        )
 
     def _needs_hessian(
         self,
@@ -453,27 +420,21 @@ class Explorer:
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
         local_optimizer_name: str | None = None,
-        require_ts: bool | None = None,
         stationary_point_target: str | None = None,
     ) -> bool:
         """Decide whether the calculator should load Hessian-capable settings."""
         cleanup = self.cleanup_frequencies if cleanup_frequencies is None else cleanup_frequencies
-        if stationary_point_target is not None:
-            target = stationary_point_target
-        elif require_ts is not None:
-            target = "ts" if require_ts else "minima"
-        else:
-            target = self.target or "minima"
+        target = (
+            stationary_point_target
+            if stationary_point_target is not None
+            else (self.target or "minima")
+        )
         opt_raw = (
             self.local_optimizer_name if local_optimizer_name is None else local_optimizer_name
         )
-        opt_norm = (opt_raw or "default").strip().lower()
-        effective_optimizer = (
-            ("rfo" if target == "ts" else "lbfgs") if opt_norm == "default" else opt_norm
-        )
         return compute_needs_hessian(
             target=target,
-            local_optimizer=effective_optimizer,
+            local_optimizer=opt_raw or "default",
             calculate_frequencies=calculate_frequencies,
             cleanup_frequencies=cleanup,
             force_finite_diff_hessian=self.force_finite_diff_hessian,
@@ -484,48 +445,59 @@ class Explorer:
         atoms: Atoms,
         *,
         needs_hessian: bool = False,
+        molecular_symmetry: Any = None,
+        use_manager_symmetry: bool = True,
     ) -> Any:
-        """Create and attach calculator to atoms."""
         return self.calculator_manager.create_and_attach_calculator(
             atoms,
             needs_hessian=needs_hessian,
+            molecular_symmetry=molecular_symmetry,
+            use_manager_symmetry=use_manager_symmetry,
         )
 
-    def _apply_constraints(self, atoms: Atoms) -> list[Any]:
+    def apply_constraints(self, atoms: Atoms) -> list[Any]:
         """Apply constraints to atoms."""
         return self.constraint_manager.apply_constraints(atoms)
 
     # --- Strategy Management ---
 
     def _ensure_strategies_registered(self) -> None:
-        if not REGISTRY._strategies:
+        global _STRATEGIES_IMPORT_ERROR
+        if "famex.strategies" in sys.modules:
+            return
+        if _STRATEGIES_IMPORT_ERROR is not None:
+            raise ImportError(
+                f"Failed to import famex.strategies: {_STRATEGIES_IMPORT_ERROR}"
+            ) from _STRATEGIES_IMPORT_ERROR
+        try:
             import famex.strategies  # noqa: F401
+        except Exception as exc:
+            _STRATEGIES_IMPORT_ERROR = exc
+            raise
 
     def list_strategies(self, kind: str | None = None) -> dict[str, dict[str, str]]:
-        """List the registered strategies.
-
-        Parameters
-        ----------
-        kind : {"minima", "ts", "path"}, optional
-            Only list strategies for this target.
-
-        Returns
-        -------
-        dict[str, dict[str, str]]
-            For each strategy name and alias, its ``type`` (``local`` or
-            ``multi-structure``) and ``description``.
-
-        """
+        """List the registered strategies, optionally filtered by target."""
         self._ensure_strategies_registered()
-        out: dict[str, dict[str, str]] = {}
-        for name, metadata in REGISTRY.list_strategies(target=kind).items():
-            entry = {
+        all_strategies = REGISTRY.list_strategies()
+        normalized_kind: str | None = None
+        if kind is not None:
+            if not isinstance(kind, str):
+                raise ValueError(f"Unknown strategy kind {kind!r}; expected a target name string.")
+            normalized_kind = kind.strip().lower()
+            valid_targets = sorted({metadata.target for metadata in all_strategies.values()})
+            if normalized_kind not in valid_targets:
+                raise ValueError(
+                    f"Unknown strategy kind {kind!r}. Choose from: {', '.join(valid_targets)}"
+                )
+        out: dict[str, dict[str, Any]] = {}
+        for name, metadata in all_strategies.items():
+            if normalized_kind is not None and metadata.target != normalized_kind:
+                continue
+            out[name] = {
                 "type": ("multi-structure" if metadata.requires_multiple_structures else "local"),
                 "description": metadata.description,
+                "aliases": list(metadata.aliases),
             }
-            out[name] = entry
-            for alias in metadata.aliases:
-                out[alias] = entry.copy()
         return out
 
     # --- Execution ---
@@ -534,72 +506,100 @@ class Explorer:
         self._ensure_strategies_registered()
         if self.target and self.strategy:
             candidate = f"{self.target}:{self.strategy}"
-            if candidate not in REGISTRY._strategies and self.strategy in REGISTRY._strategies:
-                aliased_cls = REGISTRY._strategies[self.strategy]
+            if candidate not in REGISTRY and self.strategy in REGISTRY:
+                aliased_cls = REGISTRY.get(self.strategy)
                 if aliased_cls.metadata.target == self.target:
                     return aliased_cls.metadata.name
             return candidate
         if self.target or self.strategy:
-            msg = (
+            raise ValueError(
                 f"Incomplete strategy selection: target={self.target!r}, strategy={self.strategy!r}"
             )
-            raise ValueError(msg)
         return "minima:local"
 
     def explain_run(self) -> dict[str, str | bool | int | None]:
-        """Describe the strategy and optimizer a run would use, without running.
-
-        Returns
-        -------
-        dict[str, str | bool | int | None]
-            Target, strategy, runner class, whether the selection is ``valid``,
-            and a short description. Used by ``--dry-run``.
-
-        Raises
-        ------
-        StrategyNotFoundError
-            If the configured target/strategy is not registered.
-        """
+        """Describe the strategy and optimizer a run would use, without running."""
         strategy_name = self._resolve_strategy_name()
         strategy_class = REGISTRY.get(strategy_name)
         metadata = strategy_class.metadata
-        effective_optimizer = self._get_effective_optimizer()
+        effective_optimizer = self.get_effective_optimizer()
 
-        valid = True
+        from famex.backends.registry import calculator_registry
+
         invalid_reasons: list[str] = []
+        backend_key = normalize_backend_name(self.backend)
+        if backend_key not in ALL_BACKENDS and not calculator_registry.is_registered(self.backend):
+            invalid_reasons.append(f"Unknown backend '{self.backend}'")
+        if not self.atoms_list:
+            invalid_reasons.append("No structures loaded")
+        elif metadata.requires_multiple_structures and len(self.atoms_list) < 2:
+            invalid_reasons.append(
+                f"Strategy '{strategy_name}' requires at least 2 structures, "
+                f"got {len(self.atoms_list)}"
+            )
+        if getattr(self, "constraints", None) is not None and self.atoms_list:
+            try:
+                self.constraint_manager.apply_constraints(self.atoms_list[0].copy())
+            except (ValueError, TypeError) as exc:
+                invalid_reasons.append(f"Invalid constraints: {exc}")
+        uses_local_opt = metadata.name not in _NO_LOCAL_OPT_NOTES
+        if uses_local_opt and effective_optimizer not in CANONICAL_LOCAL_OPTIMIZERS:
+            invalid_reasons.append(f"Unknown local optimizer '{effective_optimizer}'")
         if metadata.target == "ts" and self.backend.lower() in FORBIDDEN_BACKENDS_FOR_TS:
-            valid = False
             invalid_reasons.append(f"Backend '{self.backend}' is not supported for target='ts'")
-        if metadata.target == "ts" and effective_optimizer in FORBIDDEN_OPTIMIZERS_FOR_TS:
-            valid = False
+        if (
+            uses_local_opt
+            and metadata.target == "ts"
+            and effective_optimizer in FORBIDDEN_OPTIMIZERS_FOR_TS
+        ):
             invalid_reasons.append(
                 f"Optimizer '{effective_optimizer}' is not supported for target='ts'"
             )
         if (
-            metadata.target == "minima" or metadata.name == "path:irc"
-        ) and effective_optimizer in RFO_OPTIMIZER_ALIASES:
-            valid = False
+            uses_local_opt
+            and (metadata.target == "minima" or metadata.name == "path:irc")
+            and effective_optimizer in FORBIDDEN_OPTIMIZERS_FOR_MINIMA
+        ):
             scope = "strategy='irc'" if metadata.name == "path:irc" else "target='minima'"
             invalid_reasons.append(
                 f"Optimizer '{effective_optimizer}' is a TS saddle optimizer "
                 f"and is not supported for {scope}"
             )
+        has_nonlinear_holonomic = _spec_has_nonlinear_holonomic(
+            getattr(self, "constraints", None)
+        ) or any(has_nonlinear_holonomic_constraints(atoms) for atoms in self.atoms_list)
+        if uses_local_opt and has_nonlinear_holonomic and effective_optimizer in HESSIAN_OPTIMIZERS:
+            alt = (
+                "'sella', 'sella-analytical', or harmonic restraints"
+                if metadata.target == "ts"
+                else "'lbfgs', 'bfgs', 'fire', 'sella', 'sella-analytical', or harmonic restraints"
+            )
+            invalid_reasons.append(
+                f"Nonlinear holonomic constraints (fixinternals_*) are not supported by "
+                f"optimizer '{effective_optimizer}'; use {alt}"
+            )
 
         if invalid_reasons:
             notes = "; ".join(invalid_reasons)
-        elif metadata.name == "path:interpolate":
-            notes = "Path interpolation only (no local optimizer)"
-        elif metadata.name in {"path:neb", "path:cineb"}:
-            notes = "Will use Band FIRE path optimizer"
         else:
-            notes = f"Will use {effective_optimizer} optimizer"
+            notes = _NO_LOCAL_OPT_NOTES.get(
+                metadata.name, f"Will use {effective_optimizer} optimizer"
+            )
+
+        if (
+            not invalid_reasons
+            and self.dock_mode == "mlip"
+            and metadata.name != "minima:dock"
+            and len(self.atoms_list) >= 2
+        ):
+            notes = f"{notes}; will MLIP-dock multi-fragment reaction endpoints before running"
 
         return {
             "target": metadata.target,
             "strategy": metadata.strategy,
             "strategy_key": strategy_name,
             "runner": strategy_class.__name__,
-            "valid": valid,
+            "valid": not invalid_reasons,
             "strategy_type": (
                 "multi-structure" if metadata.requires_multiple_structures else "local"
             ),
@@ -615,73 +615,24 @@ class Explorer:
         record_history: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Execute a registered or user-supplied runner.
+        """Execute a registered strategy or user-supplied runner."""
+        if self._profile_enabled and (
+            self.profiler is None or self.profiler.has_recorded_activity()
+        ):
+            self.profiler = self._new_profiler(self._device)
 
-        This method is the main entry point for running optimization tasks. It uses
-        the new strategy registry to find and execute the appropriate strategy.
-
-        Parameters
-        ----------
-        runner : callable, optional
-            Optional callable to execute directly, bypassing strategy selection.
-        calculate_frequencies : bool, default False
-            Whether to perform frequency analysis after optimization.
-        cleanup_frequencies : bool, optional
-            Whether to run post-optimization Hessian-based frequency cleanup.
-            Defaults to the Explorer's ``cleanup_frequencies`` setting.
-        record_history : bool, default False
-            When True, strategies keep optimizer steps and search paths on the
-            result (``optimization_trajectory``, ``search_path``). This does not
-            write files; use :func:`famex.io.run_output.write_run_outputs`.
-        **kwargs
-            Additional keyword arguments forwarded to the strategy runner.
-
-        Returns
-        -------
-        dict[str, Any]
-            Standardized result dictionary containing:
-
-            - ``optimized_atoms``: Optimized structure(s) (Atoms or list[Atoms])
-            - ``strategy``: Strategy name used (str)
-            - ``converged``: Whether optimization converged (bool)
-            - ``steps_taken``: Number of optimization steps (int)
-            - ``frequency_analysis``: Frequency analysis results (dict, optional)
-            - ``is_minimum`` / ``is_ts``: Validation results (bool, optional)
-            - ``free_energy_correction``: Free energy correction in eV (float, optional)
-            - Additional strategy-specific metadata
-
-        Examples
-        --------
-        >>> # Minima optimization
-        >>> explorer = Explorer(atoms, target="minima", strategy="local")
-        >>> result = explorer.run()
-
-        >>> # Path optimization with NEB
-        >>> explorer = Explorer(atoms, target="path", strategy="neb")
-        >>> result = explorer.run(npoints=7, fmax=0.05)
-
-        >>> # Transition state optimization
-        >>> explorer = Explorer(atoms, target="ts", strategy="local")
-        >>> result = explorer.run(fmax=0.01)
-
-        """
-        if self._profile_enabled:
-            if self.profiler is None or self.profiler.has_recorded_activity():
-                self.profiler = PerformanceProfiler()
-
+        call_kwargs = dict(kwargs)
         if record_history:
-            kwargs["record_history"] = True
+            call_kwargs["record_history"] = True
+        call_kwargs.setdefault("local_optimizer_name", self.get_effective_optimizer())
+        call_kwargs.setdefault("verbose", self.verbose)
+        call_kwargs["calculate_frequencies"] = calculate_frequencies
+        call_kwargs["cleanup_frequencies"] = (
+            cleanup_frequencies if cleanup_frequencies is not None else self.cleanup_frequencies
+        )
 
         if runner is not None:
-            call_kwargs = dict(kwargs)
             call_kwargs.setdefault("explorer", self)
-            call_kwargs.setdefault("local_optimizer_name", self._get_effective_optimizer())
-            call_kwargs.setdefault("verbose", self.verbose)
-            call_kwargs.setdefault("calculate_frequencies", calculate_frequencies)
-            if cleanup_frequencies is not None:
-                call_kwargs["cleanup_frequencies"] = cleanup_frequencies
-            else:
-                call_kwargs.setdefault("cleanup_frequencies", self.cleanup_frequencies)
             if self.profiler is not None:
                 self.profiler.snapshot_memory()
                 with self.profiler.profile_section("custom_runner"):
@@ -689,284 +640,153 @@ class Explorer:
                 self.profiler.snapshot_memory()
             else:
                 result = runner(self.atoms_list, **call_kwargs)
-            if isinstance(result, dict):
-                if self.profiler is not None and "performance" not in result:
-                    result["performance"] = self.profiler.get_summary()
-                return result
-            custom_result: dict[str, Any] = {"optimized_atoms": result, "strategy": "custom"}
+            out: dict[str, Any] = (
+                result
+                if isinstance(result, dict)
+                else {"optimized_atoms": result, "strategy": "custom"}
+            )
             if self.profiler is not None:
-                custom_result["performance"] = self.profiler.get_summary()
-            return custom_result
+                out.setdefault("performance", self.profiler.get_summary())
+            return out
+
+        from famex.strategies.kwargs_policy import FREQUENCY_UNSUPPORTED_STRATEGIES
 
         strategy_name = self._resolve_strategy_name()
-
         strategy_class = REGISTRY.get(strategy_name)
-
-        strategy_instance = strategy_class(explorer=self, profiler=self.profiler)
-        kwargs.setdefault("local_optimizer_name", self._get_effective_optimizer())
-        kwargs.setdefault("verbose", self.verbose)
-        kwargs.setdefault("calculate_frequencies", calculate_frequencies)
-        if cleanup_frequencies is not None:
-            kwargs["cleanup_frequencies"] = cleanup_frequencies
-        else:
-            kwargs.setdefault("cleanup_frequencies", self.cleanup_frequencies)
-        return strategy_instance.run(self.atoms_list, **kwargs)
-
-    @staticmethod
-    def _coerce_single_loaded_atoms(
-        geom: Atoms | Sequence[Atoms],
-        *,
-        source_label: str,
-        warn_multi_frame: bool = True,
-    ) -> Atoms:
-        if not isinstance(geom, Atoms):
-            if not geom:
-                raise ValueError(f"Loaded geometry from '{source_label}' is empty")
-            if warn_multi_frame and len(geom) > 1:
+        canonical_name = strategy_class.metadata.name
+        if canonical_name in _NO_LOCAL_OPT_NOTES and canonical_name != "minima:dock":
+            explicit_opt = kwargs.get("local_optimizer_name")
+            if explicit_opt is None and self.local_optimizer_name not in (None, "default"):
+                explicit_opt = self.local_optimizer_name
+            if explicit_opt is not None and str(explicit_opt).strip().lower() != "default":
                 logger.warning(
-                    "%s received %d frames; using the last frame only",
-                    source_label,
-                    len(geom),
+                    "Ignoring unsupported option local_optimizer_name=%r for %s",
+                    explicit_opt,
+                    canonical_name,
                 )
-            atoms_result: Atoms = geom[-1]
-        else:
-            atoms_result = geom
-        if len(atoms_result) == 0:
-            raise ValueError(f"Loaded structure from '{source_label}' has no atoms")
-        return atoms_result
+        strategy_supports_freq = canonical_name not in FREQUENCY_UNSUPPORTED_STRATEGIES
+        if (
+            self.dock_mode == "mlip"
+            and strategy_name != "minima:dock"
+            and len(self.atoms_list) >= 2
+        ):
+            self._maybe_mlip_dock_endpoints(
+                needs_hessian=self._needs_hessian(
+                    calculate_frequencies=calculate_frequencies and strategy_supports_freq,
+                    cleanup_frequencies=call_kwargs["cleanup_frequencies"]
+                    and strategy_supports_freq,
+                    local_optimizer_name=call_kwargs["local_optimizer_name"],
+                )
+            )
 
-    @classmethod
-    def _from_geometry(
-        cls,
-        geom: Atoms | Geometry,
-        *,
-        backend: str = BACKEND_UMA,
-        model_name: str | None = None,
-        model_path: str | None = None,
-        device: str | None = None,
-        default_charge: int = DEFAULT_CHARGE,
-        default_spin: int = DEFAULT_MULTIPLICITY,
-        verbose: int = 1,
-        profile: bool = False,
-        **kwargs: Any,
-    ) -> Explorer:
-        return cls(
-            atoms=geom,
-            backend=backend,
-            model_name=model_name,
-            model_path=model_path,
-            device=device,
-            default_charge=default_charge,
-            default_spin=default_spin,
-            verbose=verbose,
-            profile=profile,
-            **kwargs,
+        return strategy_class(explorer=self, profiler=self.profiler).run(
+            self.atoms_list, **call_kwargs
         )
 
+    def _maybe_mlip_dock_endpoints(self, needs_hessian: bool = False) -> None:
+        """Refine multi-fragment reaction endpoints via MLIP rigid docking once."""
+        if any(
+            isinstance(getattr(a, "info", None), dict) and a.info.get("dock_mode") == "mlip"
+            for a in self.atoms_list
+        ):
+            return
+
+        from famex.analysis.symmetry import is_path_workflow
+        from famex.io.reaction import get_bonds
+        from famex.io.reaction_align import dock_reaction_endpoints_mlip
+        from famex.io.reaction_mapping import connected_components
+
+        if not any(len(connected_components(len(a), get_bonds(a))) > 1 for a in self.atoms_list):
+            return
+
+        probe = copy_atoms_preserving_charge_spin(self.atoms_list[0])
+        calc = self._create_and_attach_calculator(
+            probe,
+            needs_hessian=needs_hessian,
+            use_manager_symmetry=False,
+        )
+        docked = dock_reaction_endpoints_mlip(
+            self.atoms_list, calculator=calc, config=self.dock_config
+        )
+        self.atoms_list, self.molecular_symmetry = self._build_symmetry(
+            docked,
+            is_path=is_path_workflow(target=self.target, strategy=self.strategy),
+        )
+        self.calculator_manager.molecular_symmetry = self.molecular_symmetry
+
     @classmethod
-    def from_file(
-        cls,
-        filename: str | Path,
-        backend: str = BACKEND_UMA,
-        model_name: str | None = None,
-        model_path: str | None = None,
-        device: str | None = None,
-        default_charge: int = DEFAULT_CHARGE,
-        default_spin: int = DEFAULT_MULTIPLICITY,
-        verbose: int = 1,
-        profile: bool = False,
-        **kwargs: Any,
-    ) -> Explorer:
-        """Create Explorer instance from a geometry file.
+    def from_file(cls, filename: str | Path, **kwargs: Any) -> Explorer:
+        """Create an :class:`Explorer` from a geometry file (uses last frame if multi-frame).
 
-        This is a convenience method that loads a molecular structure from a file
-        and creates an Explorer instance ready for optimization. For multi-frame
-        files, the last frame (``geom[-1]``) is selected with a warning.
-
-        Parameters
-        ----------
-        filename : str or Path
-            Path to geometry file. Supported formats:
-
-            - ``.xyz``: Extended XYZ format
-            - ``.cif``: Crystallographic Information File
-            - ``.pdb``: Protein Data Bank format
-            - ``.vasp``: VASP POSCAR format
-            - ``.json``: ASE JSON format
-        backend : str, default "uma"
-            Calculator backend to use (see :class:`Explorer` for options).
-        model_name : str, optional
-            Specific model name to use.
-        model_path : str, optional
-            Path to local model file.
-        device : str, optional
-            Device for computations ("cpu" or "cuda").
-        default_charge : int, default 0
-            Default charge for the system.
-        default_spin : int, default 1
-            Default spin multiplicity for the system.
-        verbose : int, default 1
-            Verbosity level for the Explorer.
-        profile : bool, default False
-            Record timing information.
-        **kwargs : Any
-            Additional arguments passed to Explorer constructor.
-
-        Returns
-        -------
-        Explorer
-            New Explorer instance with loaded geometry ready for optimization.
-
-        Raises
-        ------
-        FileNotFoundError
-            If the specified file does not exist.
-        ValueError
-            If the file format is not supported or file is corrupted.
-
-        Examples
-        --------
-        >>> # Load from XYZ file
-        >>> explorer = Explorer.from_file("molecule.xyz", backend="aimnet2", target="minima")
-        >>> result = explorer.run()
-
-        >>> # Load with custom settings
-        >>> explorer = Explorer.from_file(
-        ...     "structure.cif",
-        ...     backend="mace",
-        ...     device="cuda",
-        ...     default_charge=1
-        ... )
-
+        Remaining keyword arguments are forwarded to :class:`Explorer`.
         """
         geom = read_geometry(str(filename))
-        single_geom = cls._coerce_single_loaded_atoms(
-            geom,
-            source_label=f"Explorer.from_file({filename})",
-            warn_multi_frame=True,
-        )
-        return cls._from_geometry(
-            single_geom,
-            backend=backend,
-            model_name=model_name,
-            model_path=model_path,
-            device=device,
-            default_charge=default_charge,
-            default_spin=default_spin,
-            verbose=verbose,
-            profile=profile,
-            **kwargs,
-        )
+        single_geom = coerce_single_atoms(geom, source_label=f"Explorer.from_file({filename})")
+        return cls(atoms=single_geom, **kwargs)
 
     @classmethod
     def from_smiles(
         cls,
         smiles: str,
-        backend: str = BACKEND_UMA,
-        model_name: str | None = None,
-        model_path: str | None = None,
-        device: str | None = None,
-        default_charge: int = DEFAULT_CHARGE,
-        default_spin: int = DEFAULT_MULTIPLICITY,
-        verbose: int = 1,
-        profile: bool = False,
         *,
         seed: int = 0,
         add_h: bool = True,
         embedder: str = DEFAULT_EMBEDDER,
+        embed_config: Any = None,
         **kwargs: Any,
     ) -> Explorer:
-        """Create an Explorer from a SMILES string.
+        """Create an :class:`Explorer` by embedding an OpenSMILES string.
 
-        The string is embedded before the Explorer is built. ``embedder``
-        selects ``pysmiles`` (``pip install famex[smiles]``) or ``rdkit``
-        (``pip install famex[rdkit]``). Charge and spin written on the
-        embedded geometry override ``default_charge`` and ``default_spin``.
-
-        Parameters
-        ----------
-        smiles : str
-            OpenSMILES string.
-        backend : str, default "uma"
-            Calculator backend to use (see :class:`Explorer` for options).
-        model_name : str, optional
-            Specific model name to use.
-        model_path : str, optional
-            Path to local model file.
-        device : str, optional
-            Device for computations ("cpu" or "cuda").
-        default_charge : int, default 0
-            Default charge for the system.
-        default_spin : int, default 1
-            Default spin multiplicity for the system.
-        verbose : int, default 1
-            Verbosity level for the Explorer.
-        profile : bool, default False
-            Record timing information.
-        seed : int, default 0
-            Seed for distance sampling.
-        add_h : bool, default True
-            Add implicit hydrogens before embedding.
-        embedder : {"pysmiles", "rdkit"}, default "pysmiles"
-            Distance geometry via pysmiles, or RDKit ETKDGv3.
-        **kwargs
-            Passed to :class:`Explorer`, including ``target`` and ``strategy``.
-
-        Returns
-        -------
-        Explorer
-            New Explorer instance with the embedded geometry.
-
+        Remaining keyword arguments are forwarded to :class:`Explorer`.
         """
-        geom = Geometry.from_smiles(smiles, seed=seed, add_h=add_h, embedder=embedder)
-        return cls._from_geometry(
-            geom,
-            backend=backend,
-            model_name=model_name,
-            model_path=model_path,
-            device=device,
-            default_charge=default_charge,
-            default_spin=default_spin,
-            verbose=verbose,
-            profile=profile,
-            **kwargs,
+        from famex.embed.api import extract_mlip_embed_kwargs, smiles_to_atoms
+
+        embed_extra = extract_mlip_embed_kwargs(
+            kwargs, embedder=embedder, embed_config=embed_config
         )
+        raw_spin = kwargs.get("default_spin")
+        spin_kw: dict[str, Any] = (
+            {"spin": int(raw_spin)}
+            if isinstance(raw_spin, int) and not isinstance(raw_spin, bool) and raw_spin >= 1
+            else {}
+        )
+        geom = smiles_to_atoms(
+            smiles, n_conf=1, seed=seed, add_h=add_h, embedder=embedder, **spin_kw, **embed_extra
+        )
+        return cls(atoms=geom, **kwargs)
 
     @classmethod
     def from_reaction(
         cls,
         reactants: str | Sequence[str],
         products: str | Sequence[str] | None = None,
-        backend: str = BACKEND_UMA,
-        model_name: str | None = None,
-        model_path: str | None = None,
-        device: str | None = None,
+        *,
         default_charge: int | None = None,
         default_spin: int | None = None,
-        verbose: int = 1,
-        profile: bool = False,
-        *,
         embedder: str = DEFAULT_EMBEDDER,
         remap: bool = False,
+        dock_mode: str = "geometric",
+        dock_config: Any = None,
+        embed_config: Any = None,
         **kwargs: Any,
     ) -> Explorer:
-        """Create an Explorer from reactant/product fragments or reaction SMILES.
+        """Create an :class:`Explorer` from reactant/product fragments or reaction SMILES.
 
-        ``products`` is optional when ``reactants`` is a reaction SMILES with
-        ``>>``. When ``default_charge`` or ``default_spin`` is omitted
-        (``None``), multi-fragment formal charges and spins are summed across
-        fragments automatically; passing an explicit value overrides them.
-        Prepared 3D single-complex endpoints preserve their input atom order by
-        default unless ``remap=True`` is passed. Remaining keyword arguments go
-        to :class:`Explorer`.
+        ``products`` is optional when ``reactants`` is a reaction SMILES with ``>>``.
+        Remaining keyword arguments are forwarded to :class:`Explorer`.
         """
+        from famex.embed.api import extract_mlip_embed_kwargs
+        from famex.io.reaction import load_reaction_endpoints
+
         reactant_tokens = (reactants,) if isinstance(reactants, str) else tuple(reactants)
-        if products is None:
-            product_tokens: tuple[str, ...] | None = None
-        elif isinstance(products, str):
-            product_tokens = (products,)
-        else:
-            product_tokens = tuple(products)
+        product_tokens = (
+            None
+            if products is None
+            else ((products,) if isinstance(products, str) else tuple(products))
+        )
+        embed_extra = extract_mlip_embed_kwargs(
+            kwargs, embedder=embedder, embed_config=embed_config
+        )
         atoms_list = load_reaction_endpoints(
             reactant_tokens,
             product_tokens,
@@ -976,17 +796,14 @@ class Explorer:
             overwrite_charge=default_charge is not None,
             overwrite_spin=default_spin is not None,
             remap=remap,
+            embed_kwargs=embed_extra or None,
         )
         return cls(
             atoms=atoms_list,
-            backend=backend,
-            model_name=model_name,
-            model_path=model_path,
-            device=device,
             default_charge=DEFAULT_CHARGE if default_charge is None else default_charge,
             default_spin=DEFAULT_MULTIPLICITY if default_spin is None else default_spin,
-            verbose=verbose,
-            profile=profile,
+            dock_mode=dock_mode,
+            dock_config=dock_config,
             **kwargs,
         )
 
@@ -994,121 +811,48 @@ class Explorer:
     def from_pubchem(
         cls,
         query: str,
-        backend: str = BACKEND_UMA,
-        model_name: str | None = None,
-        model_path: str | None = None,
-        device: str | None = None,
-        default_charge: int = DEFAULT_CHARGE,
-        default_spin: int = DEFAULT_MULTIPLICITY,
-        verbose: int = 1,
-        profile: bool = False,
         *,
         embedder: str = DEFAULT_EMBEDDER,
         **kwargs: Any,
     ) -> Explorer:
-        """Create an Explorer from a PubChem compound name or CID.
+        """Create an :class:`Explorer` from a PubChem compound name or CID.
 
-        A computed 3D conformer is used when PubChem has one. Otherwise the
-        deposited SMILES is embedded with ``embedder``. Charge and spin on the
-        downloaded geometry override ``default_charge`` and ``default_spin``.
-
-        Parameters
-        ----------
-        query : str
-            Compound name, CID, or a ``pubchem:`` / ``cid:`` prefixed form.
-        backend : str, default "uma"
-            Calculator backend to use (see :class:`Explorer` for options).
-        model_name : str, optional
-            Specific model name to use.
-        model_path : str, optional
-            Path to local model file.
-        device : str, optional
-            Device for computations ("cpu" or "cuda").
-        default_charge : int, default 0
-            Default charge for the system.
-        default_spin : int, default 1
-            Default spin multiplicity for the system.
-        verbose : int, default 1
-            Verbosity level for the Explorer.
-        profile : bool, default False
-            Record timing information.
-        embedder : {"pysmiles", "rdkit"}, default "pysmiles"
-            Used when PubChem has no 3D conformer.
-        **kwargs
-            Passed to :class:`Explorer`, including ``target`` and ``strategy``.
-
-        Returns
-        -------
-        Explorer
-            New Explorer instance with the downloaded geometry.
-
+        Remaining keyword arguments are forwarded to :class:`Explorer`.
         """
         geom = Geometry.from_pubchem(query, embedder=embedder)
-        return cls._from_geometry(
-            geom,
-            backend=backend,
-            model_name=model_name,
-            model_path=model_path,
-            device=device,
-            default_charge=default_charge,
-            default_spin=default_spin,
-            verbose=verbose,
-            profile=profile,
-            **kwargs,
-        )
+        return cls(atoms=geom, **kwargs)
 
     def load_structure(self, filename_or_geom: str | Path | Atoms) -> Atoms:
-        """Replace the Explorer's structure with one from a file or an Atoms object.
+        """Replace the Explorer's structure with one from a file or an Atoms object."""
+        from famex.analysis.symmetry import is_path_workflow
 
-        Parameters
-        ----------
-        filename_or_geom : str, Path or Atoms
-            Geometry file (last frame is used) or structure.
-
-        Returns
-        -------
-        Atoms
-            The loaded structure.
-
-        Raises
-        ------
-        FileNotFoundError
-            If the file does not exist.
-        ValueError
-            If the file cannot be read or holds no atoms.
-        TypeError
-            If the argument is not a path or an Atoms object.
-
-        """
         if isinstance(filename_or_geom, str | Path):
-            file_path = Path(filename_or_geom)
-            if not file_path.exists():
-                raise FileNotFoundError(f"File not found: {file_path}")
-            try:
-                geom: Atoms | list[Atoms] = read_geometry(str(filename_or_geom))  # type: ignore[assignment]
-            except (OSError, ValueError, RuntimeError, IndexError) as e:
-                raise ValueError(f"Failed to load geometry from {file_path}: {e}") from e
+            geom: Atoms | Sequence[Atoms] = read_geometry(str(filename_or_geom))
         elif isinstance(filename_or_geom, Atoms):
             geom = filename_or_geom
         else:
             raise TypeError(f"Expected str, Path, or Atoms, got {type(filename_or_geom).__name__}")
 
-        atoms_result = self._coerce_single_loaded_atoms(
-            geom,
-            source_label=f"Explorer.load_structure({filename_or_geom})",
-            warn_multi_frame=True,
+        source_desc = (
+            type(filename_or_geom).__name__
+            if isinstance(filename_or_geom, Atoms)
+            else str(filename_or_geom)
         )
-        if self._symmetry_policy.enabled and self._symmetry_policy.point_group is not None:
-            atoms_result = self._clone_input_atoms(atoms_result)
-        self.atoms_list = [atoms_result]
-        self.molecular_symmetry = MolecularSymmetry(
-            self._symmetry_policy,
-            atoms_list=self.atoms_list,
+        atoms_result = coerce_single_atoms(
+            geom, source_label=f"Explorer.load_structure({source_desc})"
+        )
+        require_non_periodic(atoms_result, "Explorer.load_structure")
+        new_atoms_list, new_symmetry = self._build_symmetry(
+            [atoms_result],
             is_path=is_path_workflow(target=self.target, strategy=self.strategy),
         )
-        self.calculator_manager.molecular_symmetry = self.molecular_symmetry
+        self.atoms_list = new_atoms_list
+        self.initial_hessian = None
+        self.molecular_symmetry = new_symmetry
+        self.calculator_manager.molecular_symmetry = new_symmetry
         self.calculator_manager.reset_structure_warnings()
-        return atoms_result
+        self.constraint_manager.reset_history()
+        return new_atoms_list[0]
 
     def save_structure(
         self,
@@ -1116,18 +860,7 @@ class Explorer:
         output_file: str | Path,
         format: str | None = None,
     ) -> None:
-        """Save structure to file.
-
-        Parameters
-        ----------
-        atoms : Atoms
-            Structure to save
-        output_file : str or Path
-            Output file path
-        format : str, optional
-            File format (inferred from extension if None)
-
-        """
+        """Save structure to file."""
         write_atoms_safely(atoms, output_file, format)
 
     def save_trajectory(
@@ -1136,28 +869,7 @@ class Explorer:
         output_file: str | Path,
         format: str | None = None,
     ) -> None:
-        """Save multiple structures (trajectory) to file.
-
-        This method is particularly useful for saving complete reaction pathways
-        from NEB or CI-NEB calculations, which return multiple images along
-        the reaction coordinate.
-
-        Parameters
-        ----------
-        atoms_list : list[Atoms]
-            List of structures to save as trajectory
-        output_file : str or Path
-            Output file path
-        format : str, optional
-            File format (inferred from extension if None)
-
-        Examples
-        --------
-        >>> explorer = Explorer(atoms=[reactant, product], target="path")
-        >>> result = explorer.run(npoints=7)
-        >>> explorer.save_trajectory(result["trajectory"], "reaction_path.xyz")
-
-        """
+        """Save multiple structures (trajectory) to file."""
         write_trajectory_safely(atoms_list, output_file, format)
 
     def save_vibrational_modes(
@@ -1171,38 +883,12 @@ class Explorer:
         amplitude: float = DEFAULT_MODE_AMPLITUDE,
         nframes: int = DEFAULT_MODE_FRAMES,
     ) -> list[str]:
-        """Write one multi-frame XYZ animation per selected vibrational mode.
+        """Write one multi-frame XYZ animation per selected vibrational mode."""
+        from famex.io.modes import write_vibrational_modes
 
-        Parameters
-        ----------
-        frequency_result : dict
-            Result of :meth:`calculate_frequencies`.
-        output_dir : str or Path
-            Directory that receives one XYZ file per mode.
-        atoms : Atoms, optional
-            Equilibrium structure. Uses the initial loaded structure
-            (``self.atoms_list[0]``) when omitted — pass
-            ``result["optimized_atoms"]`` to animate modes around an optimized
-            geometry.
-        which : {"all", "imaginary"}
-            Modes to write when ``mode_indices`` is omitted.
-        mode_indices : list of int, optional
-            Vibrational-mode columns. Overrides ``which``.
-        amplitude : float
-            Largest atomic displacement along each mode, in Å.
-        nframes : int
-            Frames in one oscillation.
-
-        Returns
-        -------
-        list of str
-            Paths written, in mode order.
-
-        """
         if atoms is None:
             if not self.atoms_list:
-                msg = "No structure available for vibrational mode export"
-                raise RuntimeError(msg)
+                raise RuntimeError("No structure available for vibrational mode export")
             atoms = self.atoms_list[0]
         return write_vibrational_modes(
             atoms,
@@ -1216,6 +902,59 @@ class Explorer:
 
     # --- Analysis Methods ---
 
+    def _ensure_calculator_for_hessian(
+        self,
+        atoms: Atoms,
+        *,
+        want_hessian_calc: bool = True,
+        molecular_symmetry: Any = None,
+        use_manager_symmetry: bool = True,
+    ) -> None:
+        """Attach a calculator or upgrade a FAMEX-created calculator to ``needs_hessian=True``."""
+        calc = atoms.calc
+        if calc is None:
+            self._create_and_attach_calculator(
+                atoms,
+                needs_hessian=want_hessian_calc,
+                molecular_symmetry=molecular_symmetry,
+                use_manager_symmetry=use_manager_symmetry,
+            )
+        elif want_hessian_calc and self.calculator_manager.is_managed_calculator(calc):
+            from famex.analysis.symmetry import iter_unwrapped_calculators
+
+            raw_calc = list(iter_unwrapped_calculators(calc))[-1]
+            if not getattr(raw_calc, "needs_hessian", True):
+                from famex.backends.cache import evict_cached_calculator
+                from famex.utils.device import is_cuda_device, release_cuda_cache
+
+                was_cuda = is_cuda_device(getattr(raw_calc, "device", None)) or is_cuda_device(
+                    self._device
+                )
+                for stored in self.atoms_list:
+                    if (
+                        stored.calc is not None
+                        and list(iter_unwrapped_calculators(stored.calc))[-1] is raw_calc
+                    ):
+                        stored.calc = None
+                atoms.calc = None
+                release_for_reload = getattr(raw_calc, "_release_for_reload", None)
+                if was_cuda and callable(release_for_reload):
+                    release_for_reload()
+                    del calc, raw_calc
+                else:
+                    evict_cached_calculator(raw_calc)
+                    # Drop local strong refs before GC/CUDA cache release and reloading
+                    # (CalculatorManager._created_calculators only holds weak references).
+                    del calc, raw_calc
+                    if was_cuda:
+                        release_cuda_cache()
+                self._create_and_attach_calculator(
+                    atoms,
+                    needs_hessian=True,
+                    molecular_symmetry=molecular_symmetry,
+                    use_manager_symmetry=use_manager_symmetry,
+                )
+
     def calculate_frequencies(
         self,
         atoms: Atoms | None = None,
@@ -1224,97 +963,87 @@ class Explorer:
         temperature: float = STANDARD_TEMPERATURE_K,
         save_hessian: bool = True,
         indices: list[int] | None = None,
+        linear: bool | None = None,
     ) -> dict[str, Any]:
-        """Calculate vibrational frequencies and thermodynamic properties.
-
-        Parameters
-        ----------
-        atoms : Atoms, optional
-            Structure to analyze. Uses the initial loaded structure
-            (``self.atoms_list[0]``) when omitted — pass
-            ``result["optimized_atoms"]`` to analyze an optimized geometry.
-        delta : float, default DEFAULT_FD_HESSIAN_DELTA
-            Finite-difference step size in Å for the Hessian.
-        method : str, default "auto"
-            Hessian method passed to
-            :meth:`~famex.analysis.frequency.FrequencyAnalysis.calculate_hessian`
-            (``auto``, ``autoselect``, ``direct``, ``direct_frequencies``,
-            ``batch`` or ``finite_differences``). With
-            ``force_finite_diff_hessian=True``, ``auto`` becomes
-            ``finite_differences``.
-        temperature : float, default 298.15
-            Temperature in K for thermodynamic properties.
-        save_hessian : bool, default True
-            Whether to include the Hessian matrix in the results.
-        indices : list[int], optional
-            Atom indices to include in the calculation (all if None).
-
-        Returns
-        -------
-        dict[str, Any]
-            Dictionary containing:
-
-            - ``frequencies``: Vibrational frequencies in cm⁻¹ (list[float])
-            - ``all_frequencies``: All frequencies including trans/rot modes (list[float])
-            - ``normal_modes``: Vibrational normal mode vectors, one column per mode
-              (nested list)
-            - ``zero_point_energy``: Zero-point energy in eV (float)
-            - ``thermodynamic_properties``: Thermodynamic data (dict[str, Any])
-            - ``ts_analysis``: Transition state analysis (dict[str, Any])
-            - ``minima_analysis``: Minima analysis (dict[str, Any])
-            - ``is_ts``: Whether structure is a transition state (bool)
-            - ``is_minimum``: Whether structure is a minimum (bool)
-            - ``method_used``: Hessian calculation method (str)
-            - ``delta``: Finite difference step size (float)
-            - ``temperature``: Temperature for thermodynamic properties (float)
-            - ``n_atoms``: Number of atoms (int)
-            - ``indices``: Atom indices included (list[int])
-            - ``hessian``: Hessian matrix in eV/Å² as a nested list (only when
-              ``save_hessian=True``)
-
-        """
+        """Calculate vibrational frequencies and thermodynamic properties."""
         from famex.analysis.frequency import FrequencyAnalysis
-        from famex.core.charge_spin import extract_charge_spin_from_atoms
+        from famex.analysis.symmetry import is_path_workflow, unwrap_symmetry_calculator
+        from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 
-        explicit_atoms = atoms is not None
         if atoms is None:
             if not self.atoms_list:
-                msg = "No structure available for frequency calculation"
-                raise RuntimeError(msg)
+                raise RuntimeError("No structure available for frequency calculation")
             atoms = self.atoms_list[0]
+        require_non_periodic(atoms, "Explorer.calculate_frequencies")
+        validate_atoms_info_charge_spin(atoms)
 
-        if getattr(atoms, "calc", None) is None:
-            self._create_and_attach_calculator(atoms, needs_hessian=True)
+        is_managed = any(atoms is stored for stored in self.atoms_list)
 
+        method = method.strip().lower()
+        if self.force_finite_diff_hessian and method in {"auto", "autoselect"}:
+            method = "finite_differences"
+        want_hessian_calc = method in {"auto", "autoselect", "direct", "direct_frequencies"}
+
+        needs_fresh_sym = not is_managed or is_path_workflow(
+            target=self.target, strategy=self.strategy
+        )
+        if needs_fresh_sym:
+            cloned_list, sym = self._build_symmetry([atoms], is_path=False, always_clone=True)
+            work_atoms = cloned_list[0]
+        else:
+            work_atoms = self._clone_input_atoms(atoms)
+            sym = self.molecular_symmetry
+
+        if is_managed:
+            self.apply_constraints(work_atoms)
+
+        self._ensure_calculator_for_hessian(
+            work_atoms,
+            want_hessian_calc=want_hessian_calc,
+            molecular_symmetry=sym,
+            use_manager_symmetry=False,
+        )
+
+        if (
+            sym.should_project
+            and isinstance(work_atoms.calc, SymmetryCalculatorWrapper)
+            and work_atoms.calc.molecular_symmetry is sym
+        ):
+            freq_calc = work_atoms.calc
+        else:
+            raw_calc = unwrap_symmetry_calculator(work_atoms.calc)
+            freq_calc = SymmetryCalculatorWrapper(raw_calc, sym) if sym.should_project else raw_calc
+            work_atoms.calc = freq_calc
+
+        explicit_nfree = (
+            (5 if linear else 6)
+            if (
+                linear is not None
+                and indices is None
+                and len(work_atoms) >= 2
+                and not work_atoms.constraints
+            )
+            else None
+        )
         freq_analysis = FrequencyAnalysis(
-            atoms=atoms,
-            calculator=atoms.calc,
+            atoms=work_atoms,
+            calculator=freq_calc,
             delta=delta,
+            nfree=explicit_nfree,
             indices=indices,
             verbose=self.verbose,
             respect_constraints=True,
         )
-        method = method.strip().lower()
-        if self.force_finite_diff_hessian and method in {"auto", "autoselect"}:
-            method = "finite_differences"
         hessian = freq_analysis.calculate_hessian(method=method)
+        resolved_method = freq_analysis.last_method_used or method
         frequencies, _ = freq_analysis.diagonalize_hessian()
         vib_frequencies = freq_analysis.get_frequencies()
-        vib_normal_modes = freq_analysis.get_normal_modes()
-        if explicit_atoms and (not self.atoms_list or atoms is not self.atoms_list[0]):
-            sym = MolecularSymmetry(
-                self._symmetry_policy,
-                atoms_list=[atoms],
-                is_path=False,
-            )
-        else:
-            sym = self.molecular_symmetry
+        vib_normal_modes = freq_analysis.get_normal_modes() if hessian is not None else None
         _charge, multiplicity = extract_charge_spin_from_atoms(
-            atoms,
+            work_atoms,
             default_charge=self.default_charge,
             default_spin=self.default_spin,
         )
-        thermo_multiplicity = max(1, int(multiplicity))
         if self._symmetry_policy.point_group is not None and sym.active:
             thermo_symmetry_number: int | None = sym.symmetry_number
             thermo_point_group: str | None = sym.resolved_point_group
@@ -1325,22 +1054,24 @@ class Explorer:
             temperature,
             symmetry_number=thermo_symmetry_number,
             point_group=thermo_point_group,
-            multiplicity=thermo_multiplicity,
+            symmetry_tolerance=self._symmetry_policy.primary,
+            linear=linear,
+            multiplicity=max(1, int(multiplicity)),
         )
         ts_analysis = freq_analysis.is_transition_state()
         minima_analysis = freq_analysis.is_minima()
 
-        results = {
+        results: dict[str, Any] = {
             "frequencies": vib_frequencies.tolist(),
             "all_frequencies": frequencies.tolist(),
-            "normal_modes": vib_normal_modes.tolist(),
+            "normal_modes": vib_normal_modes.tolist() if vib_normal_modes is not None else [],
             "zero_point_energy": freq_analysis.get_zero_point_energy(),
             "thermodynamic_properties": thermo,
             "ts_analysis": ts_analysis,
             "minima_analysis": minima_analysis,
             "is_ts": ts_analysis["is_transition_state"],
             "is_minimum": minima_analysis["is_minimum"],
-            "method_used": method,
+            "method_used": resolved_method,
             "delta": delta,
             "temperature": temperature,
             "n_atoms": len(atoms),
@@ -1348,10 +1079,14 @@ class Explorer:
         }
         if save_hessian:
             if hessian is None:
-                raise RuntimeError("Cannot save Hessian: method did not produce a Hessian matrix")
-            results["hessian"] = hessian.tolist()
+                logger.info(
+                    "Skipping Hessian save: method %r did not produce a Hessian matrix",
+                    resolved_method,
+                )
+            else:
+                results["hessian"] = hessian.tolist()
 
         return results
 
 
-__all__ = ["Explorer"]
+__all__ = ["Explorer", "compute_needs_hessian"]

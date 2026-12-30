@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+CALCULATION_ERRORS = (RuntimeError, ValueError, OSError)
+
 
 class FAMEXError(Exception):
     """General FAMEX error with an optional suggestion."""
@@ -31,7 +33,7 @@ class BackendError(FAMEXError, ImportError):
         else:
             suggestion = (
                 "No backends are currently available. "
-                "Install at least one backend (e.g., pip install torch for aimnet2)."
+                "Install at least one backend (e.g., pip install famex[aimnet])."
             )
         message = f"Backend '{backend}' is not available for {operation}."
         FAMEXError.__init__(self, message, suggestion=suggestion)
@@ -62,8 +64,16 @@ class DownloadError(FAMEXError):
     """Raised when an HTTP download fails after retries."""
 
 
+class ConfigurationError(FAMEXError, ValueError):
+    """Raised when user-supplied configuration or CLI options are invalid."""
+
+
 class StrategyError(FAMEXError):
     """Base exception for strategy-related errors."""
+
+
+class TSValidationError(StrategyError, RuntimeError):
+    """Raised when ``require_ts=True`` validation fails."""
 
 
 class StrategyNotFoundError(StrategyError):

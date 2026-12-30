@@ -32,9 +32,9 @@ jobs:
         pip install "pytest>=9.0.0"
         pip install -e .
 
-    - name: Run basic tests
+    - name: Run core-only tests
       run: |
-        pytest tests/test_package_deps.py -v
+        pytest tests/ -m "not slow and not integration" -v
 
     - name: Test CLI
       run: |

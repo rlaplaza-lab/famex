@@ -1,0 +1,541 @@
+"""Shared batched MLIP evaluation and active-subset FIRE optimization primitives.
+
+Used by MLIP-driven 2D->3D embedding, global conformer search, and differentiable
+SE(3) rigid docking. Works across TorchSim-batched, natively batched (AIMNet2),
+and serial FAMEX backends.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from ase import Atoms
+
+from famex.core.exceptions import CALCULATION_ERRORS, FAMEXError
+from famex.optimizers.constants import (
+    DEFAULT_BATCH_FIRE_MAX_STEPS,
+    DEFAULT_FMAX,
+    DEFAULT_UNRESTRAINED_MAX_STEPS,
+    FIRE_DEFAULTS,
+    ZERO_NORM_TOL,
+    max_atomic_force,
+)
+from famex.potentials.torchsim_batch import (
+    check_calculator_batch_support,
+    evaluate_atoms_batch_properties,
+)
+from famex.utils.logging import get_famex_logger
+from famex.utils.validation import (
+    require_int_at_least,
+    require_non_negative_float,
+    require_non_periodic,
+    require_positive_float,
+)
+
+logger = get_famex_logger(__name__)
+
+_FIRE_NORM_FLOOR = 1e-16
+_MAX_CONSECUTIVE_BATCH_FAILURES = 3
+
+BatchEvalFn = Callable[
+    [np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+]
+RetractFn = Callable[[int, np.ndarray, np.ndarray], Any]
+RollbackFn = Callable[[int, Any], None]
+
+
+@dataclass(frozen=True)
+class BatchedOptResult:
+    """Outcome of a batched multi-trajectory optimization."""
+
+    coords: list[np.ndarray]
+    energies: np.ndarray
+    max_forces: np.ndarray
+    converged: np.ndarray
+    steps: np.ndarray
+    valid: np.ndarray
+
+
+def atoms_batch_from_coords(
+    template: Atoms,
+    coords_batch: Sequence[np.ndarray],
+) -> list[Atoms]:
+    """Build ``len(coords_batch)`` copies of ``template`` with updated positions."""
+    n = len(template)
+    out: list[Atoms] = []
+    for coords in coords_batch:
+        work = template.copy()
+        work.set_positions(
+            np.asarray(coords, dtype=np.float64).reshape(n, 3), apply_constraint=False
+        )
+        out.append(work)
+    return out
+
+
+def is_valid_trial(valid: bool, energy: float, pos: np.ndarray) -> bool:
+    """Return True when a relaxed trial has valid flag, finite energy, and finite coords."""
+    return bool(valid) and math.isfinite(float(energy)) and bool(np.all(np.isfinite(pos)))
+
+
+def _unpack_eval_entry(
+    n_atoms: int,
+    raw_energy: Any,
+    raw_forces: Any,
+    *,
+    want_energy: bool,
+    want_forces: bool,
+) -> tuple[float, np.ndarray, bool]:
+    """Validate scalar energy and ``(N, 3)`` forces from a single evaluation."""
+    energy = np.nan
+    forces = np.zeros((n_atoms, 3), dtype=np.float64)
+    ok = True
+    if want_energy:
+        try:
+            e_val = float(raw_energy)
+            ok = math.isfinite(e_val)
+            energy = e_val if ok else np.nan
+        except (TypeError, ValueError):
+            ok = False
+    if want_forces:
+        f_arr = np.asarray(raw_forces, dtype=np.float64)
+        if f_arr.shape == (n_atoms, 3) and np.all(np.isfinite(f_arr)):
+            forces = f_arr.copy()
+        else:
+            ok = False
+    return energy, forces, ok
+
+
+class BatchedMLIPEvaluator:
+    """Backend-agnostic batched energy/force evaluator with automatic serial fallback."""
+
+    def __init__(self, calculator: Any, *, allow_batch: bool = True) -> None:
+        self.calculator = calculator
+        self.supports_batch = bool(allow_batch) and check_calculator_batch_support(calculator)
+        self._consecutive_batch_failures = 0
+
+    def _evaluate_serial_one(
+        self,
+        atoms: Atoms,
+        *,
+        want_energy: bool,
+        want_forces: bool,
+    ) -> tuple[float, np.ndarray, bool]:
+        work = atoms.copy()
+        work.calc = self.calculator
+        try:
+            raw_f = work.get_forces() if want_forces else None
+            raw_e = work.get_potential_energy() if want_energy else None
+        except FAMEXError:
+            raise
+        except CALCULATION_ERRORS as exc:
+            logger.debug("Serial MLIP evaluation failed: %s", exc)
+            return np.nan, np.zeros((len(work), 3), dtype=np.float64), False
+        return _unpack_eval_entry(
+            len(work), raw_e, raw_f, want_energy=want_energy, want_forces=want_forces
+        )
+
+    def evaluate(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        properties: Sequence[str] = ("energy", "forces"),
+    ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray]:
+        """Return ``(energies, forces_list, valid_mask)`` isolating per-trial failures."""
+        items = list(atoms_list)
+        n = len(items)
+        if n == 0:
+            return np.empty(0, dtype=np.float64), [], np.empty(0, dtype=bool)
+        for atoms in items:
+            require_non_periodic(atoms, context="BatchedMLIPEvaluator")
+
+        props = list(properties)
+        want_e, want_f = "energy" in props, "forces" in props
+        energies = np.full(n, np.nan, dtype=np.float64)
+        forces_list = [np.zeros((len(a), 3), dtype=np.float64) for a in items]
+        valid = np.zeros(n, dtype=bool)
+
+        batch_failed = False
+        if self.supports_batch:
+            entries = evaluate_atoms_batch_properties(
+                items, self.calculator, properties=props, supports_batch=True
+            )
+            if entries is not None:
+                self._consecutive_batch_failures = 0
+                for idx, (atoms, entry) in enumerate(zip(items, entries, strict=True)):
+                    e_i, f_i, ok_i = _unpack_eval_entry(
+                        len(atoms),
+                        entry.get("energy"),
+                        entry.get("forces"),
+                        want_energy=want_e,
+                        want_forces=want_f,
+                    )
+                    energies[idx], forces_list[idx], valid[idx] = e_i, f_i, ok_i
+                return energies, forces_list, valid
+            batch_failed = True
+
+        for idx, atoms in enumerate(items):
+            e_i, f_i, ok_i = self._evaluate_serial_one(
+                atoms, want_energy=want_e, want_forces=want_f
+            )
+            energies[idx], forces_list[idx], valid[idx] = e_i, f_i, ok_i
+        if batch_failed and bool(np.any(valid)):
+            self._consecutive_batch_failures += 1
+            if n == 1 or self._consecutive_batch_failures >= _MAX_CONSECUTIVE_BATCH_FAILURES:
+                self.supports_batch = False
+        return energies, forces_list, valid
+
+
+def validate_fire_params(
+    *,
+    dt: float,
+    max_step: float,
+    dtmax: float,
+    dtmin: float,
+    nmin: int,
+    finc: float,
+    fdec: float,
+    astart: float,
+    fa: float,
+) -> tuple[float, float, float, float, int, float, float, float, float]:
+    """Validate and return canonical FIRE hyperparameters."""
+    dt_v = require_positive_float("dt", dt)
+    max_step_v = require_positive_float("maxstep", max_step)
+    dtmax_v = require_positive_float("dtmax", dtmax)
+    if dt_v > dtmax_v:
+        raise ValueError(f"dt ({dt_v}) must not exceed dtmax ({dtmax_v})")
+    dtmin_v = require_positive_float("dtmin", dtmin)
+    if dtmin_v > dt_v:
+        raise ValueError(f"dtmin ({dtmin_v}) must not exceed dt ({dt_v})")
+    nmin_v = require_int_at_least("nmin", nmin, 0)
+    finc_v = require_positive_float("finc", finc)
+    fdec_v = require_positive_float("fdec", fdec)
+    if fdec_v > 1.0 or finc_v < 1.0:
+        raise ValueError(
+            f"FIRE step factors must satisfy fdec <= 1 <= finc, got fdec={fdec_v}, finc={finc_v}"
+        )
+    astart_v = require_non_negative_float("astart", astart)
+    fa_v = require_non_negative_float("fa", fa)
+    if astart_v > 1.0 or fa_v > 1.0:
+        raise ValueError(
+            f"FIRE mixing parameters must satisfy <= 1.0, got astart={astart_v}, fa={fa_v}"
+        )
+    return dt_v, max_step_v, dtmax_v, dtmin_v, nmin_v, finc_v, fdec_v, astart_v, fa_v
+
+
+def _row_max_norm(arr: np.ndarray, *, atom_ndim: int | None) -> np.ndarray:
+    """Per-trajectory max norm: per-atom Euclidean norm if ``atom_ndim`` else L-inf."""
+    if arr.shape[1] == 0:
+        return np.zeros(arr.shape[0], dtype=np.float64)
+    if atom_ndim is not None:
+        return np.asarray(
+            np.max(np.linalg.norm(arr.reshape(arr.shape[0], -1, atom_ndim), axis=2), axis=1),
+            dtype=np.float64,
+        )
+    return np.asarray(np.max(np.abs(arr), axis=1), dtype=np.float64)
+
+
+def fire_step_batch(
+    f_cur: np.ndarray,
+    v_cur: np.ndarray,
+    v_initialized: np.ndarray,
+    dt_cur: np.ndarray,
+    alpha_cur: np.ndarray,
+    npos_cur: np.ndarray,
+    *,
+    max_step: float,
+    dtmax: float,
+    dtmin: float,
+    nmin: int,
+    finc: float,
+    fdec: float,
+    astart: float,
+    fa: float,
+    atom_ndim: int | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute one vectorized FIRE velocity update and capped displacement.
+
+    Uses size-consistent per-atom maxstep capping (``max_i ||dr_i|| <= max_step``
+    for 3D atoms when ``atom_ndim`` is set, or ``L_inf`` for non-3D DOFs,
+    matching LBFGS/BFGS/RFO rather than ASE FIRE's global 2-norm) and rescales
+    velocity by the same factor on clip.
+    """
+    init_mask = v_initialized
+    vf = np.einsum("ij,ij->i", f_cur, v_cur)
+    pos_mask = init_mask & (vf > 0.0)
+    neg_mask = init_mask & ~pos_mask
+    if np.any(pos_mask):
+        f_pos, v_pos = f_cur[pos_mask], v_cur[pos_mask]
+        f_norm = np.linalg.norm(f_pos, axis=1, keepdims=True)
+        v_norm = np.linalg.norm(v_pos, axis=1, keepdims=True)
+        can_mix = (f_norm > _FIRE_NORM_FLOOR) & (v_norm > _FIRE_NORM_FLOOR)
+        f_hat = np.where(can_mix, f_pos / np.maximum(f_norm, _FIRE_NORM_FLOOR), 0.0)
+        a_pos = alpha_cur[pos_mask][:, None]
+        v_cur[pos_mask] = np.where(can_mix, (1.0 - a_pos) * v_pos + a_pos * v_norm * f_hat, v_pos)
+        accel = pos_mask & (npos_cur > nmin)
+        dt_cur[accel] = np.minimum(dt_cur[accel] * finc, dtmax)
+        alpha_cur[accel] *= fa
+        npos_cur[pos_mask] += 1
+    if np.any(neg_mask):
+        v_cur[neg_mask] = 0.0
+        dt_cur[neg_mask] = np.maximum(dt_cur[neg_mask] * fdec, dtmin)
+        alpha_cur[neg_mask] = astart
+        npos_cur[neg_mask] = 0
+    v_initialized[:] = True
+
+    v_next = v_cur + dt_cur[:, None] * f_cur
+    disp = dt_cur[:, None] * v_next
+    row_max = _row_max_norm(disp, atom_ndim=atom_ndim)
+    scale = np.where(row_max > max_step, max_step / np.maximum(row_max, ZERO_NORM_TOL), 1.0)
+    disp = np.asarray(disp * scale[:, None], dtype=np.float64)
+    v_next = np.asarray(v_next * scale[:, None], dtype=np.float64)
+    return v_next, disp
+
+
+def run_batched_fire(
+    initial_coords: Sequence[np.ndarray],
+    evaluate_fn: BatchEvalFn,
+    *,
+    fmax: float = DEFAULT_FMAX,
+    max_steps: int = DEFAULT_BATCH_FIRE_MAX_STEPS,
+    max_step: float = float(FIRE_DEFAULTS["maxstep"]),
+    dt: float = float(FIRE_DEFAULTS["dt"]),
+    dtmax: float = float(FIRE_DEFAULTS["dtmax"]),
+    dtmin: float = float(FIRE_DEFAULTS["dtmin"]),
+    nmin: int = int(FIRE_DEFAULTS["nmin"]),
+    finc: float = float(FIRE_DEFAULTS["finc"]),
+    fdec: float = float(FIRE_DEFAULTS["fdec"]),
+    astart: float = float(FIRE_DEFAULTS["astart"]),
+    fa: float = float(FIRE_DEFAULTS["fa"]),
+    per_atom_3d: bool = True,
+    retract_fn: RetractFn | None = None,
+    rollback_fn: RollbackFn | None = None,
+    max_step_retries: int = 3,
+) -> BatchedOptResult:
+    """Minimize ``B`` independent trajectories with active-subset-compressed FIRE."""
+    fmax = require_positive_float("fmax", fmax)
+    max_steps = require_int_at_least("max_steps", max_steps, 0)
+    max_step_retries = require_int_at_least("max_step_retries", max_step_retries, 0)
+    dt, max_step, dtmax, dtmin, nmin, finc, fdec, astart, fa = validate_fire_params(
+        dt=dt,
+        max_step=max_step,
+        dtmax=dtmax,
+        dtmin=dtmin,
+        nmin=nmin,
+        finc=finc,
+        fdec=fdec,
+        astart=astart,
+        fa=fa,
+    )
+
+    n_traj = len(initial_coords)
+    if n_traj == 0:
+        return BatchedOptResult(
+            coords=[],
+            energies=np.empty(0, dtype=np.float64),
+            max_forces=np.empty(0, dtype=np.float64),
+            converged=np.empty(0, dtype=bool),
+            steps=np.empty(0, dtype=np.int64),
+            valid=np.empty(0, dtype=bool),
+        )
+
+    orig_shape = tuple(np.asarray(initial_coords[0], dtype=np.float64).shape)
+    if per_atom_3d:
+        if len(orig_shape) < 2 or orig_shape[-1] != 3:
+            raise ValueError(
+                f"per_atom_3d=True requires coordinate shape (..., 3), got {orig_shape}"
+            )
+        atom_ndim: int | None = 3
+    else:
+        atom_ndim = None
+
+    x = np.stack([np.asarray(c, dtype=np.float64).reshape(-1) for c in initial_coords], axis=0)
+    v = np.zeros_like(x)
+    v_init = np.zeros(n_traj, dtype=bool)
+    forces_all = np.zeros_like(x)
+    dt_arr = np.full(n_traj, dt, dtype=np.float64)
+    alpha_arr = np.full(n_traj, astart, dtype=np.float64)
+    n_pos_arr = np.zeros(n_traj, dtype=np.int64)
+    energies = np.full(n_traj, np.nan, dtype=np.float64)
+    max_forces = np.full(n_traj, np.inf, dtype=np.float64)
+    converged = np.zeros(n_traj, dtype=bool)
+    steps_taken = np.zeros(n_traj, dtype=np.int64)
+    consecutive_failures = np.zeros(n_traj, dtype=np.int64)
+    valid = np.all(np.isfinite(x), axis=1)
+
+    def _eval_and_record(
+        act: np.ndarray,
+        *,
+        x_prev: np.ndarray | None = None,
+        retract_snapshots: dict[int, Any] | None = None,
+    ) -> np.ndarray:
+        e_act, f_act, ok_act = evaluate_fn(act, x[act])
+        e_act = np.asarray(e_act, dtype=np.float64).reshape(act.size)
+        f_act = np.asarray(f_act, dtype=np.float64).reshape(act.size, x.shape[1])
+        ok_act = (
+            np.asarray(ok_act, dtype=bool).reshape(act.size)
+            & np.isfinite(e_act)
+            & np.all(np.isfinite(f_act), axis=1)
+        )
+        for local_i, traj_i in enumerate(act):
+            t_idx = int(traj_i)
+            if not ok_act[local_i]:
+                if x_prev is not None:
+                    x[t_idx] = x_prev[local_i]
+                if rollback_fn is not None and retract_snapshots and t_idx in retract_snapshots:
+                    rollback_fn(t_idx, retract_snapshots[t_idx])
+                if (
+                    x_prev is not None
+                    and max_step_retries > 0
+                    and consecutive_failures[t_idx] < max_step_retries
+                ):
+                    consecutive_failures[t_idx] += 1
+                    v[t_idx] = 0.0
+                    v_init[t_idx] = False
+                    dt_arr[t_idx] = max(dt_arr[t_idx] * fdec, dtmin)
+                    alpha_arr[t_idx] = astart
+                    n_pos_arr[t_idx] = 0
+                    continue
+                valid[t_idx] = False
+                continue
+            consecutive_failures[t_idx] = 0
+            if x_prev is not None:
+                steps_taken[t_idx] += 1
+            energies[t_idx] = float(e_act[local_i])
+            forces_all[t_idx] = f_act[local_i]
+
+        good = act[ok_act]
+        if good.size > 0:
+            f_norms = _row_max_norm(forces_all[good], atom_ndim=atom_ndim)
+            max_forces[good] = f_norms
+            converged[good] = f_norms < fmax
+        return np.flatnonzero(valid & ~converged)
+
+    active = np.flatnonzero(valid)
+    if active.size > 0:
+        active = _eval_and_record(active)
+
+    for _step in range(max_steps):
+        if active.size == 0:
+            break
+        v_cur, v_init_cur = v[active], v_init[active]
+        dt_cur, alpha_cur, npos_cur = dt_arr[active], alpha_arr[active], n_pos_arr[active]
+        v_next, disp = fire_step_batch(
+            forces_all[active],
+            v_cur,
+            v_init_cur,
+            dt_cur,
+            alpha_cur,
+            npos_cur,
+            max_step=max_step,
+            dtmax=dtmax,
+            dtmin=dtmin,
+            nmin=nmin,
+            finc=finc,
+            fdec=fdec,
+            astart=astart,
+            fa=fa,
+            atom_ndim=atom_ndim,
+        )
+        x_prev = x[active].copy()
+        x_next = x_prev + disp
+        retract_snapshots: dict[int, Any] | None = None
+        if retract_fn is not None:
+            retract_snapshots = {}
+            for local_i, traj_i in enumerate(active):
+                snap = retract_fn(int(traj_i), x_next[local_i], v_next[local_i])
+                if snap is not None:
+                    retract_snapshots[int(traj_i)] = snap
+
+        v[active], v_init[active] = v_next, v_init_cur
+        dt_arr[active], alpha_arr[active], n_pos_arr[active] = dt_cur, alpha_cur, npos_cur
+        x[active] = x_next
+        active = _eval_and_record(active, x_prev=x_prev, retract_snapshots=retract_snapshots)
+
+    return BatchedOptResult(
+        coords=[x[i].reshape(orig_shape).copy() for i in range(n_traj)],
+        energies=energies,
+        max_forces=max_forces,
+        converged=converged,
+        steps=steps_taken,
+        valid=valid,
+    )
+
+
+def relax_batch_unrestrained(
+    atoms_list: Sequence[Atoms],
+    calculator: Any,
+    *,
+    fmax: float = DEFAULT_FMAX,
+    max_steps: int = DEFAULT_UNRESTRAINED_MAX_STEPS,
+    max_step: float = float(FIRE_DEFAULTS["maxstep"]),
+    evaluator: BatchedMLIPEvaluator | None = None,
+    steps_out: list[int] | None = None,
+) -> tuple[list[Atoms], np.ndarray, np.ndarray, np.ndarray]:
+    """Relax independent ``Atoms`` structures using TorchSim L-BFGS or BatchedFIRE."""
+    items = [a.copy() for a in atoms_list]
+    if not items:
+        return [], np.empty(0, dtype=np.float64), np.empty(0, dtype=bool), np.empty(0, dtype=bool)
+
+    fmax = require_positive_float("fmax", fmax)
+    max_steps = require_int_at_least("max_steps", max_steps, 0)
+    ev = evaluator if evaluator is not None else BatchedMLIPEvaluator(calculator)
+
+    if not any(a.constraints for a in items):
+        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
+
+        batched = try_optimize_independent_lbfgs(calculator, items, fmax=fmax, max_steps=max_steps)
+        if batched is not None:
+            opt_atoms, _conv_flags, lbfgs_steps = batched
+            energies, forces_list, valid = ev.evaluate(opt_atoms, properties=("energy", "forces"))
+            conv_arr = np.array(
+                [
+                    bool(valid[idx]) and max_atomic_force(f_arr) < fmax
+                    for idx, f_arr in enumerate(forces_list)
+                ],
+                dtype=bool,
+            )
+            if steps_out is not None:
+                steps_out.extend(int(s) for s in lbfgs_steps)
+            return list(opt_atoms), energies, conv_arr, valid
+
+    init_coords = [np.asarray(a.get_positions(), dtype=np.float64) for a in items]
+
+    def _eval(
+        active_idx: np.ndarray, x_active: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        batch_atoms: list[Atoms] = []
+        for row_i, traj_i in enumerate(active_idx):
+            work = items[int(traj_i)]
+            work.set_positions(x_active[row_i].reshape(-1, 3))
+            batch_atoms.append(work)
+        e_arr, f_list, ok_arr = ev.evaluate(batch_atoms, properties=("energy", "forces"))
+        return e_arr, np.stack([f.reshape(-1) for f in f_list], axis=0), ok_arr
+
+    res = run_batched_fire(
+        init_coords, _eval, fmax=fmax, max_steps=max_steps, max_step=max_step, per_atom_3d=True
+    )
+    for idx, atoms_i in enumerate(items):
+        atoms_i.set_positions(res.coords[idx])
+    if steps_out is not None:
+        steps_out.extend(int(s) for s in res.steps)
+    return items, res.energies, res.converged, res.valid
+
+
+__all__ = [
+    "BatchEvalFn",
+    "BatchedMLIPEvaluator",
+    "BatchedOptResult",
+    "RetractFn",
+    "RollbackFn",
+    "atoms_batch_from_coords",
+    "fire_step_batch",
+    "is_valid_trial",
+    "relax_batch_unrestrained",
+    "run_batched_fire",
+    "validate_fire_params",
+]

@@ -21,22 +21,22 @@ Install a machine learning backend separately. When `--model-name` is omitted, e
 
 | Backend | Installation | Default checkpoint | Notes |
 |---------|--------------|--------------------|-------|
-| `aimnet2` | `pip install torch`; `famex[aimnet]` for `aimnet2-2025` / `nse` / `rxn` | `aimnet2` → `aimnet2_wb97m_0` | torch only for default; no `e3nn` conflict; analytical Hessian |
-| `uma` | `pip install "fairchem-core>=2.25.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian (plus D3 dispersion Hessian when `--dftd3-functional` is set); see [UMA tasks](https://famex.readthedocs.io/en/latest/USER_GUIDE.html#uma-task-heads-and-fine-tunes) |
+| `aimnet2` | `pip install famex[aimnet]` | `aimnet2` | Official `aimnet[ase]` package; no `e3nn` conflict; analytical Hessian |
+| `uma` | `pip install "fairchem-core>=2.27.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian (plus D3 dispersion Hessian when `--dftd3-functional` is set); see [UMA tasks](https://famex.readthedocs.io/en/latest/USER_GUIDE.html#uma-task-heads-and-fine-tunes) |
 | `mace` | `pip install mace-torch` or `pip install famex[mace]` | `mace-omol-0` | Conflicts with UMA; analytical Hessian |
 | `orb` | `pip install "orb-models>=0.7.0"` or `pip install famex[orb]` | `orb-v3-conservative-omol` | Also `orbmol-v2`; Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise |
-| `so3lr` | `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .` | `so3lr.So3lrCalculator` | Not on PyPI. Analytical Hessian via JAX. `--model-name` and `--model-path` are not passed through |
+| `so3lr` | `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .` | `so3lr-small` (`so3lr.So3lrCalculator`) | Not on PyPI. Analytical Hessian via JAX. Built-in pretrained model (`--model-path` not supported) |
 | `pet` | `pip install upet` or `pip install famex[pet]` | `pet-mad-s` | PET-MAD potential; analytical Hessian |
 
 Optional classical quantum chemistry, CPU only: `tblite` (`pip install tblite` or `pip install famex[tblite]`, default method `GFN2-xTB`, finite-difference Hessians) and `pyscf` (`pip install famex[pyscf]`, default `b3lyp-d3bj/def2-svp`, analytical Hessian). Both reject `--device cuda`.
 
-SMILES and PubChem are optional structure inputs (not separate CLI modes). Install an embedder and pass SMILES or `pubchem:NAME` / `cid:` / a numeric CID to `minima`, `ts`, or `path`:
+SMILES and PubChem are built-in structure inputs (not separate CLI modes). Pass SMILES or `pubchem:NAME` / `cid:` / a numeric CID directly to `minima`, `ts`, or `path` (`pysmiles` UFF distance geometry is included with `famex`; install `famex[rdkit]` optionally for ETKDGv3):
 
 ```bash
-pip install famex[smiles]   # UFF distance geometry (default --embedder)
-pip install famex[rdkit]    # RDKit ETKDGv3
+pip install famex[rdkit]    # optional RDKit ETKDGv3 embedder
 famex minima --strategy local "CCO" --backend aimnet2
 famex minima --strategy local "CCO" --embedder rdkit --backend aimnet2
+famex minima --strategy local "CCO" --embedder mlip --backend aimnet2
 famex minima --strategy local pubchem:aspirin --backend aimnet2
 ```
 
@@ -53,7 +53,7 @@ O 0.0 0.0 0.0
 H 0.0 0.0 1.0
 H 0.0 1.0 0.0" > water.xyz
 
-# Optimize it (default backend is uma; use aimnet2 for torch-only install)
+# Optimize it (default backend is uma; or pass --backend aimnet2)
 famex minima --strategy local water.xyz
 # famex minima --strategy local water.xyz --backend aimnet2
 ```
@@ -63,7 +63,9 @@ famex minima --strategy local water.xyz
 import famex
 
 # Load and optimize
-explorer = famex.Explorer.from_file("water.xyz", backend="aimnet2", target="minima", strategy="local")
+explorer = famex.Explorer.from_file(
+    "water.xyz", backend="aimnet2", target="minima", strategy="local"
+)
 result = explorer.run(fmax=0.05, steps=1000)
 
 # Save results
@@ -73,15 +75,16 @@ print(f"Final energy: {result['optimized_atoms'].get_potential_energy():.6f} eV"
 
 ## Key Features
 
-- Multiple machine learning backends (UMA, AIMNet2, MACE, SO3LR, Orb, PET); optional xTB/DFT via TBLite/PySCF
+- Multiple machine learning backends (UMA, AIMNet2 with native multi-structure batching, MACE, SO3LR, Orb, PET); optional xTB/DFT via TBLite/PySCF
 - CUDA for the machine-learning backends (`tblite` and `pyscf` are CPU-only)
 - Target/strategy commands (`minima`, `ts`, `path`)
+- Minima strategies: local, interpolate, global (MLIP conformer search), dock (differentiable SE(3) rigid fragment docking)
 - Transition-state strategies: local, interpolate, CI-NEB, DHS, growing string
 - Path strategies: NEB, CI-NEB, IRC, interpolate
 - Frequency analysis, thermodynamics, and vibrational-mode XYZ animations
 - Command-line and Python API
-- Geometry files via the Atomic Simulation Environment (ASE): XYZ, CIF, PDB, and others
-- SMILES / PubChem as structure and reaction inputs (`pip install famex[smiles]` or `famex[rdkit]`; use `pubchem:NAME`, `cid:`, numeric CIDs, or reaction SMILES `A.B>>C` with automatic fragment charge/spin summation and rigid-molecule pre-reactive docking)
+- Geometry files via the Atomic Simulation Environment (ASE) for non-periodic molecules (XYZ, extxyz, PDB, Gaussian `.gjf`/`.com`, and others)
+- SMILES / PubChem as structure and reaction inputs (`--embedder pysmiles|rdkit|mlip`, `pubchem:NAME`, `cid:`, numeric CIDs, or reaction SMILES `A.B>>C` with automatic fragment charge summation and geometric or MLIP SE(3) rigid docking via `--dock-mode`)
 
 ## Examples
 

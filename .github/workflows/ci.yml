@@ -34,8 +34,8 @@ jobs:
 
       - name: Lint with ruff
         run: |
-          ruff check famex/ tests/ examples/
-          ruff format --check famex/ tests/ examples/
+          ruff check famex/ tests/ examples/ .github/scripts/
+          ruff format --check famex/ tests/ examples/ .github/scripts/
 
       - name: Type check with mypy
         run: mypy famex/
@@ -68,21 +68,31 @@ jobs:
           pip install -e ".[dev,rdkit]"
           pytest --version
 
-      - name: Run tests
-        run: pytest tests/ -v --cov=famex --cov-report=term-missing --cov-report=html --cov-report=xml --cov-fail-under=70
-
-      - name: Upload coverage to Codecov
+      - name: Type check Python 3.11 floor with mypy
         if: matrix.python-version == '3.11'
-        uses: codecov/codecov-action@v4
+        run: mypy --python-version 3.11 famex/
+
+      - name: Run tests
+        env:
+          COVERAGE_FILE: .coverage.unit
+        run: |
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+            pytest tests/ -m "not slow" -v --cov=famex --cov-report=term-missing --cov-fail-under=0
+          else
+            pytest tests/ -m "not slow" -v
+          fi
+
+      - name: Upload unit coverage data
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          file: ./coverage.xml
-          flags: unittests
-          name: codecov-umbrella
-          fail_ci_if_error: false
+          name: coverage-unit
+          path: .coverage.unit
+          include-hidden-files: true
+          if-no-files-found: error
 
   test-cpu-torch-tblite:
-    name: CPU Torch & TBLite (3.12)
+    name: CPU Torch, AIMNet2 & TBLite (3.12)
     runs-on: ubuntu-latest
     needs: lint-and-typecheck
     steps:
@@ -95,20 +105,70 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install CPU PyTorch, TBLite, and FAMEX
+      - name: Install CPU PyTorch, AIMNet2, TBLite, and FAMEX
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev,tblite,smiles]"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[dev,tblite,aimnet]"
 
-      - name: Run PyTorch and TBLite tests
+      - name: Run PyTorch, AIMNet2, and TBLite tests
+        env:
+          COVERAGE_FILE: .coverage.torch
         run: |
           famex --help
           pytest \
+            --cov=famex \
+            --cov-report=term-missing \
+            --cov-fail-under=0 \
             tests/unit/test_aimnet2_potential.py \
-            tests/unit/test_mace_hessian.py \
-            tests/unit/test_pet_hessian.py \
             tests/unit/test_potentials_basic.py \
             tests/unit/test_torchsim_batching.py \
             tests/unit/test_uma_potential.py \
-            tests/integration/test_backend_hessians.py::TestTBLiteIntegration
+            tests/integration/test_backend_hessians.py::TestTBLiteIntegration \
+            tests/integration/test_aimnet2.py::TestAIMNet2PackageSmoke::test_aimnet2_2025_energy_forces \
+            tests/integration/test_aimnet2.py::TestAIMNet2PackageSmoke::test_aimnet2_2025_analytical_hessian_matches_fd
+
+      - name: Upload torch/backend coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-torch
+          path: .coverage.torch
+          include-hidden-files: true
+          if-no-files-found: error
+
+  coverage:
+    name: Merged coverage gate
+    runs-on: ubuntu-latest
+    needs: [test, test-cpu-torch-tblite]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install coverage
+        run: pip install "coverage[toml]>=7.0.0"
+
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+
+      - name: Combine and verify coverage floor
+        run: |
+          coverage combine .coverage.unit .coverage.torch
+          coverage xml -o coverage.xml
+          coverage report --fail-under=85
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          file: ./coverage.xml
+          flags: unittests
+          name: codecov-umbrella
+          fail_ci_if_error: false

@@ -27,7 +27,7 @@ def fetch(url: str, retries: int = 4) -> bytes:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=90) as resp:
                 return resp.read()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             last = e
             time.sleep(1.5 * (i + 1))
     raise RuntimeError(f"Failed {url}: {last}")
@@ -117,7 +117,7 @@ def main() -> None:
         meta[rid] = {
             "charge": entry["reactant"]["charge"],
             "spin": entry["reactant"]["spin"],
-            "roles": {r: {k: v for k, v in entry[r].items() if k != "inp_text"} for r in entry},
+            "roles": {r: dict(entry[r]) for r in entry},
         }
     (OUT / "charges.json").write_text(json.dumps(meta, indent=2) + "\n")
     print(f"Wrote {len(list(OUT.glob('reaction_*.xyz')))} xyz files to {OUT}")
