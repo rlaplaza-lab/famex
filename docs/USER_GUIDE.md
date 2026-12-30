@@ -365,9 +365,6 @@ Find and optimize transition state structures.
 * - `--path-fmax`
   - `None`
   - CI-NEB band force threshold in eV/Å before local TS refinement (`cineb` strategy only; in Python, `ts_refinement_steps` and `ts_refinement_fmax` can also be set independently)
-* - `--max-images`
-  - `None`
-  - Growing-string image count (minimum `3`). Overrides `--npoints`. When both are omitted, growing string uses 15
 * - `--distance-threshold`
   - strategy default
   - growing_string: 0.05; dhs `dist_tol`: 0.5
@@ -708,9 +705,9 @@ Strategy results always include `optimized_atoms` and `strategy`. Common optiona
 
 ### Frequencies and Thermochemistry
 
-`--freq` and `calculate_frequencies=True` attach `frequency_analysis`. For full-system Hessians, translational and rotational modes are projected out in mass-weighted Eckart coordinates before diagonalization; for partial-Hessian subspace analyses (`indices=[...]`), rigid-body projection is skipped (`nfree=0`) so all `3 * len(indices)` localized modes are preserved. Frequencies are in cm⁻¹, with imaginary modes negative; `FrequencyAnalysis.is_minima()` partitions negative modes into significant imaginary (`< -threshold`), moderate negative (`[-threshold, small_negative_cutoff]`), and small negative (`(small_negative_cutoff, 0)`). `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums (with a warning and `n_imaginary_frequencies` count recorded in the thermodynamic dictionary). Pass `linear=True`/`False` to `Explorer.calculate_frequencies()` when you need to override automatic linear-rotor detection.
+`--freq` and `calculate_frequencies=True` attach `frequency_analysis`. For full-system Hessians, translational and rotational modes are projected out in mass-weighted Eckart coordinates before diagonalization; for partial-Hessian subspace analyses (`indices=[...]`), rigid-body projection is skipped (`nfree=0`) so all `3 * len(indices)` localized modes are preserved. Frequencies are in cm⁻¹, with imaginary modes negative; `FrequencyAnalysis.is_minimum()` partitions negative modes into significant imaginary (`< -threshold`), moderate negative (`[-threshold, small_negative_cutoff]`), and small negative (`(small_negative_cutoff, 0)`). `zero_point_energy` is the harmonic value in eV. Imaginary and zero modes are omitted from the vibrational sums (with a warning and `n_imaginary_frequencies` count recorded in the thermodynamic dictionary). Pass `linear=True`/`False` to `Explorer.calculate_frequencies()` when you need to override automatic linear-rotor detection.
 
-`FrequencyAnalysis.calculate_hessian(method=...)` returns a Cartesian Hessian, or `None` when `method="direct_frequencies"` (frequencies only). Use `require_hessian` when a matrix is required, and pass `validate_conditioning=False` (or `validate_hessian(..., check_conditioning=False)`) to skip $O((3N)^3)$ conditioning eigendecompositions during repeated optimizer refreshes. Standalone `validate_hessian()` defaults to `DEFAULT_HESSIAN_SYMMETRY_TOLERANCE` (`1e-6` eV/Å²), while `FrequencyAnalysis` and `UMAPotential` warn above `HESSIAN_ASYMMETRY_WARN_THRESHOLD` (`1e-5` eV/Å²). `Explorer.calculate_frequencies(save_hessian=True)` logs an info message and omits `"hessian"` from the result if no Hessian was produced.
+`FrequencyAnalysis.calculate_hessian(method=...)` returns a Cartesian Hessian, or `None` when `method="direct_frequencies"` (frequencies only). Use `require_hessian` when a matrix is required, and pass `validate_conditioning=False` (or `validate_hessian(..., check_conditioning=False)`) to skip $O((3N)^3)$ conditioning eigendecompositions during repeated optimizer refreshes. Standalone `validate_hessian()`, `FrequencyAnalysis`, and `UMAPotential` share `HESSIAN_ASYMMETRY_WARN_THRESHOLD` (`1e-5` eV/Å²). `Explorer.calculate_frequencies(save_hessian=True)` logs an info message and omits `"hessian"` from the result if no Hessian was produced.
 
 ```python
 from famex.analysis import ThermodynamicProperties
@@ -787,7 +784,7 @@ When `--model-name` / `model_name` is omitted, each backend keyword loads this c
   - Orb-v3 conservative molecular
 * - `so3lr`
   - `so3lr-small`
-  - Built-in pretrained `so3lr.So3lrCalculator` (`--model-path` not supported)
+  - Built-in pretrained SO3LR model (`--model-path` not supported)
 * - `tblite`
   - `GFN2-xTB`
   - xTB method (also e.g. `GFN1-xTB`)
@@ -920,7 +917,7 @@ Install commands below track `famex.backends.constants.format_install_command`
   - Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise
 * - `so3lr`
   - `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .`
-  - `so3lr-small` (`so3lr.So3lrCalculator`)
+  - `so3lr-small`
   - Organic and biomolecular systems
   - Analytical Hessian via JAX. Built-in pretrained model (`--model-path` not supported)
 * - `pet`

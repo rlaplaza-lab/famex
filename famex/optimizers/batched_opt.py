@@ -21,15 +21,11 @@ from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_UNRESTRAINED_MAX_STEPS,
     FIRE_DEFAULTS,
-    ZERO_NORM_TOL,
     max_atomic_force,
-)
-from famex.potentials.torchsim_batch import (
-    check_calculator_batch_support,
-    evaluate_atoms_batch_properties,
 )
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
+    ZERO_NORM_TOL,
     require_int_at_least,
     require_non_negative_float,
     require_non_periodic,
@@ -115,7 +111,12 @@ class BatchedMLIPEvaluator:
 
     def __init__(self, calculator: Any, *, allow_batch: bool = True) -> None:
         self.calculator = calculator
-        self.supports_batch = bool(allow_batch) and check_calculator_batch_support(calculator)
+        if allow_batch:
+            from famex.potentials.torchsim_batch import check_calculator_batch_support
+
+            self.supports_batch = check_calculator_batch_support(calculator)
+        else:
+            self.supports_batch = False
         self._consecutive_batch_failures = 0
 
     def _evaluate_serial_one(
@@ -161,6 +162,8 @@ class BatchedMLIPEvaluator:
 
         batch_failed = False
         if self.supports_batch:
+            from famex.potentials.torchsim_batch import evaluate_atoms_batch_properties
+
             entries = evaluate_atoms_batch_properties(
                 items, self.calculator, properties=props, supports_batch=True
             )
@@ -485,7 +488,7 @@ def relax_batch_unrestrained(
     max_steps = require_int_at_least("max_steps", max_steps, 0)
     ev = evaluator if evaluator is not None else BatchedMLIPEvaluator(calculator)
 
-    if not any(a.constraints for a in items):
+    if ev.supports_batch and not any(a.constraints for a in items):
         from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
 
         batched = try_optimize_independent_lbfgs(calculator, items, fmax=fmax, max_steps=max_steps)

@@ -8,11 +8,12 @@ import numpy as np
 from ase import Atoms, units
 from numpy.typing import NDArray
 
+from famex.utils.validation import ZERO_NORM_TOL, validate_unique_index_list
+
 # Condition-number warning cap; SVD/QR rank tolerances (QR uses 100x headroom for Gram-Schmidt drift).
 MAX_CONDITION_NUMBER = 1e18
-_TR_BASIS_RANK_TOL = 1e-12
 _TR_QR_RANK_TOL = 1e-10
-_RELATIVE_INERTIA_TOL = 1e-6
+RELATIVE_INERTIA_TOL = 1e-6
 LINEARITY_MOMENT_THRESHOLD_AMU_ANG2 = 1e-4
 # Residual rigid-body TR symmetry verification tolerances (eV/Å and eV/Å²).
 # Factor 2.0 (Å⁻¹) bounds geometric stiffness ||F|| / R for molecular radius R >= 0.5 Å.
@@ -41,9 +42,11 @@ __all__ = [
     "is_linear_molecule",
     "is_residual_tr_symmetry_preserved",
     "max_hessian_asymmetry",
+    "mode_atom_indices",
     "principal_moments_and_axes",
     "project_gradient",
     "project_hessian",
+    "rigid_tr_dof",
     "symmetrize_hessian",
 ]
 
@@ -123,7 +126,7 @@ def _as_2d_basis(basis: np.ndarray) -> NDArray[np.float64]:
 
 
 def linearity_moment_tol(max_moment: float) -> float:
-    return max(LINEARITY_MOMENT_THRESHOLD_AMU_ANG2, _RELATIVE_INERTIA_TOL * max_moment)
+    return max(LINEARITY_MOMENT_THRESHOLD_AMU_ANG2, RELATIVE_INERTIA_TOL * max_moment)
 
 
 def _mass_weight(hessian: np.ndarray, inv_sqrt_m: np.ndarray) -> NDArray[np.float64]:
@@ -163,17 +166,22 @@ def principal_moments_and_axes(
     return rel, moments, axes
 
 
+def rigid_tr_dof(linear: bool) -> int:
+    """Return rigid translation + rotation degrees of freedom (5 linear, 6 nonlinear)."""
+    return 5 if linear else 6
+
+
 def is_linear_molecule(atoms: Atoms, indices: list[int]) -> bool:
-    """Return True if the selected atoms form a linear geometry."""
+    """Return True if the selected atoms form a linear geometry (diatomic or collinear)."""
     if len(atoms) == 0:
         raise ValueError("Atoms object must contain at least one atom")
-    if len(indices) == 0:
+    if len(indices) <= 1:
         return False
-    if len(indices) <= 2:
+    if len(indices) == 2:
         return True
     idx_arr = np.asarray(indices, dtype=np.intp)
     _, moments, _ = principal_moments_and_axes(
-        atoms.get_positions()[idx_arr], atoms.get_masses()[idx_arr]
+        atoms.positions[idx_arr], atoms.get_masses()[idx_arr]
     )
     return bool(moments[0] < linearity_moment_tol(float(moments[-1])))
 
@@ -186,7 +194,30 @@ def determine_degrees_of_freedom(atoms: Atoms, indices: list[int]) -> int:
         return 0
     if len(indices) == 1:
         return 3
-    return 5 if is_linear_molecule(atoms, indices) else 6
+    return rigid_tr_dof(is_linear_molecule(atoms, indices))
+
+
+def mode_atom_indices(
+    n_atoms: int,
+    normal_modes: np.ndarray,
+    frequency_result: dict[str, Any],
+) -> list[int] | None:
+    """Map normal-mode rows to atom indices, including partial Hessian analyses."""
+    modes_arr = np.asarray(normal_modes)
+    if modes_arr.ndim != 2 or n_atoms < 0:
+        return None
+
+    indices = frequency_result.get("indices")
+    if indices is not None:
+        try:
+            resolved = validate_unique_index_list(indices, n_atoms, allow_empty=True)
+        except ValueError:
+            return None
+        return resolved if modes_arr.shape[0] == 3 * len(resolved) else None
+
+    if modes_arr.shape[0] == 3 * n_atoms:
+        return list(range(n_atoms))
+    return None
 
 
 def build_translation_rotation_basis(
@@ -211,14 +242,14 @@ def build_translation_rotation_basis(
     if n_atoms >= 2:
         rel, moments, axes = principal_moments_and_axes(positions_arr, masses_arr)
         max_moment = float(moments[-1])
-        if max_moment > _TR_BASIS_RANK_TOL:
+        if max_moment > ZERO_NORM_TOL:
             moment_tol = linearity_moment_tol(max_moment)
             for idx in range(3):
                 if float(moments[idx]) < moment_tol:
                     continue
                 rot = np.cross(axes[:, idx], rel).reshape(-1)
                 norm = float(np.linalg.norm(rot))
-                if norm > _TR_BASIS_RANK_TOL:
+                if norm > ZERO_NORM_TOL:
                     modes.append(rot / norm)
 
     q, r = np.linalg.qr(np.column_stack(modes))
@@ -320,7 +351,7 @@ def _project_mw_hessian_with_weights(
 ) -> NDArray[np.float64]:
     basis_2d = _as_2d_basis(basis)
     u, s, _ = np.linalg.svd(sqrt_m[:, None] * basis_2d, full_matrices=False)
-    tol = _TR_BASIS_RANK_TOL * max(float(s[0]), 1.0) if s.size else _TR_BASIS_RANK_TOL
+    tol = ZERO_NORM_TOL * max(float(s[0]), 1.0) if s.size else ZERO_NORM_TOL
     mw_basis = u[:, s > tol]
     mw_hessian = _mass_weight(hessian, inv_sqrt_m)
     return symmetrize_hessian(project_hessian(mw_hessian, mw_basis))
@@ -407,7 +438,8 @@ def frequencies_from_hessian(
 
     basis_parts: list[np.ndarray] = []
     if project_tr and len(indices) == len(atoms) and len(set(indices)) == len(atoms):
-        tr_basis = build_translation_rotation_basis(atoms.get_positions()[indices], valid_masses)
+        pos = atoms.positions if indices == list(range(len(atoms))) else atoms.positions[indices]
+        tr_basis = build_translation_rotation_basis(pos, valid_masses)
         if tr_basis.size > 0:
             basis_parts.append(tr_basis)
     if extra_basis is not None and extra_basis.size > 0:

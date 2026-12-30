@@ -11,18 +11,18 @@ from ase import Atoms
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.core.exceptions import TSValidationError
 from famex.core.explorer import Explorer
+from famex.optimizers.constants import canonicalize_optimizer_name
 from famex.strategies import helpers as helpers_mod
 from famex.strategies import local as local_mod
 from famex.strategies.helpers import (
-    LocalOptimizationConfig,
-    StrategyUtils,
+    BatchBandEvaluator,
+    TSRunSetup,
     build_optimizer_kwargs,
     finalize_ts_frequency_result,
+    get_convergence_status,
     get_local_optimizer_class,
-    merge_ts_frequency_fields,
-    refine_ts_guess_workflow,
-    resolve_local_optimizer_name,
-    run_local_optimization_common,
+    get_step_count,
+    run_ts_refinement,
     validate_ts_optimization_setup,
     validate_ts_structure,
 )
@@ -33,7 +33,11 @@ from famex.strategies.kwargs_policy import (
     reject_unknown_kwargs,
     take_allowed_kwargs,
 )
-from famex.strategies.local import LocalTSStrategy
+from famex.strategies.local import (
+    LocalOptimizationConfig,
+    LocalTSStrategy,
+    run_local_optimization_common,
+)
 from tests.helpers import CountingBatchCalculator, QuadraticCalculator, h2_atoms
 
 
@@ -85,7 +89,7 @@ class TestValidateTSStructure:
             original(a, needs_hessian=needs_hessian, **kw),
         )[1]
         validate_ts_structure(atoms, explorer, threshold=50.0)
-        assert calls and calls[0] is True and atoms.calc is not None
+        assert calls and calls[0] is True and atoms.calc is None
 
         result, freq = validate_ts_structure(atoms, explorer, threshold=50.0, return_hessian=True)
         assert isinstance(result, dict) and isinstance(freq, FrequencyAnalysis)
@@ -117,13 +121,11 @@ class TestValidateTSOptimizationSetup:
             ("mock", "sella", False),
             ("MOCK", "sella", False),
             ("uma", "lbfgs", False),
+            ("uma", "LBFGS", False),
             ("uma", "bfgs", False),
             ("uma", "fire", False),
-            ("uma", "l-bfgs", False),
-            ("uma", "l_bfgs", False),
-            ("uma", "L-BFGS", False),
             ("uma", "newton-cg", False),
-            ("uma", "newtoncg", False),
+            ("uma", "NEWTON-CG", False),
             ("uma", "sella", True),
             ("uma", "sella-analytical", True),
             ("aimnet2", "rfo", True),
@@ -146,27 +148,14 @@ class TestGetLocalOptimizerClass:
             ("sella", "VerboseSella"),
             ("SELLA", "VerboseSella"),
             ("sella-analytical", "VerboseSellaAnalytical"),
-            ("sella_analytical", "VerboseSellaAnalytical"),
             ("trust-krylov", "TrustKrylov"),
-            ("trustkrylov", "TrustKrylov"),
-            ("trust_krylov", "TrustKrylov"),
             ("Trust-Krylov", "TrustKrylov"),
             ("rfo", "RFOTransitionState"),
-            ("rfo-ts", "RFOTransitionState"),
-            ("rational-function", "RFOTransitionState"),
-            ("rational_function", "RFOTransitionState"),
             ("trust-ncg", "TrustNCG"),
-            ("trustncg", "TrustNCG"),
-            ("trust_ncg", "TrustNCG"),
             ("trust-exact", "TrustExact"),
-            ("trustexact", "TrustExact"),
-            ("trust_exact", "TrustExact"),
             ("newton-cg", "NewtonCG"),
-            ("newtoncg", "NewtonCG"),
-            ("newton_cg", "NewtonCG"),
             ("lbfgs", "VerboseLBFGS"),
-            ("l-bfgs", "VerboseLBFGS"),
-            ("l_bfgs", "VerboseLBFGS"),
+            ("LBFGS", "VerboseLBFGS"),
             ("bfgs", "VerboseBFGS"),
             ("fire", "VerboseFIRE"),
         ],
@@ -174,13 +163,13 @@ class TestGetLocalOptimizerClass:
     def test_get_optimizer_variants(self, optimizer_name, expected_class_name):
         assert get_local_optimizer_class(optimizer_name).__name__ == expected_class_name
 
-    @pytest.mark.parametrize("bad_name", ["unknown_optimizer", "", None])
+    @pytest.mark.parametrize("bad_name", ["unknown_optimizer", "l-bfgs", "rfo-ts", "", None])
     def test_unknown_optimizer_raises(self, bad_name):
         with pytest.raises(ValueError, match="Unknown optimizer name"):
             get_local_optimizer_class(bad_name)  # type: ignore[arg-type]
 
-    def test_resolve_local_optimizer_name_whitespace_default(self):
-        assert resolve_local_optimizer_name("   ", target="minima", default="trust-krylov") == (
+    def test_canonicalize_optimizer_name_whitespace_default(self):
+        assert canonicalize_optimizer_name("   ", target="minima", default="trust-krylov") == (
             "trust-krylov"
         )
 
@@ -191,6 +180,7 @@ class TestOptimizerKwargsAndFinalization:
             "cleanup_frequency_optimizer": "rfo",
             "cleanup_frequency_max_attempts": 4,
             "cleanup_frequency_steps": 50,
+            "require_ts": True,
             "initial_hessian": np.eye(6),
             "maxstep": 0.1,
         }
@@ -202,23 +192,24 @@ class TestOptimizerKwargsAndFinalization:
         )
 
         for unsupported in ("lbfgs", "bfgs", "fire", "sella", "sella-analytical"):
-            for target in ("minima_local", "minima_hessian", "ts"):
+            for target in ("minima", "ts"):
                 kw = build_optimizer_kwargs(unsupported, explorer, target=target)  # type: ignore[arg-type]
                 assert "initial_hessian" not in kw
                 assert "cleanup_frequency_optimizer" not in kw and kw["maxstep"] == 0.1
+                if target == "ts":
+                    assert "require_ts" not in kw
 
         explorer.ts_kwargs["ts_search"] = False
         explorer.optimizer_kwargs["ts_search"] = True
         for supported in ("rfo", "trust-krylov", "trust-ncg", "trust-exact"):
             kw_ts = build_optimizer_kwargs(supported, explorer, target="ts")
-            assert "initial_hessian" in kw_ts
+            assert "initial_hessian" in kw_ts and "require_ts" not in kw_ts
             assert (
                 ("ts_search" not in kw_ts) if supported == "rfo" else (kw_ts["ts_search"] is True)
             )
         for supported in ("trust-krylov", "trust-ncg", "trust-exact", "newton-cg"):
-            for target in ("minima_hessian", "minima_local"):
-                kw_min = build_optimizer_kwargs(supported, explorer, target=target)  # type: ignore[arg-type]
-                assert "initial_hessian" in kw_min and kw_min["ts_search"] is False
+            kw_min = build_optimizer_kwargs(supported, explorer, target="minima")
+            assert "initial_hessian" in kw_min and kw_min["ts_search"] is False
 
     def test_finalize_and_merge_ts_frequency_fields(self):
         atoms = h2_atoms(0.9, axis="z")
@@ -245,12 +236,14 @@ class TestOptimizerKwargsAndFinalization:
         finalize_ts_frequency_result(res_req, atoms, exp_mock, require_ts=True)
         assert res_req["is_ts"] is True and res_req["free_energy_correction"] == pytest.approx(0.42)
 
-        # merge preserves frequency_cleanup
+        # ts_result merging preserves frequency_cleanup and frequency fields
         merged: dict = {}
         cleanup_summary = {"skipped": False, "is_clean": True, "attempts": [{"attempt": 1}]}
-        merge_ts_frequency_fields(
+        finalize_ts_frequency_result(
             merged,
-            {
+            None,
+            None,
+            ts_result={
                 "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
                 "is_ts": True,
                 "free_energy_correction": 0.25,
@@ -260,6 +253,7 @@ class TestOptimizerKwargsAndFinalization:
         assert (
             merged["frequency_cleanup"] is cleanup_summary
             and merged["free_energy_correction"] == 0.25
+            and merged["is_ts"] is True
         )
 
     def test_local_ts_multi_structure_finalizes_each_item(self):
@@ -270,11 +264,11 @@ class TestOptimizerKwargsAndFinalization:
         with (
             patch("famex.strategies.helpers.validate_ts_optimization_setup"),
             patch(
-                "famex.strategies.helpers.run_local_optimization_pass",
+                "famex.strategies.local.run_local_optimization_pass",
                 return_value=([a1, a2], [1, 1], [True, True], []),
             ),
             patch(
-                "famex.strategies.helpers._run_post_optimization_frequencies",
+                "famex.strategies.local._run_post_optimization_frequencies",
                 return_value=(
                     [
                         {"is_ts": True, "n_imaginary_frequencies": 1},
@@ -321,7 +315,7 @@ class TestOptimizerKwargsAndFinalization:
             )
 
         with (
-            patch("famex.strategies.helpers.get_local_optimizer_class", return_value=_fake_opt_cls),
+            patch("famex.strategies.local.get_local_optimizer_class", return_value=_fake_opt_cls),
             patch(
                 "famex.strategies.frequency_cleanup.run_frequency_cleanup",
                 side_effect=_fake_cleanup,
@@ -347,7 +341,7 @@ class TestOptimizerKwargsAndFinalization:
         )
         strategy.profiler.increment_call.assert_not_called()
 
-    def test_refine_ts_guess_reuses_frequencies_without_extra_validation(self, monkeypatch):
+    def test_run_ts_refinement_reuses_frequencies_without_extra_validation(self, monkeypatch):
         ts_guess = h2_atoms(0.9)
         strategy = MagicMock(explorer=MagicMock(), profiler=None)
         strategy.prepare_result.side_effect = lambda atoms, **kw: {"optimized_atoms": atoms, **kw}
@@ -379,64 +373,50 @@ class TestOptimizerKwargsAndFinalization:
             "validate_ts_structure",
             lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not run")),
         )
-        result = refine_ts_guess_workflow(
-            strategy,
-            ts_guess,
+        setup = TSRunSetup(
             fmax=0.05,
             steps=10,
+            refinement_steps=10,
+            refinement_fmax=0.05,
             local_optimizer_name="rfo",
+            record_history=False,
+            run_extra={},
+        )
+        result = run_ts_refinement(
+            strategy,
+            setup,
+            ts_guess,
             calculate_frequencies=True,
             validate_ts=True,
-            ts_run_kwargs={},
         )
         assert result["ts_validation"]["is_transition_state"] is True
-        fake_ts["frequency_analysis"]["n_imaginary_frequencies"] = 0
+        fake_ts["frequency_analysis"]["ts_analysis"]["n_imaginary_frequencies"] = 0
         fake_ts["frequency_analysis"]["is_ts"] = False
-        refine_ts_guess_workflow(
+        run_ts_refinement(
             strategy,
+            setup,
             [ts_guess, ts_guess],
-            fmax=0.05,
-            steps=10,
-            local_optimizer_name="rfo",
             calculate_frequencies=False,
             validate_ts=False,
             require_ts=False,
             max_candidates=2,
-            ts_run_kwargs={},
         )
         assert seen_explorer_h == [True, True, False]
 
 
-class TestStrategyUtils:
-    def test_charge_spin_step_count_and_convergence_helpers(self, h2_equilibrium_molecule):
-        atoms = h2_equilibrium_molecule.copy()
-        atoms.info = {}
-        StrategyUtils.ensure_charge_spin_info(atoms, charge=0, spin=1)
-        assert atoms.info == {"charge": 0, "spin": 1}
-        atoms.info = {"charge": 2, "spin": 3}
-        StrategyUtils.ensure_charge_spin_info(atoms, charge=0, spin=1)
-        assert atoms.info == {"charge": 2, "spin": 3}
-        delattr(atoms, "info")
-        StrategyUtils.ensure_charge_spin_info(atoms, charge=0, spin=1)
-        assert atoms.info == {"charge": 0, "spin": 1}
-
-        assert StrategyUtils.get_step_count(MagicMock(spec=["nsteps"], nsteps=5)) == 5
-        res_f = StrategyUtils.get_step_count(MagicMock(spec=["nsteps"], nsteps=5.0))
+class TestStepConvergenceAndBatchEvaluator:
+    def test_step_count_and_convergence_helpers(self):
+        assert get_step_count(MagicMock(spec=["nsteps"], nsteps=5)) == 5
+        res_f = get_step_count(MagicMock(spec=["nsteps"], nsteps=5.0))
         assert res_f == 5 and type(res_f) is int
-        assert (
-            StrategyUtils.get_step_count(MagicMock(get_number_of_steps=MagicMock(return_value=10)))
-            == 10
-        )
-        assert StrategyUtils.get_step_count(MagicMock(spec=[])) is None
+        assert get_step_count(MagicMock(get_number_of_steps=MagicMock(return_value=10))) == 10
+        assert get_step_count(MagicMock(spec=[])) is None
 
-        assert (
-            StrategyUtils.get_convergence_status(MagicMock(converged=MagicMock(return_value=True)))
-            is True
-        )
-        assert StrategyUtils.get_convergence_status(MagicMock(converged=True)) is True
-        assert StrategyUtils.get_convergence_status(MagicMock(spec=[])) is False
+        assert get_convergence_status(MagicMock(converged=MagicMock(return_value=True))) is True
+        assert get_convergence_status(MagicMock(converged=True)) is True
+        assert get_convergence_status(MagicMock(spec=[])) is False
 
-    def test_calculate_batch_energies_forces_matches_serial_and_fallbacks(self, mock_backend):
+    def test_batch_band_evaluator_matches_serial_and_fallbacks(self, mock_backend):
         atoms1, atoms2 = h2_atoms(), h2_atoms(0.95)
 
         calc_batch = CountingBatchCalculator()
@@ -448,16 +428,18 @@ class TestStrategyUtils:
         for a in path_s:
             a.calc = calc_serial
 
-        e_b, f_b, ok_b = StrategyUtils.calculate_batch_energies_forces(path_b, calc_batch, True)
-        e_s, f_s, ok_s = StrategyUtils.calculate_batch_energies_forces(path_s, calc_serial, False)
-        assert ok_b is True and ok_s is False
+        ev_b = BatchBandEvaluator(calc_batch, enabled=True)
+        ev_s = BatchBandEvaluator(calc_serial, enabled=False)
+        e_b, f_b = ev_b.evaluate(path_b)
+        e_s, f_s = ev_s.evaluate(path_s)
+        assert ev_b.supports_batch is True and ev_s.supports_batch is False
         assert (calc_batch.batch_calls, calc_batch.single_calls) == (1, 0)
         assert (calc_serial.batch_calls, calc_serial.single_calls) == (0, 2)
         assert e_b == pytest.approx(e_s, abs=1e-12, rel=0.0)
         for fb, fs in zip(f_b, f_s, strict=True):
             np.testing.assert_allclose(fb, fs, atol=1e-12, rtol=0.0)
 
-        # Fallback scenarios match exact serial values
+        # Fallback scenarios match exact serial values and disable batching
         atoms1.calc = mock_backend
         atoms2.calc = mock_backend
         expected_e = [float(atoms1.get_potential_energy()), float(atoms2.get_potential_energy())]
@@ -481,14 +463,13 @@ class TestStrategyUtils:
             ),
             (MagicMock(), False),
         ):
-            energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
-                [atoms1, atoms2], calc, use_batch
-            )
-            assert batch_ok is False and energies == pytest.approx(expected_e, abs=1e-12)
+            ev = BatchBandEvaluator(calc, enabled=use_batch)
+            energies, forces_list = ev.evaluate([atoms1, atoms2])
+            assert ev.supports_batch is False and energies == pytest.approx(expected_e, abs=1e-12)
             for got_f, exp_f in zip(forces_list, expected_f, strict=True):
                 np.testing.assert_allclose(got_f, exp_f, atol=1e-12)
 
-    def test_calculate_batch_energies_forces_serial_calls_forces_before_energy(self):
+    def test_batch_band_evaluator_serial_calls_forces_before_energy(self):
         call_order: list[str] = []
 
         class _OrderAtoms(Atoms):
@@ -500,10 +481,11 @@ class TestStrategyUtils:
                 call_order.append("energy")
                 return -1.0
 
-        energies, forces_list, batch_ok = StrategyUtils.calculate_batch_energies_forces(
-            [_OrderAtoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])], None, False
+        ev = BatchBandEvaluator(None, enabled=False)
+        energies, forces_list = ev.evaluate(
+            [_OrderAtoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])]
         )
-        assert batch_ok is False and energies == [-1.0] and len(forces_list) == 1
+        assert ev.supports_batch is False and energies == [-1.0] and len(forces_list) == 1
         assert call_order == ["forces", "energy"]
 
 
@@ -563,10 +545,10 @@ def test_reject_unknown_kwargs_warns_on_nondefault_injected_keys(
     assert "Ignoring unsupported option verbose=" not in err
 
 
-def test_refine_ts_guess_multi_candidate_ranking_and_freq_stripping(
+def test_run_ts_refinement_multi_candidate_ranking_and_freq_stripping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Multi-candidate refine_ts_guess_workflow ranks distinct candidates, forces freqs, and strips them (#57)."""
+    """Multi-candidate run_ts_refinement ranks distinct candidates, forces freqs, and strips them (#57)."""
     c1, c2 = h2_atoms(0.8), h2_atoms(1.2)
     strategy = MagicMock(explorer=MagicMock(cleanup_frequencies=False, ts_kwargs={}), profiler=None)
     strategy.prepare_result.side_effect = lambda atoms, **kw: {"optimized_atoms": atoms, **kw}
@@ -604,17 +586,23 @@ def test_refine_ts_guess_multi_candidate_ranking_and_freq_stripping(
             }
 
     monkeypatch.setattr(local_mod, "LocalTSStrategy", _FakeLocalTS)
-    res = refine_ts_guess_workflow(
-        strategy,
-        [c1, c2],
+    setup = TSRunSetup(
         fmax=0.05,
         steps=10,
+        refinement_steps=10,
+        refinement_fmax=0.05,
         local_optimizer_name="rfo",
+        record_history=False,
+        run_extra={},
+    )
+    res = run_ts_refinement(
+        strategy,
+        setup,
+        [c1, c2],
         calculate_frequencies=False,
         validate_ts=False,
         require_ts=False,
         max_candidates=2,
-        ts_run_kwargs={},
     )
     assert len(seen_calls) == 2
     assert all(call["calculate_frequencies"] is True for call in seen_calls)

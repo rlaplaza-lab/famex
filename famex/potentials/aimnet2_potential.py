@@ -16,12 +16,12 @@ from famex.backends.model_names import canonicalize_aimnet_model_name
 from famex.potentials._load_utils import (
     run_with_oom_release,
     unpack_batch_energy_forces,
-    validate_optional_model_path,
 )
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import clear_calculator_state, serial_calculate_batch
 from famex.utils.device import tensor_to_numpy
 from famex.utils.logging import get_famex_logger
+from famex.utils.path_security import validate_optional_model_path
 from famex.utils.validation import require_non_periodic
 
 logger = get_famex_logger(__name__)
@@ -32,6 +32,7 @@ _CLOSED_SHELL_MULT_WARNING = (
 )
 _RXN_ALLOWED_NUMBERS = frozenset({1, 6, 7, 8})
 _AIMNET2_BATCH_PROPERTIES = frozenset({"energy", "forces"})
+# Cap atoms per dense AIMNet2 batch chunk to bound VRAM usage before OOM chunk-halving.
 _AIMNET2_MAX_BATCH_ATOMS = 4096
 
 
@@ -89,14 +90,21 @@ class AIMNet2Potential(BasePotential):
         )
 
     def _validate_system_for_model(
-        self, target: Atoms, *, sync_atoms: bool = True
+        self,
+        target: Atoms,
+        *,
+        sync_atoms: bool = True,
+        charge_mult: tuple[int, int] | None = None,
     ) -> tuple[int, int]:
         """Validate charge/spin and element/charge guardrails for the active model."""
-        charge, mult = (
-            self._prepare_atoms_charge_spin(target)
-            if sync_atoms
-            else self._resolve_charge_mult(target)
-        )
+        if charge_mult is not None:
+            charge, mult = charge_mult
+        else:
+            charge, mult = (
+                self._prepare_atoms_charge_spin(target)
+                if sync_atoms
+                else self._resolve_charge_mult(target)
+            )
         if self.model_path is None:
             name = self.model_name or DEFAULT_AIMNET2_MODEL
             if is_aimnet2_rxn_model(name):
@@ -129,9 +137,14 @@ class AIMNet2Potential(BasePotential):
             self._validate_system_for_model(target, sync_atoms=False)
         return super()._backend_for_property(target)
 
-    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
+    def _prepare_evaluation_atoms(
+        self,
+        target: Atoms,
+        *,
+        charge_mult: tuple[int, int] | None = None,
+    ) -> Atoms:
         self.atoms = target
-        charge, mult = self._validate_system_for_model(target)
+        charge, mult = self._validate_system_for_model(target, charge_mult=charge_mult)
         calc = self._require_calc()
         self._sync_calc_state(calc, target, charge, mult)
         return target
@@ -210,6 +223,9 @@ class AIMNet2Potential(BasePotential):
             charges.append(c)
             mults.append(m)
             groups[len(atoms)].append(idx)
+
+        if not props:
+            return [{} for _ in items]
 
         calc = self._require_calc()
         base_calc = getattr(calc, "base_calc", None)

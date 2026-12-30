@@ -227,26 +227,32 @@ class TestOptimizerErrors:
 
 class TestSciPyTSOptimizers:
     @pytest.mark.parametrize(
-        ("opt_cls", "expected_mode", "expected_sub", "expect_hessian"),
+        ("opt_cls", "expected_mode", "expect_full_raw"),
         [
-            (TrustKrylov, "matrix_free", "krylov", False),
-            (TrustNCG, "matrix_free", "ncg", False),
-            (TrustExact, "dense", "exact", True),
+            (TrustKrylov, "matrix_free", False),
+            (TrustNCG, "matrix_free", False),
+            (TrustExact, "dense", True),
         ],
     )
     def test_ts_search_modes_bypass_scipy_minimize(
-        self, h2o_molecule_perturbed_with_mock, opt_cls, expected_mode, expected_sub, expect_hessian
+        self, h2o_molecule_perturbed_with_mock, opt_cls, expected_mode, expect_full_raw
     ):
         atoms = h2o_molecule_perturbed_with_mock.copy()
         atoms.calc = h2o_molecule_perturbed_with_mock.calc
         opt = opt_cls(atoms, logfile=None, ts_search=True, hessian_update_freq=1)
         assert opt.ts_search is True
-        assert opt._ts_step_mode == expected_mode and opt._ts_subproblem == expected_sub
-        with patch("famex.optimizers.hessian_optimizer_base.minimize") as mock_min:
+        assert opt._ts_step_mode == expected_mode
+        with (
+            patch("famex.optimizers.hessian_optimizer_base.minimize") as mock_min,
+            patch.object(
+                opt, "_compute_full_raw_hessian", wraps=opt._compute_full_raw_hessian
+            ) as mock_full_raw,
+        ):
             opt.run(fmax=0.5, steps=2)
         mock_min.assert_not_called()
         assert opt.nsteps > 0
-        assert (opt.hessian_calls >= 1) is expect_hessian
+        assert mock_full_raw.called is expect_full_raw
+        assert (opt._raw_hessian is not None) is expect_full_raw
 
     def test_newton_cg_ts_raises_and_trust_radius_grows_and_budget_exact(
         self, h2o_molecule_perturbed_with_mock

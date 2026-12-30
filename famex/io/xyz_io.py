@@ -175,7 +175,7 @@ def _cached_calculator_results(atoms: Atoms) -> dict[str, Any]:
     return results
 
 
-def _cached_calculator_energy(atoms: Atoms) -> float | None:
+def cached_calculator_energy(atoms: Atoms) -> float | None:
     """Return cached calculator energy (including constraint adjustments) without evaluating."""
     energy = optional_finite_float(_cached_calculator_results(atoms).get("energy"))
     if energy is None:
@@ -234,7 +234,7 @@ def _resolve_comment_charge_spin_energy(
 
     resolved_energy = optional_finite_float(explicit_energy)
     if resolved_energy is None and atoms.calc is not None:
-        resolved_energy = _cached_calculator_energy(atoms)
+        resolved_energy = cached_calculator_energy(atoms)
     if resolved_energy is None:
         resolved_energy = cached_atoms_energy(atoms)
     return charge, spin, resolved_energy
@@ -536,33 +536,52 @@ def _hydrate_geometry_from_frame(
         )
         return ValueError(f"XYZ validation failed for {filename}: {detail}")
 
+    from famex.core.charge_spin import resolve_spin_aliases, set_explicit_charge_spin
+
     for meta_key in ("charge", "spin", "mult", "multiplicity"):
         if orig_info.get(meta_key) is None:
             orig_info.pop(meta_key, None)
 
-    bad_meta: dict[str, Any] = {}
     if "charge" in orig_info and optional_int(orig_info["charge"]) is None:
-        bad_meta["charge"] = orig_info.pop("charge")
+        bad_charge = orig_info.pop("charge")
+        if strict:
+            raise _invalid_meta_error("charge", bad_charge)
+
     min_spin = 1 if strict else 0
     spin_keys = [k for k in ("spin", "mult", "multiplicity") if k in orig_info]
-    spin_vals: list[int] = []
-    for spin_key in spin_keys:
-        parsed_s = optional_int(orig_info[spin_key])
-        if parsed_s is None or parsed_s < min_spin:
-            bad_meta[spin_key] = orig_info.pop(spin_key)
-        else:
-            spin_vals.append(parsed_s)
-    if len(set(spin_vals)) > 1:
-        if strict:
-            raise ValueError(
-                f"XYZ validation failed for {filename}: Conflicting spin multiplicity values"
+    if not strict:
+        for spin_key in list(spin_keys):
+            parsed_s = optional_int(orig_info[spin_key])
+            if parsed_s is None or parsed_s < min_spin:
+                orig_info.pop(spin_key, None)
+                spin_keys.remove(spin_key)
+    if spin_keys:
+        try:
+            resolved_info_spin = resolve_spin_aliases(
+                ((k, orig_info[k]) for k in spin_keys), context=f"XYZ {filename}"
             )
-        for spin_key in spin_keys:
-            orig_info.pop(spin_key, None)
-    if strict and bad_meta:
-        if "charge" in bad_meta:
-            raise _invalid_meta_error("charge", bad_meta["charge"])
-        raise _invalid_meta_error("spin", next(iter(bad_meta.values())))
+        except ValueError as exc:
+            if strict:
+                if "Conflicting spin" in str(exc):
+                    raise ValueError(
+                        f"XYZ validation failed for {filename}: Conflicting spin multiplicity values"
+                    ) from exc
+                bad_spin = next(
+                    (orig_info[k] for k in spin_keys if optional_int(orig_info[k]) is None),
+                    orig_info[spin_keys[0]],
+                )
+                raise _invalid_meta_error("spin", bad_spin) from exc
+            for spin_key in spin_keys:
+                orig_info.pop(spin_key, None)
+            resolved_info_spin = None
+        if resolved_info_spin is not None and resolved_info_spin < min_spin:
+            if strict:
+                raise _invalid_meta_error("spin", resolved_info_spin)
+            for spin_key in spin_keys:
+                orig_info.pop(spin_key, None)
+
+    has_extxyz_charge = is_extxyz and "charge" in orig_info
+    has_extxyz_spin = is_extxyz and any(k in orig_info for k in ("spin", "mult", "multiplicity"))
 
     atoms.info = orig_info
     geom = Geometry(ase_atoms=atoms)
@@ -597,19 +616,17 @@ def _hydrate_geometry_from_frame(
         geom.energy = resolved_energy
         geom.info["energy"] = resolved_energy
 
-    if "charge" in metadata:
+    if "charge" in metadata and not has_extxyz_charge:
         charge_val = optional_int(metadata["charge"])
         if charge_val is not None:
             geom.charge = charge_val
         elif strict:
             raise _invalid_meta_error("charge", metadata["charge"])
-    if "spin" in metadata:
+    if "spin" in metadata and not has_extxyz_spin:
         spin_val = optional_int(metadata["spin"])
         if spin_val is not None and spin_val >= 1:
             geom.mult = spin_val
         elif spin_val == 0 and not strict:
-            from famex.core.charge_spin import set_explicit_charge_spin
-
             set_explicit_charge_spin(geom, spin=0)
         elif strict:
             raise _invalid_meta_error("spin", metadata["spin"])
@@ -785,10 +802,9 @@ def write_xyz_with_metadata(
             # ASE's extxyz writer derives move_mask from FixAtoms/FixCartesian
             # and raises ValueError if a pre-existing move_mask array is also present.
             frame_atoms.arrays.pop("move_mask", None)
-        if "forces" not in frame_atoms.arrays:
-            cached_forces = _cached_forces_for_write(atom)
-            if cached_forces is not None:
-                frame_atoms.arrays["forces"] = cached_forces
+        cached_forces = _cached_forces_for_write(atom)
+        if cached_forces is not None:
+            frame_atoms.arrays["forces"] = cached_forces
         frame_atoms.info = clean_info
         prepared_atoms.append(frame_atoms)
 

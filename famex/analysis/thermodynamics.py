@@ -72,7 +72,6 @@ class ThermochemistryOptions(TypedDict, total=False):
 
 
 _ANGSTROM3_PER_LITER = 1e27
-_ML_PER_ANGSTROM3 = 1e-24
 
 # Based on Shakhnovich & Whitesides, J. Org. Chem. 1998, 63, 3821-3830
 # molarity in mol/L, molecular volume in Angstrom^3
@@ -107,7 +106,13 @@ def get_free_space(solvent: str) -> float:
         )
         ** 3
     )
-    return float(v_free * molarity * AVOGADRO_CONSTANT * _ML_PER_ANGSTROM3)
+    return float(
+        v_free
+        * molarity
+        * AVOGADRO_CONSTANT
+        * STANDARD_MOLAR_VOLUME_ML_PER_L
+        / _ANGSTROM3_PER_LITER
+    )
 
 
 class SolvationHandler:
@@ -138,11 +143,8 @@ class SolvationHandler:
             free_space if self.use_free_volume else STANDARD_MOLAR_VOLUME_ML_PER_L
         )
 
-    def is_gas_phase(self) -> bool:
-        return self.solvent == "none"
-
     def __repr__(self) -> str:
-        phase = "gas" if self.is_gas_phase() else f"solution ({self.solvent})"
+        phase = "gas" if self.solvent == "none" else f"solution ({self.solvent})"
         return f"SolvationHandler({phase}, {self.concentration} M)"
 
 
@@ -292,7 +294,7 @@ class ThermodynamicProperties:
 
         pv_term = (
             GAS_CONSTANT * self.temperature
-            if (self.include_translation and self.solvation_handler.is_gas_phase())
+            if (self.include_translation and self.solvation_handler.solvent == "none")
             else 0.0
         )
         enthalpy_trans = (

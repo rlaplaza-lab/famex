@@ -57,7 +57,7 @@ class TestValidateIndices:
 class TestGetCalculatorProperty:
     """Tests for get_calculator_property function."""
 
-    @pytest.mark.parametrize("interface", ["implemented_properties", "get_", "calculate_"])
+    @pytest.mark.parametrize("interface", ["implemented_properties", "get_"])
     @pytest.mark.parametrize("with_atoms", [False, True])
     def test_getter_interfaces(self, interface: str, with_atoms: bool):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]) if with_atoms else None
@@ -67,11 +67,8 @@ class TestGetCalculatorProperty:
             calculator.implemented_properties = ["hessian", "energy"]
             calculator.get_property = mock_fn
             expected_args = ("hessian", atoms) if with_atoms else ("hessian",)
-        elif interface == "get_":
-            calculator.get_hessian = mock_fn
-            expected_args = (atoms,) if with_atoms else ()
         else:
-            calculator.calculate_hessian = mock_fn
+            calculator.get_hessian = mock_fn
             expected_args = (atoms,) if with_atoms else ()
 
         assert get_calculator_property(calculator, "hessian", atoms=atoms) == "test_hessian"
@@ -89,6 +86,8 @@ class TestGetCalculatorProperty:
 
     def test_not_found_raises_or_returns_default(self):
         calculator = MagicMock(spec=[])
+        calculator.calculate_hessian = MagicMock(return_value="ignored")
+        assert has_calculator_property(calculator, "hessian") is False
         with pytest.raises(AttributeError, match="does not support property"):
             get_calculator_property(calculator, "hessian")
         assert get_calculator_property(calculator, "hessian", default="fallback") == "fallback"
@@ -174,8 +173,12 @@ class TestValidateHessian:
         assert results["shape"] == (9, 9)
         assert results["condition_number"] == pytest.approx(1.0, abs=1e-12)
 
+        within_tol = hessian.copy()
+        within_tol[0, 1] = 5e-6
+        assert validate_hessian(within_tol, warn_on_issues=False)["is_symmetric"] is True
+
         slightly_asym = hessian.copy()
-        slightly_asym[0, 1] = 5e-6
+        slightly_asym[0, 1] = 5e-5
         asym_res = validate_hessian(slightly_asym, warn_on_issues=False)
         assert asym_res["is_symmetric"] is False and asym_res["is_valid"] is False
 

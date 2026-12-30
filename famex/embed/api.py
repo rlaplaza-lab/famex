@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -10,6 +9,7 @@ import numpy as np
 
 from famex.backends.constants import BACKEND_UMA, DEFAULT_EMBEDDER, EMBEDDERS, EmbedderName
 from famex.embed.dgeom import (
+    MAX_EZ_PENALTY,
     compute_ez_penalty,
     count_chiral_violations,
     embed_coordinates,
@@ -32,7 +32,6 @@ logger = get_famex_logger(__name__)
 _MIN_CONFORMER_TRIALS = 4
 _TRIALS_PER_CONFORMER = 3
 _ROUGH_SCORE_PER_ATOM = 0.5
-_MAX_EZ_PENALTY_WARN = 0.1
 
 
 def normalize_embedder(embedder: str) -> EmbedderName:
@@ -151,7 +150,7 @@ def _embed_pysmiles(
         )
     max_chiral_bad = max(count_chiral_violations(coords, graph) for _score, coords in selected)
     max_ez_bad = max(compute_ez_penalty(coords, graph) for _score, coords in selected)
-    if max_chiral_bad > 0 or max_ez_bad > _MAX_EZ_PENALTY_WARN:
+    if max_chiral_bad > 0 or max_ez_bad > MAX_EZ_PENALTY:
         logger.warning(
             "Distance-geometry embedding for %s could not satisfy all stereo annotations "
             "(chiral_violations=%d, ez_penalty=%.3f).",
@@ -297,7 +296,6 @@ def embed_smiles(
         n_conf=n_conf,
         seed=seed,
         add_h=add_h,
-        to_geometry=functools.partial(to_geometry, embedder="rdkit"),
         spin=resolved_spin,
     )
 

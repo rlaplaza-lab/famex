@@ -398,3 +398,35 @@ def test_force_fd_retry_deterministic_failure_and_adaptive_richardson(harmonic_a
     ):
         with pytest.raises(RuntimeError, match=match):
             _hc(harmonic_atoms, _StubForceCalc(handler))
+
+
+def test_batch_5point_fd_stencil_matches_serial(water_c2v: Atoms) -> None:
+    """Batched 5-point FD stencil (with and without Richardson) matches serial FD."""
+    batch_sizes: list[int] = []
+
+    class _RecordingBatchEMT(BatchEMTCalculator):
+        def calculate_batch(self, atoms_list, properties=None):
+            batch_sizes.append(len(atoms_list))
+            return super().calculate_batch(atoms_list, properties=properties)
+
+    calc = _RecordingBatchEMT()
+    h_batch = HessianCalculator(
+        water_c2v.copy(), calc, delta=0.005, method="5point", verbose=0
+    ).calculate_batch_hessian()
+    h_serial = HessianCalculator(
+        water_c2v.copy(), EMT(), delta=0.005, method="5point", verbose=0
+    ).calculate_numerical_hessian(allow_batch=False)
+    np.testing.assert_allclose(h_batch, h_serial, atol=1e-10, rtol=1e-10)
+    assert batch_sizes == [4 * 9]
+
+    batch_sizes.clear()
+    hc_rich = HessianCalculator(
+        water_c2v.copy(), calc, delta=0.01, method="5point", richardson=True, verbose=0
+    )
+    h_batch_r = hc_rich.calculate_batch_hessian()
+    h_serial_r = HessianCalculator(
+        water_c2v.copy(), EMT(), delta=0.01, method="5point", richardson=True, verbose=0
+    ).calculate_numerical_hessian(allow_batch=False)
+    np.testing.assert_allclose(h_batch_r, h_serial_r, atol=1e-10, rtol=1e-10)
+    assert batch_sizes == [4 * 9, 4 * 9]
+    assert hc_rich.last_estimated_noise is not None and np.isfinite(hc_rich.last_estimated_noise)

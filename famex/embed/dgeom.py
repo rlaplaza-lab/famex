@@ -13,10 +13,9 @@ from scipy.spatial import cKDTree
 from famex.embed.bounds import distance_bounds
 from famex.embed.cleanup import UFFModel, relax_coordinates, signed_tetrahedral_volume
 from famex.embed.parse import MolGraph
-from famex.embed.typing import NORM_EPS as _NORM_EPS
 from famex.embed.typing import AtomParams, preferred_angle, resolve_ideal_bonds
 from famex.io.reaction import fragment_vdw_gap
-from famex.utils.kabsch import rodrigues_rotation_matrix
+from famex.utils.kabsch import AXIS_NORM_TOL, rodrigues_rotation_matrix
 from famex.utils.validation import bond_key
 
 _MIN_CHIRAL_VOLUME = 0.02
@@ -126,7 +125,7 @@ def _polish(coords: np.ndarray, targets: list[tuple[int, int, float]]) -> np.nda
     for _ in range(_POLISH_STEPS):
         vec = coords[idx_j] - coords[idx_i]
         dist = np.linalg.norm(vec, axis=1)
-        valid = dist >= _NORM_EPS
+        valid = dist >= AXIS_NORM_TOL
         if not np.any(valid):
             break
         forces = np.zeros_like(coords)
@@ -152,7 +151,7 @@ def separate_clashes(coords: np.ndarray, min_dist: float = _CLASH_MIN_DIST) -> N
             dist = float(np.linalg.norm(vec))
             if dist >= min_dist:
                 continue
-            direction = np.array([1.0, 0.0, 0.0]) if dist < _NORM_EPS else vec / dist
+            direction = np.array([1.0, 0.0, 0.0]) if dist < AXIS_NORM_TOL else vec / dist
             shift = 0.5 * (min_dist - dist) * direction
             coords[i] -= shift
             coords[j] += shift
@@ -220,7 +219,7 @@ def _dihedral(coords: np.ndarray, i: int, j: int, k: int, atom_l: int) -> float:
     n1_norm = float(np.linalg.norm(n1))
     n2_norm = float(np.linalg.norm(n2))
     b1_norm = float(np.linalg.norm(b1))
-    if n1_norm < _NORM_EPS or n2_norm < _NORM_EPS or b1_norm < _NORM_EPS:
+    if n1_norm < AXIS_NORM_TOL or n2_norm < AXIS_NORM_TOL or b1_norm < AXIS_NORM_TOL:
         return 0.0
     n1, n2 = n1 / n1_norm, n2 / n2_norm
     return math.atan2(float(np.dot(np.cross(n1, b1 / b1_norm), n2)), float(np.dot(n1, n2)))
@@ -229,7 +228,7 @@ def _dihedral(coords: np.ndarray, i: int, j: int, k: int, atom_l: int) -> float:
 def rotate_atoms(
     coords: np.ndarray, indices: Sequence[int], origin: np.ndarray, axis: np.ndarray, angle: float
 ) -> None:
-    if not indices or float(np.linalg.norm(axis)) < _NORM_EPS or abs(angle) < _NORM_EPS:
+    if not indices or float(np.linalg.norm(axis)) < AXIS_NORM_TOL or abs(angle) < AXIS_NORM_TOL:
         return
     idx = np.asarray(indices, dtype=np.intp)
     coords[idx] = (coords[idx] - origin) @ rodrigues_rotation_matrix(axis, angle).T + origin
@@ -300,7 +299,7 @@ def _reflect_across_origin_normal(
     coords: np.ndarray, indices: Sequence[int], origin: np.ndarray, normal: np.ndarray
 ) -> bool:
     norm = float(np.linalg.norm(normal))
-    if norm < _NORM_EPS:
+    if norm < AXIS_NORM_TOL:
         return False
     unit_normal = normal / norm
     idx = np.asarray(indices, dtype=np.intp)
@@ -338,7 +337,7 @@ def _reflect_one_center(
         nb_a, branch_a = free_branches[idx_a][3], free_branches[idx_a][4]
         vec_a = coords[nb_a] - center_pos
         norm_a = float(np.linalg.norm(vec_a))
-        if norm_a < _NORM_EPS:
+        if norm_a < AXIS_NORM_TOL:
             continue
         set_a, unit_a = set(branch_a), vec_a / norm_a
         for idx_b in range(idx_a + 1, len(free_branches)):
@@ -347,7 +346,7 @@ def _reflect_one_center(
                 continue
             vec_b = coords[nb_b] - center_pos
             norm_b = float(np.linalg.norm(vec_b))
-            if norm_b < _NORM_EPS:
+            if norm_b < AXIS_NORM_TOL:
                 continue
             combined = branch_a + branch_b
             saved = np.array(coords[combined], copy=True)
@@ -366,7 +365,7 @@ def _reflect_one_center(
             np.mean(np.asarray(other_coords, dtype=float), axis=0) if other_coords else center_pos
         )
         normal = coords[neighbor] - ref_point
-        if float(np.linalg.norm(normal)) < _NORM_EPS:
+        if float(np.linalg.norm(normal)) < AXIS_NORM_TOL:
             normal = coords[neighbor] - center_pos
         if (
             _reflect_across_origin_normal(coords, branch, center_pos, normal)
@@ -422,6 +421,9 @@ def fix_chirality(coords: np.ndarray, graph: MolGraph) -> bool:
     return reflected
 
 
+MAX_EZ_PENALTY = 0.1
+
+
 def compute_ez_penalty(coords: np.ndarray, graph: MolGraph) -> float:
     return sum(
         (
@@ -461,7 +463,7 @@ def geometry_score(
         v2 = coords[ang[:, 2]] - coords[ang[:, 1]]
         n1 = np.linalg.norm(v1, axis=1)
         n2 = np.linalg.norm(v2, axis=1)
-        valid = (n1 >= _NORM_EPS) & (n2 >= _NORM_EPS)
+        valid = (n1 >= AXIS_NORM_TOL) & (n2 >= AXIS_NORM_TOL)
         theta = np.zeros(len(angles), dtype=float)
         if np.any(valid):
             cos_t = np.clip(

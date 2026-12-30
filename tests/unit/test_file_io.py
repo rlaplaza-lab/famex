@@ -123,16 +123,17 @@ class TestWriteSafely:
             writer(payload, tmp_path / f"{kind}.xyz")
 
     @pytest.mark.parametrize(("kind", "writer", "label"), _WRITER_CASES)
-    def test_write_ase_oserror_fails_without_retry(
+    def test_write_ase_oserror_and_clean_value_error_fail_without_retry(
         self, water_molecule: Atoms, tmp_path: Path, kind: str, writer, label: str
     ) -> None:
         payload = water_molecule.copy() if kind == "single" else [water_molecule.copy()]
-        with (
-            patch("famex.core.file_io.write", side_effect=OSError("Permission denied")) as mock_w,
-            pytest.raises(RuntimeError, match=f"Failed to save {label}"),
-        ):
-            writer(payload, tmp_path / f"{kind}.cif", format="cif")
-        assert mock_w.call_count == 1
+        for exc in (OSError("Permission denied"), ValueError("Bad clean data")):
+            with (
+                patch("famex.core.file_io.write", side_effect=exc) as mock_w,
+                pytest.raises(RuntimeError, match=f"Failed to save {label}"),
+            ):
+                writer(payload, tmp_path / f"{kind}.cif", format="cif")
+            assert mock_w.call_count == 1
 
     @pytest.mark.parametrize(("kind", "writer", "_label"), _WRITER_CASES)
     @pytest.mark.parametrize(("exception_class", "exception_msg"), _WRITE_SERIALIZATION_ERRORS)
@@ -175,7 +176,8 @@ class TestWriteSafely:
         exception_class,
         exception_msg: str,
     ) -> None:
-        payload = water_molecule.copy() if kind == "single" else [water_molecule.copy()]
+        dirty = _make_dirty_water(water_molecule)
+        payload = dirty if kind == "single" else [dirty]
         call_count = 0
 
         def mock_write(*_args, **_kwargs):

@@ -18,6 +18,7 @@ from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
 from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import (
+    CONSTRAINT_TANGENT_NORM_FLOOR,
     DEFAULT_DHS_CONSTRAIN_STEPS,
     DEFAULT_DHS_DIST_TOL,
     DEFAULT_DHS_LARGE_STEP,
@@ -26,7 +27,6 @@ from famex.optimizers.constants import (
     DEFAULT_DHS_TRUST_RADIUS,
     DEFAULT_FMAX,
     DEFAULT_STRATEGY_STEPS,
-    ZERO_NORM_TOL,
     max_atomic_force,
 )
 from famex.strategies.helpers import (
@@ -35,9 +35,10 @@ from famex.strategies.helpers import (
     profiler_section,
     run_ts_refinement,
 )
-from famex.strategies.kwargs_policy import DHS_RUN_KEYS
+from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
+    ZERO_NORM_TOL,
     require_int_at_least,
     require_non_negative_float,
     require_positive_float,
@@ -49,10 +50,9 @@ logger = get_famex_logger(__name__)
 _DHS_MAX_BACKTRACKS = 8
 _DHS_TARGET_DIST_FLOOR = 1e-8
 _DHS_INIT_STEP_SCALE = 0.1
+_DHS_MAX_STEP_SCALE = 1.0
 _DHS_STEP_GROWTH_FACTOR = 1.5
-_DHS_SPHERE_REL_TOL = 1e-10
 _DHS_MIN_TRIAL_STEP = 1e-7
-_DHS_ENERGY_TOL = 1e-12
 
 
 def _euclidean_distance(a: Atoms, b: Atoms) -> float:
@@ -110,7 +110,7 @@ def _distance_constrained_minimize_with_steps(
 
             atoms.set_positions(base_pos + step)
             projected_ok = False
-            sphere_tol = _DHS_SPHERE_REL_TOL * max(1.0, target_dist)
+            sphere_tol = CONSTRAINT_TANGENT_NORM_FLOOR * max(1.0, target_dist)
             for _proj_iter in range(CONSTRAINT_HOLONOMIC_MAX_SWEEPS):
                 radial = atoms.positions - pivot_pos
                 radial_free = np.where(frozen_mask, 0.0, radial)
@@ -139,10 +139,10 @@ def _distance_constrained_minimize_with_steps(
             if (
                 np.isfinite(trial_energy)
                 and np.all(np.isfinite(trial_forces))
-                and trial_energy <= energy + _DHS_ENERGY_TOL
+                and trial_energy <= energy + ZERO_NORM_TOL
             ):
                 energy, forces = trial_energy, trial_forces
-                step_scale = min(1.0, trial_scale * _DHS_STEP_GROWTH_FACTOR)
+                step_scale = min(_DHS_MAX_STEP_SCALE, trial_scale * _DHS_STEP_GROWTH_FACTOR)
                 accepted = True
                 micro_steps += 1
                 break
@@ -186,6 +186,8 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         constrain_fmax: float | None = None,
         constrain_steps: int = DEFAULT_DHS_CONSTRAIN_STEPS,
         trust_radius: float = DEFAULT_DHS_TRUST_RADIUS,
+        ts_refinement_steps: int | None = None,
+        ts_refinement_fmax: float | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         if len(atoms_list) != 2:
@@ -203,17 +205,13 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             fmax=fmax,
             steps=steps,
             kwargs=kwargs,
-            allowed_keys=DHS_RUN_KEYS,
+            allowed_keys=LOCAL_OPTIMIZATION_RUN_KEYS,
             context="ts:dhs",
+            ts_refinement_steps=ts_refinement_steps,
+            ts_refinement_fmax=ts_refinement_fmax,
         )
         constrain_fmax_val = resolve_optional_param(
             constrain_fmax, setup.fmax, require_positive_float, "constrain_fmax"
-        )
-        max_macro = resolve_optional_param(
-            setup.run_extra.get("max_macro_steps"),
-            setup.steps,
-            require_int_at_least,
-            "max_macro_steps",
         )
 
         left, right = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
@@ -246,7 +244,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         dhs_steps = 0
 
         with profiler_section(self.profiler, "dhs_bracket"):
-            for macro in range(max_macro):
+            for macro in range(setup.steps):
                 dist = _euclidean_distance(left, right)
                 if dist <= dist_tol:
                     converged_bracket = True
@@ -289,8 +287,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                     break
                 dist_after = _euclidean_distance(left, right)
                 if dist_after >= dist - ZERO_NORM_TOL:
-                    if dist_after > dist:
-                        moving.set_positions(pre_macro_pos)
+                    moving.set_positions(pre_macro_pos)
                     logger.warning(
                         "DHS bracket stalled at macro step %d (constrained_ok=%s); stopping",
                         macro + 1,

@@ -74,9 +74,7 @@ DEFAULT_NOISE_SAMPLES = 5
 DEFAULT_ADAPTIVE_FD_MAX_ITER = 5
 DEFAULT_HESSIAN_BATCH_CHUNK_SIZE = 64
 ENERGY_FD_MAX_ATOMS = 20
-# Default symmetry tolerance for standalone Hessian validation (eV/Å²)
-DEFAULT_HESSIAN_SYMMETRY_TOLERANCE = 1e-6
-# Analytical/FD Hessian asymmetry warning & autoselect fallback threshold (eV/Å²)
+# Hessian symmetry validation, warning & autoselect fallback threshold (eV/Å²)
 HESSIAN_ASYMMETRY_WARN_THRESHOLD = 1e-5
 # Force noise above this → prefer energy-based FD in autoselect (eV/Å)
 FORCE_NOISE_ENERGY_FD_THRESHOLD = 1e-4
@@ -183,7 +181,6 @@ __all__ = [
     "DEFAULT_FD_HESSIAN_DELTA",
     "DEFAULT_FREQ_CUTOFF",
     "DEFAULT_HESSIAN_BATCH_CHUNK_SIZE",
-    "DEFAULT_HESSIAN_SYMMETRY_TOLERANCE",
     "DEFAULT_NOISE_PERTURBATION",
     "DEFAULT_NOISE_SAMPLES",
     "DEFAULT_SOFT_CONSTRAINT_FD_DELTA",

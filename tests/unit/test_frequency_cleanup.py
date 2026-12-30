@@ -120,7 +120,7 @@ class TestFrequencyCleanupHelpers:
         assert _resolve_cleanup_settings(exp, "ts") == ("rfo", 5, 42)
 
         exp.optimizer_kwargs = {}
-        kwargs = build_optimizer_kwargs("trust-krylov", exp, target="minima_hessian")
+        kwargs = build_optimizer_kwargs("trust-krylov", exp, target="minima")
         assert (
             kwargs["hessian_method"],
             kwargs["hessian_update_freq"],
@@ -137,6 +137,8 @@ class TestFrequencyCleanupHelpers:
             ([-500.0, -150.0, 300.0], "ts", [1]),
             ([-400.0, -30.0, 300.0], "ts", [1]),
             ([-30.0, 300.0, 400.0], "ts", [0]),
+            ([5.0, 25.0, 200.0], "ts", [1]),
+            ([3.0, 8.0], "ts", [0]),
             ([80.0, 400.0, 250.0], "ts", [0]),
             ([-300.0, 200.0, 400.0], "ts", []),
         ],
@@ -541,7 +543,7 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
         temperature=298.15,
         verbose=0,
         prepare_optimizer_kwargs=lambda name, exp: build_optimizer_kwargs(
-            name, exp, target="minima_hessian"
+            name, exp, target="minima"
         ),
     )
     assert summary["skipped"] is False and len(summary["attempts"]) == 1
@@ -585,7 +587,7 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
         temperature=298.15,
         verbose=0,
         prepare_optimizer_kwargs=lambda name, exp: build_optimizer_kwargs(
-            name, exp, target="minima_hessian"
+            name, exp, target="minima"
         ),
     )
     assert len(observed_kwargs) == 1 and "initial_hessian" not in observed_kwargs[0]

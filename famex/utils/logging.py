@@ -37,16 +37,7 @@ class FAMEXFormatter(logging.Formatter):
         return message
 
 
-def setup_famex_logging(
-    verbosity: int = 1,
-    force: bool = False,
-    *,
-    install_ml_filters: bool = False,
-) -> None:
-    if install_ml_filters:
-        from famex.utils.ml_warnings import install_runtime_ml_filters
-
-        install_runtime_ml_filters(verbosity=verbosity)
+def setup_famex_logging(verbosity: int = 1, force: bool = False) -> None:
 
     # <=0=WARNING, 1=INFO; anything higher (incl. CLI -vvv) → DEBUG
     log_level = (
@@ -151,11 +142,8 @@ def print_model_info(
         from famex.utils.device import get_device_info, is_cuda_device
 
         if is_cuda_device(device):
-            try:
-                device_info = get_device_info(device, backend=backend)
-                if device_info["gpu_name"]:
-                    logger.info("GPU: %s", device_info["gpu_name"])
-            except (RuntimeError, OSError, ImportError):
-                pass
+            device_info = get_device_info(device, backend=backend)
+            if device_info["gpu_name"]:
+                logger.info("GPU: %s", device_info["gpu_name"])
 
     logger.info("%s", SEPARATOR_LINE)

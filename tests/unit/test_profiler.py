@@ -120,6 +120,7 @@ class TestPerformanceProfiler:
         assert mem["gpu_final_mb"] == pytest.approx(50.0)
         assert mem["gpu_delta_mb"] == pytest.approx(30.0)
         assert mem["gpu_avg_mb"] == pytest.approx(50.0)
+        assert profiler._calculate_memory_stats([]) == {"snapshots": 0}
 
     def test_calculate_resource_stats_and_psutil_caching(self, monkeypatch):
         mock_process = MagicMock()

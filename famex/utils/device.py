@@ -295,6 +295,39 @@ def parse_cuda_device_index(device: str) -> int | None:
     return int(match.group(1)) if match is not None else None
 
 
+def torch_cuda_memory_stats(
+    device_index: int | None = None,
+) -> tuple[float | None, float | None, float | None, int | None]:
+    """Return ``(allocated_mb, percent, reserved_mb, device_count)`` when PyTorch CUDA is active."""
+    try:
+        from famex.backends.dependencies import deps
+
+        torch_mod = sys.modules["torch"] if "torch" in sys.modules else deps.get("torch")
+        if torch_mod is None or not torch_mod.cuda.is_available():
+            return None, None, None, None
+        cuda = torch_mod.cuda
+        idx = (
+            device_index
+            if device_index is not None
+            else (safe_torch_cuda_int(cuda, "current_device", 0) or 0)
+        )
+        allocated = cuda.memory_allocated(idx)
+        gpu_mb = allocated / BYTES_PER_MB
+        raw_total = getattr(cuda.get_device_properties(idx), "total_memory", 0)
+        total_mem = (
+            raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else 0
+        )
+        gpu_percent = (allocated / total_mem) * 100 if total_mem > 0 else None
+        return (
+            gpu_mb,
+            gpu_percent,
+            cuda.memory_reserved(idx) / BYTES_PER_MB,
+            safe_torch_cuda_int(cuda, "device_count"),
+        )
+    except (ImportError, RuntimeError, AttributeError, TypeError, ValueError):
+        return None, None, None, None
+
+
 def _torch_cuda_info(device_index: int | None = None) -> tuple[bool, str | None, int | None]:
     try:
         from famex.backends.dependencies import deps

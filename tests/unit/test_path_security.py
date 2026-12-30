@@ -17,6 +17,7 @@ from famex.utils.path_security import (
     has_unsafe_components,
     safe_is_file,
     validate_filename_token,
+    validate_optional_model_path,
     validate_output_path,
     validate_safe_path,
 )
@@ -234,6 +235,16 @@ def test_path_security_rejects_unsafe_absolute_bypass_and_intermediate_symlink(
         with pytest.raises(PathSecurityError, match="Unsafe output path"):
             validate_output_path(dot_path)
     assert validate_output_path(Path("real_dir") / "out.xyz") == Path("real_dir") / "out.xyz"
+
+    # Regression: validate_optional_model_path rejects relative symlinked parent directories.
+    ckpt = real_dir / "model.ckpt"
+    ckpt.write_bytes(b"stub")
+    for must_exist in (False, True):
+        with pytest.raises(PathSecurityError, match="symlinked directory"):
+            validate_optional_model_path("link_dir/model.ckpt", must_exist=must_exist)
+    assert validate_optional_model_path("real_dir/model.ckpt", must_exist=True) == str(
+        ckpt.resolve()
+    )
 
 
 def test_validate_filename_token_allowlist_and_traversal_rejection() -> None:

@@ -85,7 +85,6 @@ class RotatableBond:
     atom_a: int
     atom_b: int
     branch_atoms: tuple[int, ...]
-    is_polar_h: bool = False
 
 
 @dataclass(frozen=True)
@@ -219,7 +218,6 @@ def identify_rotatable_bonds(
 
         heavy_i = [nb for nb in adj[raw_i] if nb != raw_j and symbols[nb] != "H"]
         heavy_j = [nb for nb in adj[raw_j] if nb != raw_i and symbols[nb] != "H"]
-        is_polar_h = False
         if not heavy_i or not heavy_j:
             ends = (
                 (raw_i, raw_j)
@@ -228,7 +226,6 @@ def identify_rotatable_bonds(
             )
             if not (include_polar_h and any(symbols[end] in _POLAR_H_PARENTS for end in ends)):
                 continue
-            is_polar_h = True
 
         side_i, _ = split_bond_side(adj, raw_i, raw_j)
         a_idx, b_idx, branch = (
@@ -236,11 +233,7 @@ def identify_rotatable_bonds(
             if len(side_j) <= len(side_i)
             else (raw_j, raw_i, sorted(side_i))
         )
-        rotatable.append(
-            RotatableBond(
-                atom_a=a_idx, atom_b=b_idx, branch_atoms=tuple(branch), is_polar_h=is_polar_h
-            )
-        )
+        rotatable.append(RotatableBond(atom_a=a_idx, atom_b=b_idx, branch_atoms=tuple(branch)))
     return rotatable
 
 
@@ -347,16 +340,24 @@ def symmetry_aware_rmsd(
         return kabsch_rmsd(pa, pb)
     pa_c = np.asarray(pa, dtype=float) - np.mean(pa, axis=0)
     pb_c = np.asarray(pb, dtype=float) - np.mean(pb, axis=0)
-    best = float("inf")
-    for perm in automorphisms:
-        pb_p = pb_c[perm]
+    perms = np.asarray(automorphisms, dtype=np.intp)
+    if perms.size == 0:
+        return kabsch_rmsd(pa_c, pb_c)
+    if len(perms) == 1:
+        pb_p = pb_c[perms[0]]
         diff = pb_p @ proper_rotation_about_origin(pa_c, pb_p) - pa_c
-        rmsd = float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
-        if rmsd < best:
-            best = rmsd
-            if best < 1e-6:
-                return best
-    return best
+        return float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
+
+    pb_all = pb_c[perms]
+    cov = np.einsum("kni,nj->kij", pb_all, pa_c)
+    if not np.all(np.isfinite(cov)):
+        raise ValueError("Kabsch rotation received non-finite coordinates")
+    v, s, wt = np.linalg.svd(cov)
+    sign = np.where(np.linalg.det(v @ wt) < 0.0, -1.0, 1.0)
+    best_k = int(np.argmax(s[:, 0] + s[:, 1] + sign * s[:, 2]))
+    rot_best = v[best_k] @ np.diag([1.0, 1.0, float(sign[best_k])]) @ wt[best_k]
+    diff = pb_all[best_k] @ rot_best - pa_c
+    return float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
 
 
 def _latin_hypercube_angles(n_samples: int, n_dims: int, rng: np.random.Generator) -> np.ndarray:
@@ -447,17 +448,14 @@ def _seed_pool_from_base(
             pool.append(cand - cand.mean(axis=0))
 
     finite_initial = [pos for pos in pool[:n_init] if np.all(np.isfinite(pos))]
+    if not finite_initial:
+        raise RuntimeError("Conformer seeding produced no finite coordinates")
     kept, _n_dups, _n_win = greedy_rmsd_dedup(
         finite_initial,
         lambda a, b: symmetry_aware_rmsd(a, b, heavy_indices, automorphisms),
         PRE_DEDUP_RMSD,
     )
-    if kept:
-        return kept
-    finite = [pos for pos in pool if np.all(np.isfinite(pos))]
-    if not finite:
-        raise RuntimeError("Conformer seeding produced no finite coordinates")
-    return [finite[0]]
+    return kept
 
 
 def _relax_and_filter_batch(
@@ -472,6 +470,7 @@ def _relax_and_filter_batch(
     guard_steps: int | None = None,
     relax_steps: int | None = None,
     relax_fmax: float | None = None,
+    rejected_out: list[tuple[float, np.ndarray, bool]] | None = None,
 ) -> tuple[list[tuple[float, np.ndarray]], int, int, int, int, bool]:
     """Run optional guarded relax + unrestrained relax + topology/stereo filtering.
 
@@ -526,23 +525,30 @@ def _relax_and_filter_batch(
         if not is_valid_trial(bool(valid[idx]), float(energies[idx]), pos):
             n_failed_opt += 1
             continue
+        centered = pos - pos.mean(axis=0)
+        e_val = float(energies[idx])
+        conv_flag = bool(conv_flags[idx])
         if (
             config.preserve_topology
             and expected_bonds
-            and not check_topology_preserved(atoms_i, expected_bonds).preserved
+            and not check_topology_preserved(atoms_i, expected_bonds)
         ):
             n_rej_topo += 1
+            if rejected_out is not None:
+                rejected_out.append((e_val, centered, conv_flag))
             continue
         if (
             config.preserve_stereo
             and graph is not None
             and (graph.chiral or graph.ez)
-            and not check_stereo_preserved(pos, graph)[0]
+            and not check_stereo_preserved(pos, graph)
         ):
             n_rej_stereo += 1
+            if rejected_out is not None:
+                rejected_out.append((e_val, centered, conv_flag))
             continue
-        accepted.append((float(energies[idx]), pos - pos.mean(axis=0)))
-        accepted_conv.append((float(energies[idx]), bool(conv_flags[idx])))
+        accepted.append((e_val, centered))
+        accepted_conv.append((e_val, conv_flag))
     best_converged = min(accepted_conv, key=lambda item: item[0])[1] if accepted_conv else False
     return accepted, n_rej_topo, n_rej_stereo, n_failed_opt, n_opt_steps, best_converged
 
@@ -556,6 +562,8 @@ def _embed_smiles_seeds(
     embed_config: MLIPEmbedConfig | None = None,
 ) -> list[Geometry]:
     n_base = min(max(4, cfg.n_conf), 8)
+    if cfg.n_init is not None:
+        n_base = min(n_base, cfg.n_init)
     if cfg.seed_method == "mlip":
         embed_cfg = (
             embed_config
@@ -597,8 +605,11 @@ def _prepare_base_inputs(
         base_geoms = _embed_smiles_seeds(
             smiles, calculator, cfg, spin=seed_spin, embed_config=embed_config
         )
+        template = base_geoms[0].copy()
+        if eff_spin is not None:
+            template.mult = int(eff_spin)
         return (
-            base_geoms[0].copy(),
+            template,
             [np.asarray(g.get_positions(), dtype=np.float64) for g in base_geoms],
             [(i, j) for i, j, _o in graph.bonds],
             graph,
@@ -610,7 +621,7 @@ def _prepare_base_inputs(
         else Geometry(ase_atoms=structure_or_smiles)
     )
     if eff_spin is not None:
-        base.info["spin"] = int(eff_spin)
+        base.mult = int(eff_spin)
     recovered_graph: MolGraph | None = None
     raw_smiles = base.info.get("smiles") if isinstance(getattr(base, "info", None), dict) else None
     smiles_str = raw_smiles.strip() if isinstance(raw_smiles, str) else ""
@@ -625,7 +636,8 @@ def _prepare_base_inputs(
                 and [(i, j) for i, j, _o in cand.bonds] == base_bonds
             ):
                 recovered_graph = cand
-        except (ValueError, RuntimeError, ImportError):
+        except (ValueError, RuntimeError, ImportError) as exc:
+            logger.debug("Could not recover MolGraph from info['smiles'] %r: %s", smiles_str, exc)
             recovered_graph = None
     bonds = base_bonds
     base.info["bonds"] = serialize_bonds(bonds)
@@ -833,6 +845,7 @@ def generate_conformers(
     n_generated = len(seed_pool)
 
     eff_cfg = cfg
+    coarse_rejected: list[tuple[float, np.ndarray, bool]] = []
     (
         coarse_ok,
         n_rej_topo,
@@ -841,24 +854,22 @@ def generate_conformers(
         n_opt_steps,
         best_converged,
     ) = _relax_and_filter_batch(
-        seed_pool, template, evaluator, restraint, expected_bonds, graph, eff_cfg
+        seed_pool,
+        template,
+        evaluator,
+        restraint,
+        expected_bonds,
+        graph,
+        eff_cfg,
+        rejected_out=coarse_rejected,
     )
-    if not coarse_ok:
+    if not coarse_ok and (n_rej_topo > 0 or n_rej_stereo > 0) and coarse_rejected:
         logger.warning(
             "All conformers failed topology/stereo checks; relaxing filters for fallback."
         )
         eff_cfg = replace(cfg, preserve_topology=False, preserve_stereo=False)
-        coarse_ok, _, _, fb_fail, fb_steps, best_converged = _relax_and_filter_batch(
-            seed_pool[: max(2, min(4, len(seed_pool)))],
-            template,
-            evaluator,
-            restraint,
-            expected_bonds,
-            graph,
-            eff_cfg,
-        )
-        n_failed_opt += fb_fail
-        n_opt_steps += fb_steps
+        coarse_ok = [(e, pos) for e, pos, _conv in coarse_rejected]
+        best_converged = min(coarse_rejected, key=lambda item: item[0])[2]
 
     survivors, n_pruned, n_window = _deduplicate_candidates(
         coarse_ok,

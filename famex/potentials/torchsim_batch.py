@@ -33,8 +33,8 @@ from famex.core.charge_spin import (
     ensure_atoms_charge_spin,
     resolve_charge_and_spin,
 )
-from famex.core.exceptions import CALCULATION_ERRORS, DependencyError, FAMEXError
-from famex.optimizers.constants import ZERO_NORM_TOL, max_atomic_force
+from famex.core.exceptions import CALCULATION_ERRORS, DependencyError
+from famex.optimizers.constants import max_atomic_force
 from famex.potentials._load_utils import (
     callable_parameters,
     run_with_oom_release,
@@ -48,7 +48,7 @@ from famex.utils.device import (
     tensor_to_numpy,
 )
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import require_non_periodic
+from famex.utils.validation import ZERO_NORM_TOL, require_non_periodic
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -57,6 +57,7 @@ logger = get_famex_logger(__name__)
 
 _TORCHSIM_PROBE_ERRORS = (ImportError, TypeError, *CALCULATION_ERRORS)
 _TORCHSIM_SUPPORTED_PROPERTIES = frozenset({"energy", "forces"})
+# Bound per-model forward-memory probe cache entries across (device, dtype, n_atoms) keys.
 _MAX_FORWARD_CACHE_ENTRIES = 128
 # Reserve 30% GPU VRAM headroom for CUDA allocator fragmentation and autograd intermediates.
 GPU_CAPACITY_SAFETY: float = 0.70
@@ -220,6 +221,8 @@ def evaluate_atoms_batch_properties(
 ) -> list[dict[str, Any]] | None:
     """Evaluate ``properties`` via ``calculator.calculate_batch`` and apply ASE constraints."""
     atoms_list = list(atoms_seq)
+    if not atoms_list:
+        return []
     props = list(properties)
     batch_enabled = (
         check_calculator_batch_support(calculator)
@@ -229,19 +232,19 @@ def evaluate_atoms_batch_properties(
     if not batch_enabled:
         return None
 
-    try:
+    def _run_batch() -> list[dict[str, Any]]:
         raw_results = list(calculator.calculate_batch(atoms_list, properties=props))
         if len(raw_results) != len(atoms_list):
             raise ValueError(
                 f"Batch result length {len(raw_results)} != path length {len(atoms_list)}"
             )
-        raw_entries = [
+        return [
             _extract_property_payload(result, props, source="Batch result")
             for result in raw_results
         ]
-    except CALCULATION_ERRORS as exc:
-        if isinstance(exc, FAMEXError):
-            raise
+
+    raw_entries, _was_oom, exc = run_with_oom_release(_run_batch, caught=CALCULATION_ERRORS)
+    if exc is not None or raw_entries is None:
         logger.warning("Batch evaluation failed, falling back to individual calculations: %s", exc)
         return None
 
@@ -277,7 +280,7 @@ def _apply_positions_and_reset_calcs(
     updated: list[Atoms] = []
     seen_calcs: set[int] = set()
     for atoms, pos_i in zip(orig_atoms, positions_seq, strict=True):
-        out = atoms.copy()
+        out = copy_atoms_preserving_charge_spin(atoms)
         out.set_positions(pos_i)
         if atoms.calc is not None:
             if id(atoms.calc) not in seen_calcs:
@@ -319,7 +322,7 @@ def atoms_to_sim_state(
     ts = deps.get("torch_sim")
     if ts is None:
         raise DependencyError(
-            "torch-sim", "packed batch evaluation", format_install_command("torch-sim")
+            "torch_sim", "packed batch evaluation", format_install_command("torch_sim")
         )
     if not atoms_list:
         raise ValueError("atoms_list must not be empty for TorchSim SimState conversion")
@@ -481,7 +484,7 @@ def optimize_independent_lbfgs(
     """Batched LBFGS over uncoupled structures via ``ts.optimize``."""
     ts = deps.get("torch_sim")
     if ts is None:
-        raise DependencyError("torch-sim", "batched LBFGS", format_install_command("torch-sim"))
+        raise DependencyError("torch_sim", "batched LBFGS", format_install_command("torch_sim"))
     if not atoms_list:
         return [], [], []
     fits = packed_forward_fits(model, atoms_list, charge_spin=charge_spin)
@@ -497,10 +500,7 @@ def optimize_independent_lbfgs(
         copied: list[Atoms] = []
         flags: list[bool] = []
         for atoms, res in zip(atoms_list, evaluated, strict=True):
-            out_atoms = atoms.copy()
-            if atoms.calc is not None:
-                out_atoms.calc = atoms.calc
-            copied.append(out_atoms)
+            copied.append(copy_atoms_preserving_charge_spin(atoms, copy_calc=True))
             flags.append(_forces_converged(np.asarray(res["forces"], dtype=np.float64), fmax))
         return copied, flags, [0] * len(atoms_list)
 
@@ -579,6 +579,9 @@ def calculate_batch_via_torchsim(
 
     for atom in atoms:
         require_non_periodic(atom, "TorchSim batching")
+
+    if props_seq is not None and not props_seq:
+        return [{} for _ in atoms]
 
     model = potential.get_torchsim_model() if hasattr(potential, "get_torchsim_model") else None
     if model is None:
@@ -738,7 +741,6 @@ class TorchSimBatchMixin:
 
     _torchsim_model: Any | None
     _torchsim_probe_failed: bool
-    _supports_batch_evaluation: bool
     _torchsim_wrapper_module: str | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -780,7 +782,6 @@ class TorchSimBatchMixin:
     def get_torchsim_model(self) -> Any | None:
         if not self._torchsim_batch_allowed():
             self._torchsim_model = None
-            self._supports_batch_evaluation = False
             return None
         if self._torchsim_model is not None:
             return self._torchsim_model
@@ -788,7 +789,6 @@ class TorchSimBatchMixin:
             return None
         if not deps.has("torch_sim"):
             self._torchsim_probe_failed = True
-            self._supports_batch_evaluation = False
             return None
 
         def _build() -> Any:
@@ -800,21 +800,17 @@ class TorchSimBatchMixin:
         )
         if exc is None and built is not None:
             self._torchsim_model = built
-            self._supports_batch_evaluation = True
             return self._torchsim_model
         logger.debug("%s TorchSim model unavailable: %s", type(self).__name__, exc)
         if not probe_oom:
             self._torchsim_probe_failed = True
-        self._supports_batch_evaluation = False
         return None
 
     @property
     def supports_batch_evaluation(self) -> bool:
         if not self._torchsim_batch_allowed() or self._torchsim_probe_failed:
             return False
-        if self._torchsim_model is not None or self._supports_batch_evaluation:
-            return True
-        return self._torchsim_dependencies_available()
+        return self._torchsim_model is not None or self._torchsim_dependencies_available()
 
     def calculate_batch(
         self,

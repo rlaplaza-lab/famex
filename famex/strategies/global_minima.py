@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import fields
 from typing import Any
 
 from ase import Atoms
@@ -11,25 +12,25 @@ from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.embed.conformers import ConformerConfig, generate_conformers
-from famex.optimizers.constants import DEFAULT_FMAX, DEFAULT_OPT_STEPS
+from famex.optimizers.constants import DEFAULT_FMAX
 from famex.strategies.helpers import (
-    attach_frequency_fields,
     profiler_section,
     resolve_cleanup_frequencies,
     resolve_temperature,
-    run_frequency_analysis_for_atoms,
+    run_single_point_frequencies_no_cleanup,
 )
-from famex.strategies.kwargs_policy import (
-    CONFORMER_CONFIG_FIELDS as _CONFORMER_CONFIG_FIELDS,
-)
-from famex.strategies.kwargs_policy import (
-    GLOBAL_MINIMA_RUN_KEYS,
-    take_allowed_kwargs,
-)
+from famex.strategies.kwargs_policy import GLOBAL_MINIMA_RUN_KEYS, take_allowed_kwargs
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_int_at_least, require_positive_float
 
 logger = get_famex_logger(__name__)
+
+_CONFORMER_CONFIG_FIELDS: tuple[str, ...] = tuple(
+    f.name for f in fields(ConformerConfig) if f.name != "temperature"
+)
+_GLOBAL_MINIMA_ALLOWED_KEYS: frozenset[str] = GLOBAL_MINIMA_RUN_KEYS | frozenset(
+    _CONFORMER_CONFIG_FIELDS
+)
 
 
 class GlobalMinimaStrategy(BaseStrategy):
@@ -43,7 +44,7 @@ class GlobalMinimaStrategy(BaseStrategy):
             "Global conformer search with batched MLIP relaxation, "
             "symmetry-aware RMSD deduplication, and Boltzmann ranking"
         ),
-        aliases=["global", "conformers", "minima:conformers"],
+        aliases=["global", "conformers"],
         requires_multiple_structures=False,
     )
 
@@ -51,7 +52,7 @@ class GlobalMinimaStrategy(BaseStrategy):
         self,
         atoms_list: Sequence[Atoms],
         fmax: float = DEFAULT_FMAX,
-        steps: int = DEFAULT_OPT_STEPS,
+        steps: int | None = None,
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
         **kwargs: Any,
@@ -60,15 +61,23 @@ class GlobalMinimaStrategy(BaseStrategy):
         atoms_seq = list(atoms_list)
         self.validate_inputs(atoms_seq)
         fmax = require_positive_float("fmax", fmax)
-        steps = require_int_at_least("steps", steps, 0)
-        run_extra = take_allowed_kwargs(kwargs, GLOBAL_MINIMA_RUN_KEYS, context="minima:global")
+        steps_val = (
+            ConformerConfig.tight_steps
+            if steps is None
+            else require_int_at_least("steps", steps, 0)
+        )
+        run_extra = take_allowed_kwargs(
+            kwargs, _GLOBAL_MINIMA_ALLOWED_KEYS, context="minima:global"
+        )
         record_history = bool(run_extra.pop("record_history", False))
         temperature = resolve_temperature(run_extra, default=STANDARD_TEMPERATURE_K)
         effective_cleanup = resolve_cleanup_frequencies(cleanup_frequencies, self.explorer)
-        if effective_cleanup:
+
+        if getattr(self.explorer, "constraints", None) or any(
+            getattr(a, "constraints", None) for a in atoms_seq
+        ):
             logger.warning(
-                "cleanup_frequencies=True requested for minima:global; "
-                "computing frequencies on the lowest-energy conformer without mode-following cleanup."
+                "Constraints are not enforced during minima:global conformer search and will be ignored."
             )
 
         source = atoms_seq[0].copy()
@@ -86,9 +95,9 @@ class GlobalMinimaStrategy(BaseStrategy):
             if k in run_extra and run_extra[k] is not None
         }
         cfg_kwargs.setdefault("tight_fmax", fmax)
-        cfg_kwargs.setdefault("tight_steps", steps)
+        cfg_kwargs.setdefault("tight_steps", steps_val)
         cfg_kwargs.setdefault("coarse_fmax", max(ConformerConfig.coarse_fmax, fmax))
-        cfg_kwargs.setdefault("coarse_steps", min(ConformerConfig.coarse_steps, steps))
+        cfg_kwargs.setdefault("coarse_steps", min(ConformerConfig.coarse_steps, steps_val))
         config = ConformerConfig(
             temperature=temperature,
             **cfg_kwargs,
@@ -115,6 +124,9 @@ class GlobalMinimaStrategy(BaseStrategy):
                 embed_config=embed_config,
             )
 
+        if self.profiler is not None and ensemble.n_opt_steps:
+            self.profiler.increment_call("optimizer_steps", ensemble.n_opt_steps)
+
         if not ensemble.conformers:
             raise RuntimeError("Global conformer search produced no valid conformers")
 
@@ -136,12 +148,17 @@ class GlobalMinimaStrategy(BaseStrategy):
         }
         if record_history and len(trajectory) >= 2:
             extra["optimization_trajectory"] = list(trajectory)
-        if run_freq:
-            with profiler_section(self.profiler, "frequency_analysis"):
-                freq_result = run_frequency_analysis_for_atoms(
-                    best, self.explorer, temperature=temperature
-                )
-            attach_frequency_fields(extra, freq_result, result_key="is_minimum")
+        run_single_point_frequencies_no_cleanup(
+            best,
+            self.explorer,
+            calculate_frequencies=calculate_frequencies,
+            cleanup_frequencies=effective_cleanup,
+            temperature=temperature,
+            context="minima:global",
+            target_dict=extra,
+            result_key="is_minimum",
+            profiler=self.profiler,
+        )
 
         result = self.prepare_result(
             optimized_atoms=best,
@@ -155,4 +172,4 @@ class GlobalMinimaStrategy(BaseStrategy):
 
 REGISTRY.register(GlobalMinimaStrategy)
 
-__all__ = ["GLOBAL_MINIMA_RUN_KEYS", "GlobalMinimaStrategy"]
+__all__ = ["GlobalMinimaStrategy"]

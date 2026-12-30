@@ -17,8 +17,11 @@ from typing import Any
 
 from famex.backends.constants import normalize_backend_name
 from famex.utils.device import is_cuda_device, normalize_device, release_cuda_cache
+from famex.utils.logging import get_famex_logger
 from famex.utils.validation import optional_int
 
+logger = get_famex_logger(__name__)
+# Keep up to 3 calculator instances resident (balances VRAM vs repeated reload cost).
 DEFAULT_CALCULATOR_CACHE_SIZE = 3
 
 
@@ -64,6 +67,12 @@ class CalculatorCache:
         if max_size is None:
             raw = os.environ.get("FAMEX_CALCULATOR_CACHE_SIZE")
             parsed = optional_int(raw.strip()) if raw is not None else None
+            if raw is not None and (parsed is None or parsed < 0):
+                logger.warning(
+                    "Ignoring invalid FAMEX_CALCULATOR_CACHE_SIZE=%r; using default %d",
+                    raw,
+                    DEFAULT_CALCULATOR_CACHE_SIZE,
+                )
             self.max_size = (
                 parsed if parsed is not None and parsed >= 0 else DEFAULT_CALCULATOR_CACHE_SIZE
             )

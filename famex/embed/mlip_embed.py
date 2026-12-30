@@ -19,6 +19,7 @@ from famex.embed.api import to_geometry
 from famex.embed.dgeom import enforce_ez, fix_chirality, pack_fragments_along_x
 from famex.embed.parse import ChiralCenter, EZBond, MolGraph, parse_smiles
 from famex.embed.restraints import (
+    METAL_ATOMIC_NUMBERS,
     GraphRestraintModel,
     check_stereo_preserved,
     check_topology_preserved,
@@ -98,10 +99,11 @@ def _coordination_shell_directions(n: int, *, planar_cn4: bool) -> np.ndarray:
         )
         return np.asarray(pyr / np.linalg.norm(pyr, axis=1, keepdims=True), dtype=np.float64)
     if n == 4 and planar_cn4:
-        return np.array(
+        sq = np.array(
             [[1.0, 0.0, 0.05], [-1.0, 0.0, 0.05], [0.0, 1.0, -0.05], [0.0, -1.0, -0.05]],
             dtype=np.float64,
         )
+        return np.asarray(sq / np.linalg.norm(sq, axis=1, keepdims=True), dtype=np.float64)
     if n == 4:
         tet = np.array(
             [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]],
@@ -165,8 +167,6 @@ def _flatten_cn4_metals(
     rng: np.random.Generator,
 ) -> None:
     """Flatten CN=4 metal coordination shells on odd trials to seed square-planar basins."""
-    from famex.embed.restraints import METAL_ATOMIC_NUMBERS
-
     for loc_i, nbs in enumerate(graph.neighbor_lists):
         if len(nbs) == 4 and int(graph.numbers[loc_i]) in METAL_ATOMIC_NUMBERS:
             for nb in nbs:
@@ -306,8 +306,10 @@ def _stage0_seeds(
                 if np.all(np.isfinite(coords)):
                     out.append(coords)
                     continue
-            except (np.linalg.LinAlgError, ValueError, FloatingPointError):
-                pass
+            except (np.linalg.LinAlgError, ValueError, FloatingPointError) as exc:
+                logger.debug(
+                    "DG stage-0 seed trial %d failed, falling back to spectral: %s", trial, exc
+                )
             raw = _spectral_seed_component(sub_graph, rng, trial_idx=trial, init_mode="spectral")
             out.append(_precondition_seed(raw, restraint))
         return out
@@ -341,8 +343,8 @@ def _rank_component_trials(
         if not is_valid_trial(bool(valid[idx]), float(energies[idx]), pos):
             continue
         pos = pos - pos.mean(axis=0)
-        topo_ok = check_topology_preserved(atoms_i, expected_bonds).preserved
-        stereo_ok, _c_bad, _ez_bad = check_stereo_preserved(pos, sub_graph)
+        topo_ok = check_topology_preserved(atoms_i, expected_bonds)
+        stereo_ok = check_stereo_preserved(pos, sub_graph)
         if (topo_ok or not config.preserve_topology) and (stereo_ok or not config.preserve_stereo):
             bucket = 0
         elif stereo_ok:
@@ -390,13 +392,16 @@ def _embed_component_mlip(
     )
 
     if config.homotopy_steps_stage1 > 0:
-        coords_cur = run_batched_fire(
+        stage1_res = run_batched_fire(
             coords_cur,
             make_restrained_eval_fn(template, evaluator, restraint, w_topo=1.0, w_stereo=1.0),
             fmax=config.homotopy_fmax_stage1,
             max_steps=config.homotopy_steps_stage1,
             max_step=config.max_step,
-        ).coords
+        )
+        coords_cur = [c for c, ok in zip(stage1_res.coords, stage1_res.valid, strict=True) if ok]
+        if not coords_cur:
+            raise RuntimeError("MLIP embedding produced no finite geometries")
 
     if sub_graph.chiral or sub_graph.ez:
         for idx, pos in enumerate(coords_cur):
@@ -408,13 +413,16 @@ def _embed_component_mlip(
                 coords_cur[idx] = fixed
 
     if config.homotopy_steps_stage2 > 0:
-        coords_cur = run_batched_fire(
+        stage2_res = run_batched_fire(
             coords_cur,
             make_restrained_eval_fn(template, evaluator, restraint, w_topo=0.25, w_stereo=0.25),
             fmax=config.homotopy_fmax_stage2,
             max_steps=config.homotopy_steps_stage2,
             max_step=config.max_step,
-        ).coords
+        )
+        coords_cur = [c for c, ok in zip(stage2_res.coords, stage2_res.valid, strict=True) if ok]
+        if not coords_cur:
+            raise RuntimeError("MLIP embedding produced no finite geometries")
 
     polish_atoms = atoms_batch_from_coords(template, coords_cur)
     if config.polish_steps > 0:
@@ -571,25 +579,24 @@ def embed_with_mlip_dry_run(
         smiles, n_conf=n_conf, seed=seed, add_h=add_h, spin=spin
     )
     bonds = serialize_bonds(graph.bond_orders)
-
-    sub_models = [
-        (comp, sub_g, GraphRestraintModel.from_molgraph(sub_g))
-        for comp in components
+    comp_seeds = [
+        _stage0_seeds(
+            sub_g,
+            GraphRestraintModel.from_molgraph(sub_g),
+            n_trials=n_conf,
+            seed=seed + _TRIAL_SEED_STRIDE * ci,
+            init_mode="spectral",
+        )
+        for ci, comp in enumerate(components)
         for sub_g in (_sub_molgraph(graph, comp),)
     ]
-
     out: list[Geometry] = []
     for idx in range(n_conf):
-        pieces = []
-        for ci, (comp, sub_graph, restraint) in enumerate(sub_models):
-            rng = np.random.default_rng((seed + _TRIAL_SEED_STRIDE * ci, idx))
-            raw = _spectral_seed_component(sub_graph, rng, trial_idx=idx, init_mode="spectral")
-            pieces.append((comp, _precondition_seed(raw, restraint)))
-        coords = (
-            pieces[0][1]
-            if len(components) == 1
-            else pack_fragments_along_x(graph.n_atoms, graph.numbers, pieces)
-        )
+        if len(components) == 1:
+            coords = comp_seeds[0][idx]
+        else:
+            pieces = [(comp, comp_seeds[ci][idx]) for ci, comp in enumerate(components)]
+            coords = pack_fragments_along_x(graph.n_atoms, graph.numbers, pieces)
         out.append(_build_mlip_geometry(graph, coords, smiles, resolved_spin, bonds))
     return out
 

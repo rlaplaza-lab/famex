@@ -290,10 +290,15 @@ class TestXYZRoundTrip:
         assert isinstance(ase_geom, Geometry)
         assert (len(ase_geom), ase_geom.charge, ase_geom.mult) == (2, 0, 1)
 
-    def test_read_prefers_comment_charge_spin_over_stale_extxyz_header(self, tmp_path):
+    def test_extxyz_header_charge_spin_not_clobbered_by_comment_and_stale_forces_refreshed(
+        self, tmp_path: Path
+    ) -> None:
+        from ase.calculators.singlepoint import SinglePointCalculator
+
         from famex.core.charge_spin import extract_charge_spin_from_atoms
 
-        xyz_path = tmp_path / "stale_header.xyz"
+        # Structured extxyz charge/spin headers must not be clobbered by comment="...".
+        xyz_path = tmp_path / "header_wins.xyz"
         xyz_path.write_text(
             '2\nProperties=species:S:1:pos:R:3 charge=0 spin=1 comment="charge=-1 spin=2"\n'
             "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
@@ -301,13 +306,23 @@ class TestXYZRoundTrip:
         )
         loaded = read_xyz_with_metadata(xyz_path)
         assert isinstance(loaded, Geometry)
-        assert (loaded.charge, loaded.mult) == (-1, 2)
-        assert (loaded.info["charge"], loaded.info["spin"]) == (-1, 2)
+        assert (loaded.charge, loaded.mult) == (0, 1)
+        assert (loaded.info["charge"], loaded.info["spin"]) == (0, 1)
 
-        # Regression: comment spin=0 must clear _mult_explicit so extractor returns spin=0.
-        spin0_path = tmp_path / "stale_spin0.xyz"
+        # When extxyz omits charge/spin headers, comment="..." is parsed (including spin=0).
+        fallback_path = tmp_path / "comment_fallback.xyz"
+        fallback_path.write_text(
+            '2\nProperties=species:S:1:pos:R:3 comment="charge=-1 spin=2"\n'
+            "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+            encoding="utf-8",
+        )
+        loaded_fb = read_xyz_with_metadata(fallback_path)
+        assert isinstance(loaded_fb, Geometry)
+        assert (loaded_fb.charge, loaded_fb.mult) == (-1, 2)
+
+        spin0_path = tmp_path / "comment_spin0.xyz"
         spin0_path.write_text(
-            '2\nProperties=species:S:1:pos:R:3 charge=0 spin=1 comment="spin=0"\n'
+            '2\nProperties=species:S:1:pos:R:3 charge=0 comment="spin=0"\n'
             "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
             encoding="utf-8",
         )
@@ -315,6 +330,26 @@ class TestXYZRoundTrip:
         assert isinstance(loaded_zero, Geometry)
         assert loaded_zero._mult_explicit is False
         assert extract_charge_spin_from_atoms(loaded_zero) == (0, 0)
+
+        # write_xyz_with_metadata refreshes stale arrays["forces"] from _forces / cached calc.
+        geom = Geometry(["H", "H"], positions=[[0, 0, 0], [0, 0, 0.74]])
+        geom.arrays["forces"] = np.full((2, 3), 9.0)
+        fresh = np.array([[0.1, -0.2, 0.3], [-0.1, 0.2, -0.3]])
+        geom._forces = fresh.copy()
+        out_f = tmp_path / "refreshed_forces.xyz"
+        write_xyz_with_metadata(geom, out_f)
+        reloaded = read_xyz_with_metadata(out_f)
+        assert isinstance(reloaded, Geometry) and reloaded._forces is not None
+        np.testing.assert_allclose(reloaded._forces, fresh, atol=1e-8)
+
+        atoms_spc = h2_atoms(axis="z")
+        atoms_spc.arrays["forces"] = np.full((2, 3), 9.0)
+        atoms_spc.calc = SinglePointCalculator(atoms_spc, energy=-1.0, forces=fresh)
+        out_spc = tmp_path / "refreshed_spc_forces.xyz"
+        write_xyz_with_metadata(atoms_spc, out_spc)
+        reloaded_spc = read_xyz_with_metadata(out_spc)
+        assert isinstance(reloaded_spc, Geometry) and reloaded_spc._forces is not None
+        np.testing.assert_allclose(reloaded_spc._forces, fresh, atol=1e-8)
 
 
 def test_xyz_write_never_triggers_live_calculator_evaluation(tmp_path: Path) -> None:

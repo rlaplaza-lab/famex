@@ -12,15 +12,14 @@ from typing import Any, cast
 
 import numpy as np
 
-from famex.constraints.constraints import CONSTRAINT_TANGENT_NORM_FLOOR
 from famex.optimizers.batched_opt import fire_step_batch, validate_fire_params
 from famex.optimizers.constants import (
+    CONSTRAINT_TANGENT_NORM_FLOOR,
     FIRE_DEFAULTS,
     NEB_LOWER_SPRING_RATIO,
-    ZERO_NORM_TOL,
     max_atomic_force,
 )
-from famex.utils.validation import require_non_negative_float
+from famex.utils.validation import ZERO_NORM_TOL, require_non_negative_float
 
 _TANGENT_ZERO_NORM_TOL = 1e-30
 
@@ -287,31 +286,21 @@ class FIREBandStepper:
         self.a = self.astart
         self.nsteps = 0
         self.v: np.ndarray | None = None
+        self._v_init_arr = np.zeros(1, dtype=bool)
+        self._dt_arr = np.array([self.dt], dtype=np.float64)
+        self._a_arr = np.array([self.a], dtype=np.float64)
+        self._npos_arr = np.array([self.nsteps], dtype=np.int64)
 
     @classmethod
     def from_kwargs(cls, kwargs: dict[str, Any], *, ndim: int = 3) -> FIREBandStepper:
         """Pop FIRE keyword arguments from ``kwargs`` and construct a stepper."""
-        has_upper = "Nmin" in kwargs
-        has_lower = "nmin" in kwargs
-        if has_upper and has_lower:
-            upper_val = kwargs.pop("Nmin")
-            lower_val = kwargs.pop("nmin")
-            if upper_val != lower_val:
-                raise ValueError(
-                    f"Conflicting FIRE arguments: Nmin={upper_val!r} and nmin={lower_val!r}"
-                )
-            nmin_val = upper_val
-        elif has_upper:
-            nmin_val = kwargs.pop("Nmin")
-        else:
-            nmin_val = kwargs.pop("nmin", FIRE_DEFAULTS["nmin"])
         return cls(
             ndim=ndim,
             dt=kwargs.pop("dt", FIRE_DEFAULTS["dt"]),
             maxstep=kwargs.pop("maxstep", FIRE_DEFAULTS["maxstep"]),
             dtmax=kwargs.pop("dtmax", FIRE_DEFAULTS["dtmax"]),
             dtmin=kwargs.pop("dtmin", FIRE_DEFAULTS["dtmin"]),
-            nmin=nmin_val,
+            nmin=kwargs.pop("nmin", FIRE_DEFAULTS["nmin"]),
             finc=kwargs.pop("finc", FIRE_DEFAULTS["finc"]),
             fdec=kwargs.pop("fdec", FIRE_DEFAULTS["fdec"]),
             astart=kwargs.pop("astart", FIRE_DEFAULTS["astart"]),
@@ -321,18 +310,18 @@ class FIREBandStepper:
     def step(self, positions: np.ndarray, forces: np.ndarray) -> np.ndarray:
         f = np.asarray(forces, dtype=float).reshape(1, -1)
         r = np.asarray(positions, dtype=float).reshape(1, -1)
-        v_init = np.array([self.v is not None], dtype=bool)
+        self._v_init_arr[0] = self.v is not None
         v_cur = np.zeros_like(f) if self.v is None else self.v.reshape(1, -1).copy()
-        dt_arr = np.array([self.dt], dtype=np.float64)
-        a_arr = np.array([self.a], dtype=np.float64)
-        npos_arr = np.array([self.nsteps], dtype=np.int64)
+        self._dt_arr[0] = self.dt
+        self._a_arr[0] = self.a
+        self._npos_arr[0] = self.nsteps
         v_next, disp = fire_step_batch(
             f,
             v_cur,
-            v_init,
-            dt_arr,
-            a_arr,
-            npos_arr,
+            self._v_init_arr,
+            self._dt_arr,
+            self._a_arr,
+            self._npos_arr,
             max_step=self.maxstep,
             dtmax=self.dtmax,
             dtmin=self.dtmin,
@@ -344,9 +333,9 @@ class FIREBandStepper:
             atom_ndim=self.ndim,
         )
         self.v = v_next.reshape(-1, self.ndim)
-        self.dt = float(dt_arr[0])
-        self.a = float(a_arr[0])
-        self.nsteps = int(npos_arr[0])
+        self.dt = float(self._dt_arr[0])
+        self.a = float(self._a_arr[0])
+        self.nsteps = int(self._npos_arr[0])
         return np.asarray((r + disp).ravel(), dtype=np.float64)
 
 

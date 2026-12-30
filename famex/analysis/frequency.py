@@ -6,7 +6,6 @@ from typing import Any, Unpack
 
 import numpy as np
 from ase import Atoms, units
-from numpy.typing import NDArray
 
 from famex.analysis.hessian import (
     EnergyBasedHessianCalculator,
@@ -40,7 +39,7 @@ from famex.analysis.utils import (
     validate_hessian,
     validate_indices,
 )
-from famex.constraints import SOFT_CONSTRAINT_TYPES, has_external_lab_tether
+from famex.constraints import SOFT_CONSTRAINT_TYPES, fixed_atom_indices, has_external_lab_tether
 from famex.core.exceptions import CALCULATION_ERRORS, FAMEXError
 from famex.potentials.torchsim_batch import check_calculator_batch_support
 from famex.utils.hessian_ops import (
@@ -163,8 +162,6 @@ class FrequencyAnalysis:
         if self._respect_constraints and indices is None and self._orig_constraints:
             from ase.constraints import FixBondLengths, FixCartesian, FixInternals
 
-            from famex.utils.normal_mode_atoms import fixed_atom_indices
-
             fixed_set = {int(i) for i in fixed_atom_indices(atoms)}
             for constraint in self._orig_constraints:
                 if isinstance(constraint, (FixCartesian, FixInternals, FixBondLengths)):
@@ -210,7 +207,6 @@ class FrequencyAnalysis:
         self._zero_point_energy: float | None = None
         self._is_calculated = False
         self._direct_frequencies: np.ndarray | None = None
-        self._keep_indices: np.ndarray | None = None
         self._full_tr_basis_cache: np.ndarray | None = None
         self._residual_rot_basis_cache: np.ndarray | None = None
         self._projected_rot_dofs = 0
@@ -218,16 +214,6 @@ class FrequencyAnalysis:
         self._last_estimated_noise: float | None = None
         self._last_force_noise_estimate: float | None = None
         self._last_method_used: str | None = None
-
-    def set_hessian(self, hessian: np.ndarray) -> NDArray[np.float64]:
-        """Use a precomputed Cartesian Hessian instead of calculating one."""
-        h = np.array(hessian, dtype=np.float64, copy=True)
-        n = 3 * len(self.indices)
-        if h.shape != (n, n):
-            raise ValueError(f"Hessian shape {h.shape} does not match expected ({n}, {n})")
-        self._hessian = h
-        self._reset_cached_results()
-        return h
 
     def require_hessian(self, method: str = "auto") -> np.ndarray:
         """Like ``calculate_hessian``, but raise if no matrix is produced."""
@@ -269,7 +255,7 @@ class FrequencyAnalysis:
                     method = "direct_frequencies"
                 elif has_calculator_property(self.calculator, "hessian"):
                     method = "direct"
-                elif not self.richardson and check_calculator_batch_support(raw_calc):
+                elif check_calculator_batch_support(raw_calc):
                     method = "batch"
                 else:
                     method = "finite_differences"
@@ -319,20 +305,16 @@ class FrequencyAnalysis:
             ),
             "check_conditioning": self._validate_conditioning,
         }
-        if self._should_project_full_tr() and self._hessian.shape == (
-            3 * len(self.atoms),
-            3 * len(self.atoms),
-        ):
-            val_kwargs["positions"] = self.atoms.get_positions()[self.indices]
-            val_kwargs["masses"] = self.atoms.get_masses()[self.indices]
-            if self._validate_conditioning:
-                tr_basis = self._full_tr_basis()
-                if tr_basis.size > 0:
-                    val_kwargs["null_basis"] = tr_basis
-        elif self._validate_conditioning:
-            q_rot_sub = self._residual_free_rotation_basis()
-            if q_rot_sub.size > 0:
-                val_kwargs["null_basis"] = q_rot_sub
+        if self._validate_conditioning:
+            if self._should_project_full_tr() and self._hessian.shape == (
+                3 * len(self.atoms),
+                3 * len(self.atoms),
+            ):
+                basis = self._full_tr_basis()
+            else:
+                basis = self._residual_free_rotation_basis()
+            if basis.size > 0:
+                val_kwargs["null_basis"] = basis
         results = validate_hessian(self._hessian, **val_kwargs)
         if not results["is_valid"]:
             logger.warning(
@@ -349,6 +331,7 @@ class FrequencyAnalysis:
         richardson: bool,
         delta2: float | None,
         use_batch: bool = False,
+        allow_batch: bool = False,
     ) -> np.ndarray:
         hessian_calc = HessianCalculator(
             self.atoms,
@@ -364,7 +347,7 @@ class FrequencyAnalysis:
         hessian = (
             hessian_calc.calculate_batch_hessian()
             if use_batch
-            else hessian_calc.calculate_numerical_hessian(allow_batch=False)
+            else hessian_calc.calculate_numerical_hessian(allow_batch=allow_batch)
         )
         self._last_raw_asymmetry = hessian_calc.last_raw_asymmetry
         self._last_estimated_noise = hessian_calc.last_estimated_noise
@@ -445,7 +428,7 @@ class FrequencyAnalysis:
                 if not np.all(np.isfinite(energy_hessian)):
                     logger.warning("Energy-based FD failed: invalid Hessian, falling back")
                 else:
-                    self._last_raw_asymmetry = energy_calc.last_raw_asymmetry
+                    self._last_raw_asymmetry = None
                     self._last_method_used = "energy_finite_differences"
                     logger.info("Using energy-based finite-difference Hessian")
                     return energy_hessian
@@ -477,8 +460,13 @@ class FrequencyAnalysis:
             fd_method="5point",
             richardson=True,
             delta2=eff_delta2,
+            allow_batch=True,
         )
-        self._last_method_used = "finite_differences"
+        self._last_method_used = (
+            "batch"
+            if check_calculator_batch_support(unwrap_symmetry_calculator(self.calculator))
+            else "finite_differences"
+        )
         logger.info("Using force-based finite-difference Hessian")
         return force_hessian
 
@@ -524,7 +512,11 @@ class FrequencyAnalysis:
                     probe.set_constraint()
                 probe.calc = unwrap_symmetry_calculator(self.calculator)
                 forces_free = np.asarray(probe.get_forces(), dtype=np.float64).ravel()[free_dofs]
-            except CALCULATION_ERRORS:
+            except CALCULATION_ERRORS as exc:
+                logger.debug(
+                    "Force evaluation failed while checking residual rotation symmetry: %s",
+                    exc,
+                )
                 self._residual_rot_basis_cache = empty
                 return empty
             if not is_residual_tr_symmetry_preserved(q_rot, forces=forces_free):
@@ -585,11 +577,10 @@ class FrequencyAnalysis:
     def _ensure_calculated(self) -> None:
         if self._is_calculated:
             return
-        if self._hessian is None and self._direct_frequencies is None:
-            self.calculate_hessian()
         if self._hessian is None:
-            return
-        self.diagonalize_hessian()
+            self.calculate_hessian()
+        if not self._is_calculated:
+            self.diagonalize_hessian()
 
     def get_frequencies(
         self,
@@ -630,7 +621,6 @@ class FrequencyAnalysis:
             scale = float(SPEED_OF_LIGHT / HZ_PER_THZ)
         else:
             raise ValueError(f"Unknown frequency unit: {unit} (supported units: cm-1, meV, THz)")
-        self._keep_indices = keep_idx
         return np.asarray(vib_freqs * scale, dtype=np.float64) if scale != 1.0 else vib_freqs
 
     def get_normal_modes(self, imag_threshold: float | None = None) -> np.ndarray:
@@ -647,27 +637,15 @@ class FrequencyAnalysis:
             raise FAMEXError("Hessian diagonalization produced non-finite frequencies")
 
         effective_nfree = self.nfree + self._projected_rot_dofs
-        if imag_threshold is None and self._keep_indices is not None:
-            keep_idx = self._keep_indices
-        else:
-            keep_idx = select_vibrational_indices(
-                self._frequencies,
-                effective_nfree,
-                IMAGINARY_MODE_THRESHOLD_CM if imag_threshold is None else imag_threshold,
-            )
+        keep_idx = select_vibrational_indices(
+            self._frequencies,
+            effective_nfree,
+            IMAGINARY_MODE_THRESHOLD_CM if imag_threshold is None else imag_threshold,
+        )
         return self._normal_modes[:, keep_idx]
 
-    def _get_frequencies_preserving_keep_indices(
-        self, *, imag_threshold: float = IMAGINARY_MODE_THRESHOLD_CM
-    ) -> np.ndarray:
-        saved_keep = self._keep_indices
-        try:
-            return self.get_frequencies(imag_threshold=imag_threshold)
-        finally:
-            self._keep_indices = saved_keep
-
     def _stationary_point_summary(self, threshold: float) -> tuple[np.ndarray, np.ndarray, int]:
-        frequencies = self._get_frequencies_preserving_keep_indices(imag_threshold=threshold)
+        frequencies = self.get_frequencies(imag_threshold=threshold)
         imaginary = frequencies[frequencies < -threshold]
         n_near_zero = int(np.sum(np.abs(frequencies) < threshold))
         return frequencies, imaginary, n_near_zero
@@ -684,19 +662,22 @@ class FrequencyAnalysis:
             )
         cutoff = float(small_negative_cutoff)
         frequencies, significant_imaginary, n_near_zero = self._stationary_point_summary(thresh)
-        eff_cutoff = max(-thresh, cutoff)
-        moderate = frequencies[
-            (frequencies < 0) & (frequencies >= -thresh) & (frequencies <= eff_cutoff)
-        ]
-        small = frequencies[(frequencies < 0) & (frequencies > eff_cutoff)]
+        below_thresh = (frequencies < 0) & (frequencies >= -thresh)
+        moderate = frequencies[below_thresh & (frequencies <= cutoff)]
+        small = frequencies[below_thresh & (frequencies > cutoff)]
         return thresh, cutoff, frequencies, significant_imaginary, moderate, small, n_near_zero
 
-    def is_transition_state(
+    def _build_stationary_point_report(
         self,
-        threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
-        small_negative_cutoff: float = SMALL_NEGATIVE_FREQ_CUTOFF_CM,
+        *,
+        threshold: float,
+        small_negative_cutoff: float,
+        flag_key: str,
+        expected_n_imaginary: int,
+        count_key: str,
+        freqs_key: str,
+        significant_label: bool = False,
     ) -> dict[str, bool | int | float | list[float] | str]:
-        """Check if structure is a first-order transition state (exactly one imaginary mode)."""
         (
             thresh,
             cutoff,
@@ -708,9 +689,9 @@ class FrequencyAnalysis:
         ) = self._classify_negative_frequencies(threshold, small_negative_cutoff)
         n_imaginary = len(imaginary_freqs)
         return {
-            "is_transition_state": n_imaginary == 1,
-            "n_imaginary_frequencies": n_imaginary,
-            "imaginary_frequencies": imaginary_freqs.tolist(),
+            flag_key: n_imaginary == expected_n_imaginary,
+            count_key: n_imaginary,
+            freqs_key: imaginary_freqs.tolist(),
             "n_moderate_negative_frequencies": len(moderate),
             "n_small_negative_frequencies": len(small),
             "moderate_negative_frequencies": moderate.tolist(),
@@ -719,8 +700,26 @@ class FrequencyAnalysis:
             "all_frequencies": frequencies.tolist(),
             "threshold": thresh,
             "small_negative_cutoff": cutoff,
-            "assessment": self._assess_stationary_point(n_imaginary, len(small), len(moderate)),
+            "assessment": self._assess_stationary_point(
+                n_imaginary, len(small), len(moderate), significant_label=significant_label
+            ),
         }
+
+    def is_transition_state(
+        self,
+        threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
+        small_negative_cutoff: float = SMALL_NEGATIVE_FREQ_CUTOFF_CM,
+    ) -> dict[str, bool | int | float | list[float] | str]:
+        """Check if structure is a first-order transition state (exactly one imaginary mode)."""
+        return self._build_stationary_point_report(
+            threshold=threshold,
+            small_negative_cutoff=small_negative_cutoff,
+            flag_key="is_transition_state",
+            expected_n_imaginary=1,
+            count_key="n_imaginary_frequencies",
+            freqs_key="imaginary_frequencies",
+            significant_label=False,
+        )
 
     def _assess_stationary_point(
         self,
@@ -746,45 +745,26 @@ class FrequencyAnalysis:
             return f"First-order transition state (one {adj} frequency)"
         return f"Higher-order saddle point ({n_imaginary} {adj} frequencies)"
 
-    def is_minima(
+    def is_minimum(
         self,
         threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
         small_negative_cutoff: float = SMALL_NEGATIVE_FREQ_CUTOFF_CM,
     ) -> dict[str, bool | int | float | list[float] | str]:
         """Check if structure is a minimum (no significant imaginary frequencies)."""
-        (
-            thresh,
-            cutoff,
-            frequencies,
-            significant_imaginary,
-            moderate,
-            small,
-            n_near_zero,
-        ) = self._classify_negative_frequencies(threshold, small_negative_cutoff)
-        n_sig = len(significant_imaginary)
-        return {
-            "is_minimum": n_sig == 0,
-            "n_significant_imaginary_frequencies": n_sig,
-            "n_moderate_negative_frequencies": len(moderate),
-            "n_small_negative_frequencies": len(small),
-            "significant_imaginary_frequencies": significant_imaginary.tolist(),
-            "moderate_negative_frequencies": moderate.tolist(),
-            "small_negative_frequencies": small.tolist(),
-            "n_near_zero_frequencies": n_near_zero,
-            "all_frequencies": frequencies.tolist(),
-            "threshold": thresh,
-            "small_negative_cutoff": cutoff,
-            "assessment": self._assess_stationary_point(
-                n_sig, len(small), len(moderate), significant_label=True
-            ),
-        }
+        return self._build_stationary_point_report(
+            threshold=threshold,
+            small_negative_cutoff=small_negative_cutoff,
+            flag_key="is_minimum",
+            expected_n_imaginary=0,
+            count_key="n_significant_imaginary_frequencies",
+            freqs_key="significant_imaginary_frequencies",
+            significant_label=True,
+        )
 
     def get_zero_point_energy(self) -> float:
         """Calculate harmonic zero-point vibrational energy in eV."""
         if self._zero_point_energy is None:
-            self._zero_point_energy = harmonic_zero_point_energy_ev(
-                self._get_frequencies_preserving_keep_indices()
-            )
+            self._zero_point_energy = harmonic_zero_point_energy_ev(self.get_frequencies())
         return self._zero_point_energy
 
     def get_thermodynamic_properties(
@@ -798,7 +778,7 @@ class FrequencyAnalysis:
         **options: Unpack[ThermochemistryOptions],
     ) -> dict[str, Any]:
         """Calculate complete thermodynamic properties from the vibrational frequencies."""
-        frequencies = self._get_frequencies_preserving_keep_indices()
+        frequencies = self.get_frequencies()
         is_trapped = len(self.indices) < len(self.atoms) or self._has_lab_tether
         effective_linear = (
             self.nfree == 5

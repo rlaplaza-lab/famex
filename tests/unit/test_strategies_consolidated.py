@@ -12,10 +12,12 @@ from ase.constraints import FixAtoms
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.core.explorer import Explorer
+from famex.dock.rigid_dock import DockResult, RigidDockConfig
 from famex.io.path_manager import PathManager
-from famex.strategies import helpers as helpers_mod
+from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
 from famex.strategies import local as local_mod
-from famex.strategies.helpers import can_use_batched_lbfgs
+from famex.strategies.dock import DockMinimaStrategy
+from famex.strategies.helpers import BatchBandEvaluator, can_use_batched_lbfgs
 from famex.strategies.interpolate import (
     MultiStructureMinimaInterpolateStrategy,
     PathInterpolateStrategy,
@@ -32,7 +34,14 @@ from tests.constants import (
     TIGHT_FMAX,
     VERY_LOOSE_FMAX,
 )
-from tests.helpers import CHDoubleWellCalculator, StandardTestAssertions, h2_atoms, water_c2v_atoms
+from tests.helpers import (
+    CHDoubleWellCalculator,
+    CountingBatchCalculator,
+    StandardTestAssertions,
+    h2_atoms,
+    probe_initial_energy,
+    water_c2v_atoms,
+)
 
 
 def _stub_irc_transition_mode(monkeypatch, strategy: LocalIRCStrategy, n_atoms: int) -> None:
@@ -47,8 +56,6 @@ def _stub_irc_transition_mode(monkeypatch, strategy: LocalIRCStrategy, n_atoms: 
 class TestSingleStructureStrategies:
     def test_strategy_run_with_frequencies(self, water_molecule):
         explorer = Explorer(water_molecule, backend="mock")
-        from tests.helpers import probe_initial_energy
-
         initial_energy = probe_initial_energy(explorer, water_molecule)
         result = LocalMinimaStrategy(explorer).run(
             [water_molecule],
@@ -184,8 +191,6 @@ class TestLocalMinimaAndTSStrategies:
         strat_h2 = LocalMinimaStrategy(explorer_h2)
         for optimizer in ("LBFGS", "BFGS"):
             init_pos = h2_molecule.get_positions().copy()
-            from tests.helpers import probe_initial_energy
-
             initial_energy = probe_initial_energy(explorer_h2, h2_molecule)
             result = strat_h2.run(
                 [h2_molecule],
@@ -223,16 +228,14 @@ class TestLocalMinimaAndTSStrategies:
         initial = np.eye(len(water_molecule) * 3) * 2.5
         explorer = Explorer(water_molecule, backend="mock", initial_hessian=initial)
         captured: dict[str, object] = {}
-        real_build = helpers_mod.build_optimizer_kwargs
+        real_build = local_mod.build_optimizer_kwargs
         monkeypatch.setattr(
-            helpers_mod,
+            local_mod,
             "build_optimizer_kwargs",
             lambda name, exp, **kw: captured.setdefault(
                 "kwargs", dict(real_build(name, exp, **kw))
             ),
         )
-        from tests.helpers import probe_initial_energy
-
         initial_energy = probe_initial_energy(explorer, water_molecule)
         result = LocalMinimaStrategy(explorer).run(
             [water_molecule],
@@ -351,11 +354,6 @@ class TestMultiStructureInterpolateAndNEBOptions:
         assert not can_use_batched_lbfgs(sym_explorer, [water_c2v.copy(), water_c2v.copy()])
 
         # Regression: BatchBandEvaluator.for_images unwraps per-endpoint ProfilerCalculatorWrapper.
-        from famex.optimizers.ase_wrappers import ProfilerCalculatorWrapper
-        from famex.strategies.helpers import BatchBandEvaluator
-        from famex.utils.profiler import PerformanceProfiler
-        from tests.helpers import CountingBatchCalculator
-
         shared_calc = CountingBatchCalculator()
         prof = PerformanceProfiler(device="cpu")
         imgs = [water_c2v.copy(), water_c2v.copy(), water_c2v.copy()]
@@ -674,3 +672,73 @@ def test_global_minima_forwards_tight_knobs_seed_method_and_embed_config(
         "mlip",
     )
     assert captured["embed_config"] is embed_cfg
+
+
+def test_dock_minima_honors_explorer_config_converged_and_bilateral_relax(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DockMinimaStrategy honors Explorer.dock_config, propagates DockResult.converged, and relaxes both bilateral endpoints."""
+    dimer = Atoms("H4", positions=[[0, 0, 0], [0.74, 0, 0], [4.0, 0, 0], [4.74, 0, 0]])
+    dimer_p = dimer.copy()
+    dimer_p.positions[2:, 0] += 0.5
+
+    base_cfg = RigidDockConfig(n_poses=7, n_refine=3, max_steps=19, seed=42)
+    seen_cfg: list[RigidDockConfig] = []
+
+    def _fake_complex(atoms, *, calculator, reactive_pairs, config):
+        seen_cfg.append(config)
+        return DockResult(
+            best_atoms=atoms.copy(),
+            poses=[atoms.copy()],
+            energies=np.array([-1.0]),
+            interaction_energies=None,
+            fragment_energies=None,
+            n_screened=7,
+            n_refined=3,
+            n_opt_steps=4,
+            converged=False,
+        )
+
+    monkeypatch.setattr("famex.strategies.dock.dock_complex_mlip", _fake_complex)
+    exp_single = Explorer(
+        dimer, backend="mock", target="minima", strategy="dock", dock_config=base_cfg
+    )
+    res_single = DockMinimaStrategy(exp_single).run([dimer], fmax=0.03)
+    assert len(seen_cfg) == 1
+    assert (
+        seen_cfg[0].n_poses,
+        seen_cfg[0].n_refine,
+        seen_cfg[0].max_steps,
+        seen_cfg[0].seed,
+        seen_cfg[0].fmax,
+    ) == (7, 3, 19, 42, pytest.approx(0.03))
+    assert res_single["converged"] is False
+
+    # Bilateral multi-fragment docking with relax_docked=True relaxes both endpoints.
+    docked_r, docked_p = dimer.copy(), dimer_p.copy()
+    relaxed_r, relaxed_p = dimer.copy(), dimer_p.copy()
+    relaxed_r.positions[0, 1] = 0.25
+    relaxed_p.positions[0, 1] = -0.25
+    seen_relax_targets: list[list[Atoms]] = []
+
+    def _fake_bilateral(atoms_seq, *, calculator, config, stats_out):
+        stats_out.update({"n_screened": 4, "n_refined": 2, "n_opt_steps": 3, "converged": True})
+        return [docked_r, docked_p]
+
+    def _fake_local_run(self, atoms_list, **_kw):
+        seen_relax_targets.append(list(atoms_list))
+        return {
+            "optimized_atoms": [relaxed_r, relaxed_p],
+            "steps_taken": [5, 6],
+            "converged": [True, False],
+        }
+
+    monkeypatch.setattr("famex.strategies.dock.dock_reaction_endpoints_mlip", _fake_bilateral)
+    monkeypatch.setattr(LocalMinimaStrategy, "run", _fake_local_run)
+    exp_bi = Explorer([dimer, dimer_p], backend="mock", target="minima", strategy="dock")
+    res_bi = DockMinimaStrategy(exp_bi).run([dimer, dimer_p], relax_docked=True)
+    assert len(seen_relax_targets) == 1 and len(seen_relax_targets[0]) == 2
+    assert res_bi["converged"] is False and res_bi["steps_taken"] == 3 + 5 + 6
+    np.testing.assert_allclose(res_bi["optimized_atoms"].positions, relaxed_r.positions)
+    np.testing.assert_allclose(res_bi["docked_endpoints"][0].positions, relaxed_r.positions)
+    np.testing.assert_allclose(res_bi["docked_endpoints"][1].positions, relaxed_p.positions)

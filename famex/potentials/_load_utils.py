@@ -13,9 +13,6 @@ from famex.core.exceptions import FAMEXError
 from famex.utils.device import is_cuda_oom, release_cuda_cache, tensor_to_numpy
 from famex.utils.logging import get_famex_logger
 from famex.utils.ml_warnings import quiet_backend_loading
-from famex.utils.path_security import (
-    validate_optional_model_path as validate_optional_model_path,
-)
 
 _T = TypeVar("_T")
 
@@ -29,7 +26,7 @@ _LOAD_ERROR_RULES: tuple[tuple[tuple[type[BaseException], ...], type[BaseExcepti
     ((RuntimeError,), RuntimeError, "runtime error"),
 )
 
-BACKEND_LOAD_EXCEPTIONS: tuple[type[BaseException], ...] = tuple(
+_BACKEND_LOAD_EXCEPTIONS: tuple[type[BaseException], ...] = tuple(
     exc_type for catch_types, _, _ in _LOAD_ERROR_RULES for exc_type in catch_types
 )
 
@@ -44,14 +41,21 @@ def callable_parameters(fn: Any) -> Mapping[str, Any]:
 
 def _clear_exception_tracebacks(exc: BaseException | None) -> None:
     """Detach frame tracebacks from ``exc`` and its cause/context chain before GC."""
+    if exc is None:
+        return
     seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
         seen.add(id(cur))
         cur.__traceback__ = None
-        if cur.__cause__ is not None and id(cur.__cause__) not in seen:
-            _clear_exception_tracebacks(cur.__cause__)
-        cur = cur.__context__
+        stack.extend(
+            linked
+            for linked in (cur.__context__, cur.__cause__)
+            if linked is not None and id(linked) not in seen
+        )
 
 
 def run_with_oom_release(
@@ -153,21 +157,18 @@ def load_backend_calculator(
     model_name: str | None,
     *,
     quiet: bool = True,
+    verbose: int = 1,
 ) -> Generator[None, None, None]:
     """Quiet-load a backend calculator and rewrite load failures."""
     try:
         if quiet:
-            with quiet_backend_loading(
-                backend,
-                model_name,
-                show_model_info=False,
-            ):
+            with quiet_backend_loading(backend, verbose=verbose):
                 yield
         else:
             yield
     except FAMEXError:
         raise
-    except BACKEND_LOAD_EXCEPTIONS as exc:
+    except _BACKEND_LOAD_EXCEPTIONS as exc:
         label = model_name or backend
         for catch_types, raise_type, reason in _LOAD_ERROR_RULES:
             if isinstance(exc, catch_types):

@@ -12,7 +12,6 @@ from ase.constraints import FixAtoms
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.hessian import EnergyBasedHessianCalculator, HessianCalculator
-from famex.analysis.physics_constants import isotope_mass_amu
 from famex.analysis.symmetry import (
     MolecularSymmetry,
     MolecularSymmetryPolicy,
@@ -22,7 +21,6 @@ from famex.analysis.symmetry import (
     detect_symmetry_from_atoms,
     endpoints_share_point_group_axis,
     get_point_group_symmetry_number,
-    resolve_point_group_and_symmetry_number,
     unwrap_symmetry_calculator,
 )
 from famex.core.explorer import Explorer
@@ -273,6 +271,11 @@ def test_symmetry_handler_validation_and_strip() -> None:
         with pytest.raises(ValueError, match="positive integer"):
             SymmetryHandler(symmetry_number=bad_sigma)  # type: ignore[arg-type]
 
+    with pytest.raises(ValueError, match="Unknown point group"):
+        SymmetryHandler(point_group="invalid")
+    with pytest.raises(ValueError, match="Unknown point group"):
+        SymmetryHandler(symmetry_number=2, point_group="invalid")
+
 
 def test_unwrap_symmetry_calculator_handles_wrappers_and_mocks(water_c2v: Atoms) -> None:
     sym = MolecularSymmetry(MolecularSymmetryPolicy(), atoms_list=[water_c2v])
@@ -451,17 +454,12 @@ def test_explorer_load_structure_refreshes_symmetry(water_c2v: Atoms) -> None:
 
 @pytest.mark.parametrize(
     ("alias", "canonical"),
-    [("C1v", "Cs"), ("c1h", "Cs"), ("S2", "Ci")],
+    [("C1v", "Cs"), ("c1h", "Cs"), ("S1", "Cs"), ("S2", "Ci")],
 )
 def test_schoenflies_aliases_canonicalize(alias: str, canonical: str) -> None:
     assert get_point_group_symmetry_number(alias) == 1
-    assert resolve_point_group_and_symmetry_number(alias) == (1, canonical)
     handler = SymmetryHandler(point_group=alias)
     assert (handler.symmetry_number, handler.point_group) == (1, canonical)
-
-
-def test_isotope_s32_mass() -> None:
-    assert isotope_mass_amu("S", 32) == pytest.approx(31.972071, abs=1e-4)
 
 
 def test_isotope_symmetry_breaking_and_linear_endpoints(water_c2v: Atoms) -> None:

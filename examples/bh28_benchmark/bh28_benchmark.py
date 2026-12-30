@@ -28,8 +28,8 @@ from ase.io import read
 from famex import Explorer
 from famex.backends.availability import filter_available_backends, get_available_ml_backends
 from famex.core.file_io import atomic_write_json
-from famex.io.path_manager import PathManager
 from famex.utils.device import normalize_device
+from famex.utils.kabsch import kabsch_rmsd
 from famex.utils.logging import setup_famex_logging
 
 
@@ -297,8 +297,8 @@ class BH28Benchmark:
                             reactants, optimized_reactants, strict=False
                         ):
                             try:
-                                rmsd = PathManager.calculate_rmsd(
-                                    ref_reactant, opt_reactant, align=True
+                                rmsd = kabsch_rmsd(
+                                    ref_reactant.get_positions(), opt_reactant.get_positions()
                                 )
                                 reactant_rmsds.append(float(rmsd))
                             except Exception:
@@ -373,8 +373,8 @@ class BH28Benchmark:
 
                             # Calculate RMSD for optimized TS vs reference TS (not timed - geometry only)
                             try:
-                                ts_rmsd = PathManager.calculate_rmsd(
-                                    ts_atoms, ts_atoms_opt, align=True
+                                ts_rmsd = kabsch_rmsd(
+                                    ts_atoms.get_positions(), ts_atoms_opt.get_positions()
                                 )
                                 ts_rmsd = float(ts_rmsd)
                             except Exception:

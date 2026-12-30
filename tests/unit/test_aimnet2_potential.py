@@ -12,7 +12,7 @@ import pytest
 from ase import Atoms
 
 import famex.potentials.aimnet2_potential as aimnet2_mod
-from famex.backends.constants import format_install_command, install_package_spec
+from famex.backends.constants import format_install_command
 from famex.backends.model_names import canonicalize_aimnet_model_name
 from famex.potentials.aimnet2_potential import (
     AIMNet2Potential,
@@ -68,7 +68,6 @@ class TestAimnet2RoutingAndGuardrails:
         with pytest.raises(ValueError, match="H, C, N, O"):
             validate_aimnet2_rxn_system(0, [1, 6, 9])
 
-        assert install_package_spec("aimnet") == "famex[aimnet]"
         assert format_install_command("aimnet") == "pip install famex[aimnet]"
         assert format_install_command("aimnet2") == "pip install famex[aimnet]"
 

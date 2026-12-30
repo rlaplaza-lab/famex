@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -17,25 +16,16 @@ from famex.utils.device import (
     is_cuda_available,
     is_cuda_device,
     parse_cuda_device_index,
-    safe_torch_cuda_int,
+    torch_cuda_memory_stats,
 )
 
 # Minimum interval (s) between psutil.cpu_percent() polls to avoid sub-ms jitter.
 _CPU_SAMPLE_INTERVAL_S = 0.01
-_psutil: ModuleType | bool | None = None
 
 
 def _get_psutil() -> ModuleType | None:
-    """Import ``psutil`` lazily, caching unavailability."""
-    global _psutil
-    if _psutil is None:
-        try:
-            import psutil
-
-            _psutil = psutil
-        except ImportError:
-            _psutil = False
-    return None if _psutil is False else cast(ModuleType, _psutil)
+    """Import ``psutil`` lazily via ``deps``."""
+    return cast(ModuleType | None, deps.get("psutil"))
 
 
 def _psutil_error_types() -> tuple[type[BaseException], ...]:
@@ -138,31 +128,7 @@ class PerformanceProfiler:
         """Return ``(allocated_mb, percent, reserved_mb, device_count)`` when CUDA is active."""
         if not self._gpu_available:
             return None, None, None, None
-        try:
-            torch = sys.modules["torch"] if "torch" in sys.modules else deps.get("torch")
-            if torch is None or not torch.cuda.is_available():
-                return None, None, None, None
-            cuda = torch.cuda
-            idx = (
-                self._device_index
-                if self._device_index is not None
-                else (safe_torch_cuda_int(cuda, "current_device", 0) or 0)
-            )
-            allocated = cuda.memory_allocated(idx)
-            gpu_mb = allocated / BYTES_PER_MB
-            raw_total = getattr(cuda.get_device_properties(idx), "total_memory", 0)
-            total_mem = (
-                raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else 0
-            )
-            gpu_percent = (allocated / total_mem) * 100 if total_mem > 0 else None
-            return (
-                gpu_mb,
-                gpu_percent,
-                cuda.memory_reserved(idx) / BYTES_PER_MB,
-                safe_torch_cuda_int(cuda, "device_count"),
-            )
-        except (ImportError, RuntimeError, AttributeError, TypeError, ValueError):
-            return None, None, None, None
+        return torch_cuda_memory_stats(self._device_index)
 
     @staticmethod
     def _process_ram(process: Any) -> tuple[float, float]:
@@ -247,6 +213,8 @@ class PerformanceProfiler:
         if snapshots is None:
             with self._lock:
                 snapshots = list(self._memory_snapshots)
+        if not snapshots:
+            return {"snapshots": 0}
         ram_values = [snap.ram_mb for _, snap in snapshots]
         gpu_values = [snap.gpu_mb for _, snap in snapshots if snap.gpu_mb is not None]
         stats: dict[str, Any] = _series_stats(ram_values, self._initial_memory.ram_mb)

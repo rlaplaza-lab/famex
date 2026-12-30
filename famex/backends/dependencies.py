@@ -14,12 +14,6 @@ from famex.backends.constants import BACKEND_SPECS, format_install_command
 from famex.core.exceptions import DependencyError
 
 PACKAGE_NAME_MAP: dict[str, str] = {
-    "torch": "torch",
-    "jax": "jax",
-    "torch_sim": "torch_sim",
-    "torch-sim": "torch_sim",
-    "pysmiles": "pysmiles",
-    "rdkit": "rdkit",
     "pyscf_dispersion": "pyscf.dispersion.dftd3",
     **{
         key: spec.import_module
@@ -210,8 +204,6 @@ class DependencyManager:
     @classmethod
     def _resolve_availability_package(cls, name: str) -> str:
         lower = name.lower()
-        if lower in _FAIRCHEM_ALIASES:
-            return PACKAGE_NAME_MAP["fairchem"]
         loader = _ATTR_LOADERS.get(lower)
         return loader[0] if loader is not None else cls._resolve_package_name(name)
 
@@ -228,12 +220,10 @@ class DependencyManager:
         resolved = self._resolve_package_name(name)
         with self._lock:
             cached = self._cache.get(resolved)
-        if (cached is None or cached is _MISSING) and not self._check_availability_lazy(
-            self._resolve_availability_package(name)
-        ):
-            install_key = "fairchem" if name.lower() in _FAIRCHEM_ALIASES else name
-            raise DependencyError(name, purpose, format_install_command(install_key))
-        value = self.get(name)
+        available = (
+            cached is not None and cached is not _MISSING
+        ) or self._check_availability_lazy(self._resolve_availability_package(name))
+        value = self.get(name) if available else None
         if value is None:
             install_key = "fairchem" if name.lower() in _FAIRCHEM_ALIASES else name
             raise DependencyError(name, purpose, format_install_command(install_key))

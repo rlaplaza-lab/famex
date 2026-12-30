@@ -73,9 +73,10 @@ class TestInterpolationStrategies:
             assert float(dmat.min()) > 0.7
 
         coords = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        refined = GeodesicInterpolation()._refine_coordinates(
+        refined, converged = GeodesicInterpolation()._refine_coordinates(
             coords.copy(), np.array([[0.0, 2.0], [2.0, 0.0]]), max_iter=5
         )
+        assert converged is True
         assert abs(np.linalg.norm(refined[1] - refined[0]) - 2.0) < 1e-6
 
     def test_idpp_improves_distances_and_handles_180_rot_and_2d(self):
@@ -145,8 +146,13 @@ class TestInterpolationStrategies:
 
         with pytest.raises(ValueError, match="matching shapes"):
             strategy.interpolate(np.zeros((2, 3)), np.zeros((3, 3)), npoints=4)
-        with pytest.raises(ValueError, match="at least 2 points"):
-            strategy.interpolate(np.zeros((2, 3)), np.ones((2, 3)), npoints=1)
+        for bad_npoints in (1, 3.5, True):
+            with pytest.raises(ValueError, match="npoints must be an integer >= 2"):
+                strategy.interpolate(
+                    np.zeros((2, 3)),
+                    np.ones((2, 3)),
+                    npoints=bad_npoints,  # type: ignore[arg-type]
+                )
 
     def test_geodesic_large_system_stays_bounded(self):
         rng = np.random.default_rng(42)
@@ -187,13 +193,16 @@ class TestInterpolationStrategies:
             _separate_overlapping_atoms(coords, seed=42, frozen_mask=fmask), coords
         )
 
-        # Regression: FIREBandStepper.from_kwargs rejects bools & conflicting Nmin/nmin.
+        # Regression: FIREBandStepper.from_kwargs validates bools and uses canonical nmin only.
         from famex.interpolation.band_fire import FIREBandStepper
 
         with pytest.raises(ValueError, match="dt"):
             FIREBandStepper.from_kwargs({"dt": True})
-        with pytest.raises(ValueError, match="Conflicting FIRE arguments"):
-            FIREBandStepper.from_kwargs({"Nmin": 5, "nmin": 3})
+        with pytest.raises(ValueError, match="nmin"):
+            FIREBandStepper.from_kwargs({"nmin": True})
+        kw = {"Nmin": 5, "nmin": 3}
+        stepper = FIREBandStepper.from_kwargs(kw)
+        assert stepper.nmin == 3 and kw == {"Nmin": 5}
 
     def test_idpp_logs_warning_when_steps_exhausted_without_converging(
         self, caplog: pytest.LogCaptureFixture
@@ -220,7 +229,7 @@ class TestInterpolationStrategies:
         assert idpp_conv.last_converged is None
         idpp_conv.interpolate(start, end, npoints=5)
         assert idpp_conv.last_converged is True
-        with pytest.raises(ValueError, match="at least 2 points"):
+        with pytest.raises(ValueError, match="npoints must be an integer >= 2"):
             idpp_conv.interpolate(start, end, npoints=1)
         assert idpp_conv.last_converged is None
 

@@ -12,8 +12,10 @@ from famex.backends.constants import DEFAULT_UMA_MODEL
 from famex.backends.registry import create_calculator
 from famex.optimizers import RFOTransitionState
 from famex.optimizers.constants import max_atomic_force
-from tests.constants import DEFAULT_FMAX, LONG_STEPS
+from tests.constants import DEFAULT_FMAX
 from tests.helpers import requires_backend
+
+LONG_STEPS = 200
 
 BH28_DATASET = Path(__file__).resolve().parents[2] / "examples" / "bh28_benchmark" / "bh28_dataset"
 BH28_TS_SUBSET = ["BHDIV_3", "PXBH_3", "CADBH_2", "PXBH_2", "BHPERI_2"]

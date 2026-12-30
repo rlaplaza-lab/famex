@@ -15,7 +15,6 @@ from famex.backends.dependencies import deps
 from famex.backends.model_names import (
     ORB_CANONICAL_NAMES,
     ORB_LOADER_ATTRS,
-    backend_model_supports_charge_spin,
     canonicalize_orb_model_name,
     resolve_orb_compile_model,
 )
@@ -69,10 +68,6 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
     _use_delegated_calculate = True
     _calculate_hessian_first = True
     _torchsim_wrapper_module = "torch_sim.models.orb"
-
-    @property
-    def supports_charge_spin(self) -> bool:
-        return backend_model_supports_charge_spin(BACKEND_ORB, model_name=self.model_name)
 
     def __init__(
         self,
@@ -128,12 +123,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         return model_cls(orb_module, **init_kwargs)
 
     def _requires_fd_hessian(self, calc: Any) -> bool:
-        if not getattr(calc, "conservative", False):
-            return True
-        model_obj = getattr(calc, "model", None)
-        return model_obj is not None and (
-            "d3" in type(model_obj).__name__.lower() or hasattr(model_obj, "d3_model")
-        )
+        return not getattr(calc, "conservative", False)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Analytical Hessian (3N x 3N, eV/Å²) for conservative Orb models, else FD fallback."""
@@ -141,12 +131,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         if cached_hessian is not None:
             return cached_hessian
         model_lower = (self.model_name or "").strip().lower()
-        pre_uncompile = (
-            self._calc is None
-            and self._compile_model
-            and "v2" not in model_lower
-            and "d3" not in model_lower
-        )
+        pre_uncompile = self._calc is None and self._compile_model and "v2" not in model_lower
         hessian_attrs = {"_compile_model": False, "needs_hessian": True}
         calc = (
             self._upgrade_for_hessian(attr_updates=hessian_attrs, needs_reload=False)

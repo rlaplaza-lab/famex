@@ -23,15 +23,15 @@ from famex.io.reaction_mapping import (
     permute_atoms,
     solve_mapping,
 )
-from famex.utils.kabsch import AXIS_NORM_TOL, ZERO_NORM_TOL, align_rigid_with_roll
+from famex.optimizers.constants import DOCK_MODES
+from famex.utils.kabsch import AXIS_NORM_TOL, align_rigid_with_roll
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import bond_key, require_non_periodic
+from famex.utils.validation import ZERO_NORM_TOL, bond_key, require_non_periodic
 
 if TYPE_CHECKING:
     from famex.dock.rigid_dock import RigidDockConfig
 
 DockMode = Literal["geometric", "mlip"]
-DOCK_MODES: tuple[DockMode, ...] = ("geometric", "mlip")
 
 logger = get_famex_logger(__name__)
 
@@ -67,7 +67,7 @@ def order_fragments_largest_first(
     )
 
 
-def _is_dockable(atoms: Atoms) -> bool:
+def is_dockable(atoms: Atoms) -> bool:
     info = getattr(atoms, "info", None)
     return isinstance(info, dict) and (
         "embedder" in info
@@ -325,70 +325,6 @@ def normalize_dock_mode(dock_mode: str) -> DockMode:
     raise ValueError(f"Unknown dock_mode {dock_mode!r}. Choose from: {', '.join(DOCK_MODES)}")
 
 
-def dock_reaction_endpoints_mlip(
-    endpoints: Sequence[Atoms],
-    *,
-    calculator: Any,
-    config: RigidDockConfig | None = None,
-    stats_out: dict[str, int] | None = None,
-) -> list[Atoms]:
-    """MLIP rigid-dock multi-fragment reaction endpoints anchored on largest conserved fragments.
-
-    Expects index-matched ``endpoints`` (as returned by :func:`align_endpoints`).
-    Handles unimolecular-to-bimolecular (``A.B>>C`` / ``C>>A.B``) and bilateral
-    multimolecular reactions (``A.B>>C.D``), anchoring both sides on the largest
-    conserved heavy-atom scaffold.
-    """
-    if stats_out is not None:
-        stats_out.setdefault("n_screened", 0)
-        stats_out.setdefault("n_refined", 0)
-        stats_out.setdefault("n_opt_steps", 0)
-    if len(endpoints) < 2:
-        return [a.copy() for a in endpoints]
-
-    from famex.dock.rigid_dock import dock_reaction_mlip
-
-    def _dock_side(
-        mobile: Atoms, ref: Atoms, reactive_pairs: Sequence[tuple[int, int]] | None = None
-    ) -> Atoms:
-        res = dock_reaction_mlip(
-            mobile, ref, calculator=calculator, reactive_pairs=reactive_pairs, config=config
-        )
-        if stats_out is not None:
-            stats_out["n_screened"] += res.n_screened
-            stats_out["n_refined"] += res.n_refined
-            stats_out["n_opt_steps"] += res.n_opt_steps
-        return res.best_atoms
-
-    reactant = endpoints[0].copy()
-    product = endpoints[-1].copy()
-    r_bonds = get_bonds(reactant)
-    p_bonds = get_bonds(product)
-    r_comps = len(connected_components(len(reactant), r_bonds))
-    p_comps = len(connected_components(len(product), p_bonds))
-
-    formed, broken = bond_changes(list(range(len(reactant))), r_bonds, p_bonds)
-    all_reactive = list({bond_key(i, j) for i, j in (*formed, *broken)})
-    r_reactive = list(formed) if formed else all_reactive
-    p_reactive = list(broken) if broken else all_reactive
-
-    r_out = _dock_side(reactant, product, r_reactive) if r_comps > 1 else reactant
-    p_out = _dock_side(product, r_out, p_reactive) if p_comps > 1 else product
-    middle_out = [
-        _dock_side(extra, r_out)
-        if len(connected_components(len(extra), get_bonds(extra))) > 1 and _is_dockable(extra)
-        else extra.copy()
-        for extra in endpoints[1:-1]
-    ]
-
-    formed_lists = serialize_bonds(formed)
-    broken_lists = serialize_bonds(broken)
-    for atoms in (r_out, p_out):
-        atoms.info["formed_bonds"] = [list(pair) for pair in formed_lists]
-        atoms.info["broken_bonds"] = [list(pair) for pair in broken_lists]
-    return [r_out, *middle_out, p_out]
-
-
 def align_endpoints(
     structures: Sequence[Atoms],
     *,
@@ -411,7 +347,7 @@ def align_endpoints(
     if "bonds" not in getattr(reactant, "info", {}):
         reactant.info["bonds"] = serialize_bonds(r_bonds)
     r_symbols = list(reactant.get_chemical_symbols())
-    r_dockable = _is_dockable(reactant)
+    r_dockable = is_dockable(reactant)
     r_has_map = get_atom_map(reactant) is not None
 
     for idx, endpoint in enumerate(structures[1:], start=1):
@@ -435,7 +371,7 @@ def align_endpoints(
         use_identity = (
             not remap
             and not r_dockable
-            and not _is_dockable(endpoint)
+            and not is_dockable(endpoint)
             and not r_has_map
             and get_atom_map(endpoint) is None
             and e_symbols == r_symbols
@@ -462,7 +398,7 @@ def align_endpoints(
 
     product = reordered_endpoints[-1]
     product_bonds = endpoint_bond_lists[-1]
-    p_dockable = _is_dockable(product)
+    p_dockable = is_dockable(product)
     r_comps = len(connected_components(len(reactant), r_bonds))
     p_comps = len(connected_components(len(product), get_bonds(product)))
     use_mlip_dock = resolved_dock_mode == "mlip"
@@ -479,7 +415,7 @@ def align_endpoints(
                 p_out = dock_fragments(product, r_out)
 
     middle_out = [
-        dock_fragments(extra, r_out) if (not use_mlip_dock and _is_dockable(extra)) else extra
+        dock_fragments(extra, r_out) if (not use_mlip_dock and is_dockable(extra)) else extra
         for extra in reordered_endpoints[:-1]
     ]
     endpoints = [r_out, *middle_out, p_out]
@@ -490,5 +426,7 @@ def align_endpoints(
         atoms.info["broken_bonds"] = [list(pair) for pair in broken_lists]
 
     if use_mlip_dock:
+        from famex.dock.rigid_dock import dock_reaction_endpoints_mlip
+
         return dock_reaction_endpoints_mlip(endpoints, calculator=calculator, config=dock_config)
     return endpoints

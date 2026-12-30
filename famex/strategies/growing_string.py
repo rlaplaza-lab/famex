@@ -14,12 +14,13 @@ from famex.constraints import (
     project_holonomic_perpendicular_force,
 )
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
+from famex.core.charge_spin import copy_atoms_preserving_charge_spin
 from famex.core.exceptions import CALCULATION_ERRORS
 from famex.core.registry import REGISTRY
 from famex.interpolation.band_fire import improved_tangent, normalize_flat_tangent
-from famex.io.geometry import copy_atoms_with_calc
 from famex.io.path_manager import PathManager
 from famex.optimizers.constants import (
+    CONSTRAINT_TANGENT_NORM_FLOOR,
     DEFAULT_FMAX,
     DEFAULT_GSM_DISTANCE_THRESHOLD,
     DEFAULT_GSM_MAX_NODES,
@@ -31,7 +32,6 @@ from famex.optimizers.constants import (
     DEFAULT_GSM_TS_CANDIDATES,
     DEFAULT_GSM_TS_REFINEMENT_FMAX,
     DEFAULT_STRATEGY_STEPS,
-    ZERO_NORM_TOL,
     max_atomic_force,
 )
 from famex.strategies.helpers import (
@@ -44,13 +44,14 @@ from famex.strategies.helpers import (
     resolve_require_ts,
     resolve_temperature,
     resolve_verbose,
-    run_frequency_analysis_for_atoms,
+    run_single_point_frequencies_no_cleanup,
     run_ts_refinement,
 )
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS
 from famex.strategies.local import LocalMinimaStrategy
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
+    ZERO_NORM_TOL,
     require_int_at_least,
     require_non_negative_float,
     require_positive_float,
@@ -62,14 +63,13 @@ logger = get_famex_logger(__name__)
 
 _GSM_MAX_RELAXED_GROWTH_STREAK = 2
 _GSM_EARLY_GROWTH_SIZE = 6
-_GSM_PARAM_DIFF_TOL = 1e-10
 _GSM_MAX_GROWTH_FRAC = 0.9
 _GSM_FRONTIER_IMPROVE_RATIO = 0.9
 _GSM_RELAXED_MULTIPLIER = 5.0
 _GSM_PERP_MIN_STEP_FLOOR = 1e-4
+_GSM_PERP_MIN_STEP_RATIO = 0.1
 _GSM_PERP_INIT_STEP_MIN = 0.01
 _GSM_PERP_INIT_FORCE_SCALE = 0.001
-_GSM_PERP_ZERO_FORCE_TOL = 1e-10
 _GSM_PERP_STEP_GROW = 1.2
 _GSM_PERP_STEP_SHRINK = 0.5
 # Looser than DHS (1e-12 eV exact sphere line search) and IRC (1e-6 eV monotonic descent)
@@ -104,8 +104,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
     def _reset_run_state(self) -> None:
         self.supports_batch: bool | None = None
-        self.all_energies: list[list[float]] = []
-        self.all_forces: list[list[np.ndarray]] = []
+        self._last_energies: list[float] | None = None
+        self._last_forces: list[np.ndarray] | None = None
         self._endpoint_eval_cache: dict[int, tuple[np.ndarray, float, np.ndarray]] = {}
         self._growth_steps: int = 0
         self._prev_frontier_perp: dict[str, float | None] = {"left": None, "right": None}
@@ -203,8 +203,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         live_energies: np.ndarray | None = None
         if energies is not None and len(energies) == nimages:
             live_energies = np.asarray(energies, dtype=float)
-        elif self.all_energies and len(self.all_energies[-1]) == nimages:
-            live_energies = np.asarray(self.all_energies[-1], dtype=float)
+        elif self._last_energies is not None and len(self._last_energies) == nimages:
+            live_energies = np.asarray(self._last_energies, dtype=float)
         if live_energies is not None:
             return improved_tangent([img.positions for img in self.images], live_energies, i)
 
@@ -230,7 +230,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
     def get_new_image(self, ref_index: int) -> Atoms:
         """Create a new frontier image stepping from ``ref_index`` toward the opposite frontier."""
-        new_img = copy_atoms_with_calc(self.images[ref_index])
+        new_img = copy_atoms_preserving_charge_spin(self.images[ref_index], copy_calc=True)
         tangent_ind = ref_index + 1 if ref_index <= self.lf_ind else ref_index - 1
         if not (0 <= tangent_ind < len(self.images)):
             return new_img
@@ -238,9 +238,10 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         distance = self.images[tangent_ind].positions - new_img.positions
         cpd = self.get_cur_param_density()
         param_diff = abs(float(cpd[ref_index] - cpd[tangent_ind]))
-        step_length = min(
-            self.sk / param_diff if param_diff > _GSM_PARAM_DIFF_TOL else self.sk * 10.0,
-            _GSM_MAX_GROWTH_FRAC,
+        step_length = (
+            min(self.sk / param_diff, _GSM_MAX_GROWTH_FRAC)
+            if param_diff > CONSTRAINT_TANGENT_NORM_FLOOR
+            else _GSM_MAX_GROWTH_FRAC
         )
         new_img.set_positions(new_img.positions + step_length * distance)
         if new_img.calc is None and self.explorer is not None:
@@ -278,11 +279,11 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         """Grow converged frontier nodes and periodically reparametrize the band."""
         self.reparam_in -= 1
 
-        if not self.fully_grown and self.all_forces:
-            last_forces = self.all_forces[-1]
+        if not self.fully_grown and self._last_forces:
+            last_forces = self._last_forces
             live_energies = (
-                self.all_energies[-1]
-                if self.all_energies and len(self.all_energies[-1]) == len(self.images)
+                self._last_energies
+                if self._last_energies is not None and len(self._last_energies) == len(self.images)
                 else None
             )
             lf, rf_force_idx = self.lf_ind, self.rf_ind
@@ -353,7 +354,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
     def optimize_perpendicular(
         self, fmax: float, max_steps: int = DEFAULT_GSM_PERP_MAX_STEPS
-    ) -> tuple[list[float], list[np.ndarray]]:
+    ) -> tuple[list[float], list[np.ndarray], int]:
         """Optimize free interior nodes perpendicular to the path tangent."""
         if self._cached_evaluator is None or self._cached_evaluator_len != len(self.images):
             self._cached_evaluator = BatchBandEvaluator.for_images(
@@ -364,41 +365,64 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self.supports_batch = evaluator.supports_batch
         free_indices = list(range(1, len(self.images) - 1))
         if not free_indices:
-            return self._eval_subset(evaluator, self.images)
+            energies, forces_list = self._eval_subset(evaluator, self.images)
+            return energies, forces_list, 0
 
+        last_energies = self._last_energies
+        last_forces = self._last_forces
         can_reuse = (
             self._energies_valid_for_current_images
-            and self.all_energies
-            and self.all_forces
-            and len(self.all_energies[-1]) == len(self.images)
-            and len(self.all_forces[-1]) == len(self.images)
+            and last_energies is not None
+            and last_forces is not None
+            and len(last_energies) == len(self.images)
+            and len(last_forces) == len(self.images)
         )
         node_energies: dict[int, float] = {}
         node_forces: dict[int, np.ndarray] = {}
-        if can_reuse:
+        if can_reuse and last_energies is not None and last_forces is not None:
             for i in range(len(self.images)):
-                node_energies[i] = float(self.all_energies[-1][i])
-                node_forces[i] = np.asarray(self.all_forces[-1][i], dtype=float).copy()
+                node_energies[i] = float(last_energies[i])
+                node_forces[i] = np.asarray(last_forces[i], dtype=float).copy()
             band_energies = [node_energies[i] for i in range(len(self.images))]
         else:
+            n_images = len(self.images)
+            endpoint_slots = (0, n_images - 1) if n_images > 1 else (0,)
+            uncached_eps: list[tuple[int, int, np.ndarray]] = []
+            for slot_key, ep_idx in enumerate(endpoint_slots):
+                pos = self.images[ep_idx].positions
+                cached = self._endpoint_eval_cache.get(slot_key)
+                if cached is None or not np.array_equal(cached[0], pos):
+                    uncached_eps.append((slot_key, ep_idx, pos.copy()))
+            eval_indices = [
+                *(ep_idx for _, ep_idx, _ in uncached_eps if ep_idx not in free_indices),
+                *free_indices,
+            ]
             energies, forces_list = self._eval_subset(
-                evaluator, [self.images[i] for i in free_indices]
+                evaluator, [self.images[i] for i in eval_indices]
             )
-            for local_i, image_i in enumerate(free_indices):
-                node_energies[image_i] = float(energies[local_i])
-                node_forces[image_i] = np.asarray(forces_list[local_i], dtype=float)
+            ep_lookup = {
+                ep_idx: (slot_key, pos_copy) for slot_key, ep_idx, pos_copy in uncached_eps
+            }
+            for local_i, image_i in enumerate(eval_indices):
+                e_val = float(energies[local_i])
+                f_arr = np.asarray(forces_list[local_i], dtype=float)
+                node_energies[image_i] = e_val
+                node_forces[image_i] = f_arr
+                if image_i in ep_lookup:
+                    slot_key, pos_copy = ep_lookup[image_i]
+                    self._endpoint_eval_cache[slot_key] = (pos_copy, e_val, f_arr)
             band_energies, _ = self._assemble_band_evaluations(
                 node_energies, node_forces, evaluator
             )
 
         max_step_size = float(self._perp_max_step)
-        min_step_size = min(_GSM_PERP_MIN_STEP_FLOOR, 0.1 * max_step_size)
+        min_step_size = min(_GSM_PERP_MIN_STEP_FLOOR, _GSM_PERP_MIN_STEP_RATIO * max_step_size)
         active: dict[int, dict[str, Any]] = {}
         if not all(np.isfinite(e) for e in band_energies):
             logger.warning(
                 "GSM initial band contains non-finite energies; skipping perpendicular steps"
             )
-            return band_energies, [node_forces[i] for i in range(len(self.images))]
+            return band_energies, [node_forces[i] for i in range(len(self.images))], 0
         for image_i in free_indices:
             if not bool(np.all(np.isfinite(node_forces[image_i]))):
                 logger.warning("GSM image %d has non-finite initial forces; skipping node", image_i)
@@ -426,6 +450,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             else:
                 active[img_idx]["step_size"] = new_step
 
+        micro_steps = 0
         for step_idx in range(max_steps):
             if not active:
                 break
@@ -444,7 +469,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     not np.isfinite(max_perp)
                     or max_perp < fmax
                     or not np.isfinite(perp_norm)
-                    or perp_norm < _GSM_PERP_ZERO_FORCE_TOL
+                    or perp_norm < CONSTRAINT_TANGENT_NORM_FLOOR
                 ):
                     del active[image_i]
                     continue
@@ -469,6 +494,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     _revert_and_shrink(image_i, old_positions[image_i])
                 continue
 
+            step_accepted = False
             for local_i, image_i in enumerate(eval_indices):
                 new_energy = float(new_energies[local_i])
                 new_force_arr = np.asarray(new_forces[local_i], dtype=float)
@@ -486,10 +512,16 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                     active[image_i]["forces"] = new_force_arr
                     node_energies[image_i] = new_energy
                     node_forces[image_i] = new_force_arr
+                    step_accepted = True
                 else:
                     _revert_and_shrink(image_i, old_positions[image_i])
+            if step_accepted:
+                micro_steps += 1
 
-        return self._assemble_band_evaluations(node_energies, node_forces, evaluator)
+        final_energies, final_forces = self._assemble_band_evaluations(
+            node_energies, node_forces, evaluator
+        )
+        return final_energies, final_forces, micro_steps
 
     def _assemble_band_evaluations(
         self,
@@ -530,8 +562,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
     ) -> None:
         self._reset_run_state()
 
-        left_ep = copy_atoms_with_calc(reactant)
-        right_ep = copy_atoms_with_calc(product)
+        left_ep = copy_atoms_preserving_charge_spin(reactant, copy_calc=True)
+        right_ep = copy_atoms_preserving_charge_spin(product, copy_calc=True)
         self.left_string, self.right_string = [left_ep], [right_ep]
         self._set_images_from_strings()
 
@@ -574,13 +606,16 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
         for iteration in range(max_steps):
             was_fully_grown = self.fully_grown
-            energies, forces_list = self.optimize_perpendicular(fmax, max_steps=perp_max_steps)
-            self._growth_steps += 1
+            energies, forces_list, perp_steps = self.optimize_perpendicular(
+                fmax, max_steps=perp_max_steps
+            )
+            step_inc = max(1, perp_steps)
+            self._growth_steps += step_inc
             if self.profiler is not None:
-                self.profiler.increment_call("optimizer_steps", 1)
+                self.profiler.increment_call("optimizer_steps", step_inc)
             self._energies_valid_for_current_images = True
-            self.all_energies = [*self.all_energies[-1:], energies]
-            self.all_forces = [*self.all_forces[-1:], forces_list]
+            self._last_energies = energies
+            self._last_forces = forces_list
 
             strings_met = _check_strings_met()
 
@@ -630,24 +665,23 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         calculate_frequencies: bool = False,
         require_ts: bool | None = None,
         *,
-        npoints: int | None = None,
-        max_images: int | None = None,
-        fmax: float | None = DEFAULT_FMAX,
-        steps: int | None = DEFAULT_STRATEGY_STEPS,
+        npoints: int = DEFAULT_GSM_MAX_NODES,
+        fmax: float = DEFAULT_FMAX,
+        steps: int = DEFAULT_STRATEGY_STEPS,
         perp_thresh: float | None = None,
-        perp_thresh_relaxed: float | None = DEFAULT_GSM_PERP_THRESH_RELAXED,
-        perp_max_steps: int | None = DEFAULT_GSM_PERP_MAX_STEPS,
-        reparam_every: int | None = DEFAULT_GSM_REPARAM_EVERY,
-        reparam_every_full: int | None = DEFAULT_GSM_REPARAM_EVERY_FULL,
-        optimize_endpoints: bool | None = True,
-        refine_ts: bool | None = True,
-        reparam_check: str | None = "rms",
-        distance_threshold: float | None = DEFAULT_GSM_DISTANCE_THRESHOLD,
-        step_size: float | None = DEFAULT_GSM_STEP_SIZE,
+        perp_thresh_relaxed: float = DEFAULT_GSM_PERP_THRESH_RELAXED,
+        perp_max_steps: int = DEFAULT_GSM_PERP_MAX_STEPS,
+        reparam_every: int = DEFAULT_GSM_REPARAM_EVERY,
+        reparam_every_full: int = DEFAULT_GSM_REPARAM_EVERY_FULL,
+        optimize_endpoints: bool = True,
+        refine_ts: bool = True,
+        reparam_check: str = "rms",
+        distance_threshold: float = DEFAULT_GSM_DISTANCE_THRESHOLD,
+        step_size: float = DEFAULT_GSM_STEP_SIZE,
         cleanup_frequencies: bool | None = None,
         ts_refinement_fmax: float | None = None,
         ts_refinement_steps: int | None = None,
-        ts_refinement_candidates: int | None = None,
+        ts_refinement_candidates: int = DEFAULT_GSM_TS_CANDIDATES,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Run growing string method TS search from reactant and product endpoints."""
@@ -657,70 +691,45 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 f"Growing string method requires exactly 2 Atoms objects, got {len(atoms_list)}"
             )
 
-        fmax_val = resolve_optional_param(fmax, DEFAULT_FMAX, require_positive_float, "fmax")
-        steps_val = resolve_optional_param(
-            steps, DEFAULT_STRATEGY_STEPS, require_int_at_least, "steps"
-        )
-        do_refine = True if refine_ts is None else bool(refine_ts)
+        do_refine = bool(refine_ts)
         setup = prepare_ts_run(
             self,
             atoms_list,
-            fmax=fmax_val,
-            steps=steps_val,
+            fmax=fmax,
+            steps=steps,
             kwargs=kwargs,
             allowed_keys=LOCAL_OPTIMIZATION_RUN_KEYS,
             context="ts:growing_string",
             ts_refinement_steps=ts_refinement_steps,
             ts_refinement_fmax=ts_refinement_fmax,
-            default_refinement_fmax=min(fmax_val, DEFAULT_GSM_TS_REFINEMENT_FMAX),
+            default_refinement_fmax=min(
+                require_positive_float("fmax", fmax), DEFAULT_GSM_TS_REFINEMENT_FMAX
+            ),
             validate_ts_setup=do_refine,
         )
+        fmax_val = setup.fmax
+        steps_val = setup.steps
         run_extra = setup.run_extra
-        raw_nodes = max_images if max_images is not None else npoints
-        self.max_nodes = require_int_at_least(
-            "npoints / max_images", DEFAULT_GSM_MAX_NODES if raw_nodes is None else raw_nodes, 3
-        )
+        self.max_nodes = require_int_at_least("npoints", npoints, 3)
         perp_thresh_val = resolve_optional_param(
             perp_thresh, fmax_val, require_positive_float, "perp_thresh"
         )
-        self.perp_thresh_relaxed = resolve_optional_param(
-            perp_thresh_relaxed,
-            DEFAULT_GSM_PERP_THRESH_RELAXED,
-            require_positive_float,
-            "perp_thresh_relaxed",
+        self.perp_thresh_relaxed = require_positive_float(
+            "perp_thresh_relaxed", perp_thresh_relaxed
         )
-        perp_max_steps_val = resolve_optional_param(
-            perp_max_steps, DEFAULT_GSM_PERP_MAX_STEPS, require_positive_int, "perp_max_steps"
+        perp_max_steps_val = require_positive_int("perp_max_steps", perp_max_steps)
+        reparam_every_val = require_positive_int("reparam_every", reparam_every)
+        reparam_every_full_val = require_positive_int("reparam_every_full", reparam_every_full)
+        distance_threshold_val = require_non_negative_float(
+            "distance_threshold", distance_threshold
         )
-        reparam_every_val = resolve_optional_param(
-            reparam_every, DEFAULT_GSM_REPARAM_EVERY, require_positive_int, "reparam_every"
-        )
-        reparam_every_full_val = resolve_optional_param(
-            reparam_every_full,
-            DEFAULT_GSM_REPARAM_EVERY_FULL,
-            require_positive_int,
-            "reparam_every_full",
-        )
-        distance_threshold_val = resolve_optional_param(
-            distance_threshold,
-            DEFAULT_GSM_DISTANCE_THRESHOLD,
-            require_non_negative_float,
-            "distance_threshold",
-        )
-        self._perp_max_step = resolve_optional_param(
-            step_size, DEFAULT_GSM_STEP_SIZE, require_positive_float, "step_size"
-        )
-        self.reparam_check = "rms" if reparam_check is None else str(reparam_check)
+        self._perp_max_step = require_positive_float("step_size", step_size)
+        self.reparam_check = str(reparam_check)
         if self.reparam_check not in {"rms", "norm"}:
             raise ValueError(f"reparam_check must be 'rms' or 'norm', got {self.reparam_check!r}")
         self.sk = 1.0 / max(self.max_nodes - 1, 1)
 
-        max_candidates = resolve_optional_param(
-            ts_refinement_candidates,
-            DEFAULT_GSM_TS_CANDIDATES,
-            require_positive_int,
-            "ts_refinement_candidates",
-        )
+        max_candidates = require_positive_int("ts_refinement_candidates", ts_refinement_candidates)
 
         resolved_require_ts = resolve_require_ts(require_ts, self.explorer)
         record_history = setup.record_history
@@ -730,7 +739,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
 
         reactant, product = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
         endpoint_steps = 0
-        if True if optimize_endpoints is None else bool(optimize_endpoints):
+        if optimize_endpoints:
             ep_opt = (
                 "sella"
                 if any(has_nonlinear_holonomic_constraints(ep) for ep in (reactant, product))
@@ -772,11 +781,11 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         self._set_images_from_strings()
         full_path = list(self.images)
         energies = (
-            list(self.all_energies[-1])
+            list(self._last_energies)
             if (
                 self._energies_valid_for_current_images
-                and self.all_energies
-                and len(self.all_energies[-1]) == len(full_path)
+                and self._last_energies is not None
+                and len(self._last_energies) == len(full_path)
             )
             else PathManager.path_energies(full_path, image_label="growing-string")
         )
@@ -823,17 +832,14 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             result["search_path"] = [img.copy() for img in full_path]
         temperature = resolve_temperature(run_extra)
         effective_cleanup = resolve_cleanup_frequencies(cleanup_frequencies, self.explorer)
-        if effective_cleanup:
-            logger.warning(
-                "cleanup_frequencies=True requested with refine_ts=False; "
-                "computing frequencies without local TS cleanup refinement."
-            )
-        precomputed_freq = (
-            run_frequency_analysis_for_atoms(
-                ts_structure, self.explorer, temperature=temperature, save_hessian=False
-            )
-            if ((calculate_frequencies or effective_cleanup) and self.explorer is not None)
-            else None
+        precomputed_freq = run_single_point_frequencies_no_cleanup(
+            ts_structure,
+            self.explorer,
+            calculate_frequencies=calculate_frequencies,
+            cleanup_frequencies=effective_cleanup,
+            temperature=temperature,
+            context="ts:growing_string with refine_ts=False",
+            profiler=self.profiler,
         )
         finalize_ts_frequency_result(
             result,

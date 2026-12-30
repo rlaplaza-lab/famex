@@ -135,6 +135,8 @@ class TestModelBoundaryTraversal:
             AIMNet2Potential(model_path=evil_name, device="cpu")
         with pytest.raises(PathSecurityError, match="Unsafe model path"):
             PETPotential(model_path=evil_name, device="cpu")
+        with pytest.raises(PathSecurityError, match="Unsafe model (?:path|name)"):
+            PETPotential(model_name=evil_name, device="cpu")
 
     def test_cli_model_path_rejects_traversal_and_symlinks(self, tmp_path: Path) -> None:
         xyz_path = tmp_path / "mol.xyz"

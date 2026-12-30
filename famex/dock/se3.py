@@ -116,7 +116,6 @@ def validate_fragments(
     n_atoms: int,
     *,
     min_fragments: int = 0,
-    require_partition: bool = True,
 ) -> tuple[np.ndarray, ...]:
     """Validate fragment atom-index groups are non-empty, in-range, disjoint, and partition atoms."""
     n_atoms_int = require_int_at_least("n_atoms", n_atoms, 0)
@@ -132,7 +131,7 @@ def validate_fragments(
             raise ValueError("Fragments must be disjoint without duplicate atom indices")
         seen_atoms.update(frag_list)
         validated.append(np.asarray(frag_list, dtype=np.intp))
-    if require_partition and (validated or min_fragments > 0) and len(seen_atoms) != n_atoms_int:
+    if (validated or min_fragments > 0) and len(seen_atoms) != n_atoms_int:
         unassigned = sorted(set(range(n_atoms_int)) - seen_atoms)
         raise ValueError(
             f"Fragments must partition all {n_atoms_int} atoms; unassigned atom indices: {unassigned}"
@@ -229,6 +228,17 @@ class RigidBodySystem:
         """Restore reference frames captured by :meth:`snapshot`."""
         self._centroids = [c.copy() for c in state[0]]
         self._rel_ref = [r.copy() for r in state[1]]
+
+    def needs_recenter(
+        self,
+        q: np.ndarray,
+        *,
+        threshold: float = _RECENTER_ANGLE_RAD,
+    ) -> bool:
+        """Return True if any mobile fragment rotation angle exceeds ``threshold``."""
+        q_view = np.asarray(q, dtype=np.float64).reshape(self.n_mobile, 6)
+        angles = np.linalg.norm(q_view[:, 3:6] / self._gyration[:, None], axis=1)
+        return bool(np.any(angles > threshold))
 
     def recenter_if_needed(
         self,

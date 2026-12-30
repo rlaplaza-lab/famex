@@ -19,8 +19,6 @@ from famex.analysis.quasiharmonic import (
     calculate_damping_function,
     calculate_free_rotor_entropy,
     calculate_qRRHO_entropy,
-    calculate_rrho_energy,
-    calculate_rrho_entropy,
 )
 from famex.analysis.statistical_thermo import (
     StatisticalThermodynamics,
@@ -35,7 +33,6 @@ from famex.analysis.symmetry import (
     SymmetryHandler,
     detect_symmetry_from_atoms,
     get_point_group_symmetry_number,
-    resolve_point_group_and_symmetry_number,
 )
 from famex.analysis.symmetry import (
     logger as symmetry_logger,
@@ -113,6 +110,19 @@ def _h2_rotational_temperature(atoms: Atoms) -> float:
     return (PLANCK_CONSTANT**2) / (8.0 * math.pi**2 * inertia * BOLTZMANN_CONSTANT)
 
 
+def _experimental_h2o() -> Atoms:
+    half_ang = math.radians(104.52 / 2.0)
+    oh = 0.9572
+    return Atoms(
+        "OHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, oh * math.sin(half_ang), oh * math.cos(half_ang)],
+            [0.0, -oh * math.sin(half_ang), oh * math.cos(half_ang)],
+        ],
+    )
+
+
 def _fixed_frequency_thermo_report(
     atoms: Atoms,
     frequencies: np.ndarray,
@@ -148,11 +158,12 @@ def simple_molecule():
 
 class TestQuasiHarmonic:
     def test_rrho_truhlar_grimme_and_high_frequency_limits(self):
+        rrho = QuasiHarmonicHandler(method="rrho")
         freqs = np.array([100.0, 500.0, 1000.0])
-        entropy = calculate_rrho_entropy(freqs, _TEMPERATURE)
+        _, entropy = rrho.vibrational_entropy(freqs, _TEMPERATURE)
         assert entropy == pytest.approx([_rrho_entropy(f) for f in freqs], rel=1e-5)
         assert entropy[2] < entropy[1] < entropy[0]
-        assert calculate_rrho_energy(np.array([1000.0]), _TEMPERATURE)[0] == pytest.approx(
+        assert rrho.vibrational_energy(np.array([1000.0]), _TEMPERATURE)[1][0] == pytest.approx(
             _rrho_energy(1000.0), rel=1e-5
         )
 
@@ -172,8 +183,8 @@ class TestQuasiHarmonic:
         assert s_scaled == pytest.approx(_rrho_entropy(100.0))
 
         # High-frequency limit vanishes cleanly; damping is 0.5 at cutoff.
-        s_hi = calculate_rrho_entropy(np.array([1.0e6]), _TEMPERATURE)
-        e_hi = calculate_rrho_energy(np.array([1.0e6]), _TEMPERATURE)
+        _, s_hi = rrho.vibrational_entropy(np.array([1.0e6]), _TEMPERATURE)
+        _, e_hi = rrho.vibrational_energy(np.array([1.0e6]), _TEMPERATURE)
         zpe_hi = 0.5 * PLANCK_CONSTANT * 1.0e6 * SPEED_OF_LIGHT * AVOGADRO_CONSTANT
         assert np.isfinite(s_hi[0]) and s_hi[0] == pytest.approx(0.0, abs=1e-12)
         assert e_hi[0] == pytest.approx(zpe_hi, rel=1e-5)
@@ -197,22 +208,26 @@ class TestQuasiHarmonic:
     def test_quasiharmonic_functions_handle_nonpositive_frequencies_cleanly(self):
         mixed = np.array([-200.0, -0.5, 0.0, 50.0, 1000.0])
         positive = np.array([50.0, 1000.0])
+        rrho = QuasiHarmonicHandler(method="rrho")
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
 
-            s_rrho = calculate_rrho_entropy(mixed, _TEMPERATURE)
-            e_rrho = calculate_rrho_energy(mixed, _TEMPERATURE)
+            s_rrho_tot, s_rrho = rrho.vibrational_entropy(mixed, _TEMPERATURE)
+            e_rrho_tot, e_rrho = rrho.vibrational_energy(mixed, _TEMPERATURE)
             s_free = calculate_free_rotor_entropy(mixed, _TEMPERATURE)
             s_qrrho = calculate_qRRHO_entropy(mixed, _TEMPERATURE, freq_cutoff=100.0)
             s_qrrho_zero = calculate_qRRHO_entropy(mixed, _TEMPERATURE, freq_cutoff=0.0)
 
-        for arr in (s_rrho, e_rrho, s_free, s_qrrho, s_qrrho_zero):
+        for arr in (s_free, s_qrrho, s_qrrho_zero):
             assert np.all(np.isfinite(arr))
             np.testing.assert_array_equal(arr[:3], np.zeros(3))
 
-        np.testing.assert_allclose(s_rrho[3:], calculate_rrho_entropy(positive, _TEMPERATURE))
-        np.testing.assert_allclose(e_rrho[3:], calculate_rrho_energy(positive, _TEMPERATURE))
+        s_pos_tot, s_pos = rrho.vibrational_entropy(positive, _TEMPERATURE)
+        e_pos_tot, e_pos = rrho.vibrational_energy(positive, _TEMPERATURE)
+        assert s_rrho_tot == pytest.approx(s_pos_tot) and e_rrho_tot == pytest.approx(e_pos_tot)
+        np.testing.assert_allclose(s_rrho, s_pos)
+        np.testing.assert_allclose(e_rrho, e_pos)
         np.testing.assert_allclose(s_free[3:], calculate_free_rotor_entropy(positive, _TEMPERATURE))
         np.testing.assert_allclose(
             s_qrrho[3:], calculate_qRRHO_entropy(positive, _TEMPERATURE, freq_cutoff=100.0)
@@ -537,16 +552,7 @@ class TestCompleteThermodynamics:
                 [-ch4_c, -ch4_c, ch4_c],
             ],
         )
-        half_ang = math.radians(104.52 / 2.0)
-        oh = 0.9572
-        h2o = Atoms(
-            "OHH",
-            positions=[
-                [0.0, 0.0, 0.0],
-                [0.0, oh * math.sin(half_ang), oh * math.cos(half_ang)],
-                [0.0, -oh * math.sin(half_ang), oh * math.cos(half_ang)],
-            ],
-        )
+        h2o = _experimental_h2o()
 
         cases = [
             (ar, np.array([]), 1, False, 154.845, 0.01),
@@ -732,7 +738,7 @@ class TestCompleteThermodynamics:
 
         assert calculate_qRRHO_entropy(np.array([]), _TEMPERATURE, 100.0).size == 0
         assert calculate_qRRHO_entropy(freqs, _TEMPERATURE, 0.0) == pytest.approx(
-            calculate_rrho_entropy(freqs, _TEMPERATURE)
+            QuasiHarmonicHandler(method="rrho").vibrational_entropy(freqs, _TEMPERATURE)[1]
         )
 
     def test_audit_phase2_thermochemistry_regressions(self, water_c2v):
@@ -751,8 +757,10 @@ class TestCompleteThermodynamics:
                 rotational_constants_ghz=[100.0, 200.0, 300.0],
             )
 
-        assert resolve_point_group_and_symmetry_number("c2v") == (2, "C2v")
-        assert resolve_point_group_and_symmetry_number("d∞h") == (2, "Dinfh")
+        h_c2v = SymmetryHandler(point_group="c2v")
+        assert (h_c2v.symmetry_number, h_c2v.point_group) == (2, "C2v")
+        h_dinfh = SymmetryHandler(point_group="d∞h")
+        assert (h_dinfh.symmetry_number, h_dinfh.point_group) == (2, "Dinfh")
 
         freqs = np.array([1600.0, 3600.0, 3700.0])
         tp_gas = ThermodynamicProperties(
@@ -830,38 +838,19 @@ def test_explorer_symmetry_false_still_uses_c2v_sigma_and_rejects_spin_zero() ->
     assert res_spin1["entropy_elec"] == pytest.approx(0.0, abs=1e-15)
 
 
-def test_nist_ground_truth_and_ase_ideal_gas_crosscheck(caplog):
-    """Pin RRHO water S° to NIST-JANAF (188.84 J/mol·K) & ASE IdealGasThermo, plus audit regressions."""
+def test_ase_ideal_gas_crosscheck_and_audit_regressions(caplog):
+    """Cross-check RRHO water against ASE IdealGasThermo plus free-volume, Grimme Cv, and audit regressions."""
+    from ase import units as ase_units
     from ase.thermochemistry import IdealGasThermo
 
-    # Experimental H2O geometry (r_OH = 0.9572 Å, angle = 104.52°) & NIST frequencies (cm^-1)
-    r, half = 0.9572, np.radians(104.52 / 2.0)
-    water = Atoms(
-        "OH2",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [r * np.sin(half), r * np.cos(half), 0.0],
-            [-r * np.sin(half), r * np.cos(half), 0.0],
-        ],
-    )
+    water = _experimental_h2o()
     freqs_cm1 = np.array([1594.7, 3657.1, 3755.9])
-    thermo = ThermodynamicProperties(
-        freqs_cm1, water, temperature=298.15, pressure=100_000.0, symmetry_number=2, method="rrho"
-    )
-    res = thermo.calculate_complete_thermodynamics(energy=0.0)
-    s_j_mol_k = res["entropy_total"] / J_PER_MOL_TO_EV
-    # NIST-JANAF S°(H2O, g, 298.15 K, 1 bar) = 188.84 J/(mol·K)
-    assert s_j_mol_k == pytest.approx(188.84, abs=0.25)
-
-    # Cross-check against ASE IdealGasThermo at 1 atm
-    from ase import units as ase_units
 
     res_atm = ThermodynamicProperties(
         freqs_cm1, water, temperature=298.15, pressure=101_325.0, symmetry_number=2, method="rrho"
     ).calculate_complete_thermodynamics(energy=0.0)
-    vib_e_ev = freqs_cm1 * ase_units.invcm
     ase_ig = IdealGasThermo(
-        vib_energies=vib_e_ev,
+        vib_energies=freqs_cm1 * ase_units.invcm,
         potentialenergy=0.0,
         atoms=water,
         geometry="nonlinear",

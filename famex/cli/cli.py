@@ -22,7 +22,6 @@ from famex.backends.constants import (
 )
 from famex.backends.model_names import UMA_DFTD3_FUNCTIONALS
 from famex.optimizers.constants import (
-    ALL_LOCAL_OPTIMIZER_CHOICES,
     CANONICAL_LOCAL_OPTIMIZERS,
     DEFAULT_DHS_DIST_TOL,
     DEFAULT_DHS_LARGE_STEP,
@@ -42,12 +41,17 @@ from famex.optimizers.constants import (
     DEFAULT_PATH_NPOINTS,
     DEFAULT_STRATEGY_STEPS,
     DEFAULT_TS_INTERPOLATION,
+    DOCK_MODES,
+    MIN_MODE_FRAMES,
 )
 
 if TYPE_CHECKING:
     from ase import Atoms
 
     from famex.core.explorer import Explorer
+    from famex.io.modes import PreparedVibrationalModes
+
+_UNSET: Any = object()
 
 CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = {
     "minima": ("local", "interpolate", "global", "dock"),
@@ -110,7 +114,6 @@ _STRATEGY_RUN_KEYS: dict[tuple[str, str], tuple[str, ...]] = {
     ("ts", "interpolate"): ("npoints", "method", *_MINIMA_TS_BASE),
     ("ts", "growing_string"): (
         "npoints",
-        "max_images",
         "distance_threshold",
         "step_size",
         *_MINIMA_TS_BASE,
@@ -220,17 +223,17 @@ def _preflight_vibrational_mode_jobs(
     mode_indices: list[int] | None,
     mode_amplitude: float,
     mode_frames: int,
-) -> list[tuple[Atoms, dict[str, Any], str]]:
-    """Validate frequency results and preflight vibrational-mode jobs once before writing."""
+) -> list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]]:
+    """Validate frequency results and prepare vibrational-mode jobs once before writing."""
     if results.get("frequency_analysis") is None:
         _warn_missing_frequency_analysis(write_modes=True)
 
-    from famex.io.modes import preflight_vibrational_modes
+    from famex.io.modes import prepare_vibrational_modes
 
-    jobs = _vibrational_mode_jobs(results)
-    for atoms, freq_dict, prefix in jobs:
+    prepared_jobs: list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]] = []
+    for atoms, freq_dict, prefix in _vibrational_mode_jobs(results):
         try:
-            preflight_vibrational_modes(
+            prepared = prepare_vibrational_modes(
                 atoms,
                 freq_dict,
                 which=modes_which,
@@ -241,7 +244,8 @@ def _preflight_vibrational_mode_jobs(
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-    return jobs
+        prepared_jobs.append((atoms, freq_dict, prefix, prepared))
+    return prepared_jobs
 
 
 def _handle_frequency_results(
@@ -255,7 +259,8 @@ def _handle_frequency_results(
     mode_indices: list[int] | None = None,
     mode_frames: int = DEFAULT_MODE_FRAMES,
     mode_amplitude: float = DEFAULT_MODE_AMPLITUDE,
-    preflighted_jobs: list[tuple[Atoms, dict[str, Any], str]] | None = None,
+    preflighted_jobs: list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]]
+    | None = None,
 ) -> None:
     if not calculate_frequencies:
         return
@@ -299,7 +304,7 @@ def _handle_frequency_results(
                 err=True,
             )
 
-    jobs: list[tuple[Atoms, dict[str, Any], str]] | None = None
+    jobs: list[tuple[Atoms, dict[str, Any], str, PreparedVibrationalModes]] | None = None
     if write_modes:
         jobs = (
             preflighted_jobs
@@ -317,7 +322,7 @@ def _handle_frequency_results(
         from famex.io.modes import modes_output_dir, write_vibrational_modes
 
         output_dir = modes_output_dir(output_path)
-        for atoms, freq_dict, prefix in jobs:
+        for atoms, freq_dict, prefix, prepared in jobs:
             try:
                 written = write_vibrational_modes(
                     atoms,
@@ -328,6 +333,7 @@ def _handle_frequency_results(
                     amplitude=mode_amplitude,
                     nframes=mode_frames,
                     filename_prefix=prefix,
+                    prepared=prepared,
                 )
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
@@ -441,11 +447,11 @@ def _parse_embed_config(opts: Mapping[str, Any]) -> Any:
         raise click.BadParameter(f"Invalid --embed-kw: {exc}") from exc
 
 
-def _cli_load_kwargs(opts: Mapping[str, Any]) -> dict[str, Any]:
+def _cli_load_kwargs(opts: Mapping[str, Any], *, embed_config: Any = _UNSET) -> dict[str, Any]:
     charge_explicit = _cli_param_was_explicit("default_charge")
     spin_explicit = _cli_param_was_explicit("default_spin")
     embedder = str(opts["embedder"])
-    embed_config = _parse_embed_config(opts)
+    resolved_embed_config = _parse_embed_config(opts) if embed_config is _UNSET else embed_config
     embed_kwargs: dict[str, Any] = {}
     if opts.get("seed") is not None:
         embed_kwargs["seed"] = int(opts["seed"])
@@ -457,7 +463,7 @@ def _cli_load_kwargs(opts: Mapping[str, Any]) -> dict[str, Any]:
                 opts,
                 embedder=embedder,
                 dry_run=bool(opts.get("dry_run", False)),
-                embed_config=embed_config,
+                embed_config=resolved_embed_config,
             )
         )
     return {
@@ -509,6 +515,7 @@ def _load_two_ended_inputs(
     *,
     strategy: str,
     target: str,
+    embed_config: Any = _UNSET,
 ) -> list[Atoms]:
     """Shared minima/ts loading for reaction SMILES and ``--product`` fragments."""
     from famex.cli.cli_helpers import load_reaction_endpoints
@@ -531,7 +538,7 @@ def _load_two_ended_inputs(
     return load_reaction_endpoints(
         reactant_inputs,
         product_paths if not ignore_product else None,
-        **_cli_load_kwargs(opts),
+        **_cli_load_kwargs(opts, embed_config=embed_config),
     )
 
 
@@ -540,14 +547,7 @@ def _backend_loading_context(opts: Mapping[str, Any]) -> AbstractContextManager[
     if verbose < 2:
         from famex.utils.ml_warnings import quiet_backend_loading
 
-        return quiet_backend_loading(
-            opts["backend"],
-            opts.get("model_name"),
-            opts.get("model_path"),
-            opts.get("device"),
-            show_model_info=False,
-            verbose=verbose,
-        )
+        return quiet_backend_loading(opts["backend"], verbose=verbose)
     return nullcontext()
 
 
@@ -659,7 +659,10 @@ def _warn_ignored_cli_options(
     temperature_used: bool = False,
 ) -> None:
     """Warn on stderr when explicitly supplied CLI flags are unused by the active command."""
+    from famex.io.run_output import expected_history_tags
+
     allowed = _allowed_cli_run_keys(target, strategy)
+    history_supported = "record_history" in allowed or bool(expected_history_tags(target, strategy))
     aliased_keys = {k for keys in _STRATEGY_PARAM_ALIASES.values() for k in keys}
     params = dict.fromkeys(
         (
@@ -677,11 +680,10 @@ def _warn_ignored_cli_options(
         _STRATEGY_FLAG_OVERRIDES.get(p, f"--{p.replace('_', '-')}")
         for p in params
         if _cli_param_was_explicit(p)
-        and not any(
-            k in allowed
-            for k in (
-                ("record_history",) if p == "history" else _STRATEGY_PARAM_ALIASES.get(p, (p,))
-            )
+        and not (
+            history_supported
+            if p == "history"
+            else any(k in allowed for k in _STRATEGY_PARAM_ALIASES.get(p, (p,)))
         )
     ]
     if (target, strategy) in _NO_LOCAL_OPT_STRATEGIES:
@@ -696,6 +698,33 @@ def _warn_ignored_cli_options(
     if ignored:
         click.echo(
             f"Warning: {', '.join(ignored)} ignored by {target} '{strategy}' strategy.",
+            err=True,
+        )
+
+    if (target, strategy) == ("minima", "dock") and not (opts or {}).get("relax_docked"):
+        dock_opt_flags = [
+            flag
+            for param, flag in (
+                ("local_optimizer", "--local-optimizer"),
+                ("optimizer_kw", "--optimizer-kw"),
+            )
+            if _cli_param_was_explicit(param)
+        ]
+        if dock_opt_flags:
+            click.echo(
+                f"Warning: {', '.join(dock_opt_flags)} ignored by minima 'dock' strategy "
+                "without --relax-docked.",
+                err=True,
+            )
+
+    embedder = str((opts or {}).get("embedder", DEFAULT_EMBEDDER)).strip().lower()
+    if (
+        _cli_param_was_explicit("embed_kw")
+        and embedder != "mlip"
+        and (target, strategy) != ("minima", "global")
+    ):
+        click.echo(
+            "Warning: --embed-kw ignored without --embedder mlip or minima 'global' strategy.",
             err=True,
         )
 
@@ -816,6 +845,7 @@ def _execute_target(
     opts: Mapping[str, Any],
     require_ts: bool = False,
     ts_kw: tuple[str, ...] = (),
+    embed_config: Any = _UNSET,
 ) -> None:
     """Build Explorer, run preflight/dry-run or optimization, and save outputs."""
     from famex.cli.cli_helpers import input_stem, parse_kv_pairs
@@ -869,9 +899,10 @@ def _execute_target(
     except (PathSecurityError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
+    resolved_embed_config = _parse_embed_config(opts) if embed_config is _UNSET else embed_config
     full_run_kwargs = {
         **opts,
-        "embed_config": _parse_embed_config(opts),
+        "embed_config": resolved_embed_config,
         "calculate_frequencies": calculate_frequencies,
         "cleanup_frequencies": cleanup_frequencies,
         "record_history": history,
@@ -1055,7 +1086,7 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     _choice_opt(
         "--dock-mode",
         "dock_mode",
-        choices=["geometric", "mlip"],
+        choices=DOCK_MODES,
         default="geometric",
         case_sensitive=True,
         help="Multi-fragment reaction endpoint docking mode: geometric (fast Kabsch/hard-sphere) or mlip (differentiable SE(3) MLIP rigid docking)",
@@ -1110,7 +1141,7 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     _choice_opt(
         "--local-optimizer",
         "local_optimizer",
-        choices=ALL_LOCAL_OPTIMIZER_CHOICES,
+        choices=CANONICAL_LOCAL_OPTIMIZERS,
         default="default",
         metavar=f"[{'|'.join(CANONICAL_LOCAL_OPTIMIZERS)}]",
         help="Local optimizer: default|lbfgs|bfgs|fire|sella|sella-analytical|trust-krylov|trust-ncg|trust-exact|rfo|newton-cg (lbfgs|bfgs|fire|newton-cg are minima/IRC-only; rfo is TS-only; default=auto-select based on target)",
@@ -1197,9 +1228,9 @@ _FREQ_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     ),
     _int_opt(
         "--mode-frames",
-        min_val=3,
+        min_val=MIN_MODE_FRAMES,
         default=DEFAULT_MODE_FRAMES,
-        help="Frames per vibrational-mode animation (minimum 3).",
+        help=f"Frames per vibrational-mode animation (minimum {MIN_MODE_FRAMES}).",
     ),
     _float_opt(
         "--mode-amplitude",
@@ -1406,9 +1437,9 @@ def main() -> None:
     ),
     output_help="Output optimized XYZ path",
     history_help="Also write the optimizer step history",
-    steps_default=DEFAULT_OPT_STEPS,
-    steps_show_default=True,
-    steps_help="Max optimization steps",
+    steps_default=None,
+    steps_show_default=f"{DEFAULT_OPT_STEPS} (local, interpolate); 150 (global); 80 (dock)",
+    steps_help="Max optimization steps. Omit to use the strategy default.",
     npoints_min=2,
     npoints_default=DEFAULT_PATH_NPOINTS,
     npoints_show_default=True,
@@ -1420,7 +1451,10 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
     """Minima optimization using various strategies."""
     if not opts.get("reactive_pairs"):
         opts["reactive_pairs"] = None
-    atoms_list = _load_two_ended_inputs(inputs, opts, strategy=strategy, target="minima")
+    embed_config = _parse_embed_config(opts)
+    atoms_list = _load_two_ended_inputs(
+        inputs, opts, strategy=strategy, target="minima", embed_config=embed_config
+    )
     _execute_target(
         target="minima",
         strategy=strategy,
@@ -1428,6 +1462,7 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
         input_path=inputs[0],
         completed_message="Minima optimization completed.",
         opts=opts,
+        embed_config=embed_config,
     )
 
 
@@ -1440,13 +1475,6 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
     help="Optimization strategy",
 )
 @click.argument("inputs", nargs=-1, required=True, metavar="INPUT")
-@_int_opt(
-    "--max-images",
-    min_val=3,
-    default=None,
-    show_default=f"npoints, or {DEFAULT_GSM_MAX_NODES} when both are omitted",
-    help="Growing-string image count. Overrides --npoints when set.",
-)
 @_float_opt(
     "--distance-threshold",
     default=None,
@@ -1511,7 +1539,7 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
     npoints_show_default=(
         f"{DEFAULT_PATH_NPOINTS} (interpolate, cineb); {DEFAULT_GSM_MAX_NODES} (growing_string)"
     ),
-    npoints_help="Interpolation images (>= 3), or growing-string image count when --max-images is omitted.",
+    npoints_help="Interpolation images (>= 3), or growing-string image count.",
     interp_default=DEFAULT_TS_INTERPOLATION,
     interp_help="Interpolation method (interpolate/cineb strategies only)",
     include_spring_constant=True,
@@ -1525,7 +1553,10 @@ def ts(
     **opts: Any,
 ) -> None:
     """Transition state optimization using various strategies."""
-    atoms_list = _load_two_ended_inputs(inputs, opts, strategy=strategy, target="ts")
+    embed_config = _parse_embed_config(opts)
+    atoms_list = _load_two_ended_inputs(
+        inputs, opts, strategy=strategy, target="ts", embed_config=embed_config
+    )
     _execute_target(
         target="ts",
         strategy=strategy,
@@ -1535,6 +1566,7 @@ def ts(
         require_ts=require_ts,
         ts_kw=ts_kw,
         opts=opts,
+        embed_config=embed_config,
     )
 
 
@@ -1594,7 +1626,8 @@ def path(
         )
 
     product_paths, reaction = _parse_reaction_inputs(structures, opts["product"])
-    load_kwargs = _cli_load_kwargs(opts)
+    embed_config = _parse_embed_config(opts)
+    load_kwargs = _cli_load_kwargs(opts, embed_config=embed_config)
 
     if strategy == "irc":
         irc_structures = _strip_ignored_product(structures, reaction, product_paths, "IRC")
@@ -1619,6 +1652,7 @@ def path(
         input_path=structures[0],
         completed_message="Path optimization completed.",
         opts=opts,
+        embed_config=embed_config,
     )
 
 

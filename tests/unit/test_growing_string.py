@@ -187,7 +187,7 @@ class TestGrowingStringGeometry:
         ]
         gsm.left_string, gsm.right_string = nodes[:3], [nodes[4], nodes[3]]
         gsm._set_images_from_strings()
-        gsm.all_energies = [[0.0, 1.0, 0.0, 0.0, 0.0]]
+        gsm._last_energies = [0.0, 1.0, 0.0, 0.0, 0.0]
 
         tangent = gsm.get_tangent(1)
         expected = (nodes[2].positions - nodes[0].positions).ravel()
@@ -204,12 +204,15 @@ class TestGrowingStringGeometry:
         assert float(r_nodes[2].positions[0, 0]) == pytest.approx(9.0, abs=1e-6)
         assert float(r_nodes[3].positions[0, 0]) == pytest.approx(10.0)
 
-    def test_none_kwargs_and_local_optimizer_forwarding(self):
+    def test_optional_none_kwargs_and_local_optimizer_forwarding(self):
         reactant, product = _h2_pair()
         explorer = Explorer(
             [reactant, product], backend="mock", target="ts", strategy="growing_string"
         )
         strategy = MultiStructureGrowingStringStrategy(explorer)
+        with pytest.raises(ValueError, match="fmax must be positive and finite"):
+            strategy.run([reactant, product], npoints=4, steps=1, fmax=None, refine_ts=False)  # type: ignore[arg-type]
+
         captured: list[dict] = []
 
         def _fake_ts_run(_self, atoms_list, **kwargs):
@@ -230,9 +233,9 @@ class TestGrowingStringGeometry:
                 [reactant, product],
                 npoints=4,
                 steps=2,
-                fmax=None,
-                distance_threshold=None,
-                step_size=None,
+                perp_thresh=None,
+                ts_refinement_fmax=None,
+                ts_refinement_steps=None,
                 local_optimizer_name="sella",
                 optimize_endpoints=False,
                 refine_ts=True,
@@ -255,13 +258,11 @@ class TestGrowingStringGeometry:
         nodes = [Atoms("H", positions=[[float(x), 0.0, 0.0]]) for x in (0.0, 1.0, 4.0, 5.0)]
         gsm.left_string, gsm.right_string = [nodes[0], nodes[1]], [nodes[3], nodes[2]]
         gsm._set_images_from_strings()
-        gsm.all_forces = [
-            [
-                np.array([[0.0, 0.0, 0.0]]),
-                np.array([[0.0, 0.001, 0.0]]),
-                np.array([[0.0, 10.0, 0.0]]),
-                np.array([[0.0, 0.0, 0.0]]),
-            ]
+        gsm._last_forces = [
+            np.array([[0.0, 0.0, 0.0]]),
+            np.array([[0.0, 0.001, 0.0]]),
+            np.array([[0.0, 10.0, 0.0]]),
+            np.array([[0.0, 0.0, 0.0]]),
         ]
         gsm.reparametrize(perp_thresh=0.05, reparam_every=10, reparam_every_full=10)
         assert gsm.left_size == 3 and gsm.right_size == 2

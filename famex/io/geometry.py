@@ -16,20 +16,19 @@ from ase.io import read
 
 from famex.analysis.physics_constants import isotope_mass_amu
 from famex.backends.constants import DEFAULT_EMBEDDER
-from famex.constraints.constraints import copy_managed_constraint_attrs
+from famex.constraints import clone_constraint, remap_fix_internals, remap_index_attr
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
     extract_charge_spin_from_atoms,
     validate_atoms_info_charge_spin,
 )
-from famex.core.file_io import is_xyz_target, write_atoms_safely
+from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.io.xyz_io import (
     VALID_ELEMENT_SYMBOLS,
     copy_extra_arrays,
     read_xyz_with_metadata,
     replace_comment_keys,
-    write_xyz_with_metadata,
 )
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import bond_key, optional_int, require_non_periodic
@@ -71,13 +70,6 @@ def apply_isotope_masses(
         atoms.set_masses(cur)
 
 
-def clone_constraint_preserving_tags(constraint: Any) -> Any:
-    """Clone an ASE constraint while preserving FAMEX managed-constraint tags."""
-    copy_fn = getattr(constraint, "copy", None)
-    cloned = copy_fn() if callable(copy_fn) else copy.deepcopy(constraint)
-    return copy_managed_constraint_attrs(constraint, cloned)
-
-
 def _sync_info_comment_token(
     info: dict[str, Any],
     aliases: tuple[str, ...],
@@ -92,15 +84,6 @@ def _sync_info_comment_token(
         info["comment"] = re.sub(r" {2,}", " ", updated).strip()
 
 
-def _remap_index_attr(obj: Any, attr: str, inverse: list[int]) -> None:
-    raw = getattr(obj, attr)
-    if isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_)):
-        setattr(obj, attr, inverse[int(raw)])
-        return
-    remapped = [inverse[int(i)] for i in raw]
-    setattr(obj, attr, np.asarray(remapped, dtype=int) if isinstance(raw, np.ndarray) else remapped)
-
-
 def _remap_constraints_for_order(
     constraints: Sequence[Any],
     inverse: list[int],
@@ -113,31 +96,16 @@ def _remap_constraints_for_order(
         order_list[new_idx] = old_idx
     ref_atoms = atoms if atoms is not None else Atoms(numbers=[1] * n_atoms)
 
+    def _remap(idx: int) -> int:
+        return inverse[idx]
+
     remapped: list[Any] = []
     for constraint in constraints:
         if isinstance(constraint, FixInternals):
-            raw_kwargs = constraint.todict().get("kwargs", {})
-            fi_kwargs: dict[str, Any] = {
-                "epsilon": raw_kwargs.get("epsilon", 1e-7),
-                "mic": bool(raw_kwargs.get("mic", False)),
-            }
-            for key in ("bonds", "angles_deg", "dihedrals_deg"):
-                entries = [
-                    [val, [inverse[int(i)] for i in idxs]]
-                    for val, idxs in (raw_kwargs.get(key) or [])
-                ]
-                if entries:
-                    fi_kwargs[key] = entries
-            bondcombos = [
-                [val, [[inverse[int(t[0])], inverse[int(t[1])], *t[2:]] for t in terms]]
-                for val, terms in (raw_kwargs.get("bondcombos") or [])
-            ]
-            if bondcombos:
-                fi_kwargs["bondcombos"] = bondcombos
-            remapped.append(copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
+            remapped.append(remap_fix_internals(constraint, _remap))
             continue
 
-        cloned = clone_constraint_preserving_tags(constraint)
+        cloned = clone_constraint(constraint)
         if isinstance(cloned, FixCom):
             remapped.append(cloned)
             continue
@@ -160,7 +128,7 @@ def _remap_constraints_for_order(
 
         for attr in ("indices", "index"):
             if hasattr(cloned, attr):
-                _remap_index_attr(cloned, attr, inverse)
+                remap_index_attr(cloned, attr, _remap)
                 remapped.append(cloned)
                 break
         else:
@@ -201,9 +169,7 @@ class Geometry(Atoms):
             if ase_atoms.calc is not None:
                 self.calc = ase_atoms.calc
             if ase_atoms.constraints:
-                self.set_constraint(
-                    [clone_constraint_preserving_tags(c) for c in ase_atoms.constraints]
-                )
+                self.set_constraint([clone_constraint(c) for c in ase_atoms.constraints])
             if hasattr(ase_atoms, "info") and isinstance(ase_atoms.info, dict) and ase_atoms.info:
                 self.info = copy.deepcopy(ase_atoms.info)
 
@@ -315,15 +281,6 @@ class Geometry(Atoms):
         self.set_positions(positions)
 
     @property
-    def coords(self) -> np.ndarray:
-        """Atomic positions in Å as a flat array of length 3N; can be set."""
-        return self.coords3d.flatten()
-
-    @coords.setter
-    def coords(self, coords: np.ndarray) -> None:
-        self.coords3d = np.array(coords).reshape(-1, 3)
-
-    @property
     def energy(self) -> float | None:
         """Potential energy in eV; can be set."""
         if self.calc is not None:
@@ -388,7 +345,7 @@ class Geometry(Atoms):
                 if meta_key in self.info:
                     geom.info[meta_key] = copy.deepcopy(self.info[meta_key])
         if self.constraints:
-            geom.set_constraint([clone_constraint_preserving_tags(c) for c in self.constraints])
+            geom.set_constraint([clone_constraint(c) for c in self.constraints])
         if calculator is not None:
             geom.calc = calculator
         return geom
@@ -402,6 +359,20 @@ class Geometry(Atoms):
             raise ValueError(
                 f"Permutation must be a rearrangement of 0..{n_atoms - 1}, got {order_list!r}"
             )
+        if order_list == list(range(n_atoms)):
+            geom = self.copy()
+            geom.info.pop("endpoint_map", None)
+            if self.constraints:
+                geom.set_constraint([clone_constraint(c) for c in self.constraints])
+            for bond_key_name in BOND_METADATA_KEYS:
+                bonds = geom.info.get(bond_key_name)
+                if bonds is not None:
+                    from famex.io.reaction import normalize_bonds
+
+                    geom.info[bond_key_name] = serialize_bonds(
+                        normalize_bonds(bonds, n_atoms=n_atoms)
+                    )
+            return geom
         symbols = list(self.get_chemical_symbols())
         positions = self.get_positions()
         geom = Geometry(
@@ -540,17 +511,22 @@ def read_geometry(filename: str | Path, **kwargs: Any) -> Geometry | list[Geomet
     return _validate_finite_positions(Geometry(ase_atoms=atoms), path)
 
 
-def write_geometry(geometry: Geometry | Atoms, filename: str | Path, **kwargs: Any) -> None:
-    """Write a structure to a file."""
+def write_geometry(
+    geometry: Geometry | Atoms | Sequence[Geometry | Atoms],
+    filename: str | Path,
+    **kwargs: Any,
+) -> None:
+    """Write one or more structures to a file."""
     path = Path(filename)
     write_kwargs = dict(kwargs)
-    fmt = write_kwargs.get("format")
-    if is_xyz_target(path, fmt):
-        energy = write_kwargs.pop("energy", None)
-        write_xyz_with_metadata(geometry, path, energy=energy, **write_kwargs)
-        return
-    write_kwargs.pop("format", None)
-    write_atoms_safely(geometry, path, format=fmt, **write_kwargs)
+    fmt = write_kwargs.pop("format", None)
+    raw: Any = geometry
+    if isinstance(raw, Atoms):
+        write_atoms_safely(raw, path, format=fmt, **write_kwargs)
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        write_trajectory_safely(list(raw), path, format=fmt, **write_kwargs)
+    else:
+        raise TypeError(f"Expected Atoms or sequence of Atoms, got {type(geometry).__name__}")
 
 
 def _is_charge_mult_line(line: str) -> bool:
@@ -712,14 +688,6 @@ def _parse_gaussian_input(
     if frozen_indices:
         geom.set_constraint(FixAtoms(indices=frozen_indices))
     return geom, job_type
-
-
-def copy_atoms_with_calc(atoms: Atoms) -> Atoms:
-    """Copy ``atoms`` while preserving its attached ``.calc`` reference."""
-    copied = cast(Atoms, atoms.copy())
-    if getattr(atoms, "calc", None) is not None:
-        copied.calc = atoms.calc
-    return copied
 
 
 def read_gaussian_input(filename: str | Path) -> tuple[Geometry, str]:

@@ -26,7 +26,8 @@ from famex.dock.rigid_dock import RigidDockConfig, dock_reaction_mlip
 from famex.embed.conformers import ConformerConfig, generate_conformers
 from famex.embed.dgeom import _dihedral
 from famex.embed.mlip_embed import MLIPEmbedConfig, embed_with_mlip
-from famex.io.reaction import align_endpoints, concatenate_fragments, get_bonds
+from famex.io.reaction import concatenate_fragments, get_bonds
+from famex.io.reaction_align import align_endpoints
 from famex.io.reaction_mapping import connected_components
 from famex.utils.device import release_cuda_cache
 from famex.utils.kabsch import kabsch_rmsd

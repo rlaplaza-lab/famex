@@ -37,7 +37,7 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
 * - {py:class}`~famex.io.path_manager.PathManager`
   - I/O
   - Reaction paths: interpolation, TS guesses, duplicate removal
-* - {py:func}`~famex.io.reaction.load_complex`, {py:func}`~famex.io.reaction.align_endpoints`
+* - {py:func}`~famex.io.reaction.load_complex`, {py:func}`~famex.io.reaction_align.align_endpoints`
   - I/O
   - Assemble multi-fragment sides and map reactant/product atom indices
 * - {py:class}`~famex.analysis.frequency.FrequencyAnalysis`
@@ -88,7 +88,7 @@ Day-to-day calls go through {py:class}`~famex.core.explorer.Explorer`.
 .. automodule:: famex.core.base_strategy
    :members:
 
-.. automodule:: famex.strategies.helpers
+.. automodule:: famex.strategies.local
    :members: LocalOptimizationConfig
 
 .. automodule:: famex.optimizers.batched_opt
@@ -160,7 +160,7 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
    :members: DockingBiasPotential
 
 .. automodule:: famex.dock.rigid_dock
-   :members: RigidDockConfig, DockResult, dock_complex_mlip, dock_reaction_mlip
+   :members: RigidDockConfig, DockResult, dock_complex_mlip, dock_reaction_mlip, dock_reaction_endpoints_mlip
 
 .. automodule:: famex.dock.se3
    :members: RigidBodySystem, so3_exp, so3_left_jacobian, super_fibonacci_rotations, validate_fragments
@@ -184,7 +184,10 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
 
 ```{eval-rst}
 .. automodule:: famex.io.reaction
-   :members: load_atoms_from_path, load_structure_or_smiles, load_complex, load_reaction_endpoints, concatenate_fragments, align_endpoints, split_reaction_smiles
+   :members: load_atoms_from_path, load_structure_or_smiles, load_complex, load_reaction_endpoints, concatenate_fragments, split_reaction_smiles
+
+.. automodule:: famex.io.reaction_align
+   :members: align_endpoints
 ```
 
 ### Run Outputs
@@ -262,7 +265,7 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
    :members: validate_hessian, validate_adaptive_delta_params, evaluate_batch_forces
 
 .. automodule:: famex.analysis.physics_constants
-   :members: DEFAULT_FD_HESSIAN_DELTA, DEFAULT_HESSIAN_SYMMETRY_TOLERANCE, HESSIAN_ASYMMETRY_WARN_THRESHOLD, isotope_mass_amu
+   :members: DEFAULT_FD_HESSIAN_DELTA, HESSIAN_ASYMMETRY_WARN_THRESHOLD, isotope_mass_amu
 ```
 
 ```{eval-rst}

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import copy
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from ase.constraints import FixAtoms, FixCartesian, FixConstraint, FixInternals, Hookean
 
-from famex.utils.kabsch import ZERO_NORM_TOL
+from famex.optimizers.constants import CONSTRAINT_TANGENT_NORM_FLOOR
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
+    ZERO_NORM_TOL,
     bond_key,
     is_finite_number,
     require_non_negative_float,
@@ -36,7 +38,6 @@ CONSTRAINT_TARGET_EQ_TOL = 1e-9  # Å or deg
 CONSTRAINT_SMALL_ANGLE_WARN_DEG = 5.0  # warn users who likely passed radians instead of degrees
 CONSTRAINT_HOLONOMIC_MAX_SWEEPS = 48  # Dykstra/alternating projection iteration cap
 CONSTRAINT_HOLONOMIC_CONVERGE_TOL = 1e-13
-CONSTRAINT_TANGENT_NORM_FLOOR = 1e-10
 
 MANAGED_CONSTRAINT_ATTR = "_famex_managed"
 MANAGED_CONSTRAINT_TOKEN_ATTR = "_famex_manager_token"
@@ -71,7 +72,7 @@ def _atoms_angle_geometry(
     indices: Sequence[int],
 ) -> tuple[float, float, np.ndarray, np.ndarray, float, float] | None:
     i, j, k = int(indices[0]), int(indices[1]), int(indices[2])
-    positions = atoms.get_positions()
+    positions = atoms.positions
     r1 = np.asarray(positions[i], dtype=np.float64) - np.asarray(positions[j], dtype=np.float64)
     r2 = np.asarray(positions[k], dtype=np.float64) - np.asarray(positions[j], dtype=np.float64)
     return _bond_angle_from_vectors(r1, r2)
@@ -113,6 +114,75 @@ def copy_managed_constraint_attrs(source: Any, target: Any) -> Any:
         if hasattr(source, attr):
             setattr(target, attr, getattr(source, attr))
     return target
+
+
+def clone_constraint(constraint: Any, *, preserve_managed_tags: bool = True) -> Any:
+    """Clone an ASE constraint, falling back to ``deepcopy`` and optionally preserving tags."""
+    copy_fn = getattr(constraint, "copy", None)
+    cloned = copy_fn() if callable(copy_fn) else None
+    if cloned is None or cloned is constraint:
+        cloned = copy.deepcopy(constraint)
+    if preserve_managed_tags:
+        return copy_managed_constraint_attrs(constraint, cloned)
+    return cloned
+
+
+def remap_index_attr(obj: Any, attr: str, index_fn: Callable[[int], int]) -> None:
+    """Remap an integer or sequence atom-index attribute ``attr`` on ``obj`` via ``index_fn``."""
+    raw = getattr(obj, attr)
+    if isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_)):
+        setattr(obj, attr, index_fn(int(raw)))
+        return
+    remapped = [index_fn(int(i)) for i in raw]
+    setattr(obj, attr, np.asarray(remapped, dtype=int) if isinstance(raw, np.ndarray) else remapped)
+
+
+def remap_fix_internals(constraint: FixInternals, index_fn: Callable[[int], int]) -> FixInternals:
+    """Clone a ``FixInternals`` constraint with every atom index mapped through ``index_fn``."""
+    raw_kwargs = constraint.todict().get("kwargs", {})
+    fi_kwargs: dict[str, Any] = {
+        "epsilon": raw_kwargs.get("epsilon", 1e-7),
+        "mic": bool(raw_kwargs.get("mic", False)),
+    }
+    for key in ("bonds", "angles_deg", "dihedrals_deg"):
+        entries = [
+            [val, [index_fn(int(i)) for i in idxs]] for val, idxs in (raw_kwargs.get(key) or [])
+        ]
+        if entries:
+            fi_kwargs[key] = entries
+    bondcombos = [
+        [val, [[index_fn(int(t[0])), index_fn(int(t[1])), *t[2:]] for t in terms]]
+        for val, terms in (raw_kwargs.get("bondcombos") or [])
+    ]
+    if bondcombos:
+        fi_kwargs["bondcombos"] = bondcombos
+    return cast(FixInternals, copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
+
+
+def fixed_atom_indices(atoms: Atoms) -> np.ndarray:
+    """Atom indices held fixed by any ``FixAtoms`` constraint on ``atoms``."""
+    n_atoms = len(atoms)
+    chunks: list[np.ndarray] = []
+    for constraint in getattr(atoms, "constraints", ()):
+        if not isinstance(constraint, FixAtoms):
+            continue
+        get_indices = getattr(constraint, "get_indices", None)
+        if not callable(get_indices):
+            continue
+        raw = np.asarray(get_indices(), dtype=int).ravel()
+        if raw.size:
+            chunks.append(raw)
+    if not chunks:
+        return np.zeros(0, dtype=int)
+    raw_all = np.concatenate(chunks)
+    normalized = np.where(raw_all < 0, raw_all + n_atoms, raw_all)
+    return np.unique(normalized[(normalized >= 0) & (normalized < n_atoms)])
+
+
+def free_atom_indices(atoms: Atoms) -> list[int]:
+    """Return sorted atom indices not held fixed by any ``FixAtoms`` constraint on ``atoms``."""
+    fixed_set = {int(i) for i in fixed_atom_indices(atoms)}
+    return [i for i in range(len(atoms)) if i not in fixed_set]
 
 
 def apply_ase_energy_constraints(atoms: Atoms, energy: float) -> float:
@@ -177,7 +247,7 @@ class HarmonicBondASEConstraint(_HarmonicASEConstraintBase):
 
     def _bond_vector(self, atoms: Atoms) -> tuple[np.ndarray, float]:
         i, j = self.indices
-        positions = atoms.get_positions()
+        positions = atoms.positions
         vec = np.asarray(positions[j] - positions[i], dtype=np.float64)
         return vec, float(np.linalg.norm(vec))
 
@@ -578,8 +648,6 @@ def has_external_lab_tether(constraints: Sequence[Any]) -> bool:
 
 def linear_frozen_mask(atoms: Atoms) -> np.ndarray:
     """Return boolean ``(N, 3)`` mask of linear Cartesian frozen DOFs on ``atoms``."""
-    from famex.utils.normal_mode_atoms import fixed_atom_indices
-
     n_atoms = len(atoms)
     mask = np.zeros((n_atoms, 3), dtype=bool)
     if not atoms.constraints:
@@ -604,9 +672,7 @@ def linear_frozen_mask(atoms: Atoms) -> np.ndarray:
 
 def is_additive_restraint(constraint: Any) -> bool:
     """Return True for additive potential restraints whose forces add ``-dE/dr``."""
-    return isinstance(constraint, SOFT_CONSTRAINT_TYPES) or callable(
-        getattr(constraint, "adjust_potential_energy", None)
-    )
+    return callable(getattr(constraint, "adjust_potential_energy", None))
 
 
 def apply_ase_force_constraints(atoms: Atoms, forces: np.ndarray) -> np.ndarray:
@@ -691,5 +757,5 @@ def project_holonomic_perpendicular_force(
     t_flat = project_holonomic_tangent(atoms, np.asarray(direction, dtype=float).ravel())
     if np.any(t_flat):
         t = t_flat.reshape(f.shape)
-        f = f - float(np.sum(f * t)) * t
+        f -= float(np.sum(f * t)) * t
     return f

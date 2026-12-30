@@ -237,7 +237,7 @@ class TestEstimateOptimalDelta:
         atoms = h2_equilibrium_molecule.copy()
         calc = MagicMock()
 
-        mock_compute_hessian.return_value = (np.eye(6), 0.0)
+        mock_compute_hessian.return_value = (np.eye(6), 0.0, np.eye(6))
         delta, noise = estimate_optimal_delta(
             atoms, calc, delta_range=(0.001, 0.05), target_noise=1e-4, max_iterations=3
         )
@@ -263,7 +263,7 @@ class TestEstimateOptimalDelta:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("Calculation failed")
-            return np.eye(6), 0.0
+            return np.eye(6), 0.0, np.eye(6)
 
         mock_compute_hessian.side_effect = _flaky
         d_rec, n_rec = estimate_optimal_delta(
@@ -286,7 +286,7 @@ class TestEstimateOptimalDelta:
 
         with patch(
             "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            return_value=(np.eye(6), 1.5e-5),
+            return_value=(np.eye(6), 1.5e-5, np.eye(6)),
         ) as mock_compute:
             hc = HessianCalculator(
                 atoms,
@@ -323,12 +323,22 @@ class TestEstimateOptimalDelta:
         calc = MockCalculator()
 
         def _delta_tagged(_atoms, _calc, delta, *_args, **_kw):
-            return np.eye(6) * float(delta), float(delta) * 1e-3
+            h = np.eye(6) * float(delta)
+            return h, float(delta) * 1e-3, h
 
         with patch(
             "famex.analysis.noise_estimation._compute_hessian_at_delta",
             side_effect=_delta_tagged,
         ):
+            res = search_optimal_delta(
+                atoms,
+                calc,
+                delta_range=(0.005, 0.05),
+                target_noise=10.0,
+                max_iterations=2,
+            )
+            np.testing.assert_allclose(res.raw_hessian, res.hessian)
+            np.testing.assert_allclose(res.raw_hessian_half, res.hessian_half)
             opt_delta, opt_noise = estimate_optimal_delta(
                 atoms,
                 calc,
@@ -362,7 +372,11 @@ class TestEstimateOptimalDelta:
         def _search(scale_fn, delta_range=(0.001, 0.05)) -> float:
             with patch(
                 "famex.analysis.noise_estimation._compute_hessian_at_delta",
-                side_effect=lambda _a, _c, d, *_args, **_kw: (np.eye(6) * scale_fn(d), 0.0),
+                side_effect=lambda _a, _c, d, *_args, **_kw: (
+                    np.eye(6) * scale_fn(d),
+                    0.0,
+                    np.eye(6) * scale_fn(d),
+                ),
             ):
                 delta, _ = estimate_optimal_delta(
                     atoms, calculator, delta_range=delta_range, target_noise=0.0, max_iterations=8

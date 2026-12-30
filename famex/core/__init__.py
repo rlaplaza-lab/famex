@@ -18,7 +18,7 @@ from famex.core.exceptions import (
 from famex.utils.validation import lazy_module_getattr
 
 if TYPE_CHECKING:
-    from famex.core.explorer import Explorer, compute_needs_hessian
+    from famex.core.explorer import Explorer
 
 __all__ = [
     "CALCULATION_ERRORS",
@@ -31,13 +31,11 @@ __all__ = [
     "StrategyError",
     "StrategyNotFoundError",
     "TSValidationError",
-    "compute_needs_hessian",
 ]
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "Explorer": ("famex.core.explorer", "Explorer"),
-    "compute_needs_hessian": ("famex.core.explorer", "compute_needs_hessian"),
 }
 
 

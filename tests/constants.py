@@ -31,8 +31,6 @@ STANDARD_TEMPERATURE_K = 298.15
 # Literal reference values (not imported from production) so tests catch
 # accidental changes to production defaults and avoid heavy import chains.
 DEFAULT_DELTA = 0.01
-TIGHT_DELTA = 0.001
-LOOSE_DELTA = 0.02
 
 # ============================================================================
 # Convergence Thresholds
@@ -57,8 +55,6 @@ TIGHT_TOL = (1e-6, 1e-6)
 DEFAULT_STEPS = 10
 QUICK_STEPS = 2
 QUICK_STEPS_EXTENDED = 3
-COMPREHENSIVE_STEPS = 50
-LONG_STEPS = 200
 
 # ============================================================================
 # Symmetry Tolerances
@@ -82,15 +78,12 @@ CORE_IMPORT_MODULES = (
 )
 
 __all__ = [
-    "COMPREHENSIVE_STEPS",
     "CORE_IMPORT_MODULES",
     "DEFAULT_DELTA",
     "DEFAULT_FMAX",
     "DEFAULT_STEPS",
     "HESSIAN_SYMMETRY_TOL",
     "IMAGINARY_MODE_THRESHOLD_CM",
-    "LONG_STEPS",
-    "LOOSE_DELTA",
     "LOOSE_FMAX",
     "QUICK_STEPS",
     "QUICK_STEPS_EXTENDED",
@@ -105,7 +98,6 @@ __all__ = [
     "SI_PLANCK_H",
     "SI_SPEED_OF_LIGHT_CM",
     "STANDARD_TEMPERATURE_K",
-    "TIGHT_DELTA",
     "TIGHT_FMAX",
     "TIGHT_TOL",
     "VERY_LOOSE_FMAX",

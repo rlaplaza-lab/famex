@@ -10,7 +10,7 @@ from ase import Atoms
 
 from famex.backends.constants import DEFAULT_CHARGE, DEFAULT_MULTIPLICITY, DEFAULT_UMA_TASK
 from famex.io.xyz_io import parse_xyz_comment
-from famex.utils.validation import optional_int
+from famex.utils.validation import optional_int, require_int
 
 DEFAULT_STAMPED_CHARGE_KEY = "_famex_default_charge_val"
 DEFAULT_STAMPED_SPIN_KEY = "_famex_default_spin_val"
@@ -22,7 +22,7 @@ _FIELD_SPECS: tuple[tuple[str, str, str, str, tuple[str, ...], int | None], ...]
 )
 
 
-def _resolve_spin_aliases(
+def resolve_spin_aliases(
     items: Iterable[tuple[str, Any]],
     *,
     context: str = "",
@@ -50,7 +50,7 @@ def resolve_spin_alias_kwargs(
     existing_mult: int | None = None,
 ) -> int | None:
     """Resolve mutually consistent ``mult``/``spin``/``multiplicity`` keyword aliases."""
-    return _resolve_spin_aliases(
+    return resolve_spin_aliases(
         (("mult", existing_mult), *((k, kwargs.get(k)) for k in ("mult", "spin", "multiplicity")))
     )
 
@@ -114,7 +114,7 @@ def _read_info_field(
             stamped is not None and parsed_primary is not None and parsed_primary == stamped
         )
         keys = alt_keys if primary_is_stamped else (info_key, *alt_keys)
-        existing = _resolve_spin_aliases(((k, info.get(k)) for k in keys), context="atoms.info")
+        existing = resolve_spin_aliases(((k, info.get(k)) for k in keys), context="atoms.info")
         return parsed_primary if existing is None and primary_is_stamped else existing
     if raw_primary is None:
         return None
@@ -289,7 +289,6 @@ def resolve_charge_and_spin(
 ) -> tuple[int, int] | tuple[int, int, bool, bool]:
     """Resolve ``(charge, spin)`` from explicit settings, ``atoms``, and neutral-singlet defaults."""
     if atoms is not None:
-        validate_atoms_info_charge_spin(atoms)
         atoms_charge, atoms_spin, c_pres, s_pres = extract_charge_spin_from_atoms(
             atoms,
             default_charge=default_charge,
@@ -363,8 +362,14 @@ def apply_charge_spin_override(
     if charge is None and spin is None:
         return
     _ext_c, _ext_s, c_pres, s_pres = extract_charge_spin_from_atoms(atoms, return_presence=True)
-    new_c = int(charge) if charge is not None and (overwrite_charge or not c_pres) else None
-    new_s = int(spin) if spin is not None and (overwrite_spin or not s_pres) else None
+    new_c = (
+        require_int("charge", charge)
+        if charge is not None and (overwrite_charge or not c_pres)
+        else None
+    )
+    new_s = (
+        require_int("spin", spin) if spin is not None and (overwrite_spin or not s_pres) else None
+    )
     if new_c is not None or new_s is not None:
         set_explicit_charge_spin(atoms, charge=new_c, spin=new_s)
 
@@ -402,7 +407,7 @@ def set_explicit_charge_spin(
         if raw is None:
             continue
         atoms.info.pop(spec[3], None)
-        _write_field(atoms, spec, int(raw), write_attr=True, write_info=False)
+        _write_field(atoms, spec, require_int(spec[0], raw), write_attr=True, write_info=False)
 
 
 def ensure_atoms_charge_spin(
@@ -497,7 +502,6 @@ def reconcile_electronic_states(
     )
 
     for name, atoms in zip(names, atoms_list, strict=True):
-        validate_atoms_info_charge_spin(atoms)
         charge, spin, charge_present, spin_present = extract_charge_spin_from_atoms(
             atoms, return_presence=True
         )

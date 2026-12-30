@@ -423,11 +423,8 @@ class BatchEMTCalculator(EMT):
 
 def min_geometry_distance(atoms: Any) -> float:
     """Minimum pairwise distance for objects exposing a ``positions`` array."""
-    pos = np.asarray(atoms.positions, dtype=float)
-    delta = pos[:, None, :] - pos[None, :, :]
-    dmat = np.linalg.norm(delta, axis=-1)
-    np.fill_diagonal(dmat, np.inf)
-    return float(dmat.min())
+    dists = pairwise_distances(np.asarray(atoms.positions, dtype=float))
+    return float(dists.min()) if dists.size else float("inf")
 
 
 class CHDoubleWellCalculator(Calculator):
@@ -541,8 +538,12 @@ class StatefulDummyBasePotential(BasePotential):
         props = set(properties or self.implemented_properties)
         x_vec = target.get_positions().ravel()
         updates: dict[str, object] = {}
-        if "energy" in props:
-            updates["energy"] = float(0.5 * np.dot(x_vec, x_vec) + 0.25 * cm[0])
+        if "energy" in props or "free_energy" in props:
+            e = float(0.5 * np.dot(x_vec, x_vec) + 0.25 * cm[0])
+            if "energy" in props:
+                updates["energy"] = e
+            if "free_energy" in props:
+                updates["free_energy"] = e
         if "forces" in props:
             updates["forces"] = (-x_vec).reshape(-1, 3)
         if "hessian" in props:

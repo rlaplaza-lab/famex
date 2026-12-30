@@ -42,7 +42,6 @@ class SO3LRPotential(BasePotential):
         accepted_defaults = {
             DEFAULT_SO3LR_MODEL.lower(),
             BACKEND_SO3LR,
-            "so3lr.so3lrcalculator",
         }
         if cleaned is not None and cleaned.lower() not in accepted_defaults:
             logger.warning(
@@ -62,8 +61,15 @@ class SO3LRPotential(BasePotential):
             self._jax_device = resolve_jax_device(self.device)
         return jax_device_context(resolved=self._jax_device)
 
-    def _prepare_so3lr_atoms(self, atoms: Atoms) -> None:
-        _charge, mult = self._prepare_atoms_charge_spin(atoms)
+    def _prepare_so3lr_atoms(
+        self,
+        atoms: Atoms,
+        *,
+        charge_mult: tuple[int, int] | None = None,
+    ) -> None:
+        _charge, mult = (
+            charge_mult if charge_mult is not None else self._prepare_atoms_charge_spin(atoms)
+        )
         if mult > 1:
             self._warn_once(
                 "open_shell",
@@ -102,8 +108,13 @@ class SO3LRPotential(BasePotential):
     def _load_calculator(self) -> None:
         self._get_so3lr(hessian=False)
 
-    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
-        self._prepare_so3lr_atoms(target)
+    def _prepare_evaluation_atoms(
+        self,
+        target: Atoms,
+        *,
+        charge_mult: tuple[int, int] | None = None,
+    ) -> Atoms:
+        self._prepare_so3lr_atoms(target, charge_mult=charge_mult)
         return target
 
     def _backend_for_property(self, target: Atoms) -> Any | None:

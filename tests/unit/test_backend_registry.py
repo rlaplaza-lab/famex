@@ -221,13 +221,12 @@ class TestCreateCalculatorFunction:
             c3 = create_calculator(BACKEND_PYSCF, device="cpu", verbose=3, use_cache=True)
             assert c0 is c1 and c0 is not c3
 
-            # TBLite normalizes initial_guess/guess and strips None extra kwargs
+            # TBLite normalizes default initial_guess and strips None extra kwargs
             t1 = create_calculator(BACKEND_TBLITE, device="cpu", use_cache=True)
             t2 = create_calculator(
                 BACKEND_TBLITE, device="cpu", initial_guess="sad", accuracy=None, use_cache=True
             )
-            t3 = create_calculator(BACKEND_TBLITE, device="cpu", guess="sad", use_cache=True)
-            assert t1 is t2 is t3
+            assert t1 is t2
 
             # model_path is normalized via os.path.normpath after security validation
             p1 = create_calculator(
@@ -249,7 +248,10 @@ class TestCreateCalculatorFunction:
 
 
 def test_canonicalize_model_name_and_cache_kwargs() -> None:
-    from famex.backends.model_names import is_pet_checkpoint_spec
+    from famex.backends.model_names import (
+        backend_model_supports_charge_spin,
+        is_pet_checkpoint_spec,
+    )
 
     assert canonicalize_model_name("orb", "omol") == "orb-v3-conservative-omol"
     assert canonicalize_model_name("mace", "mace-mp-0") == "mace-mp-medium"
@@ -258,6 +260,8 @@ def test_canonicalize_model_name_and_cache_kwargs() -> None:
     assert canonicalize_model_name("pyscf", "B3LYP-D3BJ/Def2-SVP") == "b3lyp-d3bj/def2-svp"
     assert is_pet_checkpoint_spec("model.pth") is True
     assert is_pet_checkpoint_spec("model.jpt") is False
+    # Regression: whitespace-only orb model_name falls back to DEFAULT_ORB_MODEL (omol) -> True.
+    assert backend_model_supports_charge_spin("orb", model_name="   ") is True
 
 
 def test_backend_specs_invariants_and_cache_key_safety() -> None:

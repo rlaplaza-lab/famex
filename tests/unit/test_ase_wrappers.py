@@ -114,10 +114,27 @@ class TestProfilerCalculatorWrapper:
 
         result = wrapper.calculate(water_molecule, properties=properties)
         assert [c.args for c in mock_profiler.increment_call.call_args_list] == [
-            (p,) for p in expected_calls
+            (p, 1) for p in expected_calls
         ]
         assert mock_backend.calculate.call_args.args[1] == expected_calls
         assert all(prop in result for prop in expected_calls)
+
+    def test_free_energy_counted_as_energy(self, mock_backend, water_molecule):
+        mock_profiler = MagicMock()
+        mock_backend.calculate = MagicMock(return_value={"free_energy": -1.5})
+        mock_backend.get_property = MagicMock(return_value=-1.5)
+        mock_backend.get_potential_energy = MagicMock(return_value=-1.5)
+        wrapper = ProfilerCalculatorWrapper(mock_backend, mock_profiler)
+        water_molecule.calc = wrapper
+
+        wrapper.calculate(water_molecule, properties=["free_energy"])
+        wrapper.get_property("free_energy", water_molecule)
+        wrapper.get_potential_energy(water_molecule, force_consistent=True)
+        assert [c.args for c in mock_profiler.increment_call.call_args_list] == [
+            ("energy", 1),
+            ("energy",),
+            ("energy",),
+        ]
 
     def test_failed_property_probe_and_allow_calculation_false(self, mock_backend, water_molecule):
         mock_profiler = MagicMock()
@@ -275,7 +292,6 @@ class TestVerboseOptimizerWrapper:
         wrapper = VerboseOptimizerWrapper(water_molecule, BFGS, logfile=logfile, verbose=1)
         assert wrapper.verbose == 1
         assert (wrapper._logging_file is not None) is expect_logging_file
-        assert wrapper.converged(gradient=np.zeros(9)) is True
         assert wrapper.converged(forces=np.zeros(9)) is True
         if logfile_mode == "file":
             wrapper.run(fmax=0.5, steps=1)
@@ -372,7 +388,7 @@ class TestVerboseOptimizerWrapper:
             with pytest.raises(PathSecurityError, match=f"Unsafe {label} path"):
                 VerboseOptimizerWrapper(water_molecule, BFGS, **kw)
 
-    def test_validate_optimizer_path(self, tmp_path):
+    def test_validate_optimizer_path_safe(self, tmp_path):
         for safe in (
             "opt.log",
             Path("nested/opt.log"),
@@ -383,14 +399,9 @@ class TestVerboseOptimizerWrapper:
         ):
             validate_optimizer_path(safe, "logfile")
 
-        real_file, real_dir = tmp_path / "real.log", tmp_path / "real_dir"
-        real_file.write_text("", encoding="utf-8")
-        real_dir.mkdir()
-        link_file, link_dir = tmp_path / "link.log", tmp_path / "link_dir"
-        link_file.symlink_to(real_file)
-        link_dir.symlink_to(real_dir, target_is_directory=True)
-
-        for unsafe, label in (
+    @pytest.mark.parametrize(
+        ("unsafe", "label"),
+        [
             ("../escape.log", "logfile"),
             (Path("../escape.traj"), "trajectory"),
             ("~/escape.pckl", "restart"),
@@ -400,11 +411,24 @@ class TestVerboseOptimizerWrapper:
             (".", "trajectory"),
             ("..", "restart"),
             ("bad\x00.log", "logfile"),
-            (link_file, "logfile"),
-            (link_dir / "out.traj", "trajectory"),
-        ):
-            with pytest.raises(PathSecurityError, match=f"Unsafe {label} path"):
-                validate_optimizer_path(unsafe, label)
+            ("symlink_file", "logfile"),
+            ("symlink_dir", "trajectory"),
+        ],
+    )
+    def test_validate_optimizer_path_rejects_unsafe(self, tmp_path, unsafe, label):
+        if unsafe == "symlink_file":
+            target = tmp_path / "real.log"
+            target.write_text("", encoding="utf-8")
+            unsafe = tmp_path / "link.log"
+            unsafe.symlink_to(target)
+        elif unsafe == "symlink_dir":
+            target_dir = tmp_path / "real_dir"
+            target_dir.mkdir()
+            link_dir = tmp_path / "link_dir"
+            link_dir.symlink_to(target_dir, target_is_directory=True)
+            unsafe = link_dir / "out.traj"
+        with pytest.raises(PathSecurityError, match=f"Unsafe {label} path"):
+            validate_optimizer_path(unsafe, label)
 
 
 class TestSellaAnalytical:
@@ -412,8 +436,9 @@ class TestSellaAnalytical:
         self, h2_equilibrium_molecule, mock_backend
     ):
         assert is_sella_optimizer("sella") and not is_sella_optimizer("rfo")
-        for name in ("sella-analytical", "sella_analytical"):
-            assert is_sella_optimizer(name) and is_sella_analytical_optimizer(name)
+        assert is_sella_optimizer("sella-analytical")
+        assert is_sella_analytical_optimizer("sella-analytical")
+        assert not is_sella_optimizer("sella_analytical")
         assert not is_sella_analytical_optimizer("sella")
 
         with pytest.raises(ValueError, match="Attach a calculator"):
@@ -558,8 +583,8 @@ def test_optimizer_constants_helpers() -> None:
     assert resolve_trust_radii("rfo", max_trust_radius=0.01) == (0.01, 0.01)
     assert canonicalize_optimizer_name(None, target="ts") == "rfo"
     assert canonicalize_optimizer_name("default", target="minima") == "lbfgs"
-    assert canonicalize_optimizer_name("sella_analytical") == "sella-analytical"
-    assert canonicalize_optimizer_name("sellaanalytical") == "sella-analytical"
+    assert canonicalize_optimizer_name("  SELLA-ANALYTICAL  ") == "sella-analytical"
+    assert canonicalize_optimizer_name("Newton-CG") == "newton-cg"
     assert canonicalize_optimizer_name("default") == "default"
 
     assert prepare_optimizer_io_args("-", None, verbose=0) == (None, None)
@@ -621,4 +646,4 @@ def test_unwrap_profiler_calculator_table() -> None:
             raise TypeError("uncopyable")
 
     ro = _ReadOnlyWrapper(ProfilerCalculatorWrapper(base, prof))
-    assert unwrap_profiler_calculator(ro) is ro
+    assert unwrap_profiler_calculator(ro) is base

@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from ase import Atoms
 
 _MAX_SLUG_LEN = 48
-_NEAR_ZERO_FREQ_CM1 = NEAR_ZERO_FREQ_CM1
 _MAX_DISPLAYED_LOW_FREQS = 3
 
 _THERMO_COMPONENT_KEYS = (
@@ -143,7 +142,8 @@ def load_path_structures(
     if not structures:
         raise ValueError("At least one structure must be provided")
 
-    from famex.io.reaction import align_endpoints, load_complex
+    from famex.io.reaction import load_complex
+    from famex.io.reaction_align import align_endpoints
 
     with _translate_load_errors():
         if (
@@ -156,7 +156,7 @@ def load_path_structures(
 
             try:
                 geom_result = read_xyz_with_metadata(structures[0], frame="all")
-            except (OSError, ValueError) as exc:
+            except ValueError as exc:
                 raise click.BadParameter(
                     f"Failed to read XYZ path structure {structures[0]}: {exc}"
                 ) from exc
@@ -198,33 +198,12 @@ def load_path_structures(
         return align_endpoints(atoms_list, remap=remap) if len(atoms_list) >= 2 else atoms_list
 
 
-def load_reaction_endpoints(
-    reactants: tuple[str, ...] | list[str],
-    products: tuple[str, ...] | list[str] | None = None,
-    *,
-    embedder: str = DEFAULT_EMBEDDER,
-    charge: int | None = None,
-    spin: int | None = None,
-    overwrite_charge: bool = False,
-    overwrite_spin: bool = False,
-    remap: bool = False,
-    embed_kwargs: dict[str, Any] | None = None,
-) -> list[Atoms]:
+def load_reaction_endpoints(*args: Any, **kwargs: Any) -> list[Atoms]:
     """CLI wrapper around :func:`famex.io.reaction.load_reaction_endpoints`."""
     from famex.io.reaction import load_reaction_endpoints as _load_reaction_endpoints
 
     with _translate_load_errors():
-        return _load_reaction_endpoints(
-            reactants,
-            products,
-            embedder=embedder,
-            charge=charge,
-            spin=spin,
-            overwrite_charge=overwrite_charge,
-            overwrite_spin=overwrite_spin,
-            remap=remap,
-            embed_kwargs=embed_kwargs,
-        )
+        return _load_reaction_endpoints(*args, **kwargs)
 
 
 def _has_invalid_freq_element(seq: Any) -> bool:
@@ -272,7 +251,7 @@ def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
                     warnings.append("Frequencies contain NaN values")
                 if np.any(np.isinf(freq_array)):
                     warnings.append("Frequencies contain infinite values")
-                if np.all(np.abs(freq_array) < _NEAR_ZERO_FREQ_CM1):
+                if np.all(np.abs(freq_array) < NEAR_ZERO_FREQ_CM1):
                     warnings.append(
                         "All frequencies are near zero (may indicate calculation error)"
                     )

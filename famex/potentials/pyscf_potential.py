@@ -21,7 +21,6 @@ logger = get_famex_logger(__name__)
 _HA_PER_BOHR2_TO_EV_PER_A2 = Hartree / (Bohr**2)
 __all__ = [
     "PySCFPotential",
-    "parse_pyscf_model_name",
     "xc_needs_dispersion",
 ]
 
@@ -37,7 +36,6 @@ class PySCFPotential(BasePotential):
 
     implemented_properties = ["energy", "forces", "hessian"]
     _default_backend = BACKEND_PYSCF
-    _extra_calc_attrs = ()
     _reload_clear_attrs = ("_pyscf_gto", "_pyscf_dft", "_last_mf", "_last_forces", "_last_scf_key")
 
     def __init__(
@@ -48,18 +46,6 @@ class PySCFPotential(BasePotential):
         **kwargs: Any,
     ) -> None:
         self.xc, self.basis = parse_pyscf_model_name(model_name)
-        if model_name is None and xc_needs_dispersion(self.xc) and not deps.has("pyscf_dispersion"):
-            fallback_xc = self.xc.split("-d3", 1)[0].split("-d4", 1)[0]
-            logger.warning(
-                "pyscf-dispersion is not installed; falling back default PySCF method "
-                "from '%s/%s' to '%s/%s'. Install with `pip install pyscf-dispersion` "
-                "to enable D3/D4 dispersion corrections.",
-                self.xc,
-                self.basis,
-                fallback_xc,
-                self.basis,
-            )
-            self.xc = fallback_xc
         self.density_fit = density_fit
         self.verbose = int(verbose)
         self._pyscf_gto: Any | None = None
@@ -138,10 +124,10 @@ class PySCFPotential(BasePotential):
         system_changes: Any = all_changes,
     ) -> None:
         props = self._validate_requested_properties(properties)
-        self._begin_calculate(atoms)
+        cm = self._begin_calculate(atoms)
         target = self._require_atoms()
         self._require_calc()
-        charge, mult = self._prepare_atoms_charge_spin(target)
+        charge, mult = cm if cm is not None else self._prepare_atoms_charge_spin(target)
         mf, energy = self._run_scf(target, charge, mult)
         recorded: dict[str, Any] = {"energy": energy}
         if "free_energy" in props:

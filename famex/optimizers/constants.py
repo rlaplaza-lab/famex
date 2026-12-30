@@ -5,8 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from famex.utils.validation import ZERO_NORM_TOL as ZERO_NORM_TOL
-
 if TYPE_CHECKING:
     import numpy as np
 
@@ -14,7 +12,6 @@ DEFAULT_FMAX: float = 0.05
 DEFAULT_OPT_STEPS: int = 1000
 DEFAULT_HESSIAN_OPT_STEPS: int = 100
 DEFAULT_STRATEGY_STEPS: int = 200
-DEFAULT_TS_REFINEMENT_STEPS: int = 500
 DEFAULT_GSM_TS_REFINEMENT_FMAX: float = 0.01
 DEFAULT_IRC_STEPS: int = 100
 DEFAULT_IRC_STEP_SIZE: float = 0.1
@@ -39,14 +36,16 @@ NEB_LOWER_SPRING_RATIO: float = 0.1
 DEFAULT_PATH_INTERPOLATION: str = "geodesic"
 DEFAULT_TS_INTERPOLATION: str = "idpp"
 DEFAULT_MODE_FRAMES: int = 20
+MIN_MODE_FRAMES: int = 3
 DEFAULT_MODE_AMPLITUDE: float = 0.3
+DOCK_MODES: tuple[str, ...] = ("geometric", "mlip")
 DEFAULT_MIN_TRUST_RADIUS: float = 0.001
 TRUST_RADIUS_MAX_MULTIPLIER: float = 3.0
 DEFAULT_FORCE_THRESHOLD_RATIO: float = 2.0
 SCIPY_GTOL_CAP: float = 1e-8
 SCIPY_NEWTON_XTOL: float = 1e-12
 BFGS_CURVATURE_TOL: float = 1e-10
-TS_ZERO_STEP_TOL: float = ZERO_NORM_TOL
+CONSTRAINT_TANGENT_NORM_FLOOR: float = 1e-10
 FIRE_DEFAULTS: dict[str, float | int] = {
     "dt": 0.1,
     "maxstep": 0.2,
@@ -66,35 +65,6 @@ DEFAULT_IDPP_STEPS: int = 100
 DEFAULT_IDPP_SPRING_CONSTANT: float = 0.1
 STATE_CHANGE_TOL: float = 1e-15
 
-OPTIMIZER_ALIASES: dict[str, str] = {
-    "default": "default",
-    "lbfgs": "lbfgs",
-    "l-bfgs": "lbfgs",
-    "l_bfgs": "lbfgs",
-    "bfgs": "bfgs",
-    "fire": "fire",
-    "sella": "sella",
-    "sella-analytical": "sella-analytical",
-    "sella_analytical": "sella-analytical",
-    "sellaanalytical": "sella-analytical",
-    "rfo": "rfo",
-    "rfo-ts": "rfo",
-    "rational-function": "rfo",
-    "rational_function": "rfo",
-    "trust-krylov": "trust-krylov",
-    "trustkrylov": "trust-krylov",
-    "trust_krylov": "trust-krylov",
-    "trust-ncg": "trust-ncg",
-    "trustncg": "trust-ncg",
-    "trust_ncg": "trust-ncg",
-    "trust-exact": "trust-exact",
-    "trustexact": "trust-exact",
-    "trust_exact": "trust-exact",
-    "newton-cg": "newton-cg",
-    "newtoncg": "newton-cg",
-    "newton_cg": "newton-cg",
-}
-
 CANONICAL_LOCAL_OPTIMIZERS: tuple[str, ...] = (
     "default",
     "lbfgs",
@@ -107,11 +77,6 @@ CANONICAL_LOCAL_OPTIMIZERS: tuple[str, ...] = (
     "trust-exact",
     "rfo",
     "newton-cg",
-)
-
-ALL_LOCAL_OPTIMIZER_CHOICES: tuple[str, ...] = (
-    *CANONICAL_LOCAL_OPTIMIZERS,
-    *sorted(set(OPTIMIZER_ALIASES) - set(CANONICAL_LOCAL_OPTIMIZERS)),
 )
 
 HESSIAN_OPTIMIZERS: frozenset[str] = frozenset(
@@ -127,14 +92,8 @@ SADDLE_DENSE_HESSIAN_OPTIMIZERS: frozenset[str] = frozenset(
     {"rfo", "trust-exact", "sella-analytical"}
 )
 
-FORBIDDEN_OPTIMIZERS_FOR_TS: frozenset[str] = frozenset(
-    alias
-    for alias, canon in OPTIMIZER_ALIASES.items()
-    if canon in {"lbfgs", "bfgs", "fire", "newton-cg"}
-)
-FORBIDDEN_OPTIMIZERS_FOR_MINIMA: frozenset[str] = frozenset(
-    alias for alias, canon in OPTIMIZER_ALIASES.items() if canon == "rfo"
-)
+FORBIDDEN_OPTIMIZERS_FOR_TS: frozenset[str] = frozenset({"lbfgs", "bfgs", "fire", "newton-cg"})
+FORBIDDEN_OPTIMIZERS_FOR_MINIMA: frozenset[str] = frozenset({"rfo"})
 
 TRUST_RADIUS_BY_MODE: dict[str, tuple[float, float]] = {
     "rfo": (0.02, 0.06),
@@ -145,16 +104,23 @@ TRUST_RADIUS_BY_MODE: dict[str, tuple[float, float]] = {
 }
 
 
-def canonicalize_optimizer_name(name: str | None, *, target: str | None = None) -> str:
-    """Normalize an optimizer name or alias to its canonical form."""
+def canonicalize_optimizer_name(
+    name: str | None,
+    *,
+    target: str | None = None,
+    default: str | None = None,
+) -> str:
+    """Normalize an optimizer name to its canonical form."""
     normalized = (name or "").strip().lower()
     if not normalized or normalized == "default":
+        if default is not None:
+            return canonicalize_optimizer_name(default, target=target)
         if target == "ts":
             return "rfo"
         if target in {"minima", "path"}:
             return "lbfgs"
         return "default"
-    return OPTIMIZER_ALIASES.get(normalized, normalized)
+    return normalized
 
 
 def is_sella_analytical_optimizer(name: str) -> bool:

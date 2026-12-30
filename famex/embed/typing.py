@@ -39,7 +39,6 @@ _FALLBACK_CHI = 2.2
 _PYRAMIDAL_THETA_DEG = 100.0
 DOUBLE_ORDER_THRESHOLD = 1.75
 _TRIPLE_ORDER_LO = 2.5
-NORM_EPS = 1e-8
 _ANGLE_DEGENERATE_R2_TOL = 1e-4
 _ANGLE_ZSTAR_PRODUCT_FLOOR = 1e-6
 _ANGLE_DEGENERATE_K_SCALE = 200.0
@@ -261,17 +260,7 @@ def resolve_ideal_bonds(
     params: Sequence[AtomParams],
     ideal_bonds: Mapping[tuple[int, int], float] | None = None,
 ) -> Mapping[tuple[int, int], float]:
-    """Return ``{bond_key(i, j): ideal_length}`` reusing ``ideal_bonds`` when present."""
-    if ideal_bonds is not None and len(ideal_bonds) >= len(graph.bonds):
-        if all(bond_key(i, j) in ideal_bonds for i, j, _order in graph.bonds):
-            return ideal_bonds
-    if ideal_bonds is None:
-        return {
-            bond_key(i, j): bond_length(params[i], params[j], order) for i, j, order in graph.bonds
-        }
-    return {
-        (k := bond_key(i, j)): ideal_bonds[k]
-        if k in ideal_bonds
-        else bond_length(params[i], params[j], order)
-        for i, j, order in graph.bonds
-    }
+    """Return ``{(i, j): ideal_length}`` reusing ``ideal_bonds`` when present."""
+    if ideal_bonds is not None:
+        return ideal_bonds
+    return {(i, j): bond_length(params[i], params[j], order) for i, j, order in graph.bonds}

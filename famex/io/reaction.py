@@ -7,7 +7,7 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
@@ -17,7 +17,12 @@ from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
 from famex.backends.constants import DEFAULT_EMBEDDER
-from famex.constraints import copy_managed_constraint_attrs
+from famex.constraints import (
+    clone_constraint,
+    copy_managed_constraint_attrs,
+    remap_fix_internals,
+    remap_index_attr,
+)
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
@@ -27,7 +32,6 @@ from famex.core.charge_spin import (
 )
 from famex.io.geometry import (
     Geometry,
-    clone_constraint_preserving_tags,
     coerce_single_atoms,
     read_geometry,
     serialize_bonds,
@@ -43,12 +47,8 @@ from famex.utils.validation import bond_key, optional_int, require_non_periodic
 
 logger = get_famex_logger(__name__)
 
-if TYPE_CHECKING:
-    from famex.io.reaction_align import align_endpoints as align_endpoints
-
 _FRAGMENT_JOIN = "::"
 COVALENT_SCALE = 1.2
-_COVALENT_SCALE = COVALENT_SCALE
 _DEFAULT_COV_RADIUS_ANG = 0.75
 _DEFAULT_VDW_RADIUS_ANG = 1.5
 _VDW_GAP_SCALE = 1.6
@@ -75,7 +75,6 @@ _GEOM_SUFFIXES = frozenset(
 
 __all__ = [
     "COVALENT_SCALE",
-    "align_endpoints",
     "concatenate_fragments",
     "covalent_radius_for_z",
     "formula",
@@ -234,9 +233,6 @@ def perceive_bonds_from_arrays(
     return sorted((int(i), int(j)) for i, j in pairs[keep])
 
 
-_perceive_bonds_from_arrays = perceive_bonds_from_arrays
-
-
 def perceive_bonds(atoms: Atoms) -> list[tuple[int, int]]:
     """Covalent-radius neighbor bonds when ``info['bonds']`` is absent."""
     require_non_periodic(atoms, context="perceive_bonds")
@@ -332,60 +328,37 @@ def _offset_fragment_constraints(
     constraints: Sequence[Any], offset: int
 ) -> tuple[list[Any], list[str]]:
     """Shift atom-index constraints by ``offset``; return ``(shifted, skipped_names)``."""
+
+    def _shift(idx: int) -> int:
+        return idx + offset
+
     shifted: list[Any] = []
     skipped: list[str] = []
     for constraint in constraints:
         if isinstance(constraint, FixAtoms):
-            indices = [int(i) + offset for i in constraint.get_indices()]
+            indices = [_shift(int(i)) for i in constraint.get_indices()]
             shifted.append(copy_managed_constraint_attrs(constraint, FixAtoms(indices=indices)))
         elif isinstance(constraint, FixCartesian):
             raw_idx = getattr(constraint, "index", None)
             mask = getattr(constraint, "mask", None)
             if isinstance(raw_idx, (int, np.integer)):
-                new_c = FixCartesian(int(raw_idx) + offset, mask=mask)
+                new_c = FixCartesian(_shift(int(raw_idx)), mask=mask)
             elif isinstance(raw_idx, (Sequence, np.ndarray)):
-                new_c = FixCartesian([int(i) + offset for i in raw_idx], mask=mask)
+                new_c = FixCartesian([_shift(int(i)) for i in raw_idx], mask=mask)
             else:
                 skipped.append(type(constraint).__name__)
                 continue
             shifted.append(copy_managed_constraint_attrs(constraint, new_c))
         elif isinstance(constraint, FixInternals):
-            raw_kwargs = constraint.todict().get("kwargs", {})
-            fi_kwargs: dict[str, Any] = {
-                "epsilon": raw_kwargs.get("epsilon", 1e-7),
-                "mic": bool(raw_kwargs.get("mic", False)),
-            }
-            for key in ("bonds", "angles_deg", "dihedrals_deg"):
-                entries = [
-                    [val, [int(i) + offset for i in idxs]]
-                    for val, idxs in (raw_kwargs.get(key) or [])
-                ]
-                if entries:
-                    fi_kwargs[key] = entries
-            bondcombos = [
-                [val, [[int(t[0]) + offset, int(t[1]) + offset, *t[2:]] for t in terms]]
-                for val, terms in (raw_kwargs.get("bondcombos") or [])
-            ]
-            if bondcombos:
-                fi_kwargs["bondcombos"] = bondcombos
-            shifted.append(copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
+            shifted.append(remap_fix_internals(constraint, _shift))
         elif isinstance(constraint, (FixCom, Hookean)):
             skipped.append(type(constraint).__name__)
         else:
-            cloned = clone_constraint_preserving_tags(constraint)
+            cloned = clone_constraint(constraint)
             remapped_attr = False
             for attr in ("indices", "index"):
                 if hasattr(cloned, attr):
-                    raw = getattr(cloned, attr)
-                    if isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_)):
-                        setattr(cloned, attr, int(raw) + offset)
-                    else:
-                        vals = [int(i) + offset for i in raw]
-                        setattr(
-                            cloned,
-                            attr,
-                            np.asarray(vals, dtype=int) if isinstance(raw, np.ndarray) else vals,
-                        )
+                    remap_index_attr(cloned, attr, _shift)
                     shifted.append(cloned)
                     remapped_attr = True
                     break
@@ -532,11 +505,16 @@ def concatenate_fragments(
         "bonds",
         "atom_map",
         "energy",
+        "potential_energy",
         "forces",
         "smiles",
         "comment",
         "embedder",
         "assembled_from_fragments",
+        "pubchem_cid",
+        "pubchem_title",
+        "source",
+        "coordinates",
     }
     custom_info_keys = sorted(
         {
@@ -544,7 +522,7 @@ def concatenate_fragments(
             for frag in fragments
             if isinstance(getattr(frag, "info", None), dict)
             for k in frag.info
-            if k not in _handled_info_keys
+            if k not in _handled_info_keys and not str(k).startswith("_famex_")
         }
     )
     dropped_info_keys: list[str] = []
@@ -675,12 +653,3 @@ def load_reaction_endpoints(
             dock_config=dock_config,
         )
     return atoms_list
-
-
-def __getattr__(name: str) -> Any:
-    if name == "align_endpoints":
-        from famex.io.reaction_align import align_endpoints as _align_endpoints
-
-        globals()["align_endpoints"] = _align_endpoints
-        return _align_endpoints
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

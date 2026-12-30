@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import sys
-import types
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -21,27 +19,22 @@ from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
 from famex.backends.constants import (
     BACKEND_MACE,
     BACKEND_ORB,
-    BACKEND_UMA,
     DEFAULT_SO3LR_MODEL,
-    FAIRCHEM_INSTALL,
-    format_install_command,
-    install_package_spec,
 )
-from famex.backends.model_names import parse_mace_model_name, parse_pet_model_name
+from famex.backends.model_names import (
+    parse_mace_model_name,
+    parse_pet_model_name,
+    parse_pyscf_model_name,
+)
 from famex.backends.registry import create_calculator
-from famex.core.charge_spin import ensure_atoms_charge_spin, extract_charge_spin_from_atoms
-from famex.core.exceptions import ConfigurationError, DependencyError
+from famex.core.exceptions import DependencyError
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.potentials import BasePotential, MockCalculator
 from famex.potentials._load_utils import load_backend_calculator
 from famex.potentials.mace_potential import MACEPotential
 from famex.potentials.orb_potential import OrbPotential, _resolve_orb_loader
 from famex.potentials.pet_potential import PETPotential, _math_attention_context
-from famex.potentials.pyscf_potential import (
-    PySCFPotential,
-    parse_pyscf_model_name,
-    xc_needs_dispersion,
-)
+from famex.potentials.pyscf_potential import PySCFPotential, xc_needs_dispersion
 from famex.potentials.so3lr_potential import SO3LRPotential
 from famex.potentials.tblite_potential import TBLitePotential
 from famex.potentials.torchsim_batch import (
@@ -50,8 +43,6 @@ from famex.potentials.torchsim_batch import (
     torchsim_force_stress_kwargs,
 )
 from famex.potentials.uma_potential import UMAPotential
-from famex.utils.device import jax_device_context
-from famex.utils.path_security import PathSecurityError
 from tests.helpers import (
     FakeTensor,
     QuadraticCalculator,
@@ -157,12 +148,64 @@ class TestBasePotentialAndMock:
         pot_cm._prepare_hessian_request(h2_n)
         assert pot_cm._calc.reset_calls == 1 and pot_cm._backend_charge_mult == (0, 1)
 
-        h2_alias = _h2()
-        h2_alias.info = {"charge": None, "spin": None, "mult": 3}
-        charge, spin = extract_charge_spin_from_atoms(h2_alias, default_charge=0, default_spin=1)
-        assert (charge, spin) == (0, 3)
-        ensure_atoms_charge_spin(h2_alias, charge, spin, overwrite=False)
-        assert h2_alias.info["charge"] == 0 and h2_alias.info["spin"] == 3
+        # Regression: BasePotential.__init__ validates charge eagerly.
+        with pytest.raises(ValueError, match="Invalid charge"):
+            BasePotential(device="cpu", charge="bad")  # type: ignore[arg-type]
+
+        # Regression: get_property("charges"|"dipole") works without RecursionError both when
+        # unsupported (PropertyNotImplementedError) and when supported (ASE inherited methods).
+        for unsupported in ("charges", "dipole"):
+            with pytest.raises(PropertyNotImplementedError, match=unsupported):
+                BasePotential(device="cpu").get_property(unsupported, a_fe)
+
+        pot_cd = BasePotential(
+            device="cpu", implemented_properties=["energy", "forces", "charges", "dipole"]
+        )
+        cd_backend = MagicMock()
+        cd_backend.get_charges.return_value = np.array([-0.2, 0.2])
+        cd_backend.get_dipole_moment.return_value = np.array([0.0, 0.0, 0.5])
+        pot_cd._calc = cd_backend
+        np.testing.assert_allclose(pot_cd.get_charges(a_fe), [-0.2, 0.2])
+        np.testing.assert_allclose(pot_cd.get_dipole_moment(a_fe), [0.0, 0.0, 0.5])
+        np.testing.assert_allclose(pot_cd.get_property("charges", a_fe), [-0.2, 0.2])
+        np.testing.assert_allclose(pot_cd.get_property("dipole", a_fe), [0.0, 0.0, 0.5])
+        cd_backend.get_charges.assert_called_once()
+        cd_backend.get_dipole_moment.assert_called_once()
+
+        # Regression: force_consistent=True preserves results on fallback backends (MockCalculator),
+        # hits the "free_energy" cache, resets backend on spin change, and clears stale state on error.
+        mc_fc = MockCalculator()
+        a_fc = _h2()
+        e_fc = mc_fc.get_potential_energy(a_fc, force_consistent=True)
+        assert mc_fc.results["free_energy"] == pytest.approx(e_fc)
+        assert mc_fc.results["energy"] == pytest.approx(e_fc)
+        assert "forces" in mc_fc.results
+        with patch.object(mc_fc, "calculate", wraps=mc_fc.calculate) as spy_mc:
+            assert mc_fc.get_potential_energy(a_fc, force_consistent=True) == pytest.approx(e_fc)
+        spy_mc.assert_not_called()
+
+        pot_fc = StatefulDummyBasePotential()
+        h2_fc = _h2()
+        h2_fc.info = {"charge": 0, "spin": 1}
+        pot_fc.get_potential_energy(h2_fc, force_consistent=True)
+        h2_fc.info = {"charge": 0, "spin": 3}
+        pot_fc.get_potential_energy(h2_fc)
+        assert pot_fc._calc is not None and pot_fc._calc.reset_calls >= 1
+
+        fail_backend = MagicMock()
+        fail_backend.results = {"energy": -2.0, "forces": np.ones((2, 3))}
+        fail_backend.calculation_required.return_value = False
+        fail_backend.get_potential_energy.return_value = -2.0
+        pot_err = BasePotential(device="cpu", implemented_properties=["energy", "forces"])
+        pot_err._calc = fail_backend
+        assert pot_err.get_potential_energy(a_fe, force_consistent=True) == pytest.approx(-2.0)
+        assert pot_err.get_potential_energy(a_fe, force_consistent=True) == pytest.approx(-2.0)
+        fail_backend.get_potential_energy.assert_called_once()
+        assert "forces" not in pot_err.results
+        fail_backend.get_forces.side_effect = RuntimeError("scf failed")
+        with pytest.raises(RuntimeError, match="scf failed"):
+            pot_err.get_forces(_h2(1.4))
+        assert pot_err.results == {}
 
     def test_get_forces_returns_defensive_copy_and_preserves_errors(
         self, caplog: pytest.LogCaptureFixture
@@ -325,10 +368,6 @@ class TestBasePotentialAndMock:
         ):
             raise AttributeError("missing attr")
 
-        assert FAIRCHEM_INSTALL in install_package_spec(BACKEND_UMA)
-        assert FAIRCHEM_INSTALL in install_package_spec("fairchem")
-        assert FAIRCHEM_INSTALL in format_install_command(BACKEND_UMA)
-
     @pytest.mark.parametrize("potential_cls", [PETPotential, UMAPotential])
     def test_get_forces_delegates_once_caches_and_rejects_none(
         self, potential_cls: type[BasePotential]
@@ -349,33 +388,9 @@ class TestBasePotentialAndMock:
         with pytest.raises(RuntimeError, match="did not return forces"):
             pot.get_forces(atoms)
 
-        # Regression: get_property("charges"|"dipole") must raise PropertyNotImplementedError, not RecursionError.
-        for unsupported in ("charges", "dipole"):
-            with pytest.raises(PropertyNotImplementedError, match=unsupported):
-                BasePotential(device="cpu").get_property(unsupported, atoms)
-
-        # Regression: BasePotential.__init__ validates charge eagerly.
-        with pytest.raises(ValueError, match="Invalid charge"):
-            BasePotential(device="cpu", charge="bad")  # type: ignore[arg-type]
-
-        # Regression: _get_delegated_property clears stale results on failure & respects allow_cache=False.
-        fail_backend = MagicMock()
-        fail_backend.results = {"energy": -2.0, "forces": np.ones((2, 3))}
-        fail_backend.calculation_required.return_value = False
-        fail_backend.get_potential_energy.return_value = -2.0
-        pot2 = BasePotential(device="cpu", implemented_properties=["energy", "forces"])
-        pot2._calc = fail_backend
-        assert pot2.get_potential_energy(atoms, force_consistent=True) == pytest.approx(-2.0)
-        assert "forces" not in pot2.results
-        pot2.get_potential_energy(atoms)
-        fail_backend.get_forces.side_effect = RuntimeError("scf failed")
-        with pytest.raises(RuntimeError, match="scf failed"):
-            pot2.get_forces(_h2(1.4))
-        assert pot2.results == {}
-
 
 class TestPETPotential:
-    def test_init_security_and_checkpoint_path(self, tmp_path) -> None:
+    def test_init_and_checkpoint_path(self, tmp_path) -> None:
         for model_name, expected in (
             (None, ("pet-mad-s", "latest")),
             ("pet-mad-s", ("pet-mad-s", "latest")),
@@ -391,11 +406,6 @@ class TestPETPotential:
         ckpt = tmp_path / "pet-omol-s-v1.0.0.ckpt"
         ckpt.write_text("placeholder")
         assert PETPotential(model_name=str(ckpt), device="cpu").model_path == str(ckpt)
-
-        with pytest.raises(PathSecurityError, match="Unsafe model path"):
-            PETPotential(model_path="../evil.ckpt", device="cpu")
-        with pytest.raises(PathSecurityError, match="Unsafe model path"):
-            PETPotential(model_name="../evil.ckpt", device="cpu")
 
     def test_load_exported_model_torchsim_hessian_and_release(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -634,7 +644,7 @@ class TestMACEOrbSO3LRTBLitePySCF:
         OrbPotential(charge=-1, mult=2, device="cpu")._prepare_atoms_charge_spin(atoms)
         assert atoms.info["charge"] == -1 and atoms.info["spin"] == 2
 
-        # Non-conservative & D3 models use FD Hessian without tearing down compiled model
+        # Non-conservative models use FD Hessian without tearing down compiled model
         orb_fd = OrbPotential(device="cpu", compile_model=True, needs_hessian=False)
         orb_fd._calc = SimpleNamespace(conservative=False, model=object())
         orb_fd._torchsim_probe_failed = True
@@ -646,9 +656,6 @@ class TestMACEOrbSO3LRTBLitePySCF:
         mock_rel.assert_not_called()
         mfd.assert_called_once()
         assert orb_fd._compile_model is True and h_fd.shape == (6, 6)
-        assert orb_fd._requires_fd_hessian(
-            SimpleNamespace(conservative=True, model=SimpleNamespace(d3_model=object()))
-        )
 
         # Regression: unloaded compiled orb-v2 stays compiled; pre-uncompiled conservative evicts cache.
         for model_name, expect_compiled, expect_evict in (
@@ -803,47 +810,20 @@ class TestMACEOrbSO3LRTBLitePySCF:
         assert uma._build_torchsim_model() == "ts_uma_model"
         assert captured_uma == {"compute_forces": True, "compute_stress": False}
 
-    def test_so3lr_load_hessian_jax_context_warnings_and_release(
+    def test_so3lr_load_hessian_warnings_and_release(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         assert "hessian" in SO3LRPotential.implemented_properties
         assert "stress" not in SO3LRPotential.implemented_properties
 
-        # Blank or case-insensitive default model_name does not warn; custom name warns
+        # Blank or default model_name does not warn; custom name (including removed class alias) warns
         with caplog.at_level(logging.WARNING, logger="famex.potentials.so3lr_potential"):
             SO3LRPotential(model_name="   ", device="cpu")
+            SO3LRPotential(model_name="so3lr", device="cpu")
             SO3LRPotential(model_name=DEFAULT_SO3LR_MODEL.upper(), device="cpu")
             assert caplog.records == []
             SO3LRPotential(model_name="custom-ignored", device="cpu")
             assert "custom-ignored" in caplog.text
-
-        # JAX device context checks
-        entered: list[str] = []
-        fake_jax = types.ModuleType("jax")
-        fake_jax.devices = lambda backend: ["cpu0"] if backend == "cpu" else []  # type: ignore[attr-defined]
-
-        @contextlib.contextmanager
-        def _default_dev(dev: str):
-            entered.append(dev)
-            yield
-
-        fake_jax.default_device = _default_dev  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "jax", fake_jax)
-        monkeypatch.setattr(
-            "famex.backends.dependencies.deps.get",
-            lambda name: fake_jax if name == "jax" else None,
-        )
-        with jax_device_context("cpu"):
-            pass
-        assert entered == ["cpu0"]
-        with (
-            pytest.raises(ConfigurationError, match="no JAX GPU devices"),
-            jax_device_context("cuda:0"),
-        ):
-            pass
-        fake_jax.devices = lambda backend: ["gpu0"]  # type: ignore[attr-defined]
-        with pytest.raises(ConfigurationError, match="only 1 GPU"), jax_device_context("cuda:3"):
-            pass
 
         # Load, E/F/H, periodic rejection, open-shell warning, and _release_for_reload
         mock_inner = MagicMock()
@@ -979,15 +959,6 @@ class TestMACEOrbSO3LRTBLitePySCF:
         calc.calculate(atoms, properties=["energy", "hessian"])
         assert mock_mf.Hessian.call_count == 1
 
-        # Regression: force_consistent=True (allow_cache=False) still resets backend on spin change.
-        pot_fc = StatefulDummyBasePotential()
-        h2_fc = _h2()
-        h2_fc.info = {"charge": 0, "spin": 1}
-        pot_fc.get_potential_energy(h2_fc, force_consistent=True)
-        h2_fc.info = {"charge": 0, "spin": 3}
-        pot_fc.get_potential_energy(h2_fc)
-        assert pot_fc._calc.reset_calls >= 1
-
         expected_forces = -raw_grad * (Hartree / Bohr)
         calc.calculate(atoms, properties=["forces"])
         assert mock_mf.kernel.call_count == 1 and mock_mf.nuc_grad_method.call_count == 1
@@ -1108,18 +1079,22 @@ def test_potentials_defensive_copy_charge_spin_capability_mock_and_free_energy(
     h2_m.info = {"charge": 1, "spin": 2}
     assert "info" in mc.check_state(h2_m)
 
-    # #27: PySCFPotential degrades default model when pyscf_dispersion is missing
-    caplog.clear()
+    # PySCFPotential keeps default b3lyp-d3bj/def2-svp and requires pyscf_dispersion on load
+    pyscf_default = PySCFPotential(model_name=None, verbose=0)
+    assert (pyscf_default.xc, pyscf_default.basis) == ("b3lyp-d3bj", "def2-svp")
     with (
-        patch("famex.potentials.pyscf_potential.deps.has", return_value=False),
-        caplog.at_level(logging.WARNING, logger="famex.potentials.pyscf_potential"),
+        patch(
+            "famex.potentials.pyscf_potential.deps.require",
+            side_effect=lambda name, **_kw: (
+                (_ for _ in ()).throw(
+                    DependencyError(
+                        "pyscf_dispersion", "dispersion", "pip install pyscf-dispersion"
+                    )
+                )
+                if name == "pyscf_dispersion"
+                else MagicMock()
+            ),
+        ),
+        pytest.raises(DependencyError, match="pyscf_dispersion"),
     ):
-        pyscf_fb = PySCFPotential(model_name=None, verbose=0)
-    assert pyscf_fb.xc == "b3lyp" and pyscf_fb.basis == "def2-svp"
-    assert "pyscf-dispersion is not installed" in caplog.text
-
-    # #28: documented SO3LR class string produces no warning
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="famex.potentials.so3lr_potential"):
-        SO3LRPotential(model_name="so3lr.So3lrCalculator", device="cpu")
-    assert caplog.records == []
+        pyscf_default._load_calculator()

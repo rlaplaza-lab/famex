@@ -56,7 +56,6 @@ LOCAL_OPTIMIZATION_RUN_KEYS: frozenset[str] = frozenset(
 )
 
 NEB_OPTIMIZER_KEYS: frozenset[str] = frozenset(FIRE_DEFAULTS) | {
-    "Nmin",
     "record_history",
     "spring_constant_lower",
 }
@@ -82,75 +81,16 @@ IRC_RUN_KEYS: frozenset[str] = frozenset(
     }
 )
 
-DHS_RUN_KEYS: frozenset[str] = LOCAL_OPTIMIZATION_RUN_KEYS | {
-    "max_macro_steps",
-    "ts_refinement_steps",
-    "ts_refinement_fmax",
-}
-
-TS_INTERPOLATE_RUN_KEYS: frozenset[str] = LOCAL_OPTIMIZATION_RUN_KEYS | frozenset(
-    {
-        "ts_refinement_steps",
-        "ts_refinement_fmax",
-    }
-)
-
-CONFORMER_CONFIG_FIELDS: tuple[str, ...] = (
-    "n_conf",
-    "n_init",
-    "seed_method",
-    "search_mode",
-    "energy_window",
-    "rmsd_tol",
-    "energy_tol",
-    "coarse_fmax",
-    "coarse_steps",
-    "guard_steps",
-    "tight_fmax",
-    "tight_steps",
-    "max_tight",
-    "max_step",
-    "preserve_topology",
-    "preserve_stereo",
-    "include_polar_h",
-    "max_basin_rounds",
-    "stall_rounds",
-    "basin_batch_size",
-    "spin",
-    "seed",
-)
-
 GLOBAL_MINIMA_RUN_KEYS: frozenset[str] = frozenset(
     {
-        *CONFORMER_CONFIG_FIELDS,
         "embed_config",
         "record_history",
         "temperature",
-        "verbose",
     }
-)
-
-DOCK_CONFIG_FIELDS: tuple[str, ...] = (
-    "n_poses",
-    "n_refine",
-    "max_step",
-    "reactive_window_scale",
-    "k_reactive",
-    "clash_scale",
-    "k_clash",
-    "k_confine",
-    "confinement_padding",
-    "k_ref_tether",
-    "polish_unbiased",
-    "polish_steps",
-    "rmsd_tol",
-    "compute_interaction_energy",
-    "seed",
 )
 
 DOCK_MINIMA_RUN_KEYS: frozenset[str] = frozenset(
     {
-        *DOCK_CONFIG_FIELDS,
         "reactive_pairs",
         "relax_docked",
         "record_history",
@@ -200,9 +140,6 @@ def take_allowed_kwargs(
 
 
 __all__ = [
-    "CONFORMER_CONFIG_FIELDS",
-    "DHS_RUN_KEYS",
-    "DOCK_CONFIG_FIELDS",
     "DOCK_MINIMA_RUN_KEYS",
     "EXPLORER_INJECTED_DEFAULTS",
     "EXPLORER_INJECTED_KEYS",
@@ -214,7 +151,6 @@ __all__ = [
     "NEB_FILTER_KEYS",
     "NEB_OPTIMIZER_KEYS",
     "RECORD_HISTORY_UNSUPPORTED_STRATEGIES",
-    "TS_INTERPOLATE_RUN_KEYS",
     "pick_pass_through_kwargs",
     "reject_unknown_kwargs",
     "take_allowed_kwargs",

@@ -24,6 +24,7 @@ from famex.analysis.physics_constants import (
 )
 from famex.utils.hessian_ops import (
     LINEARITY_MOMENT_THRESHOLD_AMU_ANG2,
+    RELATIVE_INERTIA_TOL,
     is_linear_molecule,
     linearity_moment_tol,
     principal_moments_and_axes,
@@ -68,7 +69,7 @@ def rotational_temperatures_from_atoms(atoms: Atoms, linear: bool) -> np.ndarray
     require_non_empty_molecular_atoms(atoms, context="rotational_temperatures_from_atoms")
     masses = _require_valid_masses(atoms)
     if len(atoms) == 1:
-        return np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        return np.zeros(1 if linear else 3, dtype=np.float64)
 
     _, moments_amu_ang2, _ = principal_moments_and_axes(
         np.asarray(atoms.get_positions(), dtype=np.float64), masses
@@ -171,7 +172,8 @@ def calculate_rotational_entropy(
         if positive.size == 2:
             extra = (
                 " (only 2 axes exceeded the "
-                f"{LINEARITY_MOMENT_THRESHOLD_AMU_ANG2:g} amu·Å² / 1e-6·I_max inertia "
+                f"{LINEARITY_MOMENT_THRESHOLD_AMU_ANG2:g} amu·Å² / "
+                f"{RELATIVE_INERTIA_TOL:g}·I_max inertia "
                 "linearity tolerance; pass linear=True, or linear=None to "
                 "StatisticalThermodynamics, for linear/near-linear geometries)"
             )

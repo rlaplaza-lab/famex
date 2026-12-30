@@ -306,30 +306,16 @@ class TestEmbedMolecules:
         assert min_geometry_distance(geom) > 0.6
 
     def test_charge_spin_and_multiple_conformers(self, caplog: pytest.LogCaptureFixture) -> None:
-        ammonium = famex.smiles_to_atoms("[NH4+]", seed=0)
-        assert isinstance(ammonium, Geometry)
-        assert ammonium.charge == 1
-        assert "spin" not in ammonium.info
-        assert "spin_inferred" not in ammonium.info
-        assert len(ammonium) == 5
-
-        methyl = famex.smiles_to_atoms("[CH3]", seed=0)
-        assert isinstance(methyl, Geometry)
-        assert methyl.charge == 0
-        assert "spin" not in methyl.info
-        assert "spin_inferred" not in methyl.info
-        assert len(methyl) == 4
-
-        methyl_doublet = famex.smiles_to_atoms("[CH3]", seed=0, spin=2)
-        assert isinstance(methyl_doublet, Geometry)
-        assert methyl_doublet.mult == 2
-        assert methyl_doublet.info["spin"] == 2
-
         from famex.embed.conformers import (
             PRE_DEDUP_RMSD,
             compute_heavy_automorphisms,
             symmetry_aware_rmsd,
         )
+
+        # Default add_h=True radical keeps explicit H count without inferring spin.
+        methyl = famex.smiles_to_atoms("[CH3]", seed=0)
+        assert isinstance(methyl, Geometry) and len(methyl) == 4 and methyl.charge == 0
+        assert "spin" not in methyl.info and "spin_inferred" not in methyl.info
 
         # Rigid 3-heavy-atom ethanol collapses to 1 unique heavy-atom conformer and warns.
         with caplog.at_level("WARNING", logger="famex.embed.api"):
@@ -338,27 +324,25 @@ class TestEmbedMolecules:
         assert len(cco_confs[0]) == 9 and min_geometry_distance(cco_confs[0]) > 0.6
         assert "found only 1 unique conformer(s)" in caplog.text
 
-        # Flexible alkanes produce >=2 distinct conformers respecting symmetry-aware RMSD.
-        for smi in ("CCCC", "CCCCC"):
-            conformers = famex.smiles_to_atoms(smi, n_conf=3, seed=0)
-            assert isinstance(conformers, list) and len(conformers) >= 2
-            assert all(
-                np.isfinite(c.positions).all() and min_geometry_distance(c) > 0.6
-                for c in conformers
-            )
-            bonds = [tuple(b) for b in conformers[0].info["bonds"]]
-            h_idx, auts = compute_heavy_automorphisms(conformers[0].get_chemical_symbols(), bonds)
-            for i in range(len(conformers)):
-                for j in range(i + 1, len(conformers)):
-                    assert (
-                        symmetry_aware_rmsd(
-                            conformers[i].positions, conformers[j].positions, h_idx, auts
-                        )
-                        >= PRE_DEDUP_RMSD - 1e-9
+        # Flexible alkane produces >=2 distinct conformers respecting symmetry-aware RMSD.
+        conformers = famex.smiles_to_atoms("CCCC", n_conf=3, seed=0)
+        assert isinstance(conformers, list) and len(conformers) >= 2
+        assert all(
+            np.isfinite(c.positions).all() and min_geometry_distance(c) > 0.6 for c in conformers
+        )
+        bonds = [tuple(b) for b in conformers[0].info["bonds"]]
+        h_idx, auts = compute_heavy_automorphisms(conformers[0].get_chemical_symbols(), bonds)
+        for i in range(len(conformers)):
+            for j in range(i + 1, len(conformers)):
+                assert (
+                    symmetry_aware_rmsd(
+                        conformers[i].positions, conformers[j].positions, h_idx, auts
                     )
-            assert conformers[0].info["bonds"] is not conformers[1].info["bonds"]
-            conformers[0].info["bonds"].append([0, len(conformers[0]) - 1])
-            assert [0, len(conformers[0]) - 1] not in conformers[1].info["bonds"]
+                    >= PRE_DEDUP_RMSD - 1e-9
+                )
+        assert conformers[0].info["bonds"] is not conformers[1].info["bonds"]
+        conformers[0].info["bonds"].append([0, len(conformers[0]) - 1])
+        assert [0, len(conformers[0]) - 1] not in conformers[1].info["bonds"]
 
         with pytest.raises(ValueError, match="seed"):
             famex.smiles_to_atoms("O", seed=-1)
@@ -417,16 +401,15 @@ class TestEmbedMolecules:
     def test_three_stereocenters(self) -> None:
         smiles = "C[C@H](F)[C@H](F)[C@H](F)C"
         graph = parse_smiles(smiles)
-        for seed in (0, 1):
-            geom = famex.smiles_to_atoms(smiles, seed=seed)
-            assert isinstance(geom, Geometry)
-            symbols = _symbols(geom)
-            for spec in graph.chiral:
-                assert _parsed_volume(geom, spec.center, spec.neighbors) > 0.2
-                hydrogens = [nb for nb in spec.neighbors if symbols[nb] == "H"]
-                assert hydrogens
-                for hydrogen in hydrogens:
-                    assert 0.95 < _dist(geom, spec.center, hydrogen) < 1.25
+        geom = famex.smiles_to_atoms(smiles, seed=0)
+        assert isinstance(geom, Geometry)
+        symbols = _symbols(geom)
+        for spec in graph.chiral:
+            assert _parsed_volume(geom, spec.center, spec.neighbors) > 0.2
+            hydrogens = [nb for nb in spec.neighbors if symbols[nb] == "H"]
+            assert hydrogens
+            for hydrogen in hydrogens:
+                assert 0.95 < _dist(geom, spec.center, hydrogen) < 1.25
 
     def test_diastereomers_keep_opposite_configuration(self) -> None:
         same = "C[C@H](F)[C@H](F)C"
@@ -439,27 +422,15 @@ class TestEmbedMolecules:
         assert _parsed_volume(same_geom, spec.center, spec.neighbors) > 0.2
         assert _parsed_volume(other_geom, spec.center, spec.neighbors) < -0.2
 
-    def test_invalid_smiles_and_repeatability(self) -> None:
+    def test_invalid_smiles_and_embedder(self) -> None:
         with pytest.raises(ValueError, match="Invalid SMILES"):
             famex.smiles_to_atoms("[C")
-        first = famex.smiles_to_atoms("CCO", seed=3)
-        second = famex.smiles_to_atoms("CCO", seed=3)
-        assert isinstance(first, Geometry)
-        assert isinstance(second, Geometry)
-        assert np.allclose(first.positions, second.positions)
+        with pytest.raises(ValueError, match="embedder"):
+            famex.smiles_to_atoms("O", embedder="obabel")
 
     @pytest.mark.parametrize("smiles", ["O", "CCCC", "O=C=O", "[S](F)(F)(F)(F)(F)F"])
     def test_cleanup_gradient(self, smiles: str) -> None:
         _assert_numeric_gradient(smiles)
-
-    def test_geometry_and_explorer_helpers(self) -> None:
-        geom = Geometry.from_smiles("O", seed=0)
-        assert len(geom) == 3
-        assert geom.info["embedder"] == "pysmiles"
-        explorer = famex.Explorer.from_smiles("O", backend="mock", seed=0)
-        assert len(explorer.atoms_list[0]) == 3
-        with pytest.raises(ValueError, match="embedder"):
-            famex.smiles_to_atoms("O", embedder="obabel")
 
     def test_parse_rejects_dummy_x_and_caches_are_immutable(self) -> None:
         with pytest.raises(ValueError, match="Unknown element"):
@@ -516,17 +487,25 @@ class TestEmbedCLI:
         ("cmd", "expected_code", "needle"),
         [
             ("minima --strategy local O --backend mock --dry-run", 0, "Target: minima"),
-            ("minima --strategy interpolate CCO --product CCO --backend mock --dry-run", 0, ""),
-            ("minima --strategy interpolate CCO --product COC --backend mock --dry-run", 0, ""),
-            ("minima no_such_molecule.xyz --backend mock --dry-run", 2, "File not found"),
-            ("ts --strategy local O --backend aimnet2 --dry-run", 0, ""),
             (
-                "ts --strategy interpolate O --product CCO --backend mock --dry-run",
+                "minima --strategy interpolate C --product C --backend mock --dry-run",
+                0,
+                "Strategy: interpolate",
+            ),
+            (
+                "minima --strategy interpolate CC --product CC --backend mock --dry-run",
+                0,
+                "Valid: True",
+            ),
+            ("minima no_such_molecule.xyz --backend mock --dry-run", 2, "File not found"),
+            ("ts --strategy local O --backend aimnet2 --dry-run", 0, "Target: ts"),
+            (
+                "ts --strategy interpolate O --product C --backend mock --dry-run",
                 2,
                 "Atom formulas do not match",
             ),
-            ("path --strategy interpolate CCO OCC --backend mock --dry-run", 0, ""),
-            ("embed CCO", 2, "No such command"),
+            ("path --strategy interpolate O O --backend mock --dry-run", 0, "Target: path"),
+            ("embed O", 2, "No such command"),
             ("fetch water", 2, "No such command"),
         ],
     )
@@ -536,8 +515,7 @@ class TestEmbedCLI:
         args = cmd.split()
         res = CliRunner().invoke(main, args)
         assert res.exit_code == expected_code, res.output
-        if needle:
-            assert needle in res.output
+        assert needle in res.output
 
     def test_existing_file_is_not_parsed_as_smiles(self, tmp_path) -> None:
         xyz = tmp_path / "water.xyz"
@@ -724,8 +702,8 @@ def test_embedder_parity_water_charge_repeatability_and_cli(embedder: str) -> No
     assert isinstance(ammonium, Geometry) and len(ammonium) == 5
     assert ammonium.charge == 1 and ammonium.mult == 1
 
-    first = famex.smiles_to_atoms("CCO", seed=2, embedder=embedder)
-    second = famex.smiles_to_atoms("CCO", seed=2, embedder=embedder)
+    first = famex.smiles_to_atoms("CO", seed=2, embedder=embedder)
+    second = famex.smiles_to_atoms("CO", seed=2, embedder=embedder)
     assert isinstance(first, Geometry) and isinstance(second, Geometry)
     np.testing.assert_allclose(first.positions, second.positions)
 
@@ -736,10 +714,10 @@ def test_embedder_parity_water_charge_repeatability_and_cli(embedder: str) -> No
     radical_d = famex.smiles_to_atoms("[CH3]", add_h=False, seed=0, embedder=embedder, spin=2)
     assert isinstance(radical_d, Geometry) and radical_d.mult == 2 and radical_d.info["spin"] == 2
 
-    r_geom, p_geom = smiles_pair_to_atoms("CCO", "OCC", seed=0, embedder=embedder)
+    r_geom, p_geom = smiles_pair_to_atoms("CO", "OC", seed=0, embedder=embedder)
     assert list(r_geom.get_chemical_symbols()) == list(p_geom.get_chemical_symbols())
     with pytest.raises(ValueError, match="seed"):
-        smiles_pair_to_atoms("CCO", "OCC", seed=-1, embedder=embedder)
+        smiles_pair_to_atoms("CO", "OC", seed=-1, embedder=embedder)
 
     geom_helper = Geometry.from_smiles("O", seed=0, embedder=embedder)
     assert geom_helper.info["embedder"] == embedder

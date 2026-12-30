@@ -74,23 +74,19 @@ class TestGraphRestraintModel:
 
     def test_topology_preservation_handles_organic_extra_and_metal_bonds(self) -> None:
         h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
-        assert check_topology_preserved(h2, [(0, 1)]).preserved
+        assert check_topology_preserved(h2, [(0, 1)]) is True
 
         h2_broken = Atoms("H2", positions=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
-        res = check_topology_preserved(h2_broken, [(0, 1)])
-        assert not res.preserved
-        assert res.missing_bonds == ((0, 1),)
+        assert check_topology_preserved(h2_broken, [(0, 1)]) is False
 
-        extra_res = check_topology_preserved(h2, [])
-        assert not extra_res.preserved
-        assert extra_res.extra_bonds == ((0, 1),)
+        assert check_topology_preserved(h2, []) is False
 
         pt_cl = Atoms("PtCl", positions=[[0.0, 0.0, 0.0], [3.1, 0.0, 0.0]])
-        assert check_topology_preserved(pt_cl, [(0, 1)]).preserved
+        assert check_topology_preserved(pt_cl, [(0, 1)]) is True
 
         # Dummy atoms (Z=0) are skipped in topology checks; contradictory E/Z raises ValueError.
         dummy_pair = Atoms("XH", positions=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
-        assert check_topology_preserved(dummy_pair, [(0, 1)]).preserved
+        assert check_topology_preserved(dummy_pair, [(0, 1)]) is True
         with pytest.raises(ValueError, match="Contradictory E/Z"):
             expand_ez_lookup(
                 [
@@ -210,8 +206,7 @@ class TestMLIPDGFreeEmbedding:
         assert calc.batch_calls > 0
         graph = parse_smiles(smiles)
         if graph.chiral or graph.ez:
-            stereo_ok, c_bad, ez_bad = check_stereo_preserved(g.get_positions(), graph)
-            assert stereo_ok, f"stereo failed for {smiles}: c_bad={c_bad}, ez_bad={ez_bad}"
+            assert check_stereo_preserved(g.get_positions(), graph), f"stereo failed for {smiles}"
 
     def test_api_routing_config_validation_and_explorer_from_smiles_mlip(self) -> None:
         with pytest.raises(ValueError, match="init_mode"):
@@ -304,9 +299,7 @@ class TestMLIPDGFreeEmbedding:
             embed_with_mlip("[Ar]", calculator=failing_calc, n_conf=1, config=cfg)
 
         assert (
-            check_topology_preserved(
-                Atoms("Ar", positions=[[np.nan, 0.0, 0.0]]), expected_bonds=()
-            ).preserved
+            check_topology_preserved(Atoms("Ar", positions=[[np.nan, 0.0, 0.0]]), expected_bonds=())
             is False
         )
         with pytest.raises(ValueError, match="shape"):

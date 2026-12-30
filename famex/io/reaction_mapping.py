@@ -465,8 +465,8 @@ def _search_heavy_atom_mapping(
     classes: dict[tuple[str, int], list[int]],
     p_classes: dict[tuple[str, int], list[int]],
     frag_rmsd: Callable[[Sequence[int]], float],
-    incumbent: tuple[list[int] | None, int, int, float],
-) -> tuple[list[int] | None, int, int, float, bool]:
+    incumbent: tuple[list[int] | None, int, int, float | None],
+) -> tuple[list[int] | None, int, int, float | None, bool]:
     """Run branch-and-bound DFS over heavy-atom bijections."""
     best_heavy, best_score, best_hmatch, best_rmsd = incumbent
     r_order = _build_connected_heavy_order(heavy_r, classes, heavy_bonds)
@@ -500,20 +500,26 @@ def _search_heavy_atom_mapping(
     nodes = 0
     budget_exceeded = False
 
+    def _full_heavy_mapping(heavy_map: Sequence[int]) -> list[int]:
+        full = [-1] * n
+        for r_idx, p_idx in zip(heavy_r, heavy_map, strict=True):
+            full[r_idx] = p_idx
+        return full
+
     def _consider(score: int, hmatch: int) -> None:
         nonlocal best_heavy, best_score, best_hmatch, best_rmsd
         if score < best_score or (score == best_score and hmatch < best_hmatch):
             return
         heavy_map = [mapping[i] for i in heavy_r]
+        if best_heavy is None or score > best_score or hmatch > best_hmatch:
+            best_score, best_hmatch, best_rmsd, best_heavy = score, hmatch, None, heavy_map
+            return
+        if best_rmsd is None:
+            best_rmsd = frag_rmsd(_full_heavy_mapping(best_heavy))
         rmsd = frag_rmsd(mapping)
         rmsd_better, rmsd_tied = _rmsd_tie_break_better(rmsd, best_rmsd)
-        if (
-            score > best_score
-            or hmatch > best_hmatch
-            or rmsd_better
-            or (rmsd_tied and (best_heavy is None or tuple(heavy_map) < tuple(best_heavy)))
-        ):
-            best_score, best_hmatch, best_rmsd, best_heavy = score, hmatch, rmsd, heavy_map
+        if rmsd_better or (rmsd_tied and tuple(heavy_map) < tuple(best_heavy)):
+            best_rmsd, best_heavy = rmsd, heavy_map
 
     def _dfs(depth: int, cur_score: int, cur_hmatch: int) -> None:
         nonlocal nodes, budget_exceeded
@@ -604,14 +610,14 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     if r_symbols == p_symbols:
         identity_score = conserved_bonds(identity, r_bonds, p_bond_set)
         identity_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[i])
-        identity_rmsd = _frag_rmsd(identity)
     else:
-        identity_score, identity_hmatch, identity_rmsd = -1, -1, float("inf")
+        identity_score, identity_hmatch = -1, -1
 
     max_possible_heavy = min(len(heavy_bonds), len(heavy_p_bond_set))
 
     best_heavy: list[int] | None = None
-    best_score, best_hmatch, best_rmsd = -1, -1, float("inf")
+    best_score, best_hmatch = -1, -1
+    best_rmsd: float | None = None
     budget_msg = (
         "Atom mapping search exceeded its budget; add OpenSMILES atom-map "
         "numbers like [C:1] to disambiguate the correspondence"
@@ -667,10 +673,9 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
     if any(m < 0 for m in mapping):
         raise ValueError("Could not finish hydrogen assignment in the atom map")
 
-    complete_score = conserved_bonds(mapping, r_bonds, p_bond_set)
-    complete_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[mapping[i]])
-    complete_rmsd = _frag_rmsd(mapping)
     if identity_score >= 0:
+        complete_score = conserved_bonds(mapping, r_bonds, p_bond_set)
+        complete_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[mapping[i]])
         if identity_score > complete_score or (
             identity_score == complete_score and identity_hmatch > complete_hmatch
         ):
@@ -678,7 +683,7 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
         if (
             identity_score == complete_score
             and identity_hmatch == complete_hmatch
-            and _rmsd_not_worse(identity_rmsd, complete_rmsd)
+            and _rmsd_not_worse(_frag_rmsd(identity), _frag_rmsd(mapping))
             and _rmsd_not_worse(
                 subfragment_rmsd(
                     identity, r_bonds, p_bonds, r_pos, p_pos, product_bond_set=p_bond_set

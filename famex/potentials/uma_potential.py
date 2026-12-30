@@ -121,7 +121,6 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         self.predictor: Any = None
         self._fairchem_calc: Any = None
         self._d3_only_calc: Any = None
-        self._results_hessian_symmetrized: bool | None = None
         self.needs_hessian = needs_hessian
         self._hessian_capable = False
         self.task_name = normalize_uma_task_name(task_name)
@@ -133,15 +132,8 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         self._hessian_capable = False
         super()._release_for_reload()
 
-    def _reset_backend_calculators(self) -> None:
-        self._results_hessian_symmetrized = None
-        super()._reset_backend_calculators()
-
-    def _cuda_device_context(self) -> contextlib.AbstractContextManager[Any]:
+    def _batch_device_context(self) -> contextlib.AbstractContextManager[Any]:
         return torch_cuda_device_context(str(self.device))
-
-    def _batch_device_context(self) -> Any:
-        return self._cuda_device_context()
 
     def _sanitize_batch_atoms(self, atoms_list: Sequence[Atoms]) -> list[Atoms]:
         return [
@@ -218,7 +210,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             return fairchem_calc
         dftd3_cls = deps.require("fairchem_dftd3_calculator", purpose="UMA DFT-D3 dispersion")
         device_param = "cuda" if is_cuda_device(self.device) else "cpu"
-        with self._cuda_device_context():
+        with self._batch_device_context():
             return dftd3_cls(fairchem_calc, functional=self.dftd3_functional, device=device_param)
 
     def _d3_dispersion_hessian(self, target: Atoms) -> np.ndarray | None:
@@ -230,7 +222,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         clean = _atoms_for_fairchem(target, copy_constraints=False)
 
         def _run_d3_fd() -> np.ndarray:
-            with self._cuda_device_context():
+            with self._batch_device_context():
                 return np.asarray(
                     HessianCalculator(
                         clean,
@@ -262,7 +254,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             model_name = self.model_name or DEFAULT_UMA_MODEL
             device_param = "cuda" if is_cuda_device(self.device) else "cpu"
             settings = self._inference_settings_for_load(hessian_capable=self.needs_hessian)
-            with self._cuda_device_context():
+            with self._batch_device_context():
                 try:
                     self.predictor = pretrained_mlip.get_predict_unit(
                         model_name, inference_settings=settings, device=device_param
@@ -306,7 +298,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                 torch.float64,
             ):
                 model_dtype = first_param.dtype
-        with self._cuda_device_context():
+        with self._batch_device_context():
             return FairChemModel(
                 model=self.predictor,
                 device=torch.device(self.device),
@@ -331,34 +323,34 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                 return fn()
             raise
 
-    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
-        charge, mult = self._prepare_atoms_charge_spin(target)
+    def _prepare_evaluation_atoms(
+        self,
+        target: Atoms,
+        *,
+        charge_mult: tuple[int, int] | None = None,
+    ) -> Atoms:
+        charge, mult = (
+            charge_mult if charge_mult is not None else self._prepare_atoms_charge_spin(target)
+        )
         return _atoms_for_fairchem(target, charge_override=charge, spin_override=mult)
 
-    def _clear_results_cache(self) -> None:
-        super()._clear_results_cache()
-        self._results_hessian_symmetrized = None
-
     def _invoke_backend_call(self, fn: Callable[[], Any]) -> Any:
-        with self._cuda_device_context():
+        with self._batch_device_context():
             return self._run_with_dtype_fallback(fn)
 
-    def get_hessian(self, atoms: Atoms | None = None, symmetrize: bool = True) -> np.ndarray:
+    def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return the Hessian (3N x 3N) in eV/Å², including D3 dispersion when enabled."""
-        target, cached, _ = self._prepare_hessian_request(atoms)
+        target, cached, charge_mult = self._prepare_hessian_request(atoms)
         if cached is not None:
-            if self._results_hessian_symmetrized == symmetrize:
-                return cached
-            if symmetrize and self._results_hessian_symmetrized is False:
-                return self._finalize_hessian(cached, symmetrize=True)
+            return cached
 
         analytical_succeeded = False
 
         def _compute_uma_hessian() -> np.ndarray:
             nonlocal analytical_succeeded
-            with self._cuda_device_context():
+            with self._batch_device_context():
                 self._ensure_hessian_capable()
-                hessian_np = self._hessian_via_fairchem_task()
+                hessian_np = self._hessian_via_fairchem_task(charge_mult=charge_mult)
             analytical_succeeded = True
             return hessian_np
 
@@ -376,10 +368,10 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                     f"DFT-D3 dispersion Hessian invalid for functional {self.dftd3_functional!r}"
                 )
             hessian = hessian_sq + d3_hess
-        return self._finalize_hessian(hessian, symmetrize=symmetrize)
+        return self._finalize_hessian(hessian)
 
-    def _finalize_hessian(self, hessian_np: np.ndarray, *, symmetrize: bool = True) -> np.ndarray:
-        if symmetrize and self.atoms is not None:
+    def _finalize_hessian(self, hessian_np: np.ndarray) -> np.ndarray:
+        if self.atoms is not None:
             hessian_np = coerce_square_hessian_shape(
                 np.asarray(hessian_np, dtype=np.float64), len(self.atoms)
             )
@@ -390,17 +382,17 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                     "Symmetrization will be applied.",
                     asym,
                 )
-        finalized = super()._finalize_hessian(hessian_np, symmetrize=symmetrize)
-        self._results_hessian_symmetrized = symmetrize
-        return finalized
+        return super()._finalize_hessian(hessian_np)
 
-    def _hessian_via_fairchem_task(self) -> np.ndarray:
+    def _hessian_via_fairchem_task(
+        self, *, charge_mult: tuple[int, int] | None = None
+    ) -> np.ndarray:
         self._require_calc()
         calc = self._fairchem_calc
         if calc is None:
             raise RuntimeError("FairChem calculator is not loaded; cannot compute Hessian")
         target = self._require_atoms()
-        charge, mult = self._resolve_charge_mult(target)
+        charge, mult = charge_mult if charge_mult is not None else self._resolve_charge_mult(target)
         fairchem_atoms = _atoms_for_fairchem(target, charge_override=charge, spin_override=mult)
         self._run_with_dtype_fallback(
             lambda: calc.calculate(fairchem_atoms, ["energy", "forces", "hessian"], all_changes)
@@ -409,5 +401,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             raise RuntimeError("FairChem calculator did not return a Hessian")
         hessian = np.asarray(calc.results["hessian"], dtype=np.float64)
         if self.dftd3_functional is None:
-            self._record_requested_results(target, calc.results, ("energy", "forces"))
+            self._record_requested_results(
+                target, calc.results, ("energy", "forces"), charge_mult=(charge, mult)
+            )
         return hessian

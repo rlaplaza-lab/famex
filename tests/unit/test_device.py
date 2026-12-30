@@ -263,3 +263,34 @@ class TestDeviceUtilities:
             dev_mod.validate_cuda_device("cuda:2", backend="so3lr")
         assert dev_mod.validate_cuda_device("cuda:0", backend="so3lr") == "cuda:0"
         assert get_optimal_device(None, backend="so3lr") == "cuda"
+
+        # jax_device_context enters default_device on CPU and rejects missing/out-of-range GPU
+        jax_entered: list[str] = []
+        fake_jax_ctx = types.ModuleType("jax")
+        fake_jax_ctx.devices = lambda backend: ["cpu0"] if backend == "cpu" else []  # type: ignore[attr-defined]
+
+        @contextlib.contextmanager
+        def _jax_default_dev(dev: str):
+            jax_entered.append(dev)
+            yield
+
+        fake_jax_ctx.default_device = _jax_default_dev  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "jax", fake_jax_ctx)
+        monkeypatch.setattr(
+            "famex.backends.dependencies.deps.get",
+            lambda name: fake_jax_ctx if name == "jax" else None,
+        )
+        with dev_mod.jax_device_context("cpu"):
+            pass
+        assert jax_entered == ["cpu0"]
+        with (
+            pytest.raises(ConfigurationError, match="no JAX GPU devices"),
+            dev_mod.jax_device_context("cuda:0"),
+        ):
+            pass
+        fake_jax_ctx.devices = lambda backend: ["gpu0"]  # type: ignore[attr-defined]
+        with (
+            pytest.raises(ConfigurationError, match="only 1 GPU"),
+            dev_mod.jax_device_context("cuda:3"),
+        ):
+            pass

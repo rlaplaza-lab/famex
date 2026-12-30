@@ -16,13 +16,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
-from famex.backends.constants import (
-    BACKEND_AIMNET2,
-    BACKEND_MACE,
-    BACKEND_ORB,
-    BACKEND_PET,
-    BACKEND_UMA,
-)
+from famex.backends.constants import BACKEND_SPECS
 from famex.utils.logging import VERBOSE_DEBUG_LEVEL
 
 if TYPE_CHECKING:
@@ -81,7 +75,7 @@ _MODULE_WARNING_SPECS: tuple[tuple[type[Warning], str], ...] = (
     (FutureWarning, r"transformers(\.|$)"),
 )
 _PYTORCH_CHECKPOINT_BACKENDS = frozenset(
-    {BACKEND_UMA, BACKEND_MACE, BACKEND_ORB, BACKEND_PET, BACKEND_AIMNET2}
+    spec.name for spec in BACKEND_SPECS if "torch" in spec.requirements
 )
 
 
@@ -457,28 +451,16 @@ def suppress_ml_warnings() -> Generator[None, None, None]:
 @contextlib.contextmanager
 def quiet_backend_loading(
     backend: str,
-    model_name: str | None = None,
-    model_path: str | None = None,
-    device: str | None = None,
-    show_model_info: bool = True,
+    *,
     verbose: int = 1,
 ) -> Generator[None, None, None]:
-    """Context manager for quiet backend loading with optional model info display."""
-    from famex.utils.logging import (
-        enter_quiet_context,
-        exit_quiet_context,
-        is_in_quiet_context,
-        print_model_info,
-    )
+    """Context manager for quiet backend loading."""
+    from famex.utils.logging import enter_quiet_context, exit_quiet_context
 
-    was_already_in_context = is_in_quiet_context()
     enter_quiet_context()
     needs_torch_safe_globals = backend.strip().lower() in _PYTORCH_CHECKPOINT_BACKENDS
 
     try:
-        if show_model_info and not was_already_in_context:
-            print_model_info(backend, model_name, model_path, device, verbose=verbose)
-
         if verbose >= _ML_NOISE_VERBOSITY_THRESHOLD:
             if needs_torch_safe_globals:
                 _allow_torch_legacy_checkpoint_globals()

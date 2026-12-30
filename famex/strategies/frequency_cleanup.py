@@ -17,38 +17,42 @@ from famex.analysis.symmetry import (
     unwrap_symmetry_calculator,
 )
 from famex.analysis.utils import embed_sub_hessian, has_calculator_property
-from famex.constraints import apply_holonomic_force_constraints
+from famex.constraints import (
+    apply_holonomic_force_constraints,
+    free_atom_indices,
+    has_nonlinear_holonomic_constraints,
+)
 from famex.optimizers.constants import (
     DEFAULT_CLEANUP_MAX_ATTEMPTS,
     DEFAULT_STRATEGY_STEPS,
-    ZERO_NORM_TOL,
+    canonicalize_optimizer_name,
     max_atomic_force,
 )
 from famex.strategies.helpers import (
     StationaryPointTarget,
-    StrategyUtils,
     attach_step_recorder,
+    get_convergence_status,
     get_local_optimizer_class,
+    get_step_count,
     optimizer_context,
     resolve_and_validate_minima_optimizer,
-    resolve_local_optimizer_name,
     run_frequency_analysis_for_atoms,
     supports_initial_hessian,
     validate_ts_optimization_setup,
 )
+from famex.utils.hessian_ops import mode_atom_indices
 from famex.utils.logging import get_famex_logger
-from famex.utils.normal_mode_atoms import free_atom_indices, mode_atom_indices
-from famex.utils.validation import require_positive_int
+from famex.utils.validation import ZERO_NORM_TOL, require_positive_int
 
 __all__ = [
     "default_cleanup_optimizer_name",
     "relevant_imaginary_count",
     "run_frequency_cleanup",
     "stationary_point_is_clean",
-    "target_imaginary_count",
 ]
 
 logger = get_famex_logger(__name__)
+_CLEANUP_RNG_SEED = 0
 _BASE_PERTURBATION_AMPLITUDE = 0.1
 _MAX_PERTURBATION_AMPLITUDE = 0.5
 
@@ -78,36 +82,32 @@ def _attach_initial_hessian_kwarg(
 def default_cleanup_optimizer_name(
     target: StationaryPointTarget, *, atoms: Atoms | None = None
 ) -> str:
-    if atoms is not None:
-        from famex.constraints import has_nonlinear_holonomic_constraints
-
-        if has_nonlinear_holonomic_constraints(atoms):
-            return "sella"
+    if atoms is not None and has_nonlinear_holonomic_constraints(atoms):
+        return "sella"
     return "rfo" if target == "ts" else "trust-krylov"
 
 
-def _ts_moderate_negative_count(frequency_result: dict[str, Any]) -> int:
+def _ts_analysis_dict(frequency_result: dict[str, Any]) -> dict[str, Any]:
     ts_analysis = frequency_result.get("ts_analysis")
-    if isinstance(ts_analysis, dict) and "n_moderate_negative_frequencies" in ts_analysis:
-        return int(ts_analysis["n_moderate_negative_frequencies"])
-    return int(frequency_result.get("n_moderate_negative_frequencies", 0))
+    return ts_analysis if isinstance(ts_analysis, dict) else {}
+
+
+def _ts_moderate_negative_count(frequency_result: dict[str, Any]) -> int:
+    return int(_ts_analysis_dict(frequency_result).get("n_moderate_negative_frequencies", 0))
 
 
 def relevant_imaginary_count(
     frequency_result: dict[str, Any], target: StationaryPointTarget
 ) -> int:
     if target == "minima":
-        return int(
-            (frequency_result.get("minima_analysis") or {}).get(
-                "n_significant_imaginary_frequencies", 0
-            )
-        )
-    ts_analysis = frequency_result.get("ts_analysis")
-    if isinstance(ts_analysis, dict) and "n_imaginary_frequencies" in ts_analysis:
-        n_imag = int(ts_analysis["n_imaginary_frequencies"])
-    else:
-        n_imag = int(frequency_result.get("n_imaginary_frequencies", 0))
-    return n_imag + _ts_moderate_negative_count(frequency_result)
+        minima_analysis = frequency_result.get("minima_analysis")
+        if not isinstance(minima_analysis, dict):
+            return 0
+        return int(minima_analysis.get("n_significant_imaginary_frequencies", 0))
+    ts_analysis = _ts_analysis_dict(frequency_result)
+    return int(ts_analysis.get("n_imaginary_frequencies", 0)) + int(
+        ts_analysis.get("n_moderate_negative_frequencies", 0)
+    )
 
 
 def stationary_point_is_clean(
@@ -138,15 +138,16 @@ def _resolve_cleanup_settings(
         return default
 
     default_opt = default_cleanup_optimizer_name(target, atoms=atoms)
+    raw_opt = _get("cleanup_frequency_optimizer")
     cleanup_opt = (
         resolve_and_validate_minima_optimizer(
-            _get("cleanup_frequency_optimizer"),
+            raw_opt,
             context="minima frequency cleanup",
             default=default_opt,
         )
         if target == "minima"
-        else resolve_local_optimizer_name(
-            _get("cleanup_frequency_optimizer"),
+        else canonicalize_optimizer_name(
+            None if raw_opt is None else str(raw_opt),
             target=target,
             default=default_opt,
         )
@@ -164,12 +165,6 @@ def _resolve_cleanup_settings(
     )
 
 
-def _project_constrained_vector(atoms: Atoms, vec: np.ndarray) -> None:
-    """Zero holonomic and linear-frozen components of ``vec`` in-place."""
-    if atoms.constraints:
-        apply_holonomic_force_constraints(atoms, vec)
-
-
 def _apply_normalized_displacement(
     atoms: Atoms, raw_direction: np.ndarray, amplitude: float
 ) -> bool:
@@ -179,7 +174,8 @@ def _apply_normalized_displacement(
         raise ValueError(
             f"Displacement shape {disp.shape} does not match atomic positions {atoms.positions.shape}"
         )
-    _project_constrained_vector(atoms, disp)
+    if atoms.constraints:
+        apply_holonomic_force_constraints(atoms, disp)
     norm = float(np.linalg.norm(disp))
     if norm < ZERO_NORM_TOL:
         return False
@@ -200,7 +196,9 @@ def _select_modes_to_follow(frequencies: np.ndarray, target: StationaryPointTarg
         # Single shallow moderate-negative mode (-50..-10 cm^-1): follow it toward a clean saddle.
         return neg_idx
     if len(neg_idx) == 0:
-        real_idx = np.where(frequencies > IMAGINARY_MODE_THRESHOLD_CM)[0]
+        real_idx = np.where(frequencies > abs(SMALL_NEGATIVE_FREQ_CUTOFF_CM))[0]
+        if not real_idx.size:
+            real_idx = np.where(frequencies > 0.0)[0]
         return [int(real_idx[int(frequencies[real_idx].argmin())])] if real_idx.size else []
     return []
 
@@ -240,8 +238,7 @@ def _perturb_along_modes(
         if norm < ZERO_NORM_TOL:
             continue
         unit_mode = (1.0 if rng.random() < 0.5 else -1.0) * (mode_vec / norm)
-        for local_i, atom_i in enumerate(atom_indices):
-            displacement[atom_i] += unit_mode[local_i]
+        displacement[atom_indices] += unit_mode
 
     return _apply_normalized_displacement(atoms, displacement, amplitude)
 
@@ -294,7 +291,8 @@ def run_frequency_cleanup(
     already_force_converged = False
     if has_calc:
         init_forces = np.asarray(atoms.get_forces(), dtype=float).copy()
-        _project_constrained_vector(atoms, init_forces)
+        if atoms.constraints:
+            apply_holonomic_force_constraints(atoms, init_forces)
         already_force_converged = max_atomic_force(init_forces) < fmax
 
     direct_freq_only = (
@@ -316,7 +314,7 @@ def run_frequency_cleanup(
     )
     total_cleanup_steps = 0
     attempts: list[dict[str, Any]] = []
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(_CLEANUP_RNG_SEED)
 
     def _summary(
         skipped: bool, final_imag: int, is_clean: bool, converged: bool | None
@@ -406,8 +404,8 @@ def run_frequency_cleanup(
         with optimizer_context(opt):
             opt.run(fmax=fmax, steps=cleanup_steps)
 
-        steps_taken = StrategyUtils.get_step_count(opt) or 0
-        attempt_converged = StrategyUtils.get_convergence_status(opt)
+        steps_taken = get_step_count(opt) or 0
+        attempt_converged = get_convergence_status(opt)
         current_converged = attempt_converged
         total_cleanup_steps += steps_taken
         if profiler is not None and steps_taken:

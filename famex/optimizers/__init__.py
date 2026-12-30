@@ -14,9 +14,7 @@ if TYPE_CHECKING:
         VerboseOptimizerWrapper,
         VerboseSella,
         VerboseSellaAnalytical,
-        make_analytical_hessian_function,
     )
-    from famex.optimizers.constants import is_sella_analytical_optimizer, is_sella_optimizer
     from famex.optimizers.hessian_optimizer_base import (
         HessianOptimizerBase,
         NewtonCG,
@@ -35,15 +33,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "VerboseFIRE": ("famex.optimizers.ase_wrappers", "VerboseFIRE"),
     "VerboseSella": ("famex.optimizers.ase_wrappers", "VerboseSella"),
     "VerboseSellaAnalytical": ("famex.optimizers.ase_wrappers", "VerboseSellaAnalytical"),
-    "is_sella_analytical_optimizer": (
-        "famex.optimizers.constants",
-        "is_sella_analytical_optimizer",
-    ),
-    "is_sella_optimizer": ("famex.optimizers.constants", "is_sella_optimizer"),
-    "make_analytical_hessian_function": (
-        "famex.optimizers.ase_wrappers",
-        "make_analytical_hessian_function",
-    ),
     "HessianOptimizerBase": ("famex.optimizers.hessian_optimizer_base", "HessianOptimizerBase"),
     "RFOTransitionState": ("famex.optimizers.hessian_optimizer_base", "RFOTransitionState"),
     "TrustKrylov": ("famex.optimizers.hessian_optimizer_base", "TrustKrylov"),
@@ -67,9 +56,6 @@ __all__ = [
     "VerboseOptimizerWrapper",
     "VerboseSella",
     "VerboseSellaAnalytical",
-    "is_sella_analytical_optimizer",
-    "is_sella_optimizer",
-    "make_analytical_hessian_function",
 ]
 
 

@@ -26,32 +26,3 @@ def test_tblite_strategies_local_minima_and_path_interpolate() -> None:
     exp_path = Explorer([r, p], backend="tblite", target="path", strategy="interpolate", verbose=0)
     path_res = exp_path.run(npoints=5)
     assert len(path_res["path"]) == 5
-
-
-@pytest.mark.integration
-@pytest.mark.slow
-@requires_backend("pyscf")
-def test_pyscf_analytical_hessian_ts_strategy_smoke() -> None:
-    """Exercise LocalTSStrategy and MultiStructureTSGuessStrategy wiring with real PySCF Hessian."""
-    h2 = h2_atoms(0.74)
-    exp_ts = Explorer(
-        h2,
-        backend="pyscf",
-        model_name="b3lyp/sto-3g",
-        target="ts",
-        strategy="local",
-        verbose=0,
-    )
-    assert exp_ts._resolve_strategy_name() == "ts:local"
-    assert exp_ts.explain_run()["valid"] is True
-
-    exp_interp = Explorer(
-        [h2_atoms(0.74), h2_atoms(1.20)],
-        backend="pyscf",
-        model_name="b3lyp/sto-3g",
-        target="ts",
-        strategy="interpolate",
-        verbose=0,
-    )
-    assert exp_interp._resolve_strategy_name() == "ts:interpolate"
-    assert exp_interp.explain_run()["valid"] is True

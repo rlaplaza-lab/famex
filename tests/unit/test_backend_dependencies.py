@@ -14,8 +14,8 @@ from famex.backends.constants import (
     BACKEND_FULL_INSTALL_COMMANDS,
     BACKEND_PET,
     BACKEND_SO3LR,
+    BACKEND_UMA,
     format_install_command,
-    install_package_spec,
 )
 from famex.backends.dependencies import PACKAGE_NAME_MAP, DependencyManager
 from famex.core.exceptions import DependencyError
@@ -31,12 +31,12 @@ class TestDependencyManager:
         assert PACKAGE_NAME_MAP["pyscf_dispersion"] == "pyscf.dispersion.dftd3"
         assert PACKAGE_NAME_MAP["fairchem"] == "fairchem.core"
         assert PACKAGE_NAME_MAP["orb"] == "orb_models.forcefield.inference.calculator"
-        assert PACKAGE_NAME_MAP["torch_sim"] == "torch_sim"
-        assert PACKAGE_NAME_MAP["torch-sim"] == "torch_sim"
         assert format_install_command("torch_sim") == "pip install torch-sim-atomistic"
-        assert install_package_spec(BACKEND_PET) == "upet"
-        assert install_package_spec("upet") == "upet"
-        assert install_package_spec("unknown_package") == "unknown_package"
+        assert format_install_command(BACKEND_PET) == "pip install famex[pet]"
+        assert format_install_command("upet") == "pip install famex[pet]"
+        assert format_install_command(BACKEND_UMA) == "pip install famex[uma]"
+        assert format_install_command("fairchem") == "pip install famex[uma]"
+        assert format_install_command("unknown_package") == "pip install unknown_package"
         assert format_install_command("SO3LR") == BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR]
 
     def test_has_get_require_and_case_insensitivity(self, manager: DependencyManager) -> None:
@@ -51,8 +51,8 @@ class TestDependencyManager:
 
         manager._cache.clear()
         with patch("importlib.import_module", return_value=mod) as mock_import:
-            assert manager.get("TORCH") is mod
-        mock_import.assert_called_once_with("torch")
+            assert manager.get("FAIRCHEM") is mod
+        mock_import.assert_called_once_with("fairchem.core")
 
     def test_missing_package_sentinel_and_require_errors(self, manager: DependencyManager) -> None:
         missing = "nonexistent_package_xyz123"
@@ -103,6 +103,7 @@ class TestDependencyManager:
         ]
 
         manager._availability_cache["fairchem.core"] = True
+        manager._availability_cache["fairchem.core.units.mlip_unit.api.inference"] = True
         for alias in (
             "fairchem_pretrained_mlip",
             "fairchem_calculator",
@@ -150,4 +151,4 @@ class TestDependencyManager:
         assert "_famex_ns_pkg" not in sys.modules
         assert "_famex_ns_pkg.sub" not in sys.modules
         assert format_install_command(" so3lr ") == BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR]
-        assert install_package_spec(" upet ") == "upet"
+        assert format_install_command(" upet ") == "pip install famex[pet]"

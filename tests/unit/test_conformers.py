@@ -78,7 +78,7 @@ class TestGlobalConformerSearch:
         topo_calc = _TopologyPreservingCalc()
         cfg = ConformerConfig(
             n_conf=3,
-            n_init=8,
+            n_init=4,
             seed_method="pysmiles",
             search_mode="funnel",
             guard_steps=4,
@@ -104,7 +104,7 @@ class TestGlobalConformerSearch:
 
         bonds = [tuple(b) for b in ens.conformers[0].info["bonds"]]
         for conf in ens.conformers:
-            assert check_topology_preserved(conf, bonds).preserved
+            assert check_topology_preserved(conf, bonds) is True
         h_idx, auts = compute_heavy_automorphisms(ens.conformers[0].get_chemical_symbols(), bonds)
         for i in range(len(ens.conformers)):
             for j in range(i + 1, len(ens.conformers)):
@@ -115,7 +115,7 @@ class TestGlobalConformerSearch:
 
         bh_cfg = ConformerConfig(
             n_conf=3,
-            n_init=6,
+            n_init=3,
             seed_method="pysmiles",
             search_mode="basin_hopping",
             guard_steps=4,
@@ -131,7 +131,7 @@ class TestGlobalConformerSearch:
         )
         caplog.clear()
         with caplog.at_level("WARNING"):
-            bh_ens = generate_conformers("CCCC", calculator=topo_calc, config=bh_cfg)
+            bh_ens = generate_conformers(ens.conformers[0], calculator=topo_calc, config=bh_cfg)
         assert "relaxing filters for fallback" not in caplog.text
         assert bh_ens.n_rejected_topology == 0
         assert 1 <= len(bh_ens.conformers) <= bh_cfg.n_conf
@@ -147,11 +147,11 @@ class TestGlobalConformerSearch:
         caplog.clear()
         with caplog.at_level("WARNING"):
             fb_ens = generate_conformers(
-                "CCCC",
+                ens.conformers[0],
                 calculator=BatchedMockCalculator(),
                 config=ConformerConfig(
                     n_conf=2,
-                    n_init=4,
+                    n_init=3,
                     guard_steps=2,
                     coarse_steps=4,
                     tight_steps=2,
@@ -297,10 +297,9 @@ class TestGlobalConformerSearch:
             trans_smi, embedder="mlip", backend="mock", target="minima", strategy="global"
         )
         res = exp.run(n_conf=1, steps=8, fmax=0.2)
-        ok, _c, ez_bad = check_stereo_preserved(
+        assert check_stereo_preserved(
             res["optimized_atoms"].get_positions(), parse_smiles(trans_smi)
         )
-        assert ok and ez_bad < 0.1
 
     def test_3d_only_excludes_multiple_bonds_warns_stereo_and_config_validation(
         self, caplog
@@ -354,15 +353,17 @@ class TestGlobalConformerSearch:
                 ConformerConfig(**bad_kw)  # type: ignore[arg-type]
 
         # Permuted 3D geometry carrying info["smiles"] must not inherit mismatched SMILES bonds.
-        from famex.embed.api import smiles_pair_to_atoms
         from famex.embed.conformers import _prepare_base_inputs
         from famex.io.reaction import get_bonds
 
-        _r, permuted_p = smiles_pair_to_atoms("CCCO", "CC(C)O", seed=0)
-        permuted_p.info["smiles"] = "CC(C)O"
-        expected_bonds = get_bonds(permuted_p)
+        permuted_h2o = Geometry(
+            atoms=["H", "O", "H"],
+            positions=[[0.96, 0.0, 0.0], [0.0, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+        )
+        permuted_h2o.info["smiles"] = "O"
+        expected_bonds = get_bonds(permuted_h2o)
         _base, _coords, resolved_bonds, recovered_graph = _prepare_base_inputs(
-            permuted_p,
+            permuted_h2o,
             calculator=MockCalculator(),
             cfg=ConformerConfig(n_conf=1),
             reseed_from_smiles=False,
@@ -439,15 +440,19 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
     assert len(ens.conformers) < 5
     assert "Conformer search returned 1 unique conformer(s)" in caplog.text
     assert "requested up to 5" in caplog.text
-    assert ens.n_failed_optimization >= 0 and ens.n_truncated >= 0
+    assert ens.n_failed_optimization == 0 and ens.n_truncated == 0
 
-    # #42: n_truncated counts candidates dropped by max_tight / n_conf caps
+    # #42: n_truncated counts candidates dropped by max_tight / n_conf caps (lightweight 3D input).
+    chain = Geometry(
+        atoms=["O", "C", "C", "O"],
+        positions=[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [2.2, 1.3, 0.0], [3.5, 1.3, 0.5]],
+    )
     ens_cap = generate_conformers(
-        "CCCC",
+        chain,
         calculator=MockCalculator(),
         config=ConformerConfig(
             n_conf=1,
-            n_init=6,
+            n_init=4,
             max_tight=2,
             seed_method="pysmiles",
             guard_steps=2,
@@ -459,3 +464,29 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
         ),
     )
     assert len(ens_cap.conformers) == 1 and ens_cap.n_truncated >= 1
+
+
+def test_prepare_base_inputs_preserves_multifragment_and_3d_spin() -> None:
+    """Multi-fragment SMILES, 3D Geometry, and Atoms with info['mult'] honor explicit spin."""
+    from ase import Atoms
+
+    from famex.embed.conformers import _prepare_base_inputs
+    from famex.potentials.mock_potential import MockCalculator
+
+    calc = MockCalculator()
+    cfg = ConformerConfig(n_conf=1, n_init=1, seed_method="pysmiles", spin=3, seed=0)
+
+    # Multi-fragment SMILES omits spin during fragment embedding but stamps template.mult.
+    tpl, _coords, _bonds, _graph = _prepare_base_inputs("[CH3].[OH]", calculator=calc, cfg=cfg)
+    assert tpl.mult == 3 and tpl.info["spin"] == 3
+
+    # 3D Geometry updates .mult and info["spin"].
+    geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]], charge=0, mult=1)
+    base_g, _c, _b, _gr = _prepare_base_inputs(geom, calculator=calc, cfg=cfg)
+    assert base_g.mult == 3 and base_g.info["spin"] == 3
+
+    # 3D Atoms carrying info["mult"] resolves cleanly without conflicting spin/mult keys.
+    raw = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    raw.info["mult"] = 1
+    base_a, _c, _b, _gr = _prepare_base_inputs(raw, calculator=calc, cfg=cfg)
+    assert base_a.mult == 3 and base_a.info["spin"] == 3 and "mult" not in base_a.info

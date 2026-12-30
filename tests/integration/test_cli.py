@@ -12,11 +12,14 @@ import famex
 from famex.backends.availability import get_available_backends, is_backend_available
 from famex.cli import main
 from famex.io.reaction import load_structure_or_smiles
-from tests.constants import COMPREHENSIVE_STEPS, DEFAULT_FMAX, LOOSE_FMAX, QUICK_STEPS
+from tests.constants import DEFAULT_FMAX, LOOSE_FMAX, QUICK_STEPS
 from tests.helpers import (
     StandardTestAssertions,
+    probe_initial_energy,
     requires_backend,
 )
+
+COMPREHENSIVE_STEPS = 50
 
 CLI_RUNNER = CliRunner()
 
@@ -263,8 +266,6 @@ class TestBackendMinimaIntegration:
                 target="minima",
                 strategy="local",
             )
-            from tests.helpers import probe_initial_energy
-
             initial_energy = probe_initial_energy(explorer, atoms)
             result = explorer.run(
                 local_optimizer_name="BFGS",
@@ -274,7 +275,7 @@ class TestBackendMinimaIntegration:
             StandardTestAssertions.assert_optimization_result(
                 result, expect_converged=True, min_steps=1, initial_energy=initial_energy
             )
-            StandardTestAssertions.assert_reasonable_geometry(result["optimized_atoms"], backend)
+            StandardTestAssertions.assert_reasonable_geometry(result["optimized_atoms"])
 
             bond = result["optimized_atoms"].get_distance(0, 1)
             assert 0.6 < bond < 1.0, f"{backend}: H-H distance out of range: {bond:.3f} Å"
@@ -328,5 +329,5 @@ class TestBackendTransitionStateIntegration:
             result, expect_converged=True, min_steps=1
         )
         ts_atoms = result["optimized_atoms"]
-        StandardTestAssertions.assert_reasonable_geometry(ts_atoms, "uma")
+        StandardTestAssertions.assert_reasonable_geometry(ts_atoms)
         assert float(np.max(np.linalg.norm(ts_atoms.get_forces(), axis=1))) < LOOSE_FMAX

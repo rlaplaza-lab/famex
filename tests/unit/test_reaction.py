@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -14,11 +16,11 @@ from famex.cli.cli_helpers import load_path_structures
 from famex.core.charge_spin import ensure_atoms_charge_spin
 from famex.io.geometry import Geometry
 from famex.io.reaction import (
-    align_endpoints,
     concatenate_fragments,
     get_bonds,
     load_complex,
 )
+from famex.io.reaction_align import align_endpoints
 from famex.io.reaction_mapping import (
     connected_components,
     conserved_components,
@@ -52,6 +54,15 @@ def _dist(atoms: Atoms, i: int, j: int) -> float:
     return float(np.linalg.norm(atoms.positions[i] - atoms.positions[j]))
 
 
+@functools.cache
+def _cached_smiles(smi: str) -> Geometry:
+    return Geometry.from_smiles(smi)
+
+
+def _smiles_copy(smi: str) -> Geometry:
+    return _cached_smiles(smi).copy()
+
+
 def _proper_rotation(seed: int) -> np.ndarray:
     return random_proper_rotation(np.random.default_rng(seed))
 
@@ -69,19 +80,19 @@ def _assert_docked(
     min_pieces: int | None = None,
 ) -> list[Atoms]:
     """Align endpoints and verify bond changes, rigid intact molecules, and pre-reactive contacts."""
-    reactant = Geometry.from_smiles(reactant_smi)
-    product = Geometry.from_smiles(product_smi)
-    mapping = solve_mapping(reactant, product)
-    reordered = permute_atoms(product, mapping)
-    undocked = reactant.copy() if mobile == 0 else reordered
+    reactant = _smiles_copy(reactant_smi)
+    product = _smiles_copy(product_smi)
     fixed_span = _max_span((product if mobile == 0 else reactant).positions)
     n = len(reactant)
+
+    aligned = align_endpoints([reactant, product])
+    mapping = list(aligned[1].info["endpoint_map"])
+    reordered = permute_atoms(product, mapping)
+    undocked = reactant.copy() if mobile == 0 else reordered
     pieces = conserved_components(n, list(range(n)), get_bonds(reactant), get_bonds(reordered))
     if min_pieces is not None:
         assert len(pieces) >= min_pieces
         assert len(pieces) > len(connected_components(n, get_bonds(reactant)))
-
-    aligned = align_endpoints([reactant, product])
     formed = _heavy_bonds(aligned[0], aligned[0].info["formed_bonds"])
     broken = _heavy_bonds(aligned[0], aligned[0].info["broken_bonds"])
     assert len(formed) == n_formed and len(broken) == n_broken
@@ -219,7 +230,7 @@ def test_docked_reactions(
 
 
 def test_rigid_copy_preserves_pairwise_distances() -> None:
-    reactant = Geometry.from_smiles("CCO")
+    reactant = _smiles_copy("CCO")
     product = reactant.copy()
     product.set_positions(
         product.get_positions() @ _proper_rotation(7).T + np.array([4.0, -1.0, 2.5])
@@ -299,17 +310,17 @@ def test_align_endpoints_file_identity_charge_and_three_structures() -> None:
     assert np.allclose(aligned[1].get_positions(), before_p)
 
     # Index-aligned SMILES copy keeps identity map.
-    eth = Geometry.from_smiles("CCO")
+    eth = _smiles_copy("CCO")
     eth_p = eth.copy()
     eth_p.positions = eth_p.positions + np.array([0.01, 0.0, 0.0])
     assert list(align_endpoints([eth, eth_p])[1].info["endpoint_map"]) == list(range(len(eth)))
 
     # File-loaded reactant + SMILES product docks the product.
-    eth_file = Geometry.from_smiles("CCO")
+    eth_file = _smiles_copy("CCO")
     eth_file.info.pop("embedder", None)
     eth_file.set_positions(eth_file.get_positions() + np.array([12.0, -5.0, 3.0]))
     eth_file_before = eth_file.get_positions().copy()
-    al_mix = align_endpoints([eth_file, Geometry.from_smiles("OCC")])
+    al_mix = align_endpoints([eth_file, _smiles_copy("OCC")])
     assert np.allclose(al_mix[0].get_positions(), eth_file_before)
     assert (
         np.linalg.norm(al_mix[1].get_positions().mean(axis=0) - eth_file_before.mean(axis=0)) < 1.0
@@ -419,12 +430,12 @@ def test_complex_assembly_charges_spins_and_bare_string_guards() -> None:
             "--dry-run",
             "--backend",
             "aimnet2",
-            "C=C.C=C",
+            "C=O.O",
             "--product",
-            "C1CCC1",
+            "OC(O)",
         ],
         ["path", "--strategy", "interpolate", "--dry-run", "--backend", "mock", "[CH3].[OH]>>CO"],
-        ["ts", "--strategy", "interpolate", "--dry-run", "--backend", "aimnet2", "C1CCC1>>C=C.C=C"],
+        ["ts", "--strategy", "interpolate", "--dry-run", "--backend", "aimnet2", "OC(O)>>C=O.O"],
     ],
 )
 def test_cli_reaction_dry_run(args: list[str]) -> None:
@@ -853,6 +864,7 @@ def test_reaction_regressions_and_public_api_coverage(tmp_path) -> None:
     """Regressions for #7-#11, #15, #37-#40, #65, #93 across famex.io.reaction*."""
     from ase.constraints import FixAtoms
 
+    from famex.dock.rigid_dock import dock_reaction_endpoints_mlip
     from famex.io.reaction import (
         concatenate_fragments,
         covalent_radius_for_z,
@@ -866,7 +878,6 @@ def test_reaction_regressions_and_public_api_coverage(tmp_path) -> None:
     from famex.io.reaction_align import (
         align_endpoints,
         dock_fragments,
-        dock_reaction_endpoints_mlip,
         normalize_dock_mode,
         order_fragments_largest_first,
     )
@@ -908,15 +919,21 @@ def test_reaction_regressions_and_public_api_coverage(tmp_path) -> None:
     f1.info["bonds"] = [[1, 0], [0, 1]]
     f1.info["shared_meta"] = "keep"
     f1.info["tag"] = "A"
+    f1.info["pubchem_cid"] = 783
+    f1.info["potential_energy"] = -1.5
     f2 = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
     f2.set_constraint(FixAtoms(indices=[1]))
     f2.info["shared_meta"] = "keep"
     f2.info["tag"] = "B"
+    f2.info["pubchem_cid"] = 783
+    f2.info["potential_energy"] = -1.5
     combined = concatenate_fragments([f1, f2])
     frozen = sorted(int(i) for c in combined.constraints for i in c.get_indices())
     assert frozen == [0, 3]
     assert combined.info["shared_meta"] == "keep"
     assert "tag" not in combined.info
+    assert "pubchem_cid" not in combined.info
+    assert "potential_energy" not in combined.info
     single = concatenate_fragments([f1])
     assert single.info["bonds"] == [[0, 1]]
 

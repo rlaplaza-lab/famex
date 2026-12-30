@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 
 from famex.backends.constants import format_install_command
 from famex.core.exceptions import DependencyError
+from famex.embed.api import to_geometry
 from famex.embed.dgeom import pack_fragments_along_x
 from famex.embed.parse import MAX_SMILES_ATOMS, validate_smiles_text
 from famex.io.geometry import Geometry, serialize_bonds
 
-ToGeometry = Callable[..., Geometry]
 _RDKIT_MAX_SEED = 2**31 - 1
 
 
@@ -44,12 +43,10 @@ def _prepare_rdkit_mol(
     smiles: str,
     *,
     add_h: bool,
-    chem: Any = None,
-    rd_base: Any = None,
+    chem: Any,
+    rd_base: Any,
     max_atoms: int = MAX_SMILES_ATOMS,
 ) -> Any:
-    if chem is None or rd_base is None:
-        chem, _allchem, rd_base = _import_rdkit()
     text = validate_smiles_text(smiles, max_atoms=max_atoms)
 
     with rd_base.BlockLogs():
@@ -78,7 +75,6 @@ def embed_with_rdkit(
     n_conf: int,
     seed: int,
     add_h: bool,
-    to_geometry: ToGeometry,
     spin: int | None = None,
 ) -> list[Geometry]:
     """Embed ``n_conf`` unminimized, unranked starting conformers with RDKit ETKDGv3 (``energy=None``)."""
@@ -122,6 +118,7 @@ def embed_with_rdkit(
                 charge,
                 elements,
                 coords,
+                embedder="rdkit",
                 atom_maps=maps,
                 spin=spin,
                 bonds=bonds,

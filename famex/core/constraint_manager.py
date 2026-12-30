@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import math
 from collections import Counter
 from typing import Any, cast
@@ -16,6 +15,7 @@ from famex.constraints.constraints import (
     CONSTRAINT_TARGET_EQ_TOL,
     MANAGED_CONSTRAINT_ATTR,
     MANAGED_CONSTRAINT_TOKEN_ATTR,
+    clone_constraint,
     order_constraints_soft_first,
     parse_constraints,
 )
@@ -50,15 +50,6 @@ def _restore_managed_tags(snapshot: list[tuple[Any, Any, Any]]) -> None:
                     setattr(c, attr, val)
 
 
-def _clone_constraint(constraint: Any) -> Any:
-    copy_fn = getattr(constraint, "copy", None)
-    if callable(copy_fn):
-        cloned = copy_fn()
-        if cloned is not constraint:
-            return cloned
-    return copy.deepcopy(constraint)
-
-
 def _clone_constraint_spec(
     spec: str | list[str] | list[FixConstraint],
 ) -> str | list[str] | list[FixConstraint]:
@@ -70,7 +61,7 @@ def _clone_constraint_spec(
                 if id(item) in seen_ids:
                     continue
                 seen_ids.add(id(item))
-                cloned.append(_clone_constraint(item))
+                cloned.append(clone_constraint(item, preserve_managed_tags=False))
             return cloned
         return cast("list[str]", list(spec))
     return spec
@@ -138,6 +129,7 @@ class ConstraintManager:
         constraints_spec: str | list[str] | list[FixConstraint] | None = None,
     ) -> None:
         self._spec_generation = 0
+        self._cached_spec_token: tuple[int, tuple[Any, ...]] | None = None
         self._constraints_spec: str | list[str] | list[FixConstraint] | None = None
         self.constraints_spec = constraints_spec
         self._signatures_by_token: dict[tuple[Any, ...], Counter[tuple[Any, ...]]] = {}
@@ -154,6 +146,7 @@ class ConstraintManager:
     ) -> None:
         self._constraints_spec = None if value is None else _clone_constraint_spec(value)
         self._spec_generation += 1
+        self._cached_spec_token = None
 
     def reset_history(self) -> None:
         """Clear remembered constraint signatures (e.g. when loading a new structure)."""
@@ -179,6 +172,7 @@ class ConstraintManager:
         except Exception:
             self._constraints_spec = prev_spec
             self._spec_generation = prev_generation
+            self._cached_spec_token = None
             self._signatures_by_token = prev_sigs
             self._count_by_token = prev_counts
             for atoms, prev, tag_snap in zip(atoms_list, prev_constraints, prev_tags, strict=True):
@@ -187,10 +181,15 @@ class ConstraintManager:
             raise
 
     def _spec_token(self) -> tuple[Any, ...]:
+        if (
+            self._cached_spec_token is not None
+            and self._cached_spec_token[0] == self._spec_generation
+        ):
+            return self._cached_spec_token[1]
         spec = self._constraints_spec
         if isinstance(spec, str):
-            return (id(self), "str", spec)
-        if isinstance(spec, list):
+            token: tuple[Any, ...] = (id(self), "str", spec)
+        elif isinstance(spec, list):
             items: list[Any] = []
             for idx, item in enumerate(spec):
                 if isinstance(item, str):
@@ -200,8 +199,11 @@ class ConstraintManager:
                     items.append(
                         ("sig", sig) if sig is not None else ("gen", self._spec_generation, idx)
                     )
-            return (id(self), "list", tuple(items))
-        return (id(self), "other", self._spec_generation)
+            token = (id(self), "list", tuple(items))
+        else:
+            token = (id(self), "other", self._spec_generation)
+        self._cached_spec_token = (self._spec_generation, token)
+        return token
 
     def _rehydrate_copied_managed_tags(
         self,
@@ -256,9 +258,19 @@ class ConstraintManager:
             return existing
 
         spec_token = self._spec_token()
+        expected_count = self._count_by_token.get(spec_token)
+        managed_existing = [c for c in existing if is_managed_constraint(c)]
+        if (
+            managed_existing
+            and (expected_count is None or len(managed_existing) == expected_count)
+            and all(
+                getattr(c, MANAGED_CONSTRAINT_TOKEN_ATTR, None) == spec_token
+                for c in managed_existing
+            )
+        ):
+            return existing
         self._rehydrate_copied_managed_tags(existing, spec_token)
         managed_existing = [c for c in existing if is_managed_constraint(c)]
-        expected_count = self._count_by_token.get(spec_token)
         if (
             managed_existing
             and (expected_count is None or len(managed_existing) == expected_count)

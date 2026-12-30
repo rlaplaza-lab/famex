@@ -205,17 +205,7 @@ def _build_ts_kwargs(
     if max_trust_radius is not None:
         ts_kwargs["max_trust_radius"] = max_trust_radius
 
-    if normalized in {
-        "trust-krylov",
-        "trustkrylov",
-        "trust_krylov",
-        "trust-ncg",
-        "trustncg",
-        "trust_ncg",
-        "trust-exact",
-        "trustexact",
-        "trust_exact",
-    }:
+    if normalized in {"trust-krylov", "trust-ncg", "trust-exact"}:
         ts_kwargs.setdefault("ts_search", True)
         ts_kwargs.setdefault("use_bfgs_update", False)
 
@@ -423,7 +413,7 @@ def _optimizer_kwargs_for_two_ended(
             "trust_radius": trust_radius if trust_radius is not None else 0.02,
             "max_trust_radius": max_trust_radius if max_trust_radius is not None else 0.06,
         }
-    if optimizer in {"trust-krylov", "trustkrylov", "trust_krylov"}:
+    if optimizer == "trust-krylov":
         return {
             "ts_search": True,
             "hessian_update_freq": 1,

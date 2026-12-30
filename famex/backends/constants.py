@@ -41,8 +41,6 @@ DEFAULT_PET_VERSION = "latest"
 DEFAULT_TBLITE_MODEL = "GFN2-xTB"
 DEFAULT_TBLITE_INITIAL_GUESS = "sad"
 DEFAULT_PYSCF_MODEL = "b3lyp-d3bj/def2-svp"
-FAIRCHEM_INSTALL = "fairchem-core>=2.27.0"
-ORB_INSTALL = "orb-models>=0.7.0"
 
 
 @dataclass(frozen=True)
@@ -102,7 +100,7 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         requirements=("mace", "torch"),
         packages=("mace-torch", "torch"),
         import_module="mace.calculators",
-        install_cmd="mace-torch",
+        install_cmd="famex[mace]",
     ),
     BackendSpec(
         name=BACKEND_UMA,
@@ -112,7 +110,7 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         requirements=("fairchem", "torch"),
         packages=("fairchem-core", "torch"),
         import_module="fairchem.core",
-        install_cmd=f'"{FAIRCHEM_INSTALL}"',
+        install_cmd="famex[uma]",
     ),
     BackendSpec(
         name=BACKEND_SO3LR,
@@ -132,7 +130,7 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         requirements=("orb_models", "torch"),
         packages=("orb-models", "torch"),
         import_module="orb_models.forcefield.inference.calculator",
-        install_cmd=f'"{ORB_INSTALL}"',
+        install_cmd="famex[orb]",
     ),
     BackendSpec(
         name=BACKEND_TBLITE,
@@ -144,7 +142,7 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         requirements=("tblite",),
         packages=("tblite",),
         import_module="tblite.ase",
-        install_cmd="tblite",
+        install_cmd="famex[tblite]",
     ),
     BackendSpec(
         name=BACKEND_PET,
@@ -155,7 +153,7 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         requirements=("upet", "torch"),
         packages=("upet", "torch"),
         import_module="upet",
-        install_cmd="upet",
+        install_cmd="famex[pet]",
     ),
     BackendSpec(
         name=BACKEND_PYSCF,
@@ -191,11 +189,7 @@ BACKEND_PACKAGE_NAMES: dict[str, tuple[str, ...]] = {
 
 # Pip install argument after ``pip install `` (package fragment).
 INSTALL_COMMANDS: dict[str, str] = {
-    "torch": "torch",
     "torch_sim": "torch-sim-atomistic",
-    "torch-sim": "torch-sim-atomistic",
-    "torch-sim-atomistic": "torch-sim-atomistic",
-    "pysmiles": "pysmiles",
     "rdkit": "famex[rdkit]",
     "pyscf_dispersion": "pyscf-dispersion",
     **{
@@ -219,12 +213,6 @@ def normalize_backend_name(name: str) -> str:
     return name.strip().lower()
 
 
-def install_package_spec(name: str) -> str:
-    """Return pip package spec for ``name``."""
-    key = normalize_backend_name(name)
-    return INSTALL_COMMANDS.get(key, key)
-
-
 def format_install_command(name: str) -> str:
     """Format a user-facing install command for a backend or dependency."""
     key = normalize_backend_name(name)
@@ -232,4 +220,4 @@ def format_install_command(name: str) -> str:
         return "built-in (no installation required)"
     if key in BACKEND_FULL_INSTALL_COMMANDS:
         return BACKEND_FULL_INSTALL_COMMANDS[key]
-    return f"pip install {install_package_spec(key)}"
+    return f"pip install {INSTALL_COMMANDS.get(key, key)}"

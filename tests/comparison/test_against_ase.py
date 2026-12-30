@@ -74,13 +74,14 @@ class TestFAMEXvsASEHessian:
                 indices=indices,
                 verbose=0,
             )
-            famex_freq.set_hessian(famex_hess)
+            famex_freq.calculate_hessian(method="finite_differences")
             famex_freq.diagonalize_hessian()
             fq_famex = np.sort(famex_freq.get_frequencies(unit="cm-1"))
             fq_ase = np.sort(np.real(vib.get_frequencies())[-3:])
 
             assert fq_famex.shape == fq_ase.shape == (3,)
             assert np.all(fq_famex > 100.0)
+            assert famex_freq.is_minimum()["is_minimum"] is True
             np.testing.assert_allclose(fq_famex, fq_ase, rtol=1e-6, atol=1e-6)
         finally:
             vib.clean()

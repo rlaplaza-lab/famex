@@ -42,8 +42,6 @@ uma = ["fairchem-core>=2.27.0"]
 aimnet = ["aimnet[ase]"]
 mace = ["mace-torch"]
 pet = ["upet"]
-# pysmiles is a core dependency; kept as a compatibility extra.
-smiles = []
 rdkit = ["rdkit>=2023.9.1"]
 # orb-models 0.7.0 adds OrbMol-v2 and requires Python 3.12+.
 orb = ["orb-models>=0.7.0; python_version>='3.12'"]

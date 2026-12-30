@@ -28,8 +28,6 @@ __all__ = [
     "calculate_damping_function",
     "calculate_free_rotor_entropy",
     "calculate_qRRHO_entropy",
-    "calculate_rrho_energy",
-    "calculate_rrho_entropy",
     "harmonic_heat_capacity_factor",
     "harmonic_zero_point_energy_ev",
 ]
@@ -121,26 +119,6 @@ def harmonic_zero_point_energy_ev(frequencies_cm1: np.ndarray) -> float:
     return float(0.5 * float(np.sum(freqs)) * units.invcm)
 
 
-def calculate_rrho_entropy(
-    frequencies: np.ndarray,
-    temperature: float,
-    freq_scale_factor: float = 1.0,
-) -> np.ndarray:
-    """Calculate RRHO vibrational entropy per mode in J/(mol·K)."""
-    scaled = _scale_frequencies(frequencies, freq_scale_factor)
-    return _rrho_entropy_from_x(_thermal_factor_from_real(scaled, temperature))
-
-
-def calculate_rrho_energy(
-    frequencies: np.ndarray,
-    temperature: float,
-    freq_scale_factor: float = 1.0,
-) -> np.ndarray:
-    """Calculate RRHO vibrational energy (including ZPE) per mode in J/mol."""
-    scaled = _scale_frequencies(frequencies, freq_scale_factor)
-    return _rrho_energy_from_x(_thermal_factor_from_real(scaled, temperature), temperature)
-
-
 def calculate_free_rotor_entropy(
     frequencies: np.ndarray,
     temperature: float,
@@ -158,7 +136,7 @@ def calculate_free_rotor_entropy(
         mu = PLANCK_CONSTANT / (8.0 * math.pi**2 * fp * SPEED_OF_LIGHT)
         mu_primed = mu * avg_moi / (mu + avg_moi)
         factor = 8.0 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temp / PLANCK_CONSTANT**2
-        entropy[positive] = (0.5 + np.log(np.sqrt(factor))) * GAS_CONSTANT
+        entropy[positive] = (0.5 + 0.5 * np.log(factor)) * GAS_CONSTANT
     return entropy
 
 

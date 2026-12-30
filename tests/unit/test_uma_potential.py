@@ -196,9 +196,33 @@ class TestCreateCalculatorAndManagerUMATask:
         )
         assert len({key_omol, key_omat, key_d3}) == 3
 
+        # UMA cache key preserves default_spin=1 vs default_spin=0 without collapsing.
+        from famex.backends.model_names import normalize_backend_cache_kwargs
+
+        _, _, kw_spin1 = normalize_backend_cache_kwargs(
+            "uma",
+            DEFAULT_UMA_MODEL,
+            model_path=None,
+            default_spin=1,
+            verbose=0,
+            factory_kwargs={"task_name": "omat"},
+        )
+        _, _, kw_spin0 = normalize_backend_cache_kwargs(
+            "uma",
+            DEFAULT_UMA_MODEL,
+            model_path=None,
+            default_spin=0,
+            verbose=0,
+            factory_kwargs={"task_name": "omat"},
+        )
+        assert kw_spin1["default_spin"] == 1 and kw_spin0["default_spin"] == 0
+        assert cache._generate_key("uma", DEFAULT_UMA_MODEL, "cpu", **kw_spin1) != (
+            cache._generate_key("uma", DEFAULT_UMA_MODEL, "cpu", **kw_spin0)
+        )
+
 
 class TestUMAPotentialReloadAndBehavior:
-    def test_compiled_reloads_once_and_cached_unsymmetrized_hessian_symmetrizes(self) -> None:
+    def test_compiled_reloads_once_and_symmetrizes_and_caches_hessian(self) -> None:
         pot = UMAPotential(needs_hessian=False, device="cpu")
         pot.atoms = h2_atoms(axis="z")
         load_count = {"n": 0}
@@ -220,22 +244,18 @@ class TestUMAPotentialReloadAndBehavior:
         ):
             pot._calc = MagicMock()
             pot.predictor = MagicMock()
-            h_unsym = pot.get_hessian(symmetrize=False)
+            h_sym = pot.get_hessian()
             assert load_count["n"] == 1 and pot._hessian_capable is True
-            assert h_unsym[0, 1] == pytest.approx(2e-4) and h_unsym[1, 0] == 0.0
-
-            # Requesting symmetrized Hessian for same atoms symmetrizes cache without recomputing.
-            h_sym = pot.get_hessian(symmetrize=True)
             assert mock_h.call_count == 1
             assert h_sym[0, 1] == pytest.approx(1e-4) and h_sym[1, 0] == pytest.approx(1e-4)
 
-            # Second symmetrized call hits cache directly.
-            np.testing.assert_allclose(pot.get_hessian(symmetrize=True), h_sym)
+            # Second call hits cache directly.
+            np.testing.assert_allclose(pot.get_hessian(), h_sym)
             assert mock_h.call_count == 1
 
             # Displacing geometry recomputes without reloading again.
             pot.atoms.positions[0, 0] += 0.05
-            pot.get_hessian(symmetrize=True)
+            pot.get_hessian()
             assert load_count["n"] == 1 and mock_h.call_count == 2
 
     def test_calculate_defaults_and_non_omol_spin_warning(
@@ -285,7 +305,7 @@ class TestUMAPotentialReloadAndBehavior:
         raw = np.eye(6, dtype=np.float64)
         raw[0, 1] = 5e-5
         with caplog.at_level(logging.WARNING, logger="famex.potentials.uma_potential"):
-            sym = pot_sym._finalize_hessian(raw.reshape(2, 3, 2, 3), symmetrize=True)
+            sym = pot_sym._finalize_hessian(raw.reshape(2, 3, 2, 3))
         assert sym[0, 1] == pytest.approx(2.5e-5) and sym[1, 0] == pytest.approx(2.5e-5)
         assert "asymmetry" in caplog.text.lower()
 
@@ -293,7 +313,7 @@ class TestUMAPotentialReloadAndBehavior:
         clean = np.eye(6, dtype=np.float64)
         clean[0, 1] = 5e-6
         with caplog.at_level(logging.WARNING, logger="famex.potentials.uma_potential"):
-            pot_sym._finalize_hessian(clean, symmetrize=True)
+            pot_sym._finalize_hessian(clean)
         assert "asymmetry" not in caplog.text.lower()
 
     def test_atoms_for_fairchem_and_ndarray_info_safety(self) -> None:
@@ -340,7 +360,6 @@ class TestUMAPotentialReloadAndBehavior:
         pot = UMAPotential(device="cpu", needs_hessian=False)
         pot._calc = MagicMock()
         pot._torchsim_model = MagicMock()
-        pot._supports_batch_evaluation = True
         cache_mod._calculator_cache.get_or_create(
             lambda: pot, "uma", DEFAULT_UMA_MODEL, "cpu", needs_hessian=False
         )
@@ -354,7 +373,7 @@ class TestUMAPotentialReloadAndBehavior:
             ),
         ):
             pot._ensure_hessian_capable()
-        assert pot._torchsim_model is None and pot._supports_batch_evaluation is False
+        assert pot._torchsim_model is None and pot._hessian_capable is True
         assert len(cache_mod._calculator_cache) == 0
         replacement = MagicMock(name="replacement_uma")
         assert (
@@ -479,7 +498,7 @@ def test_zero_calc_d3_hessian_and_dtype_fallback_resets_torchsim(
 
     uma._hessian_capable = True
     uma._calc = object()
-    monkeypatch.setattr(uma, "_hessian_via_fairchem_task", lambda: 2.0 * np.eye(6))
+    monkeypatch.setattr(uma, "_hessian_via_fairchem_task", lambda **_kw: 2.0 * np.eye(6))
     with patch.object(uma, "_finalize_hessian", wraps=uma._finalize_hessian) as spy_fin:
         np.testing.assert_allclose(uma.get_hessian(h2), 5.0 * np.eye(6), atol=1e-5)
     assert spy_fin.call_count == 1

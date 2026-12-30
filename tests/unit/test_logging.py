@@ -189,13 +189,18 @@ class TestPrintModelInfo:
             assert any("/path/to/model" in arg for arg in call_args)
             assert any("Test GPU" in arg for arg in call_args)
 
-    def test_print_model_info_device_error_and_quiet_modes(self, clear_famex_logger, caplog):
+    def test_print_model_info_missing_gpu_name_and_quiet_modes(self, clear_famex_logger, caplog):
         with (
             patch("famex.utils.logging.logger") as mock_logger,
-            patch("famex.utils.device.get_device_info", side_effect=RuntimeError("GPU info error")),
+            patch(
+                "famex.utils.device.get_device_info",
+                return_value={"gpu_name": None, "cuda_available": False},
+            ),
         ):
             print_model_info(backend="test", device="cuda")
-            assert mock_logger.info.called
+            call_args = [str(c) for c in mock_logger.info.call_args_list]
+            assert any("Device:" in arg for arg in call_args)
+            assert not any("GPU:" in arg for arg in call_args)
 
         with patch("famex.utils.logging.logger") as mock_logger:
             print_model_info("test_backend", verbose=0)

@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms, FixCartesian
 
 from famex.analysis.physics_constants import (
     IMAGINARY_MODE_THRESHOLD_CM,
     normalize_frequencies_cm1,
 )
+from famex.constraints import linear_frozen_mask
 from famex.io.xyz_io import write_xyz_with_metadata
-from famex.optimizers.constants import DEFAULT_MODE_AMPLITUDE, DEFAULT_MODE_FRAMES
+from famex.optimizers.constants import (
+    DEFAULT_MODE_AMPLITUDE,
+    DEFAULT_MODE_FRAMES,
+    MIN_MODE_FRAMES,
+)
+from famex.utils.hessian_ops import mode_atom_indices
 from famex.utils.logging import get_famex_logger
-from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
 from famex.utils.path_security import (
     PathSecurityError,
     validate_filename_token,
@@ -27,16 +33,28 @@ from famex.utils.validation import (
     validate_unique_index_list,
 )
 
-MIN_MODE_FRAMES = 3
-
 logger = get_famex_logger(__name__)
 
 __all__ = [
     "MIN_MODE_FRAMES",
+    "PreparedVibrationalModes",
     "modes_output_dir",
-    "preflight_vibrational_modes",
+    "prepare_vibrational_modes",
     "write_vibrational_modes",
 ]
+
+
+class PreparedVibrationalModes(NamedTuple):
+    """Validated vibrational mode metadata and precomputed scaled displacements."""
+
+    frequencies: np.ndarray
+    normal_modes: np.ndarray
+    selected: list[int]
+    atom_indices: list[int]
+    amplitude: float
+    nframes: int
+    filename_prefix: str
+    modes: list[tuple[int, float, np.ndarray | None]]
 
 
 def modes_output_dir(output_path: str | Path) -> Path:
@@ -59,7 +77,7 @@ def _validate_filename_prefix(filename_prefix: str) -> str:
         raise ValueError(f"Unsafe filename_prefix: {filename_prefix!r}") from exc
 
 
-def _prepare_vibrational_modes(
+def prepare_vibrational_modes(
     atoms: Atoms,
     frequency_result: dict[str, Any],
     *,
@@ -68,22 +86,14 @@ def _prepare_vibrational_modes(
     amplitude: float = DEFAULT_MODE_AMPLITUDE,
     nframes: int = DEFAULT_MODE_FRAMES,
     filename_prefix: str = "",
-) -> tuple[
-    np.ndarray,
-    np.ndarray,
-    list[int],
-    list[int],
-    float,
-    int,
-    list[tuple[int, float, np.ndarray | None]],
-]:
+) -> PreparedVibrationalModes:
     """Validate vibrational mode inputs and precompute scaled displacements."""
     resolved_amplitude = require_positive_float("amplitude", amplitude)
     resolved_nframes = require_int_at_least("nframes", nframes, MIN_MODE_FRAMES)
     if which not in ("all", "imaginary"):
         msg = f"which must be 'all' or 'imaginary', got {which!r}"
         raise ValueError(msg)
-    _validate_filename_prefix(filename_prefix)
+    resolved_prefix = _validate_filename_prefix(filename_prefix)
 
     frequencies, normal_modes = _frequencies_and_modes(frequency_result)
     selected = _select_mode_indices(frequencies, which, mode_indices)
@@ -95,7 +105,7 @@ def _prepare_vibrational_modes(
         )
         raise ValueError(msg)
     atom_indices = validate_unique_index_list(atom_indices, len(atoms), name="atom_indices")
-    fixed = fixed_atom_indices(atoms)
+    frozen_mask = linear_frozen_mask(atoms)
     prepared_modes: list[tuple[int, float, np.ndarray | None]] = []
     for column in selected:
         frequency = float(frequencies[column])
@@ -105,42 +115,20 @@ def _prepare_vibrational_modes(
             len(atoms),
             resolved_amplitude,
             column,
-            fixed=fixed,
+            frozen_mask=frozen_mask,
             validate_indices=False,
         )
         prepared_modes.append((column, frequency, direction))
-    return (
-        frequencies,
-        normal_modes,
-        selected,
-        atom_indices,
-        resolved_amplitude,
-        resolved_nframes,
-        prepared_modes,
+    return PreparedVibrationalModes(
+        frequencies=frequencies,
+        normal_modes=normal_modes,
+        selected=selected,
+        atom_indices=atom_indices,
+        amplitude=resolved_amplitude,
+        nframes=resolved_nframes,
+        filename_prefix=resolved_prefix,
+        modes=prepared_modes,
     )
-
-
-def preflight_vibrational_modes(
-    atoms: Atoms,
-    frequency_result: dict[str, Any],
-    *,
-    which: str = "all",
-    mode_indices: list[int] | None = None,
-    amplitude: float = DEFAULT_MODE_AMPLITUDE,
-    nframes: int = DEFAULT_MODE_FRAMES,
-    filename_prefix: str = "",
-) -> tuple[np.ndarray, np.ndarray, list[int], list[int]]:
-    """Validate vibrational mode inputs, selection, and mode displacements before writing."""
-    frequencies, normal_modes, selected, atom_indices, _, _, _ = _prepare_vibrational_modes(
-        atoms,
-        frequency_result,
-        which=which,
-        mode_indices=mode_indices,
-        amplitude=amplitude,
-        nframes=nframes,
-        filename_prefix=filename_prefix,
-    )
-    return frequencies, normal_modes, selected, atom_indices
 
 
 def write_vibrational_modes(
@@ -153,22 +141,27 @@ def write_vibrational_modes(
     amplitude: float = DEFAULT_MODE_AMPLITUDE,
     nframes: int = DEFAULT_MODE_FRAMES,
     filename_prefix: str = "",
+    prepared: PreparedVibrationalModes | None = None,
 ) -> list[str]:
     """Write one multi-frame XYZ animation per selected vibrational mode."""
-    _, _, _, _, _, resolved_nframes, prepared_modes = _prepare_vibrational_modes(
-        atoms,
-        frequency_result,
-        which=which,
-        mode_indices=mode_indices,
-        amplitude=amplitude,
-        nframes=nframes,
-        filename_prefix=filename_prefix,
+    resolved = (
+        prepared
+        if prepared is not None
+        else prepare_vibrational_modes(
+            atoms,
+            frequency_result,
+            which=which,
+            mode_indices=mode_indices,
+            amplitude=amplitude,
+            nframes=nframes,
+            filename_prefix=filename_prefix,
+        )
     )
 
     destination = validate_output_path(Path(output_dir))
     written: list[str] = []
     dir_created = False
-    for column, frequency, direction in prepared_modes:
+    for column, frequency, direction in resolved.modes:
         if direction is None:
             logger.warning(
                 "Skipping mode %d (%.1f cm^-1): displacement lies entirely on fixed atoms.",
@@ -179,8 +172,10 @@ def write_vibrational_modes(
         if not dir_created:
             destination.mkdir(parents=True, exist_ok=True)
             dir_created = True
-        frames = _oscillate(atoms, direction, resolved_nframes, column, frequency)
-        filename = destination / f"{filename_prefix}mode_{column:03d}_{frequency:.1f}cm-1.xyz"
+        frames = _oscillate(atoms, direction, resolved.nframes, column, frequency)
+        filename = (
+            destination / f"{resolved.filename_prefix}mode_{column:03d}_{frequency:.1f}cm-1.xyz"
+        )
         write_xyz_with_metadata(frames, filename)
         written.append(str(filename))
     if not written:
@@ -248,6 +243,7 @@ def _scaled_mode(
     mode_index: int,
     *,
     fixed: np.ndarray | None = None,
+    frozen_mask: np.ndarray | None = None,
     validate_indices: bool = True,
 ) -> np.ndarray | None:
     """Return an ``(n_atoms, 3)`` displacement scaled to ``amplitude``, or ``None`` if frozen-only."""
@@ -266,6 +262,8 @@ def _scaled_mode(
         msg = f"Mode {mode_index} has zero displacement"
         raise ValueError(msg)
 
+    if frozen_mask is not None and frozen_mask.size:
+        displacement[frozen_mask] = 0.0
     if fixed is not None and fixed.size:
         displacement[fixed] = 0.0
 
@@ -280,7 +278,13 @@ def _displace(atoms: Atoms, displacement: np.ndarray) -> Atoms:
     """Copy ``atoms`` and apply a Cartesian displacement preserving masses, arrays, and info."""
     frame = atoms.copy()
     frame.calc = None
-    frame.set_positions(frame.positions + np.asarray(displacement, dtype=float))
+    if frame.constraints:
+        xyz_constraints = [c for c in frame.constraints if isinstance(c, (FixAtoms, FixCartesian))]
+        frame.set_constraint(xyz_constraints)
+    frame.set_positions(
+        frame.positions + np.asarray(displacement, dtype=float),
+        apply_constraint=False,
+    )
     frame.arrays.pop("forces", None)
     if isinstance(frame.info, dict):
         frame.info.pop("energy", None)

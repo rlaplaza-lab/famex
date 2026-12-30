@@ -116,7 +116,7 @@ class TestTSStep:
         assert abs(float(result.transition_mode[1])) == pytest.approx(1.0, abs=1e-6)
 
         h4 = np.diag([-0.5, 0.2, 1.0, 2.0])
-        _eig, mode = lowest_eigenpair(
+        _eig, mode, _dense = lowest_eigenpair(
             lambda vec: h4 @ vec, n=4, previous_mode=np.array([0.0, 1.0, 0.0, 0.0])
         )
         assert abs(float(mode[1])) == pytest.approx(1.0, abs=1e-6)
@@ -163,7 +163,7 @@ class TestTSStep:
             orig_set_positions(pos)
 
         atoms.set_positions = _tracking_set_positions  # type: ignore[method-assign]
-        hessp = make_atoms_hessp(atoms, x0, lambda arr: arr.reshape(-1, 3), delta=delta)
+        hessp = make_atoms_hessp(atoms, x0, delta=delta)
 
         assert np.allclose(hessp(np.zeros(6)), 0.0) and displacements == []
 
@@ -178,16 +178,25 @@ class TestTSStep:
             hessp(unit)
         assert np.allclose(atoms.get_positions().ravel(), x0)
 
-    def test_lowest_eigenpair_diatomic_and_all_frozen(self):
+    def test_lowest_eigenpair_diatomic_all_frozen_and_rank_deficient_null(self):
         hessian = np.diag([0.0, 0.0, 0.0, 0.0, 0.0, -0.35])
-        eigval, mode = lowest_eigenpair(lambda v: hessian @ v, n=6)
+        eigval, mode, _dense = lowest_eigenpair(lambda v: hessian @ v, n=6)
         assert eigval == pytest.approx(-0.35) and abs(float(mode[5])) == pytest.approx(1.0)
 
-        eig_z, vec_z, dense_z = lowest_eigenpair(
-            hessp=lambda v: v, n=6, null_basis=np.eye(6), return_dense=True
-        )
+        eig_z, vec_z, dense_z = lowest_eigenpair(hessp=lambda v: v, n=6, null_basis=np.eye(6))
         assert eig_z == 0.0 and dense_z is None
         np.testing.assert_allclose(vec_z, 0.0)
+
+        # Rank-deficient null_basis (duplicate columns spanning e0) must retain all 3 free modes via SVD.
+        h_rd = np.diag([10.0, -1.5, 2.0, 3.0])
+        e0 = np.array([1.0, 0.0, 0.0, 0.0])
+        rank_def_null = np.column_stack([e0, 2.0 * e0])
+        eig_rd, mode_rd, dense_rd = lowest_eigenpair(
+            lambda v: h_rd @ v, n=4, null_basis=rank_def_null
+        )
+        assert eig_rd == pytest.approx(-1.5) and abs(float(mode_rd[1])) == pytest.approx(1.0)
+        assert dense_rd is not None
+        np.testing.assert_allclose(np.linalg.eigvalsh(dense_rd), [-1.5, 0.0, 2.0, 3.0], atol=1e-12)
 
     def test_make_atoms_hessp_unwraps_symmetry_calculator(self, water_c2v):
         water = water_c2v.copy()
@@ -201,7 +210,7 @@ class TestTSStep:
         sym_calc = SymmetryCalculatorWrapper(raw_calc, sym)
         water.calc = sym_calc
 
-        hessp = make_atoms_hessp(water, eq_pos.ravel(), lambda arr: arr.reshape(-1, 3), delta=1e-4)
+        hessp = make_atoms_hessp(water, eq_pos.ravel(), delta=1e-4)
         vec = np.zeros(9)
         vec[3] = 1.0
         hv = hessp(vec)
@@ -233,7 +242,7 @@ def test_arpack_retry_and_dense_fallback(
         raise ArpackNoConvergence("not converged", np.array([999.0]), np.eye(n_dim, 1))
 
     monkeypatch.setattr("famex.optimizers.ts_step.eigsh", _fail)
-    eigval, mode, _dense = lowest_eigenpair(lambda v: h_mat @ v, n_dim, return_dense=True)
+    eigval, mode, _dense = lowest_eigenpair(lambda v: h_mat @ v, n_dim)
     assert seen_ncv == expect_ncv
     assert eigval == pytest.approx(-2.0) and abs(float(mode[0])) == pytest.approx(1.0)
 
@@ -357,7 +366,7 @@ def test_make_atoms_hessp_central_fd_linearity() -> None:
     stiffness = np.diag(np.linspace(1.5, 5.5, len(x0)))
     stiffness[0, 4] = stiffness[4, 0] = 0.35
     water.calc = _CubicAnharmonicCalculator(stiffness=stiffness, cubic_coeff=3.0, x_ref=x0)
-    hessp = make_atoms_hessp(water, x0, lambda vec: vec.reshape(-1, 3), delta=1e-3)
+    hessp = make_atoms_hessp(water, x0, delta=1e-3)
 
     vec = np.random.default_rng(7).standard_normal(len(x0))
     hv_pos, hv_neg = hessp(vec), hessp(-vec)
@@ -434,7 +443,7 @@ def test_secular_rs_prfo_solver_matches_generalized_eigh_across_regimes() -> Non
     h2 = h2_atoms()
     h2.calc = CountingBatchCalculator()
     h2.calc.calculate_batch = MagicMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
-    hessp = make_atoms_hessp(h2, h2.get_positions().ravel(), lambda x: x.reshape(-1, 3))
+    hessp = make_atoms_hessp(h2, h2.get_positions().ravel())
     hessp(np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
     hessp(np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
     assert h2.calc.calculate_batch.call_count == 1
@@ -445,7 +454,7 @@ def test_make_atoms_hessp_zeros_frozen_dofs_with_constraints() -> None:
     h2.set_constraint([FixAtoms(indices=[0]), FixCartesian(1, mask=[True, False, False])])
     calc = CountingBatchCalculator()
     h2.calc = calc
-    hessp = make_atoms_hessp(h2, h2.get_positions().ravel(), lambda x: x.reshape(-1, 3), basis=None)
+    hessp = make_atoms_hessp(h2, h2.get_positions().ravel())
 
     # Purely frozen direction -> zero output without any force evaluations
     out_frozen = hessp(np.array([1.0, 2.0, 3.0, 4.0, 0.0, 0.0]))

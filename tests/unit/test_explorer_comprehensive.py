@@ -1,18 +1,32 @@
 from __future__ import annotations
 
+import math
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.constraints import FixAtoms
 from ase.io import write as ase_write
 
 from famex.core.exceptions import BackendError, StrategyNotFoundError
 from famex.core.explorer import Explorer, compute_needs_hessian
 from famex.core.registry import REGISTRY
 from famex.io.reaction import load_atoms_from_path
-from tests.constants import LOOSE_FMAX, QUICK_STEPS, VERY_LOOSE_FMAX
-from tests.helpers import StandardTestAssertions, StatefulDummyBasePotential, h2_atoms
+from famex.strategies.helpers import build_optimizer_kwargs
+from tests.constants import (
+    LOOSE_FMAX,
+    QUICK_STEPS,
+    SI_GAS_CONSTANT,
+    SI_J_PER_MOL_TO_EV,
+    VERY_LOOSE_FMAX,
+)
+from tests.helpers import (
+    StandardTestAssertions,
+    StatefulDummyBasePotential,
+    h2_atoms,
+    probe_initial_energy,
+)
 
 
 class TestExplorerInitialization:
@@ -125,9 +139,16 @@ class TestExplorerInitialization:
             all_strategies
         )
         assert all("description" in metadata for metadata in all_strategies.values())
+        assert "local:minima" not in all_strategies
+        assert "minima" in all_strategies["minima:local"]["aliases"]
+        assert "local:minima" not in all_strategies["minima:local"]["aliases"]
+        assert "minima:conformers" not in all_strategies["minima:global"]["aliases"]
         minima_strategies = explorer.list_strategies(kind="minima")
+        assert minima_strategies == explorer.list_strategies(kind=" MINIMA ")
         assert {"minima:local", "minima:interpolate"} <= set(minima_strategies)
         assert all("ts:" not in n and "path:" not in n for n in minima_strategies)
+        with pytest.raises(ValueError, match="Unknown strategy kind"):
+            explorer.list_strategies(kind="bogus")
 
         for kwargs, expected_opt in (
             ({"target": "path", "strategy": "irc"}, "lbfgs"),
@@ -181,6 +202,20 @@ class TestExplorerExplainRun:
         dock_info = exp_dock.explain_run()
         assert dock_info["valid"] is True and "MLIP-dock" not in str(dock_info["notes"])
 
+        # Regression: explain_run() must not mutate ConstraintManager or strip user FixAtoms
+        # when exp.constraints = None is set afterwards.
+        user_atoms = water_molecule.copy()
+        user_fix = FixAtoms(indices=[0])
+        user_atoms.set_constraint([user_fix])
+        exp_user = Explorer(user_atoms, backend="mock", constraints="fix 0", symmetry=False)
+        before_sigs = dict(exp_user.constraint_manager._signatures_by_token)
+        before_counts = dict(exp_user.constraint_manager._count_by_token)
+        assert exp_user.explain_run()["valid"] is True
+        assert exp_user.constraint_manager._signatures_by_token == before_sigs
+        assert exp_user.constraint_manager._count_by_token == before_counts
+        exp_user.constraints = None
+        assert user_atoms.constraints == [user_fix]
+
 
 class TestExplorerErrorHandling:
     def test_validation_and_run_errors(self, water_molecule):
@@ -223,8 +258,6 @@ class TestExplorerRun:
     def test_run_with_steps_limit(self, h2_molecule):
         init_pos = h2_molecule.get_positions().copy()
         explorer = Explorer(h2_molecule, backend="mock", target="minima")
-        from tests.helpers import probe_initial_energy
-
         initial_energy = probe_initial_energy(explorer, h2_molecule)
         result = explorer.run(steps=QUICK_STEPS, fmax=LOOSE_FMAX)
 
@@ -257,8 +290,6 @@ class TestExplorerRun:
 
     def test_run_with_calculate_frequencies(self, h2_molecule):
         explorer = Explorer(h2_molecule, backend="mock", target="minima", strategy="local")
-        from tests.helpers import probe_initial_energy
-
         initial_energy = probe_initial_energy(explorer, h2_molecule)
         result = explorer.run(steps=QUICK_STEPS, fmax=LOOSE_FMAX, calculate_frequencies=True)
 
@@ -301,8 +332,6 @@ class TestExplorerRun:
         prof_exp = Explorer(
             h2_molecule.copy(), backend="mock", profile=True, target="minima", strategy="local"
         )
-        from tests.helpers import probe_initial_energy
-
         initial_energy = probe_initial_energy(prof_exp, h2_molecule)
         result = prof_exp.run(steps=QUICK_STEPS, fmax=LOOSE_FMAX)
         assert prof_exp.profiler is not None
@@ -357,10 +386,6 @@ class TestExplorerFromFileAndLoadStructure:
 
 class TestExplorerCalculateFrequencies:
     def test_calculate_frequencies_basic_and_options(self, h2_molecule, water_molecule):
-        import math
-
-        from famex.analysis.physics_constants import GAS_CONSTANT, J_PER_MOL_TO_EV
-
         explorer = Explorer(h2_molecule.copy(), backend="mock")
         results = explorer.calculate_frequencies(temperature=500.0)
         assert len(results["frequencies"]) == 1 and "all_frequencies" in results
@@ -382,12 +407,23 @@ class TestExplorerCalculateFrequencies:
         )
         assert len(partial["frequencies"]) == 6 and partial["indices"] == [0, 1]
 
-        # Open-shell spin multiplicity flows into electronic entropy.
+        # Open-shell spin multiplicity flows into electronic entropy without mutating caller atoms.
         open_h2 = h2_molecule.copy()
         open_h2.info["spin"] = 3
         open_res = Explorer(open_h2, backend="mock", default_spin=1).calculate_frequencies()
+        expected_elec_s = SI_GAS_CONSTANT * math.log(3) * SI_J_PER_MOL_TO_EV
         assert open_res["thermodynamic_properties"]["entropy_elec"] == pytest.approx(
-            GAS_CONSTANT * math.log(3) * J_PER_MOL_TO_EV
+            expected_elec_s, rel=1e-5
+        )
+        default_water = water_molecule.copy()
+        default_water.calc = None
+        def_res = Explorer(
+            default_water, backend="mock", default_charge=2, default_spin=3
+        ).calculate_frequencies()
+        assert "charge" not in default_water.info and "spin" not in default_water.info
+        assert default_water.calc is None
+        assert def_res["thermodynamic_properties"]["entropy_elec"] == pytest.approx(
+            expected_elec_s, rel=1e-5
         )
 
         # Applies Explorer constraints on an internal clone without mutating caller-owned Atoms,
@@ -489,30 +525,14 @@ def test_explorer_save_methods_and_vibrational_modes(water_molecule, tmp_path):
         Explorer([], backend="mock").save_vibrational_modes(freq_result, out_dir)
 
 
-class TestExplorerChargeSpinHandling:
-    def test_calculate_frequencies_uses_charge_spin_without_mutating_caller(self, water_molecule):
-        atoms = water_molecule.copy()
-        atoms.calc = None
-        explorer = Explorer(atoms, backend="mock", default_charge=2, default_spin=3)
-
-        results = explorer.calculate_frequencies()
-        assert "charge" not in atoms.info and "spin" not in atoms.info
-        assert atoms.calc is None
-        from tests.constants import SI_GAS_CONSTANT, SI_J_PER_MOL_TO_EV
-
-        assert "frequencies" in results
-        assert results["thermodynamic_properties"]["entropy_elec"] == pytest.approx(
-            SI_GAS_CONSTANT * np.log(3) * SI_J_PER_MOL_TO_EV, rel=1e-5
-        )
-
-    def test_strategy_rejects_conflicting_explicit_endpoint_charges(self) -> None:
-        a1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
-        a2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]])
-        a1.info = {"charge": 0, "spin": 1}
-        a2.info = {"charge": -1, "spin": 1}
-        exp = Explorer([a1, a2], backend="mock", target="path", strategy="interpolate")
-        with pytest.raises(ValueError, match="Inconsistent explicit charges"):
-            exp.run(npoints=5)
+def test_strategy_rejects_conflicting_explicit_endpoint_charges() -> None:
+    a1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    a2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]])
+    a1.info = {"charge": 0, "spin": 1}
+    a2.info = {"charge": -1, "spin": 1}
+    exp = Explorer([a1, a2], backend="mock", target="path", strategy="interpolate")
+    with pytest.raises(ValueError, match="Inconsistent explicit charges"):
+        exp.run(npoints=5)
 
 
 class TestComputeAndExplorerNeedsHessian:
@@ -532,7 +552,6 @@ class TestComputeAndExplorerNeedsHessian:
             ("ts", "trust-ncg", False, False, False),
             ("ts", "trust-exact", False, False, True),
             ("ts", "rfo", False, False, True),
-            ("ts", "rational-function", False, False, True),
             ("ts", "sella-analytical", False, False, True),
             ("ts", "sella", False, False, False),
             ("ts", "trust-krylov", True, False, True),
@@ -585,21 +604,26 @@ class TestComputeAndExplorerNeedsHessian:
                 use_manager_symmetry=True,
             )
 
-    def test_force_finite_diff_hessian_propagates_to_ts_strategies(self, h2_molecule):
-        from famex.strategies.helpers import build_optimizer_kwargs
-
+    def test_force_finite_diff_hessian_and_non_mutation_of_caller_kwargs(self, h2_molecule) -> None:
+        ts_kwargs: dict[str, object] = {}
+        opt_kwargs = {"maxstep": 0.2}
         exp = Explorer(
             [h2_molecule.copy(), h2_molecule.copy()],
             backend="mock",
             target="ts",
             strategy="dhs",
+            ts_kwargs=ts_kwargs,
+            optimizer_kwargs=opt_kwargs,
             force_finite_diff_hessian=True,
         )
-        assert (
-            build_optimizer_kwargs("rfo", exp, target="ts")["hessian_method"]
-            == "finite_differences"
-        )
+        prepared = build_optimizer_kwargs("rfo", exp, target="ts")
+        assert prepared["hessian_method"] == "finite_differences"
         assert "hessian_method" not in build_optimizer_kwargs("sella", exp, target="ts")
+        assert "hessian_method" not in ts_kwargs
+        exp.ts_kwargs["trust_radius"] = 0.05
+        assert "trust_radius" not in ts_kwargs
+        exp.optimizer_kwargs["maxstep"] = 0.05
+        assert opt_kwargs["maxstep"] == 0.2
 
 
 class TestExplorerStrategySelectionAndLoadingRegressions:
@@ -681,28 +705,6 @@ class TestExplorerStrategySelectionAndLoadingRegressions:
         )
         with pytest.raises(ValueError, match="not suitable"):
             ts_exp.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
-
-    def test_explorer_does_not_mutate_caller_kwargs(self) -> None:
-        from famex.strategies.helpers import build_optimizer_kwargs
-
-        ts_kwargs: dict[str, object] = {}
-        opt_kwargs = {"maxstep": 0.2}
-        explorer = Explorer(
-            atoms=Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]]),
-            backend="mock",
-            target="ts",
-            strategy="local",
-            ts_kwargs=ts_kwargs,
-            optimizer_kwargs=opt_kwargs,
-            force_finite_diff_hessian=True,
-        )
-        prepared = build_optimizer_kwargs("rfo", explorer, target="ts")
-        assert prepared["hessian_method"] == "finite_differences"
-        assert "hessian_method" not in ts_kwargs
-        explorer.ts_kwargs["trust_radius"] = 0.05
-        assert "trust_radius" not in ts_kwargs
-        explorer.optimizer_kwargs["maxstep"] = 0.05
-        assert opt_kwargs["maxstep"] == 0.2
 
     def test_multi_frame_loader_uses_last_frame_and_warns(self, tmp_path, caplog):
         a = Atoms("H", positions=[[0.0, 0.0, 0.0]])
@@ -887,7 +889,7 @@ def test_calculator_manager_reuse_and_explorer_default_charge_spin_updates(
     assert (smiles_like.info["charge"], smiles_like.info["spin"]) == (0, 0)
 
 
-def test_explorer_validation_list_strategies_and_batch_frequencies() -> None:
+def test_explorer_validation_setters_and_batch_frequencies() -> None:
     # default_charge / default_spin reject bool, float, and negative spin.
     with pytest.raises(ValueError, match="default_charge"):
         Explorer(h2_atoms(), backend="mock", default_charge=True)  # type: ignore[arg-type]
@@ -896,11 +898,25 @@ def test_explorer_validation_list_strategies_and_batch_frequencies() -> None:
     with pytest.raises(ValueError, match="default_spin"):
         Explorer(h2_atoms(), backend="mock", default_spin=-1)
 
-    # list_strategies normalizes kind and errors on unknown target.
-    exp_list = Explorer(h2_atoms(), backend="mock")
-    assert exp_list.list_strategies(kind=" MINIMA ") == exp_list.list_strategies(kind="minima")
-    with pytest.raises(ValueError, match="Unknown strategy kind"):
-        exp_list.list_strategies(kind="bogus")
+    # Descriptor setters invalidate managed calculators; verbose validates before mutating.
+    exp = Explorer(h2_atoms(), backend="mock", symmetry=False, verbose=1)
+    managed = exp.atoms_list[0]
+    for attr, value in (
+        ("model_name", "custom-model"),
+        ("task_name", "omat"),
+        ("dftd3_functional", "pbe"),
+    ):
+        exp._create_and_attach_calculator(managed)
+        setattr(exp, attr, value)
+        assert getattr(exp, attr) == value
+        assert managed.calc is None
+    exp.model_path = None
+    assert exp.model_path is None
+    with pytest.raises(ValueError, match="verbose"):
+        exp.verbose = -1
+    assert exp.verbose == 1
+    exp.verbose = 0
+    assert exp.verbose == 0
 
     # calculate_frequencies(method="batch") does not evict a needs_hessian=False calculator.
     exp_batch = Explorer(h2_atoms(), backend="mock", symmetry=False)
@@ -917,50 +933,3 @@ def test_explorer_validation_list_strategies_and_batch_frequencies() -> None:
         freq_res = exp_batch.calculate_frequencies(atoms_b, method="batch")
     assert "frequencies" in freq_res
     mock_evict.assert_not_called()
-
-
-def test_explorer_descriptor_setters_aliases_and_list_strategies() -> None:
-    """Cover model_name/model_path/task_name/dftd3_functional/verbose setters (#61) and aliases (#62, #93)."""
-    exp = Explorer(h2_atoms(), backend="mock", symmetry=False, verbose=1)
-    managed = exp.atoms_list[0]
-    exp._create_and_attach_calculator(managed)
-    assert managed.calc is not None
-
-    for attr, value in (
-        ("model_name", "custom-model"),
-        ("task_name", "omat"),
-        ("dftd3_functional", "pbe"),
-    ):
-        exp._create_and_attach_calculator(managed)
-        setattr(exp, attr, value)
-        assert getattr(exp, attr) == value
-        assert managed.calc is None
-
-    exp.model_path = None
-    assert exp.model_path is None
-
-    # verbose setter validates before mutating state
-    with pytest.raises(ValueError, match="verbose"):
-        exp.verbose = -1
-    assert exp.verbose == 1
-    exp.verbose = 0
-    assert exp.verbose == 0
-
-    # list_strategies returns canonical keys with aliases metadata (#93)
-    strategies = exp.list_strategies()
-    assert "minima:local" in strategies and "local:minima" not in strategies
-    assert "local:minima" in strategies["minima:local"]["aliases"]
-    assert "minima:conformers" in strategies["minima:global"]["aliases"]
-
-    # Strategy aliases resolve cleanly in explain_run (#62)
-    for target, strat, backend, expected_key in (
-        ("local", "minima", "mock", "minima:local"),
-        ("local", "ts", "aimnet2", "ts:local"),
-        ("minima", "conformers", "mock", "minima:global"),
-    ):
-        from famex.core.registry import REGISTRY
-
-        alias_exp = Explorer(h2_atoms(), backend=backend, target=target, strategy=strat)
-        info = alias_exp.explain_run()
-        assert info["valid"] is True
-        assert REGISTRY.get(alias_exp._resolve_strategy_name()).metadata.name == expected_key

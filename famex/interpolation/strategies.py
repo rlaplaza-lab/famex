@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from typing import Any, Literal, overload
+from typing import Any
 
 import numpy as np
-from scipy.spatial.distance import cdist
 
 from famex.interpolation.band_fire import (
     FIREBandStepper,
@@ -21,10 +20,10 @@ from famex.optimizers.constants import (
     DEFAULT_IDPP_FMAX,
     DEFAULT_IDPP_SPRING_CONSTANT,
     DEFAULT_IDPP_STEPS,
-    ZERO_NORM_TOL,
 )
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
+    ZERO_NORM_TOL,
     require_int_at_least,
     require_non_negative_float,
     require_positive_float,
@@ -51,11 +50,6 @@ _IDPP_RELAX_SEED_OFFSET = 10_000
 def _pairwise_diffs_and_dists(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     diffs = coords[np.newaxis, :, :] - coords[:, np.newaxis, :]
     return diffs, np.linalg.norm(diffs, axis=2)
-
-
-def _require_npoints(npoints: int, method_name: str) -> None:
-    if npoints < 2:
-        raise ValueError(f"{method_name} interpolation requires at least 2 points")
 
 
 def _validate_endpoints(
@@ -104,7 +98,7 @@ def _break_collinear_symmetry(
     if not any(
         bool(
             np.any(
-                cdist(path[idx], path[idx], metric="euclidean")[mask]
+                _pairwise_diffs_and_dists(path[idx])[1][mask]
                 < compression_ratio * targets[idx][mask]
             )
         )
@@ -136,11 +130,10 @@ def _init_distance_interpolation(
     start_coords: np.ndarray,
     end_coords: np.ndarray,
     npoints: int,
-    method_name: str,
     frozen_mask: np.ndarray | None,
 ) -> tuple[list[np.ndarray], list[np.ndarray] | None, np.ndarray, np.ndarray | None]:
     """Build initial linear path and pairwise target distance matrices (None if trivial)."""
-    _require_npoints(npoints, method_name)
+    npoints = require_int_at_least("npoints", npoints, 2)
     start, end = _validate_endpoints(start_coords, end_coords)
     validated_mask = _validate_frozen_mask(frozen_mask, start.shape)
     path = _linear_path(start, end, npoints)
@@ -150,8 +143,8 @@ def _init_distance_interpolation(
         or (validated_mask is not None and bool(np.all(validated_mask)))
     ):
         return path, None, end, validated_mask
-    d1 = cdist(start, start, metric="euclidean")
-    d2 = cdist(end, end, metric="euclidean")
+    d1 = _pairwise_diffs_and_dists(start)[1]
+    d2 = _pairwise_diffs_and_dists(end)[1]
     targets = [(1.0 - (i / (npoints - 1))) * d1 + (i / (npoints - 1)) * d2 for i in range(npoints)]
     return path, targets, end, validated_mask
 
@@ -182,7 +175,7 @@ class LinearInterpolation(InterpolationStrategy):
         *,
         frozen_mask: np.ndarray | None = None,
     ) -> list[np.ndarray]:
-        _require_npoints(npoints, "Linear")
+        npoints = require_int_at_least("npoints", npoints, 2)
         start, end = _validate_endpoints(start_coords, end_coords)
         _validate_frozen_mask(frozen_mask, start.shape)
         return _linear_path(start, end, npoints)
@@ -212,7 +205,7 @@ class GeodesicInterpolation(InterpolationStrategy):
     ) -> list[np.ndarray]:
         self.last_converged = None
         path, targets, end, mask = _init_distance_interpolation(
-            start_coords, end_coords, npoints, "Geodesic", frozen_mask
+            start_coords, end_coords, npoints, frozen_mask
         )
         if targets is None:
             self.last_converged = True
@@ -233,7 +226,6 @@ class GeodesicInterpolation(InterpolationStrategy):
                 _separate_overlapping_atoms(continuation_seed, seed=i, frozen_mask=mask),
                 targets[i],
                 frozen_mask=mask,
-                return_converged=True,
             )
             path[i] = refined
             if not image_converged:
@@ -246,7 +238,6 @@ class GeodesicInterpolation(InterpolationStrategy):
             )
         return path
 
-    @overload
     def _refine_coordinates(
         self,
         coords: np.ndarray,
@@ -254,33 +245,11 @@ class GeodesicInterpolation(InterpolationStrategy):
         max_iter: int = _GEODESIC_MAX_ITER,
         *,
         frozen_mask: np.ndarray | None = None,
-        return_converged: Literal[False] = False,
-    ) -> np.ndarray: ...
-
-    @overload
-    def _refine_coordinates(
-        self,
-        coords: np.ndarray,
-        target_dists: np.ndarray,
-        max_iter: int = _GEODESIC_MAX_ITER,
-        *,
-        frozen_mask: np.ndarray | None = None,
-        return_converged: Literal[True],
-    ) -> tuple[np.ndarray, bool]: ...
-
-    def _refine_coordinates(
-        self,
-        coords: np.ndarray,
-        target_dists: np.ndarray,
-        max_iter: int = _GEODESIC_MAX_ITER,
-        *,
-        frozen_mask: np.ndarray | None = None,
-        return_converged: bool = False,
-    ) -> np.ndarray | tuple[np.ndarray, bool]:
+    ) -> tuple[np.ndarray, bool]:
         coords = np.asarray(coords, dtype=float).copy()
         mask = _validate_frozen_mask(frozen_mask, coords.shape)
         if coords.shape[0] < 2 or (mask is not None and bool(np.all(mask))):
-            return (coords, True) if return_converged else coords
+            return coords, True
 
         converged = False
         for _ in range(max_iter):
@@ -310,7 +279,7 @@ class GeodesicInterpolation(InterpolationStrategy):
             if float(np.max(step_norms * scale)) < _GEODESIC_CONVERGENCE_TOL:
                 converged = True
                 break
-        return (coords, converged) if return_converged else coords
+        return coords, converged
 
 
 def _separate_overlapping_atoms(
@@ -323,7 +292,7 @@ def _separate_overlapping_atoms(
     """Apply small deterministic symmetry-breaking jitter to overlapping atom pairs."""
     if coords.shape[0] < 2:
         return coords
-    dmat = cdist(coords, coords, metric="euclidean") if dists is None else dists.copy()
+    dmat = _pairwise_diffs_and_dists(coords)[1] if dists is None else dists.copy()
     np.fill_diagonal(dmat, np.inf)
     if frozen_mask is not None and np.any(frozen_mask):
         frozen_atoms = (
@@ -401,7 +370,7 @@ class IDPPInterpolation(InterpolationStrategy):
     ) -> list[np.ndarray]:
         self.last_converged = None
         path, targets, _end, mask = _init_distance_interpolation(
-            start_coords, end_coords, npoints, "IDPP", frozen_mask
+            start_coords, end_coords, npoints, frozen_mask
         )
         if targets is None:
             self.last_converged = True

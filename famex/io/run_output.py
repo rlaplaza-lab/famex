@@ -89,16 +89,17 @@ def _resolve_output_targets(
     strategy: str,
     output: str | Path | None,
     history: bool,
-) -> tuple[str, str]:
+) -> tuple[Path, str]:
     if output is None:
         effective_stem = _normalize_stem(stem)
-        return default_output_name(effective_stem, target, strategy), effective_stem
+        default_path = validate_output_path(default_output_name(effective_stem, target, strategy))
+        return default_path, effective_stem
     output_path = validate_output_path(output)
     effective_stem = _normalize_stem(output_path.stem) if history else ""
-    return str(output_path), effective_stem
+    return output_path, effective_stem
 
 
-def _expected_history_tags(target: str, strategy: str) -> tuple[str, ...]:
+def expected_history_tags(target: str, strategy: str) -> tuple[str, ...]:
     tags: list[str] = []
     if target == "path" and strategy == "irc":
         tags.extend(("forward", "reverse"))
@@ -131,9 +132,8 @@ def validate_run_output_paths(
     default_path, effective_stem = _resolve_output_targets(
         stem, target=target, strategy=strategy, output=output, history=history
     )
-    validated_default = validate_output_path(default_path)
     if history:
-        for tag in _expected_history_tags(target, strategy):
+        for tag in expected_history_tags(target, strategy):
             validate_output_path(
                 _place_history(
                     default_path,
@@ -145,7 +145,7 @@ def validate_run_output_paths(
                 )
             )
     if write_json:
-        validate_output_path(results_json_path(validated_default))
+        validate_output_path(results_json_path(default_path))
     if write_modes:
         from famex.io.modes import modes_output_dir
 
@@ -165,7 +165,7 @@ def write_run_outputs(
     default_path, effective_stem = _resolve_output_targets(
         stem, target=target, strategy=strategy, output=output, history=history
     )
-    written = [default_path]
+    written = [str(default_path)]
     default_frames = select_default_frames(result, target)
     frame_count = len(default_frames) if isinstance(default_frames, list) else 1
     _write_frames(default_frames, default_path)
@@ -183,7 +183,7 @@ def write_run_outputs(
         "path": search_path,
     }
 
-    for tag in _expected_history_tags(target, strategy):
+    for tag in expected_history_tags(target, strategy):
         frames = as_atoms_list(tag_sources.get(tag), allow_single=False)
         if frames is None:
             continue
@@ -215,11 +215,7 @@ def _place_history(
         filename = f"{stem}_{clean_tag}.xyz"
     else:
         filename = Path(history_output_name(stem, target, strategy, tag)).name
-    default_p = Path(default_path)
-    candidate = default_p.parent / filename
-    if candidate.resolve(strict=False) == default_p.resolve(strict=False):
-        candidate = default_p.parent / f"{candidate.stem}_history{candidate.suffix}"
-    return str(candidate)
+    return str(Path(default_path).parent / filename)
 
 
 def _write_frames(frames: Atoms | list[Atoms], path: str | Path) -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,7 +35,7 @@ from famex.core.charge_spin import (
 from famex.core.constraint_manager import ConstraintManager
 from famex.core.file_io import write_atoms_safely, write_trajectory_safely
 from famex.core.registry import REGISTRY
-from famex.io.geometry import Geometry, coerce_single_atoms, read_geometry
+from famex.io.geometry import coerce_single_atoms, read_geometry
 from famex.optimizers.constants import (
     CANONICAL_LOCAL_OPTIMIZERS,
     DEFAULT_MODE_AMPLITUDE,
@@ -50,8 +49,10 @@ from famex.optimizers.constants import (
     is_sella_analytical_optimizer,
 )
 from famex.utils.device import resolve_backend_device
+from famex.utils.hessian_ops import rigid_tr_dof
 from famex.utils.logging import get_famex_logger, setup_famex_logging
 from famex.utils.validation import (
+    optional_int,
     require_compatible_structures,
     require_int_at_least,
     require_non_periodic,
@@ -59,7 +60,6 @@ from famex.utils.validation import (
 )
 
 logger = get_famex_logger(__name__)
-_STRATEGIES_IMPORT_ERROR: BaseException | None = None
 
 _NO_LOCAL_OPT_NOTES: dict[str, str] = {
     "path:interpolate": "Path interpolation only (no local optimizer)",
@@ -314,11 +314,6 @@ class Explorer:
 
         return PerformanceProfiler(device=device)
 
-    @staticmethod
-    def _clone_input_atoms(atoms: Atoms) -> Atoms:
-        """Clone an input ``Atoms`` or ``Geometry`` before in-place symmetry projection."""
-        return copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
-
     def _build_symmetry(
         self,
         atoms_list: list[Atoms],
@@ -331,7 +326,7 @@ class Explorer:
         if always_clone or (
             self._symmetry_policy.enabled and self._symmetry_policy.point_group is not None
         ):
-            atoms_list = [self._clone_input_atoms(a) for a in atoms_list]
+            atoms_list = [copy_atoms_preserving_charge_spin(a, copy_calc=True) for a in atoms_list]
         sym = MolecularSymmetry(self._symmetry_policy, atoms_list=atoms_list, is_path=is_path)
         return atoms_list, sym
 
@@ -462,20 +457,9 @@ class Explorer:
     # --- Strategy Management ---
 
     def _ensure_strategies_registered(self) -> None:
-        global _STRATEGIES_IMPORT_ERROR
-        if "famex.strategies" in sys.modules:
-            return
-        if _STRATEGIES_IMPORT_ERROR is not None:
-            raise ImportError(
-                f"Failed to import famex.strategies: {_STRATEGIES_IMPORT_ERROR}"
-            ) from _STRATEGIES_IMPORT_ERROR
-        try:
-            import famex.strategies  # noqa: F401
-        except Exception as exc:
-            _STRATEGIES_IMPORT_ERROR = exc
-            raise
+        import famex.strategies  # noqa: F401
 
-    def list_strategies(self, kind: str | None = None) -> dict[str, dict[str, str]]:
+    def list_strategies(self, kind: str | None = None) -> dict[str, dict[str, Any]]:
         """List the registered strategies, optionally filtered by target."""
         self._ensure_strategies_registered()
         all_strategies = REGISTRY.list_strategies()
@@ -537,15 +521,15 @@ class Explorer:
                 f"Strategy '{strategy_name}' requires at least 2 structures, "
                 f"got {len(self.atoms_list)}"
             )
-        if getattr(self, "constraints", None) is not None and self.atoms_list:
+        if self.constraints is not None and self.atoms_list:
             try:
-                self.constraint_manager.apply_constraints(self.atoms_list[0].copy())
+                ConstraintManager(self.constraints).apply_constraints(self.atoms_list[0].copy())
             except (ValueError, TypeError) as exc:
                 invalid_reasons.append(f"Invalid constraints: {exc}")
-        uses_local_opt = metadata.name not in _NO_LOCAL_OPT_NOTES
+        uses_local_opt = metadata.name not in _NO_LOCAL_OPT_NOTES or metadata.name == "minima:dock"
         if uses_local_opt and effective_optimizer not in CANONICAL_LOCAL_OPTIMIZERS:
             invalid_reasons.append(f"Unknown local optimizer '{effective_optimizer}'")
-        if metadata.target == "ts" and self.backend.lower() in FORBIDDEN_BACKENDS_FOR_TS:
+        if metadata.target == "ts" and backend_key in FORBIDDEN_BACKENDS_FOR_TS:
             invalid_reasons.append(f"Backend '{self.backend}' is not supported for target='ts'")
         if (
             uses_local_opt
@@ -565,9 +549,9 @@ class Explorer:
                 f"Optimizer '{effective_optimizer}' is a TS saddle optimizer "
                 f"and is not supported for {scope}"
             )
-        has_nonlinear_holonomic = _spec_has_nonlinear_holonomic(
-            getattr(self, "constraints", None)
-        ) or any(has_nonlinear_holonomic_constraints(atoms) for atoms in self.atoms_list)
+        has_nonlinear_holonomic = _spec_has_nonlinear_holonomic(self.constraints) or any(
+            has_nonlinear_holonomic_constraints(atoms) for atoms in self.atoms_list
+        )
         if uses_local_opt and has_nonlinear_holonomic and effective_optimizer in HESSIAN_OPTIMIZERS:
             alt = (
                 "'sella', 'sella-analytical', or harmonic restraints"
@@ -692,8 +676,8 @@ class Explorer:
             return
 
         from famex.analysis.symmetry import is_path_workflow
+        from famex.dock.rigid_dock import dock_reaction_endpoints_mlip
         from famex.io.reaction import get_bonds
-        from famex.io.reaction_align import dock_reaction_endpoints_mlip
         from famex.io.reaction_mapping import connected_components
 
         if not any(len(connected_components(len(a), get_bonds(a))) > 1 for a in self.atoms_list):
@@ -744,11 +728,9 @@ class Explorer:
         embed_extra = extract_mlip_embed_kwargs(
             kwargs, embedder=embedder, embed_config=embed_config
         )
-        raw_spin = kwargs.get("default_spin")
+        parsed_spin = optional_int(kwargs.get("default_spin"))
         spin_kw: dict[str, Any] = (
-            {"spin": int(raw_spin)}
-            if isinstance(raw_spin, int) and not isinstance(raw_spin, bool) and raw_spin >= 1
-            else {}
+            {"spin": parsed_spin} if parsed_spin is not None and parsed_spin >= 1 else {}
         )
         geom = smiles_to_atoms(
             smiles, n_conf=1, seed=seed, add_h=add_h, embedder=embedder, **spin_kw, **embed_extra
@@ -813,13 +795,20 @@ class Explorer:
         query: str,
         *,
         embedder: str = DEFAULT_EMBEDDER,
+        embed_config: Any = None,
         **kwargs: Any,
     ) -> Explorer:
         """Create an :class:`Explorer` from a PubChem compound name or CID.
 
         Remaining keyword arguments are forwarded to :class:`Explorer`.
         """
-        geom = Geometry.from_pubchem(query, embedder=embedder)
+        from famex.embed.api import extract_mlip_embed_kwargs
+        from famex.io.pubchem import fetch_pubchem
+
+        embed_extra = extract_mlip_embed_kwargs(
+            kwargs, embedder=embedder, embed_config=embed_config
+        )
+        geom = fetch_pubchem(query, embedder=embedder, embed_kwargs=embed_extra or None)
         return cls(atoms=geom, **kwargs)
 
     def load_structure(self, filename_or_geom: str | Path | Atoms) -> Atoms:
@@ -991,7 +980,7 @@ class Explorer:
             cloned_list, sym = self._build_symmetry([atoms], is_path=False, always_clone=True)
             work_atoms = cloned_list[0]
         else:
-            work_atoms = self._clone_input_atoms(atoms)
+            work_atoms = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
             sym = self.molecular_symmetry
 
         if is_managed:
@@ -1016,7 +1005,7 @@ class Explorer:
             work_atoms.calc = freq_calc
 
         explicit_nfree = (
-            (5 if linear else 6)
+            rigid_tr_dof(linear)
             if (
                 linear is not None
                 and indices is None
@@ -1059,7 +1048,7 @@ class Explorer:
             multiplicity=max(1, int(multiplicity)),
         )
         ts_analysis = freq_analysis.is_transition_state()
-        minima_analysis = freq_analysis.is_minima()
+        minima_analysis = freq_analysis.is_minimum()
 
         results: dict[str, Any] = {
             "frequencies": vib_frequencies.tolist(),

@@ -9,7 +9,6 @@ equilibrium bond lengths, angles, hybridization, and coordination geometries.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 import numpy as np
 from ase import Atoms
@@ -21,7 +20,7 @@ from famex.embed.cleanup import (
     topo_distance_matrix,
     torsion_energy,
 )
-from famex.embed.dgeom import compute_ez_penalty, count_chiral_violations
+from famex.embed.dgeom import MAX_EZ_PENALTY, compute_ez_penalty, count_chiral_violations
 from famex.embed.parse import ChiralCenter, EZBond, MolGraph
 from famex.io.reaction import COVALENT_SCALE, covalent_radius_for_z, perceive_bonds_from_arrays
 from famex.io.reaction_mapping import adjacency_lists
@@ -41,10 +40,10 @@ _DEFAULT_EZ_V1 = 1.5  # eV
 _BOND_FLAT_LO = 0.65
 _BOND_FLAT_HI = 1.25
 _METAL_BOND_FLAT_HI = 1.55
+_MIN_BOND_SCALE = 0.55
 _NB_13_SCALE = 0.70
 _NB_LONG_SCALE = 1.25
 _NB_PRECOND_LONG_SCALE = 0.85
-_MAX_EZ_PENALTY_VALID = 0.1
 
 METAL_ATOMIC_NUMBERS: frozenset[int] = frozenset(
     {
@@ -67,15 +66,8 @@ METAL_ATOMIC_NUMBERS: frozenset[int] = frozenset(
         *range(89, 113),
     }
 )
-
-
-@dataclass(frozen=True)
-class TopologyCheckResult:
-    """Outcome of post-relaxation molecular-graph connectivity verification."""
-
-    preserved: bool
-    missing_bonds: tuple[tuple[int, int], ...]
-    extra_bonds: tuple[tuple[int, int], ...]
+_IS_METAL_Z = np.zeros(119, dtype=bool)
+_IS_METAL_Z[list(METAL_ATOMIC_NUMBERS)] = True
 
 
 def accumulate_pair_flat_bottom(
@@ -154,17 +146,8 @@ class GraphRestraintModel:
         *,
         chiral: Sequence[ChiralCenter] = (),
         ez: Sequence[EZBond] = (),
-        k_bond: float = _DEFAULT_BOND_K,
-        k_harmonic_bond: float = _DEFAULT_HARMONIC_BOND_K,
-        k_nb: float = _DEFAULT_NB_K,
-        k_chiral: float = _DEFAULT_CHIRAL_K,
-        v1_ez: float = _DEFAULT_EZ_V1,
     ) -> None:
         self.n_atoms = len(atomic_numbers)
-        self.k_bond = float(k_bond)
-        self.k_harmonic_bond = float(k_harmonic_bond)
-        self.k_nb = float(k_nb)
-        self.k_chiral = float(k_chiral)
 
         radii = np.asarray([covalent_radius_for_z(int(z)) for z in atomic_numbers], dtype=float)
         canon_bonds = sorted({bond_key(int(i), int(j)) for i, j in bonds if int(i) != int(j)})
@@ -207,7 +190,7 @@ class GraphRestraintModel:
             self.tor_v2,
             self.tor_v1,
             self.tor_v1_sign,
-        ) = _build_ez_arrays(self.n_atoms, canon_bonds, ez, v1_ez)
+        ) = _build_ez_arrays(self.n_atoms, canon_bonds, ez, _DEFAULT_EZ_V1)
 
     @classmethod
     def from_molgraph(cls, graph: MolGraph) -> GraphRestraintModel:
@@ -240,7 +223,7 @@ class GraphRestraintModel:
                     self.bond_j,
                     self.bond_r0,
                     self.bond_r0,
-                    w_topo * self.k_harmonic_bond,
+                    w_topo * _DEFAULT_HARMONIC_BOND_K,
                     grad,
                 )
             else:
@@ -250,12 +233,12 @@ class GraphRestraintModel:
                     self.bond_j,
                     self.bond_r_lo,
                     self.bond_r_hi,
-                    w_topo * self.k_bond,
+                    w_topo * _DEFAULT_BOND_K,
                     grad,
                 )
             d_cut = self.nb_d_precond if harmonic_bonds else self.nb_d_homotopy
             energy += accumulate_pair_flat_bottom(
-                pos, self.nb_i, self.nb_j, d_cut, None, w_topo * self.k_nb, grad
+                pos, self.nb_i, self.nb_j, d_cut, None, w_topo * _DEFAULT_NB_K, grad
             )
 
         if w_stereo > 0.0:
@@ -268,7 +251,7 @@ class GraphRestraintModel:
                     self.chi_c,
                     self.chi_d,
                     self.chi_vmin,
-                    k_chiral=w_stereo * self.k_chiral,
+                    k_chiral=w_stereo * _DEFAULT_CHIRAL_K,
                 )
             if self.tor_i.size > 0:
                 energy += torsion_energy(
@@ -321,26 +304,17 @@ def make_restrained_eval_fn(
 def check_topology_preserved(
     atoms: Atoms,
     expected_bonds: Sequence[tuple[int, int]],
-    *,
-    covalent_scale: float = _BOND_FLAT_HI,
-    metal_bond_scale: float = _METAL_BOND_FLAT_HI,
-    min_bond_scale: float = 0.55,
-) -> TopologyCheckResult:
+) -> bool:
     """Verify that relaxed ``atoms`` preserves expected covalent connectivity."""
     positions = np.asarray(atoms.get_positions(), dtype=float)
     numbers = np.asarray(atoms.get_atomic_numbers(), dtype=int)
     expected_set = {bond_key(int(i), int(j)) for i, j in expected_bonds if int(i) != int(j)}
     if not np.all(np.isfinite(positions)):
-        return TopologyCheckResult(
-            preserved=False, missing_bonds=tuple(sorted(expected_set)), extra_bonds=()
-        )
+        return False
     if len(atoms) < 2:
-        return TopologyCheckResult(
-            preserved=not expected_set, missing_bonds=tuple(sorted(expected_set)), extra_bonds=()
-        )
+        return not expected_set
 
     sorted_expected = sorted(expected_set)
-    missing: list[tuple[int, int]] = []
     if sorted_expected:
         radii = np.asarray(
             [covalent_radius_for_z(int(z), dummy_zero=True) for z in numbers], dtype=float
@@ -348,37 +322,33 @@ def check_topology_preserved(
         ei, ej = np.asarray(sorted_expected, dtype=np.intp).T
         dists = np.linalg.norm(positions[ej] - positions[ei], axis=1)
         r_sum = radii[ei] + radii[ej]
-        is_metal = np.isin(numbers[ei], tuple(METAL_ATOMIC_NUMBERS)) | np.isin(
-            numbers[ej], tuple(METAL_ATOMIC_NUMBERS)
-        )
-        hi_scale = np.where(is_metal, metal_bond_scale, covalent_scale)
-        non_dummy = (numbers[ei] > 0) & (numbers[ej] > 0)
-        ok = (~non_dummy) | ((dists >= min_bond_scale * r_sum) & (dists <= hi_scale * r_sum))
-        missing = [pair for pair, good in zip(sorted_expected, ok, strict=True) if not good]
+        zi = numbers[ei]
+        zj = numbers[ej]
+        max_z = len(_IS_METAL_Z) - 1
+        is_metal = _IS_METAL_Z[np.clip(zi, 0, max_z)] | _IS_METAL_Z[np.clip(zj, 0, max_z)]
+        hi_scale = np.where(is_metal, _METAL_BOND_FLAT_HI, _BOND_FLAT_HI)
+        non_dummy = (zi > 0) & (zj > 0)
+        ok = (~non_dummy) | ((dists >= _MIN_BOND_SCALE * r_sum) & (dists <= hi_scale * r_sum))
+        if not bool(np.all(ok)):
+            return False
 
-    extra_scale = min(float(covalent_scale), COVALENT_SCALE)
-    extra = [
-        pair
+    extra_scale = min(_BOND_FLAT_HI, COVALENT_SCALE)
+    return all(
+        pair in expected_set
         for pair in perceive_bonds_from_arrays(positions, numbers, scale=extra_scale)
-        if pair not in expected_set
-    ]
-    return TopologyCheckResult(
-        preserved=(not missing and not extra),
-        missing_bonds=tuple(missing),
-        extra_bonds=tuple(extra),
     )
 
 
-def check_stereo_preserved(coords: np.ndarray, graph: MolGraph) -> tuple[bool, int, float]:
-    """Return ``(stereo_ok, chiral_violations, ez_penalty)`` for ``coords``."""
-    chiral_bad = count_chiral_violations(coords, graph)
-    ez_bad = compute_ez_penalty(coords, graph)
-    return (chiral_bad == 0 and ez_bad <= _MAX_EZ_PENALTY_VALID), chiral_bad, ez_bad
+def check_stereo_preserved(coords: np.ndarray, graph: MolGraph) -> bool:
+    """Return True if ``coords`` satisfies all chiral and E/Z stereo annotations in ``graph``."""
+    return (
+        count_chiral_violations(coords, graph) == 0
+        and compute_ez_penalty(coords, graph) <= MAX_EZ_PENALTY
+    )
 
 
 __all__ = [
     "GraphRestraintModel",
-    "TopologyCheckResult",
     "accumulate_pair_flat_bottom",
     "check_stereo_preserved",
     "check_topology_preserved",

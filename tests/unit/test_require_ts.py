@@ -12,13 +12,14 @@ from famex.core.exceptions import TSValidationError
 from famex.core.explorer import Explorer
 from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
 from famex.strategies.helpers import (
-    build_optimizer_kwargs,
     enforce_require_ts,
     resolve_require_ts,
     ts_has_one_imaginary_mode,
 )
 from famex.strategies.interpolate import MultiStructureTSGuessStrategy
 from famex.strategies.local import LocalTSStrategy
+from famex.strategies.neb import MultiStructureTSCINEBStrategy
+from famex.strategies.ts_dhs import MultiStructureTSDHSStrategy
 from tests.helpers import h2_atoms, water_c2v_atoms
 
 
@@ -36,11 +37,11 @@ def _run_local_ts_with_stubbed_freq(
     with (
         patch("famex.strategies.helpers.validate_ts_optimization_setup"),
         patch(
-            "famex.strategies.helpers.run_local_optimization_pass",
+            "famex.strategies.local.run_local_optimization_pass",
             return_value=([atoms], [1], [True], []),
         ),
         patch(
-            "famex.strategies.helpers._run_post_optimization_frequencies",
+            "famex.strategies.local._run_post_optimization_frequencies",
             return_value=([freq], [None]),
         ),
     ):
@@ -61,13 +62,13 @@ class TestRequireTsHelpers:
         [
             (None, False),
             ({"is_ts": True}, True),
-            ({"n_imaginary_frequencies": 1}, True),
-            ({"n_imaginary_frequencies": 0}, False),
-            ({"n_imaginary_frequencies": 2}, False),
-            ({"is_ts": True, "n_imaginary_frequencies": 0}, False),
-            ({"is_ts": True, "n_imaginary_frequencies": 2}, False),
+            ({"is_ts": False}, False),
+            ({"ts_analysis": {"n_imaginary_frequencies": 1}}, True),
+            ({"ts_analysis": {"n_imaginary_frequencies": 0}}, False),
+            ({"ts_analysis": {"n_imaginary_frequencies": 2}}, False),
             ({"ts_analysis": {"is_transition_state": True}}, True),
             ({"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 0}}, False),
+            ({"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 2}}, False),
         ],
     )
     def test_ts_has_one_imaginary_mode(self, freq, expected) -> None:
@@ -129,58 +130,65 @@ class TestLocalTSRequireTs:
         with pytest.raises(TSValidationError, match="require_ts=True"):
             _run_local_ts_with_stubbed_freq(
                 atoms,
-                {"is_ts": False, "n_imaginary_frequencies": 2},
+                {"is_ts": False, "ts_analysis": {"n_imaginary_frequencies": 2}},
                 ts_kwargs={"require_ts": True},
             )
 
-    def test_require_ts_stripped_from_optimizer_kwargs(self) -> None:
-        explorer = Explorer(
-            water_c2v_atoms(),
-            backend="mock",
-            target="ts",
-            strategy="local",
-            ts_kwargs={"require_ts": True, "trust_radius": 0.02},
-        )
-        opt_kwargs = build_optimizer_kwargs("rfo", explorer, target="ts")
-        assert "require_ts" not in opt_kwargs and opt_kwargs["trust_radius"] == 0.02
-
 
 class TestMultiStructureRequireTs:
-    def test_interpolate_inherits_require_ts(self) -> None:
-        reactant = water_c2v_atoms()
-        product = reactant.copy()
-        product.positions[0, 0] += 0.1
+    @pytest.mark.parametrize(
+        ("strategy_cls", "strategy_name", "run_kwargs"),
+        [
+            (MultiStructureTSGuessStrategy, "interpolate", {"npoints": 3, "steps": 1}),
+            (
+                MultiStructureGrowingStringStrategy,
+                "growing_string",
+                {
+                    "npoints": 4,
+                    "steps": 2,
+                    "optimize_endpoints": False,
+                    "refine_ts": True,
+                    "require_ts": True,
+                },
+            ),
+            (
+                MultiStructureTSCINEBStrategy,
+                "cineb",
+                {"npoints": 3, "steps": 1, "require_ts": True},
+            ),
+            (MultiStructureTSDHSStrategy, "dhs", {"steps": 1, "require_ts": True}),
+        ],
+        ids=["interpolate", "growing_string", "cineb", "dhs"],
+    )
+    def test_multi_structure_strategies_enforce_require_ts(
+        self, strategy_cls: type[Any], strategy_name: str, run_kwargs: dict[str, Any]
+    ) -> None:
+        r, p = h2_atoms(0.74), h2_atoms(1.5)
         explorer = Explorer(
-            [reactant, product],
+            [r, p],
             backend="mock",
             target="ts",
-            strategy="interpolate",
+            strategy=strategy_name,
             ts_kwargs={"require_ts": True},
         )
+        non_ts = {
+            "optimized_atoms": r,
+            "converged": True,
+            "strategy": "ts:local",
+            "steps_taken": 1,
+            "frequency_analysis": {"is_ts": False, "ts_analysis": {"n_imaginary_frequencies": 0}},
+        }
         with (
-            patch(
-                "famex.strategies.interpolate.interpolate_and_preflight",
-                return_value=[reactant, product],
-            ),
-            patch("famex.strategies.interpolate.PathManager") as mock_pm,
             patch("famex.strategies.helpers.validate_ts_optimization_setup"),
-            patch(
-                "famex.strategies.helpers.run_local_optimization_pass",
-                return_value=([reactant], [1], [True], []),
-            ),
-            patch(
-                "famex.strategies.helpers._run_post_optimization_frequencies",
-                return_value=([{"is_ts": False, "n_imaginary_frequencies": 0}], [None]),
-            ),
+            patch.object(LocalTSStrategy, "run", return_value=non_ts),
             pytest.raises(TSValidationError, match="require_ts=True"),
         ):
-            mock_pm.find_ts_guess.return_value = (reactant, 0)
-            MultiStructureTSGuessStrategy(explorer).run([reactant, product], npoints=3, steps=1)
+            strategy_cls(explorer).run([r, p], **run_kwargs)
 
-    def test_growing_string_passes_require_ts_false_and_enforces_after_refinement(self) -> None:
-        reactant, product = h2_atoms(0.7), h2_atoms(1.5)
+    def test_growing_string_passes_require_ts_false_to_local_refinement(self) -> None:
+        r, p = h2_atoms(0.7), h2_atoms(1.5)
         explorer = Explorer(
-            [reactant, product],
+            [r, p],
             backend="mock",
             target="ts",
             strategy="growing_string",
@@ -191,11 +199,14 @@ class TestMultiStructureRequireTs:
         def _fake_local_ok(*_a: Any, **kw: Any) -> dict[str, Any]:
             captured_kwargs.append(dict(kw))
             return {
-                "optimized_atoms": reactant,
+                "optimized_atoms": r,
                 "converged": True,
                 "strategy": "ts:local",
                 "steps_taken": 1,
-                "frequency_analysis": {"is_ts": True, "n_imaginary_frequencies": 1},
+                "frequency_analysis": {
+                    "is_ts": True,
+                    "ts_analysis": {"n_imaginary_frequencies": 1},
+                },
             }
 
         with (
@@ -203,7 +214,7 @@ class TestMultiStructureRequireTs:
             patch.object(LocalTSStrategy, "run", side_effect=_fake_local_ok),
         ):
             result = MultiStructureGrowingStringStrategy(explorer).run(
-                [reactant, product],
+                [r, p],
                 npoints=4,
                 steps=2,
                 optimize_endpoints=False,
@@ -212,62 +223,3 @@ class TestMultiStructureRequireTs:
             )
         assert captured_kwargs and all(kw.get("require_ts") is False for kw in captured_kwargs)
         assert result.get("is_ts") is True
-
-        with (
-            patch("famex.strategies.helpers.validate_ts_optimization_setup"),
-            patch.object(
-                LocalTSStrategy,
-                "run",
-                return_value={
-                    "optimized_atoms": reactant,
-                    "converged": True,
-                    "strategy": "ts:local",
-                    "steps_taken": 1,
-                    "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 0},
-                },
-            ),
-            pytest.raises(TSValidationError, match="require_ts=True"),
-        ):
-            MultiStructureGrowingStringStrategy(explorer).run(
-                [reactant, product],
-                npoints=4,
-                steps=2,
-                optimize_endpoints=False,
-                refine_ts=True,
-                require_ts=True,
-            )
-
-    def test_cineb_and_dhs_enforce_require_ts(self) -> None:
-        """Exercise require_ts=True on ts:cineb and ts:dhs (#62)."""
-        from famex.strategies.neb import MultiStructureTSCINEBStrategy
-        from famex.strategies.ts_dhs import MultiStructureTSDHSStrategy
-
-        r, p = h2_atoms(0.74), h2_atoms(1.5)
-        non_ts = {
-            "optimized_atoms": r,
-            "converged": True,
-            "strategy": "ts:local",
-            "steps_taken": 1,
-            "frequency_analysis": {"is_ts": False, "n_imaginary_frequencies": 0},
-        }
-        exp_cineb = Explorer(
-            [r, p], backend="mock", target="ts", strategy="cineb", ts_kwargs={"require_ts": True}
-        )
-        with (
-            patch("famex.strategies.helpers.validate_ts_optimization_setup"),
-            patch.object(LocalTSStrategy, "run", return_value=non_ts),
-            pytest.raises(TSValidationError, match="require_ts=True"),
-        ):
-            MultiStructureTSCINEBStrategy(exp_cineb).run(
-                [r, p], npoints=3, steps=1, require_ts=True
-            )
-
-        exp_dhs = Explorer(
-            [r, p], backend="mock", target="ts", strategy="dhs", ts_kwargs={"require_ts": True}
-        )
-        with (
-            patch("famex.strategies.helpers.validate_ts_optimization_setup"),
-            patch.object(LocalTSStrategy, "run", return_value=non_ts),
-            pytest.raises(TSValidationError, match="require_ts=True"),
-        ):
-            MultiStructureTSDHSStrategy(exp_dhs).run([r, p], steps=1, require_ts=True)

@@ -128,7 +128,14 @@ class DockingBiasPotential:
         fragments: Sequence[Sequence[int] | np.ndarray],
         *,
         padding: float = DEFAULT_CONFINE_PADDING,
-        **kwargs: object,
+        reactive_pairs: Sequence[tuple[int, int]] = (),
+        reactive_window_scale: tuple[float, float] = DEFAULT_REACTIVE_WINDOW,
+        k_reactive: float = DEFAULT_K_REACTIVE,
+        clash_scale: float = DEFAULT_CLASH_SCALE,
+        k_clash: float = DEFAULT_K_CLASH,
+        k_confine: float = DEFAULT_K_CONFINE,
+        reference_positions: np.ndarray | None = None,
+        k_ref_tether: float = 0.0,
     ) -> DockingBiasPotential:
         """Build a :class:`DockingBiasPotential` computing confinement radii from fragment sizes."""
         pos = np.asarray(positions, dtype=np.float64)
@@ -136,20 +143,29 @@ class DockingBiasPotential:
             raise ValueError(
                 f"positions shape {pos.shape} does not match ({len(atomic_numbers)}, 3)"
             )
-        validated_frags = validate_fragments(fragments, len(atomic_numbers), min_fragments=0)
+        bias = cls(
+            atomic_numbers,
+            fragments,
+            reactive_pairs=reactive_pairs,
+            reactive_window_scale=reactive_window_scale,
+            k_reactive=k_reactive,
+            clash_scale=clash_scale,
+            k_clash=k_clash,
+            k_confine=k_confine,
+            reference_positions=reference_positions,
+            k_ref_tether=k_ref_tether,
+        )
         frag_radii = [
             float(np.max(np.linalg.norm((pts := pos[f]) - pts.mean(axis=0), axis=1)))
             if len(f) > 1
             else 1.5
-            for f in validated_frags
+            for f in bias.fragments
         ]
         r0 = frag_radii[0] if frag_radii else 1.5
-        return cls(
-            atomic_numbers,
-            validated_frags,
-            confinement_radii=[r0 + rf + float(padding) for rf in frag_radii[1:]],
-            **kwargs,  # type: ignore[arg-type]
+        bias.confinement_radii = np.asarray(
+            [r0 + rf + float(padding) for rf in frag_radii[1:]], dtype=float
         )
+        return bias
 
     def energy_grad(
         self,

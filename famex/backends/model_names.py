@@ -30,7 +30,7 @@ from famex.backends.constants import (
 )
 from famex.utils.logging import VERBOSE_DEBUG_LEVEL
 from famex.utils.path_security import safe_is_file, validate_optional_model_path
-from famex.utils.validation import optional_int
+from famex.utils.validation import clean_optional_str, optional_int
 
 MACE_MP_SIZES: frozenset[str] = frozenset(
     {
@@ -210,7 +210,7 @@ def is_pet_checkpoint_spec(candidate: str, *, must_exist: bool = False) -> bool:
     return _is_existing_file_or_link(cleaned)
 
 
-_TBLITE_VERBOSE_THRESHOLD: int = VERBOSE_DEBUG_LEVEL
+# PySCF verbosity 4 = INFO; FAMEX maps verbosity >= 3 to PySCF INFO (else silent 0).
 _PYSCF_VERBOSE_THRESHOLD: int = 3
 _PYSCF_LOG_LEVEL: int = 4
 
@@ -228,11 +228,9 @@ TBLITE_EXTRA_KWARGS: frozenset[str] = frozenset(
 )
 
 
-def resolve_tblite_verbosity(verbosity: int | None, verbose: int | None) -> int:
-    """Resolve effective TBLite verbosity from explicit ``verbosity`` or Explorer ``verbose``."""
-    if verbosity is not None:
-        return int(verbosity)
-    return int(verbose) if verbose is not None and int(verbose) >= _TBLITE_VERBOSE_THRESHOLD else 0
+def resolve_tblite_verbosity(verbose: int | None) -> int:
+    """Map Explorer ``verbose`` >= ``VERBOSE_DEBUG_LEVEL`` to TBLite verbosity (else 0)."""
+    return int(verbose) if verbose is not None and int(verbose) >= VERBOSE_DEBUG_LEVEL else 0
 
 
 def resolve_pyscf_verbosity(verbose: int) -> int:
@@ -250,14 +248,13 @@ def canonicalize_model_name(
     model_name: str | None,
     *,
     model_path: str | None = None,
-    method: str | None = None,
     version: str | None = None,
 ) -> str | None:
     """Return a canonical model key for calculator caching without mutating unknown names."""
     backend_key = normalize_backend_name(backend)
 
     if backend_key == BACKEND_TBLITE:
-        return (model_name or "").strip() or (method or "").strip() or DEFAULT_TBLITE_MODEL
+        return (model_name or "").strip() or DEFAULT_TBLITE_MODEL
     if backend_key == BACKEND_UMA:
         return (model_name or "").strip() or DEFAULT_UMA_MODEL
     if backend_key == BACKEND_MACE:
@@ -280,8 +277,6 @@ def canonicalize_model_name(
     if backend_key == BACKEND_PET:
         if model_path is not None:
             return None
-        if model_name is not None and is_pet_checkpoint_spec(model_name):
-            return model_name.strip()
         parsed_model, parsed_version = parse_pet_model_name(model_name)
         effective_version = (
             parsed_version
@@ -308,7 +303,6 @@ def normalize_backend_cache_kwargs(
 ) -> tuple[str | None, str | None, dict[str, Any]]:
     """Normalize backend cache key components ``(model_name, model_path, cache_kwargs)``."""
     from famex.core.charge_spin import (
-        effective_uma_default_spin,
         normalize_uma_task_name,
         resolve_spin_alias_kwargs,
     )
@@ -337,11 +331,7 @@ def normalize_backend_cache_kwargs(
         cache_kwargs["verbose"] = resolve_pyscf_verbosity(verbose)
         cache_kwargs["density_fit"] = bool(cache_kwargs.get("density_fit", True))
     elif backend_key == BACKEND_TBLITE:
-        cache_kwargs["verbosity"] = resolve_tblite_verbosity(cache_kwargs.get("verbosity"), verbose)
-        if "guess" in cache_kwargs:
-            guess_val = cache_kwargs.pop("guess")
-            if guess_val is not None:
-                cache_kwargs["initial_guess"] = guess_val
+        cache_kwargs["verbose"] = resolve_tblite_verbosity(verbose)
         cache_kwargs.setdefault("initial_guess", DEFAULT_TBLITE_INITIAL_GUESS)
         for key in TBLITE_EXTRA_KWARGS:
             if key in cache_kwargs and cache_kwargs[key] is None:
@@ -361,9 +351,11 @@ def normalize_backend_cache_kwargs(
             spin_arg = optional_int(default_spin)
             if spin_arg is None:
                 raise ValueError(f"Invalid default_spin value: {default_spin!r}")
-        cache_kwargs["default_spin"] = effective_uma_default_spin(norm_task, spin_arg)
+        cache_kwargs["default_spin"] = spin_arg
         if isinstance(cache_kwargs.get("dftd3_functional"), str):
-            cache_kwargs["dftd3_functional"] = cache_kwargs["dftd3_functional"].strip().lower()
+            cache_kwargs["dftd3_functional"] = normalize_uma_dftd3_functional(
+                cache_kwargs["dftd3_functional"]
+            )
 
     resolved_mult = resolve_spin_alias_kwargs(cache_kwargs)
     cache_kwargs.pop("spin", None)
@@ -371,13 +363,11 @@ def normalize_backend_cache_kwargs(
     if resolved_mult is not None:
         cache_kwargs["mult"] = resolved_mult
 
-    raw_method = cache_kwargs.pop("method", None) if backend_key == BACKEND_TBLITE else None
     raw_version = cache_kwargs.pop("version", None) if backend_key == BACKEND_PET else None
     cache_model_name = canonicalize_model_name(
         backend_key,
         model_name,
         model_path=cache_model_path,
-        method=raw_method if isinstance(raw_method, str) else None,
         version=raw_version if isinstance(raw_version, str) else None,
     )
     return cache_model_name, cache_model_path, cache_kwargs
@@ -397,10 +387,12 @@ def backend_model_supports_charge_spin(
             return False
         return family == "omol"
     if backend_key == BACKEND_ORB:
-        name = (model_name or DEFAULT_ORB_MODEL).strip().lower()
+        name = (clean_optional_str(model_name) or DEFAULT_ORB_MODEL).lower()
         return "omol" in name or "orbmol" in name
     if backend_key == BACKEND_PET:
-        target = (model_path or model_name or DEFAULT_PET_MODEL).strip().lower()
+        target = (
+            clean_optional_str(model_path) or clean_optional_str(model_name) or DEFAULT_PET_MODEL
+        ).lower()
         return "omol" in target
     return True
 

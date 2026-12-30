@@ -55,39 +55,39 @@ class TestPathManager:
         np.testing.assert_allclose(path[3].positions, s2.positions)
         np.testing.assert_allclose(path[-1].positions, s3.positions)
 
-    def test_calculate_rmsd(self, h2o_pair):
+    def test_kabsch_rmsd_and_rotation_invariance(self, h2o_pair, methane_molecule):
+        """PathManager.calculate_rmsd is removed; kabsch_rmsd handles alignment & chirality."""
+        assert not hasattr(famex.PathManager, "calculate_rmsd")
         atoms1, atoms2 = h2o_pair
-
-        rmsd = famex.PathManager.calculate_rmsd(atoms1, atoms2, align=False)
-        expected = float(
+        raw_rmsd = float(
             np.sqrt(np.mean(np.sum((atoms1.positions - atoms2.positions) ** 2, axis=1)))
         )
-        assert rmsd == pytest.approx(expected, rel=1e-12)
-        aligned_rmsd = famex.PathManager.calculate_rmsd(atoms1, atoms2, align=True)
-        assert aligned_rmsd == pytest.approx(
-            kabsch_rmsd(atoms1.positions, atoms2.positions), rel=1e-12
-        )
-        assert 0.0 < aligned_rmsd <= rmsd + 1e-12
-        assert famex.PathManager.calculate_rmsd(atoms1, atoms1) == pytest.approx(0.0, abs=1e-12)
-        assert np.isnan(famex.PathManager.calculate_rmsd(Atoms(), Atoms()))
+        aligned_rmsd = kabsch_rmsd(atoms1.positions, atoms2.positions)
+        assert 0.0 < aligned_rmsd <= raw_rmsd + 1e-12
+        assert kabsch_rmsd(atoms1.positions, atoms1.positions) == pytest.approx(0.0, abs=1e-12)
+        assert kabsch_rmsd(np.zeros((0, 3)), np.zeros((0, 3))) == pytest.approx(0.0, abs=1e-12)
 
-    def test_calculate_rmsd_kabsch_invariant_to_rotation(self, methane_molecule):
-        """Proper Kabsch RMSD must be ~0 for a rigidly rotated copy."""
-        atoms1 = methane_molecule.copy()
+        ch4 = methane_molecule.copy()
         rotation = random_proper_rotation(np.random.default_rng(0))
-        atoms2 = atoms1.copy()
-        atoms2.set_positions(atoms1.get_positions() @ rotation.T + np.array([2.0, -3.0, 1.5]))
+        rotated = ch4.get_positions() @ rotation.T + np.array([2.0, -3.0, 1.5])
+        assert kabsch_rmsd(ch4.get_positions(), rotated) < 1e-8
 
-        assert famex.PathManager.calculate_rmsd(atoms1, atoms2, align=True) < 1e-8
+        # Mirror image must not collapse to ~0 under proper-rotation Kabsch.
+        mirror = ch4.get_positions().copy()
+        mirror[:, 0] *= -1.0
+        assert kabsch_rmsd(ch4.get_positions(), mirror) > 1.0
 
-        # Mirror image must not collapse to ~0 under a proper-rotation Kabsch.
-        mirror = atoms1.copy()
-        pos = atoms1.get_positions().copy()
-        pos[:, 0] *= -1.0
-        mirror.set_positions(pos)
-        assert famex.PathManager.calculate_rmsd(atoms1, mirror, align=True) > 1.0
-        assert kabsch_rmsd(atoms1.get_positions(), atoms2.get_positions()) < 1e-8
-        assert kabsch_rmsd(atoms1.get_positions(), mirror.get_positions()) > 1.0
+    def test_interpolate_segment_preserves_end_bonds_on_final_frame(self, mock_backend):
+        r = h2_atoms(0.7)
+        r.info["bonds"] = [[0, 1]]
+        p = h2_atoms(2.2)
+        p.info["bonds"] = []
+        path = famex.PathManager([r, p], calculator=mock_backend).interpolate(
+            npoints=4, method="linear"
+        )
+        assert path[0].info["bonds"] == [[0, 1]]
+        assert path[1].info["bonds"] == [[0, 1]]
+        assert path[-1].info["bonds"] == []
 
     def test_find_ts_guess(self, mock_backend):
         path = [h2_atoms(0.7 + i * 0.1) for i in range(5)]

@@ -178,6 +178,11 @@ class CalculatorManager:
             dftd3_functional=self.dftd3_functional,
         )
 
+        if self._warned_charge_spin_keys:
+            warned_keys = getattr(calc, "_warned_keys", None)
+            if isinstance(warned_keys, set):
+                warned_keys.add("unsupported_charge_spin")
+
         if not charge_present or not spin_present:
             expected_default_spin = 0 if non_omol_uma else DEFAULT_MULTIPLICITY
             non_standard_default = (not charge_present and charge != DEFAULT_CHARGE) or (

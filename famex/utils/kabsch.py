@@ -8,7 +8,7 @@ from typing import TypeVar
 
 import numpy as np
 
-from famex.utils.validation import ZERO_NORM_TOL as ZERO_NORM_TOL
+from famex.utils.validation import ZERO_NORM_TOL
 
 _T = TypeVar("_T")
 

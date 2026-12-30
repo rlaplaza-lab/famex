@@ -34,7 +34,6 @@ from famex.cli.cli_helpers import (
     validate_frequency_analysis,
 )
 from famex.io.reaction import load_atoms_from_path
-from famex.utils.validation import is_finite_number
 from tests.helpers import h2_atoms
 
 
@@ -281,12 +280,7 @@ class TestPrintFrequencySummary:
         )
         assert "298.15 K" in capsys.readouterr().out
 
-    def test_is_finite_number_and_validate_frequency_numeric_types(self):
-        for good in (1, 1.5, np.int64(3), np.float32(2.5)):
-            assert is_finite_number(good)
-        for bad in (True, False, np.bool_(True), float("nan"), np.float64("inf")):
-            assert not is_finite_number(bad)
-
+    def test_validate_frequency_numeric_types(self):
         assert (
             validate_frequency_analysis(
                 _freq_analysis(frequencies=np.array([100.0, 200.0]), zpe=np.float64(0.42))
@@ -420,11 +414,13 @@ def _ran_with(**kwargs: object) -> dict[str, object]:
 
 class TestStrategyDefaults:
     def test_unset_options_stay_with_the_strategy(self):
+        minima_defaults = {param.name: param.default for param in minima.params}
         ts_defaults = {param.name: param.default for param in ts.params}
         path_defaults = {param.name: param.default for param in path.params}
+        assert minima_defaults["steps"] is None
         assert ts_defaults["steps"] is None
         assert ts_defaults["npoints"] is None
-        assert ts_defaults["max_images"] is None
+        assert "max_images" not in ts_defaults
         assert path_defaults["steps"] is None
         assert path_defaults["spring_constant"] == 5.0
         assert "torchsim_mace" not in CliRunner().invoke(main, ["--help"]).output
@@ -435,15 +431,14 @@ class TestStrategyDefaults:
             fmax=0.05,
             steps=None,
             npoints=None,
-            max_images=None,
         )
-        assert not ({"steps", "npoints", "max_images"} & set(omitted))
+        assert not ({"steps", "npoints"} & set(omitted))
         assert "steps" not in _ran_with(strategy="irc", target="path", fmax=0.05, steps=None)
 
         forwarded = _ran_with(
-            strategy="growing_string", target="ts", fmax=0.05, steps=40, npoints=12, max_images=18
+            strategy="growing_string", target="ts", fmax=0.05, steps=40, npoints=12
         )
-        assert (forwarded["steps"], forwarded["npoints"], forwarded["max_images"]) == (40, 12, 18)
+        assert (forwarded["steps"], forwarded["npoints"]) == (40, 12)
         assert forwarded["temperature"] == 298.15
         assert "temperature" not in _ran_with(strategy="neb", target="path", fmax=0.05, steps=10)
 
@@ -501,11 +496,9 @@ class TestCLIRegressions:
         with pytest.raises(click.BadParameter, match="Inconsistent explicit charges"):
             load_path_structures((str(conflict_traj),))
 
-    def test_cli_float_mode_and_local_optimizer_validation(self, tmp_path: Path) -> None:
-        xyz_path = tmp_path / "h2.xyz"
-        h2_atoms().write(str(xyz_path))
-        runner = CliRunner()
-        cases = (
+    @pytest.mark.parametrize(
+        ("subcmd", "backend", "extra_args", "expected_code", "needle"),
+        [
             ("minima", "mock", ["--temperature", "nan"], 2, "positive finite"),
             ("minima", "mock", ["--temperature", "inf"], 2, "positive finite"),
             ("minima", "mock", ["--temperature", "-10"], 2, "positive finite"),
@@ -513,25 +506,36 @@ class TestCLIRegressions:
             ("minima", "mock", ["--fmax", "inf"], 2, "positive finite"),
             ("minima", "mock", ["--write-modes", "--mode-frames", "2"], 2, "not in the range"),
             ("minima", "mock", ["--write-modes", "--mode-amplitude", "nan"], 2, "positive finite"),
-            ("minima", "mock", ["--local-optimizer", "l-bfgs"], 0, ""),
-            ("minima", "mock", ["--local-optimizer", "trustkrylov"], 0, ""),
-            ("minima", "mock", ["--local-optimizer", "newtoncg"], 0, ""),
-            ("ts", "aimnet2", ["--local-optimizer", "rfo-ts"], 0, ""),
-            ("ts", "aimnet2", ["--local-optimizer", "sellaanalytical"], 0, ""),
+            ("minima", "mock", ["--local-optimizer", "lbfgs"], 0, "target: minima"),
+            ("minima", "mock", ["--local-optimizer", "trust-krylov"], 0, "valid: true"),
+            ("minima", "mock", ["--local-optimizer", "newton-cg"], 0, "target: minima"),
+            ("ts", "aimnet2", ["--local-optimizer", "rfo"], 0, "target: ts"),
+            ("ts", "aimnet2", ["--local-optimizer", "sella-analytical"], 0, "valid: true"),
+            ("minima", "mock", ["--local-optimizer", "l-bfgs"], 2, "invalid value"),
+            ("minima", "mock", ["--local-optimizer", "trustkrylov"], 2, "invalid value"),
+            ("ts", "aimnet2", ["--local-optimizer", "rfo-ts"], 2, "invalid value"),
             ("ts", "mock", ["--local-optimizer", "lbfgs"], 1, "not supported for target='ts'"),
-            ("ts", "mock", ["--local-optimizer", "l-bfgs"], 1, "not supported for target='ts'"),
             ("ts", "mock", ["--local-optimizer", "bfgs"], 1, "not supported for target='ts'"),
             ("ts", "mock", ["--local-optimizer", "fire"], 1, "not supported for target='ts'"),
             ("ts", "mock", ["--local-optimizer", "newton-cg"], 1, "not supported for target='ts'"),
-            ("ts", "mock", ["--local-optimizer", "newtoncg"], 1, "not supported for target='ts'"),
+        ],
+    )
+    def test_cli_float_mode_and_local_optimizer_validation(
+        self,
+        tmp_path: Path,
+        subcmd: str,
+        backend: str,
+        extra_args: list[str],
+        expected_code: int,
+        needle: str,
+    ) -> None:
+        xyz_path = tmp_path / "h2.xyz"
+        h2_atoms().write(str(xyz_path))
+        res = CliRunner().invoke(
+            main, [subcmd, str(xyz_path), "--backend", backend, "--dry-run", *extra_args]
         )
-        for subcmd, backend, extra_args, expected_code, needle in cases:
-            res = runner.invoke(
-                main, [subcmd, str(xyz_path), "--backend", backend, "--dry-run", *extra_args]
-            )
-            assert res.exit_code == expected_code, (subcmd, extra_args, res.output)
-            if needle:
-                assert needle in res.output.lower(), res.output
+        assert res.exit_code == expected_code, (subcmd, extra_args, res.output)
+        assert needle in res.output.lower(), res.output
 
     def test_handle_frequency_results_supports_list_of_dicts(self, tmp_path, capsys):
         out_xyz = tmp_path / "interp.xyz"
@@ -769,7 +773,9 @@ def test_cli_static_strategy_and_interp_choices_match_registries() -> None:
     assert expected_path_multi == _PATH_MULTI_STRUCTURE_STRATEGIES
 
 
-def test_cli_load_path_structures_charge_and_last_only(tmp_path: Path) -> None:
+def test_cli_load_path_structures_charge_multi_file_and_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from famex.io.xyz_io import write_xyz_with_metadata
 
     xyz_file = tmp_path / "traj.xyz"
@@ -783,11 +789,7 @@ def test_cli_load_path_structures_charge_and_last_only(tmp_path: Path) -> None:
     assert len(loaded) == 2
     assert all(frame.info.get("charge") == 2 and frame.info.get("spin") == 3 for frame in loaded)
 
-    # Single-file multi-frame last_only=True returns only the last frame; multi-file keeps both.
-    single_last = load_path_structures((str(xyz_file),), last_only=True)
-    assert len(single_last) == 1
-    np.testing.assert_allclose(single_last[0].positions, f2.positions, atol=1e-6)
-
+    # Multi-file last_only=True keeps both inputs.
     xyz_a_only, xyz_b_only = tmp_path / "m1.xyz", tmp_path / "m2.xyz"
     write_xyz_with_metadata(f1, xyz_a_only)
     write_xyz_with_metadata(f2, xyz_b_only)
@@ -796,12 +798,25 @@ def test_cli_load_path_structures_charge_and_last_only(tmp_path: Path) -> None:
     np.testing.assert_allclose(multi_loaded[0].positions, f1.positions, atol=1e-6)
     np.testing.assert_allclose(multi_loaded[1].positions, f2.positions, atol=1e-6)
 
+    # OSError from XYZ reading propagates as ClickException (exit code 1).
+    monkeypatch.setattr(
+        "famex.io.xyz_io.read_xyz_with_metadata",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("permission denied")),
+    )
+    with pytest.raises(click.ClickException, match="permission denied") as exc_info:
+        load_path_structures((str(xyz_file),))
+    assert exc_info.value.exit_code == 1
+
 
 @pytest.mark.parametrize(
     ("cmd", "expected_code", "needle"),
     [
         ("--version", 0, "version"),
-        ("minima {a} --backend uma --task-name omat --default-spin 0 --dry-run", 0, ""),
+        (
+            "minima {a} --backend uma --task-name omat --default-spin 0 --dry-run",
+            0,
+            "target: minima",
+        ),
         ("ts --strategy interpolate C>>C>>C --dry-run", 2, "exactly one '>>'"),
         ("ts --strategy interpolate {a} --product {b} --npoints 2", 2, "--npoints"),
         ("path --strategy neb {a} {b} --npoints 2", 2, "at least 3"),
@@ -812,7 +827,11 @@ def test_cli_load_path_structures_charge_and_last_only(tmp_path: Path) -> None:
             0,
             "--fmax ignored",
         ),
-        ("ts --strategy cineb {a} --product {b} --backend uma --path-fmax 0.2 --dry-run", 0, ""),
+        (
+            "ts --strategy cineb {a} --product {b} --backend uma --path-fmax 0.2 --dry-run",
+            0,
+            "strategy: cineb",
+        ),
         (
             "ts --strategy local {a} --backend uma --spring-constant 8.0 --dry-run",
             0,
@@ -823,33 +842,33 @@ def test_cli_load_path_structures_charge_and_last_only(tmp_path: Path) -> None:
             "--frequencies --cleanup-frequencies --modes all --mode-index 0 "
             "--point-group Cinfv --verbose --dry-run",
             0,
-            "",
+            "valid: true",
         ),
         (
             "minima --strategy global {a} --backend mock --energy-window 0.5 "
             "--rmsd-tol 0.3 --search-mode funnel --seed-method mlip --dry-run",
             0,
-            "",
+            "strategy: global",
         ),
         (
             "minima --strategy dock {a} --backend mock --no-polish --polish --relax-docked --dry-run",
             0,
-            "",
+            "strategy: dock",
         ),
         (
             "ts --strategy dhs {a} --product {b} --backend uma --dhs-small-step 0.02 "
             "--dhs-switch-thresh 1.0 --ts-kw trust_radius=0.05 --remap-atoms "
             "--dock-mode geometric --dry-run",
             0,
-            "",
+            "strategy: dhs",
         ),
         (
-            "ts --strategy growing_string {a} --product {b} --backend uma --max-images 9 --dry-run",
+            "ts --strategy growing_string {a} --product {b} --backend uma --npoints 9 --dry-run",
             0,
-            "",
+            "strategy: growing_string",
         ),
         ("minima --backend mock --dry-run {rad}", 1, "incompatible with spin multiplicity 1"),
-        ("minima --backend mock --default-spin 2 --dry-run {rad}", 0, ""),
+        ("minima --backend mock --default-spin 2 --dry-run {rad}", 0, "valid: true"),
         (
             "minima {a} --backend uma --task-name bogus --dry-run",
             2,
@@ -883,8 +902,7 @@ def test_cli_dry_run_flags_and_validation(
     args = [subs.get(tok, tok) for tok in shlex.split(cmd)]
     res = CliRunner().invoke(main, args)
     assert res.exit_code == expected_code, (cmd, res.output)
-    if needle:
-        assert needle in res.output.lower(), res.output
+    assert needle in res.output.lower(), res.output
 
 
 def test_cli_dry_run_freq_preflight_rejects_symlink_json(tmp_path: Path) -> None:
@@ -980,53 +998,85 @@ def test_cli_option_validators_and_frequency_mode_handlers(
     assert {p.name: p.default for p in minima.params}["rmsd_tol"] is None
 
 
-def test_cli_warns_on_stderr_for_ignored_mode_and_temperature_flags(tmp_path: Path) -> None:
-    xyz_path = tmp_path / "h2.xyz"
-    h2_atoms().write(str(xyz_path))
-    runner = _cli_runner()
-
-    for extra_args, expected_stderr in (
-        (["--modes", "all"], "--modes ignored without --write-modes"),
-        (["--mode-index", "0"], "--mode-index ignored without --write-modes"),
-        (["--mode-frames", "12"], "--mode-frames ignored without --write-modes"),
-        (["--mode-amplitude", "0.2"], "--mode-amplitude ignored without --write-modes"),
+@pytest.mark.parametrize(
+    ("cmd", "expected_stderr", "forbidden_stderr"),
+    [
+        ("minima {a} --backend mock --modes all", "--modes ignored without --write-modes", None),
         (
-            ["--temperature", "350"],
-            "--temperature ignored without --freq, --cleanup-frequencies, or --write-modes",
+            "minima {a} --backend mock --mode-index 0",
+            "--mode-index ignored without --write-modes",
+            None,
         ),
-    ):
-        res = runner.invoke(
-            main, ["minima", str(xyz_path), "--backend", "mock", "--dry-run", *extra_args]
-        )
-        assert res.exit_code == 0, res.output
-        assert expected_stderr in _stderr_text(res)
-
-    for cmd in (
-        [
-            "minima",
-            "--strategy",
-            "global",
-            str(xyz_path),
-            "--backend",
-            "mock",
-            "--temperature",
-            "350",
-            "--dry-run",
-        ],
-        [
-            "ts",
-            str(xyz_path),
-            "--backend",
-            "uma",
-            "--require-ts",
-            "--temperature",
-            "350",
-            "--dry-run",
-        ],
-    ):
-        res = runner.invoke(main, cmd)
-        assert res.exit_code == 0, res.output
-        assert "--temperature ignored" not in _stderr_text(res)
+        (
+            "minima {a} --backend mock --mode-frames 12",
+            "--mode-frames ignored without --write-modes",
+            None,
+        ),
+        (
+            "minima {a} --backend mock --mode-amplitude 0.2",
+            "--mode-amplitude ignored without --write-modes",
+            None,
+        ),
+        (
+            "minima {a} --backend mock --temperature 350",
+            "--temperature ignored without --freq, --cleanup-frequencies, or --write-modes",
+            None,
+        ),
+        (
+            "minima --strategy global {a} --backend mock --temperature 350",
+            None,
+            "--temperature ignored",
+        ),
+        ("ts {a} --backend uma --require-ts --temperature 350", None, "--temperature ignored"),
+        (
+            "ts --strategy local {a} --backend aimnet2 --dock-mode mlip",
+            "--dock-mode ignored",
+            None,
+        ),
+        ("minima {a} --backend mock --task-name omat", "--task-name ignored", None),
+        (
+            "path --strategy interpolate {a} {b} --backend mock --history",
+            "--history ignored",
+            None,
+        ),
+        ("path --strategy irc {a} --backend mock --history", None, "--history ignored"),
+        (
+            "minima {a} --backend mock --embed-kw n_trials=3",
+            "--embed-kw ignored",
+            None,
+        ),
+        (
+            "minima --strategy global {a} --backend mock --seed 42 --embed-kw n_trials=3",
+            None,
+            "--embed-kw ignored",
+        ),
+        (
+            "minima --strategy dock {a} --backend mock --local-optimizer lbfgs",
+            "--local-optimizer ignored by minima 'dock' strategy without --relax-docked",
+            None,
+        ),
+        (
+            "minima --strategy dock {a} --backend mock --local-optimizer lbfgs --relax-docked",
+            None,
+            "--local-optimizer ignored",
+        ),
+    ],
+)
+def test_cli_ignored_flag_warnings(
+    tmp_path: Path, cmd: str, expected_stderr: str | None, forbidden_stderr: str | None
+) -> None:
+    xyz_a, xyz_b = tmp_path / "a.xyz", tmp_path / "b.xyz"
+    h2_atoms(0.74).write(str(xyz_a))
+    h2_atoms(1.10).write(str(xyz_b))
+    subs = {"{a}": str(xyz_a), "{b}": str(xyz_b)}
+    args = [subs.get(tok, tok) for tok in shlex.split(cmd)] + ["--dry-run"]
+    res = _cli_runner().invoke(main, args)
+    assert res.exit_code == 0, res.output
+    err = _stderr_text(res)
+    if expected_stderr is not None:
+        assert expected_stderr in err
+    if forbidden_stderr is not None:
+        assert forbidden_stderr not in err
 
 
 def test_input_stem_parent_resolution_slug_and_symmetry_tolerance_cli(
@@ -1080,34 +1130,17 @@ def test_input_stem_parent_resolution_slug_and_symmetry_tolerance_cli(
     assert seen_tol == [pytest.approx(0.025)]
 
 
-def test_preflight_vibrational_mode_jobs_reports_missing_frequency_analysis() -> None:
-    from famex.cli.cli import _preflight_vibrational_mode_jobs
-
-    with pytest.raises(click.ClickException, match="frequency analysis is missing"):
-        _preflight_vibrational_mode_jobs(
-            {"optimized_atoms": h2_atoms(), "frequency_analysis": None},
-            modes_which="all",
-            mode_indices=None,
-            mode_amplitude=0.5,
-            mode_frames=4,
-        )
-
-
-def test_cli_seed_embed_kw_ignored_explorer_opts_and_symlink_model_path(tmp_path: Path) -> None:
-    """Cover #86 (symlink --model-path), #88 (--seed, --embed-kw), #89 (ignored --dock-mode / UMA opts)."""
+def test_cli_symlink_model_path_rejected(tmp_path: Path) -> None:
+    """Symlink ancestor in --model-path is rejected during CLI option validation."""
     xyz = tmp_path / "h2.xyz"
     h2_atoms().write(str(xyz))
     real_dir = tmp_path / "real_models"
     real_dir.mkdir()
-    real_model = real_dir / "m.pt"
-    real_model.write_text("dummy", encoding="utf-8")
+    (real_dir / "m.pt").write_text("dummy", encoding="utf-8")
     link_dir = tmp_path / "link_models"
     link_dir.symlink_to(real_dir, target_is_directory=True)
 
-    runner = _cli_runner()
-
-    # #86: symlink ancestor in --model-path is rejected
-    res_sym = runner.invoke(
+    res_sym = _cli_runner().invoke(
         main,
         [
             "minima",
@@ -1120,67 +1153,3 @@ def test_cli_seed_embed_kw_ignored_explorer_opts_and_symlink_model_path(tmp_path
         ],
     )
     assert res_sym.exit_code != 0 and "symlink" in res_sym.output.lower()
-
-    # #88: --seed and --embed-kw accepted on minima global / dock dry-run
-    res_seed = runner.invoke(
-        main,
-        [
-            "minima",
-            "--strategy",
-            "global",
-            str(xyz),
-            "--backend",
-            "mock",
-            "--seed",
-            "42",
-            "--embed-kw",
-            "n_trials=3",
-            "--dry-run",
-        ],
-    )
-    assert res_seed.exit_code == 0, res_seed.output
-
-    # #89: ignored --dock-mode on ts:local and UMA-only --task-name on non-UMA backend warn on stderr
-    res_dock = runner.invoke(
-        main,
-        [
-            "ts",
-            "--strategy",
-            "local",
-            str(xyz),
-            "--backend",
-            "aimnet2",
-            "--dock-mode",
-            "mlip",
-            "--dry-run",
-        ],
-    )
-    assert res_dock.exit_code == 0, res_dock.output
-    assert "--dock-mode ignored" in _stderr_text(res_dock)
-
-    res_uma = runner.invoke(
-        main,
-        ["minima", str(xyz), "--backend", "mock", "--task-name", "omat", "--dry-run"],
-    )
-    assert res_uma.exit_code == 0, res_uma.output
-    assert "--task-name ignored" in _stderr_text(res_uma)
-
-    # N3: --history on path:interpolate warns at CLI level via shared kwargs_policy source of truth
-    xyz2 = tmp_path / "h2_b.xyz"
-    h2_atoms(1.1).write(str(xyz2))
-    res_hist = runner.invoke(
-        main,
-        [
-            "path",
-            "--strategy",
-            "interpolate",
-            str(xyz),
-            str(xyz2),
-            "--backend",
-            "mock",
-            "--history",
-            "--dry-run",
-        ],
-    )
-    assert res_hist.exit_code == 0, res_hist.output
-    assert "--history ignored" in _stderr_text(res_hist)

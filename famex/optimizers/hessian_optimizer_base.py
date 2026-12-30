@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, cast
@@ -24,7 +23,7 @@ from famex.constraints import (
     is_external_lab_tether,
     linear_frozen_mask,
 )
-from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
+from famex.optimizers.ase_wrappers import LoggingFile, wrap_calculator_with_profiler
 from famex.optimizers.constants import (
     BFGS_CURVATURE_TOL,
     DEFAULT_FMAX,
@@ -34,7 +33,6 @@ from famex.optimizers.constants import (
     HESSIAN_OPTIMIZERS,
     SCIPY_GTOL_CAP,
     SCIPY_NEWTON_XTOL,
-    TS_ZERO_STEP_TOL,
     canonicalize_optimizer_name,
     max_atomic_force,
     prepare_optimizer_io_args,
@@ -62,23 +60,22 @@ from famex.utils.hessian_ops import (
     symmetrize_hessian,
 )
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import require_non_periodic, require_positive_float
+from famex.utils.validation import (
+    ZERO_NORM_TOL,
+    require_int_at_least,
+    require_non_periodic,
+    require_positive_float,
+)
 
 logger = get_famex_logger(__name__)
 
 __all__ = [
-    "ConvergedError",
     "HessianOptimizerBase",
     "NewtonCG",
     "RFOTransitionState",
     "TrustExact",
     "TrustKrylov",
     "TrustNCG",
-    "extract_linear_frozen_dofs",
-    "log_scipy_trust_region_not_converged",
-    "normalize_hessian_update_freq",
-    "run_ts_optimization_loop",
-    "validate_initial_hessian_shape",
 ]
 
 _UNSET: Any = object()
@@ -90,143 +87,14 @@ _ROT_STATIONARY_CURVATURE_TOL = 1e-3
 _ROT_NONSTATIONARY_CURVATURE_TOL = 0.25
 _SCIPY_GTOL_FMAX_RATIO = 0.1
 _INIT_TRUST_FALLBACK_RATIO = 0.5
-DEFAULT_MAX_CONSECUTIVE_REJECTIONS = 10
-DEFAULT_MIN_STEP_QUALITY = -1.0
+_DEFAULT_MAX_CONSECUTIVE_REJECTIONS = 10
+_DEFAULT_MIN_STEP_QUALITY = -1.0
 _TRIAL_BUDGET_MULTIPLIER = 3
 _TRIAL_BUDGET_MIN_EXTRA = 20
 
 
 class ConvergedError(Exception):
     """Exception raised when an optimizer has converged."""
-
-
-def _eval_optimizer_forces(optimizer: Any, atoms: Atoms) -> np.ndarray:
-    constrained_fn = getattr(optimizer, "_constrained_forces", None)
-    if callable(constrained_fn):
-        return np.asarray(constrained_fn(), dtype=float)
-    return np.asarray(atoms.get_forces(), dtype=float)
-
-
-def run_ts_optimization_loop(
-    optimizer: Any,
-    x: np.ndarray,
-    *,
-    compute_step: Callable[[np.ndarray], TSStepResult],
-    x_to_positions: Callable[[np.ndarray], np.ndarray] | None = None,
-    atoms: Atoms | None = None,
-    max_steps: int | None = None,
-    trust_radius: float | None = None,
-    min_trust_radius: float | None = None,
-    max_trust_radius: float | None = None,
-    previous_energy: float | None = None,
-    converged_message: str = "Optimization converged!",
-    update_rfo_alpha: Callable[[float], None] | None = None,
-    accept_transition_mode: Callable[[np.ndarray], None] | None = None,
-    max_consecutive_rejections: int = DEFAULT_MAX_CONSECUTIVE_REJECTIONS,
-) -> tuple[bool, np.ndarray, float, float | None]:
-    """Run the TS trust-region loop; returns ``(converged, x, trust_radius, previous_energy)``."""
-    target_atoms = optimizer.atoms if atoms is None else atoms
-    to_pos = optimizer._x_to_positions if x_to_positions is None else x_to_positions
-    step_limit = int(optimizer.max_steps if max_steps is None else max_steps)
-    current_trust = float(optimizer.trust_radius if trust_radius is None else trust_radius)
-    min_tr = float(optimizer.min_trust_radius if min_trust_radius is None else min_trust_radius)
-    max_tr = float(optimizer.max_trust_radius if max_trust_radius is None else max_trust_radius)
-
-    prev_energy = previous_energy
-    if prev_energy is None and optimizer.nsteps < step_limit:
-        target_atoms.set_positions(to_pos(x))
-        prev_energy = float(target_atoms.get_potential_energy())
-    optimizer.trust_radius = current_trust
-    forces: np.ndarray | None = None
-    consecutive_rejections = 0
-    last_rejected_step: np.ndarray | None = None
-    total_trials = 0
-    remaining_budget = max(step_limit - optimizer.nsteps, 0)
-    trial_cap = max(
-        _TRIAL_BUDGET_MULTIPLIER * remaining_budget,
-        remaining_budget + _TRIAL_BUDGET_MIN_EXTRA,
-    )
-
-    try:
-        while optimizer.nsteps < step_limit and total_trials < trial_cap:
-            total_trials += 1
-            step_result = compute_step(x)
-
-            step = step_result.step
-            step_norm = float(np.linalg.norm(step))
-            if not np.isfinite(step_norm) or step_norm < TS_ZERO_STEP_TOL:
-                logger.warning("Step size is zero, stopping optimization")
-                break
-
-            target_atoms.set_positions(to_pos(x + step))
-            x_actual = np.asarray(target_atoms.get_positions(), dtype=float).ravel()
-            new_energy = float(target_atoms.get_potential_energy())
-
-            if not np.isfinite(new_energy) or prev_energy is None:
-                quality = float("nan")
-            else:
-                quality = compute_step_quality(
-                    new_energy - prev_energy, step_result.predicted_energy_change
-                )
-
-            actual_step_norm = float(np.linalg.norm(x_actual - x))
-            prev_trust = current_trust
-            current_trust = adjust_trust_radius(
-                current_trust,
-                quality,
-                actual_step_norm if actual_step_norm > 0.0 else step_norm,
-                min_tr,
-                max_tr,
-            )
-            optimizer.trust_radius = current_trust
-
-            if (not np.isfinite(quality)) or (quality < DEFAULT_MIN_STEP_QUALITY):
-                target_atoms.set_positions(to_pos(x))
-                logger.warning("Rejected poor TS step (Q=%.4f)", quality)
-                consecutive_rejections += 1
-                if (
-                    current_trust == prev_trust
-                    and last_rejected_step is not None
-                    and np.array_equal(step, last_rejected_step)
-                ):
-                    break
-                last_rejected_step = step.copy()
-                if consecutive_rejections >= max_consecutive_rejections:
-                    break
-                continue
-
-            consecutive_rejections = 0
-            last_rejected_step = None
-            x = x_actual.copy()
-            prev_energy = new_energy
-            if update_rfo_alpha is not None:
-                update_rfo_alpha(step_result.alpha)
-            if accept_transition_mode is not None:
-                accept_transition_mode(step_result.transition_mode)
-
-            optimizer.nsteps += 1
-            forces = _eval_optimizer_forces(optimizer, target_atoms)
-            optimizer.log(forces)
-            optimizer.call_observers()
-
-            if optimizer.converged(forces.ravel()):
-                raise ConvergedError("Optimization converged")
-
-    except ConvergedError:
-        logger.info("%s", converged_message)
-        return True, x, current_trust, prev_energy
-
-    if forces is None:
-        forces = _eval_optimizer_forces(optimizer, target_atoms)
-    converged = bool(optimizer.converged(forces.ravel()))
-
-    if converged:
-        logger.info("%s", converged_message)
-        return True, x, current_trust, prev_energy
-
-    logger.warning("Optimization stopped after %s steps without converging", optimizer.nsteps)
-    logger.warning("Final max force: %.6f eV/Å", max_atomic_force(forces))
-    return False, x, current_trust, prev_energy
 
 
 def normalize_hessian_update_freq(freq: int | None) -> int | None:
@@ -327,7 +195,7 @@ def extract_linear_frozen_dofs(
                 except NotImplementedError:
                     preserves_tr = False
                     continue
-                if np.allclose(probe, expected_probe, rtol=0.0, atol=TS_ZERO_STEP_TOL):
+                if np.allclose(probe, expected_probe, rtol=0.0, atol=ZERO_NORM_TOL):
                     preserves_tr = False
                     continue
             _reject_nonlinear(constraint)
@@ -448,9 +316,13 @@ class HessianOptimizerBase(Optimizer):
         )
 
         self.verbose = verbose
+        self._logging_file: LoggingFile | None = None
         logfile_arg, trajectory_arg = prepare_optimizer_io_args(
             logfile, trajectory, verbose=verbose
         )
+        if verbose >= 1 and logfile_arg == "-":
+            self._logging_file = LoggingFile()
+            logfile_arg = self._logging_file
 
         self.profiler = kwargs.pop("profiler", None)
         wrap_calculator_with_profiler(atoms, self.profiler)
@@ -490,7 +362,6 @@ class HessianOptimizerBase(Optimizer):
         self._last_full_hessian_step = 0 if validated_initial_hessian is not None else -1
         self._transition_mode: np.ndarray | None = None
         self._rfo_alpha = 1.0
-        self._previous_energy: float | None = None
         self._last_positions: np.ndarray | None = None
         self._last_gradient: np.ndarray | None = None
         self._cached_cart_grad_x: np.ndarray | None = None
@@ -519,16 +390,14 @@ class HessianOptimizerBase(Optimizer):
         ) = (_frozen_dofs_cache_key(atoms), initial_frozen_dofs)
 
         self._ts_step_mode = "dense" if method in {"trust-exact", "rfo"} else "matrix_free"
-        self._ts_subproblem: str | None = (
-            None
-            if not ts_search
-            else (
-                "exact"
-                if method in {"trust-exact", "rfo"}
-                else ("krylov" if method == "trust-krylov" else "ncg")
-            )
-        )
         logger.debug("Initialized %s optimizer with Hessian support", optimizer_label)
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            if self._logging_file is not None:
+                self._logging_file.close()
 
     def _get_frozen_dofs(self, optimizer_name: str) -> tuple[np.ndarray, bool]:
         key = _frozen_dofs_cache_key(self.atoms)
@@ -560,11 +429,10 @@ class HessianOptimizerBase(Optimizer):
             forces.ravel()[frozen_dofs] = 0.0
         return forces
 
-    def converged(
-        self, forces: np.ndarray | None = None, *, gradient: np.ndarray | None = None
-    ) -> bool:
-        vec = forces if forces is not None else gradient
-        resolved = self._constrained_forces().ravel() if vec is None else np.asarray(vec).ravel()
+    def converged(self, forces: np.ndarray | None = None) -> bool:  # type: ignore[override]
+        resolved = (
+            self._constrained_forces().ravel() if forces is None else np.asarray(forces).ravel()
+        )
         return bool(Optimizer.converged(self, resolved))
 
     def get_number_of_steps(self) -> int:
@@ -777,17 +645,15 @@ class HessianOptimizerBase(Optimizer):
                 basis = self._get_ts_basis(forces_flat=forces_flat)
                 gradient = project_gradient(-forces_flat, basis)
                 # _make_null_shifted_hessp already projects input/output by ``basis``.
-                hessp = make_atoms_hessp(
-                    self.atoms, x, self._x_to_positions, delta=self.hessian_delta, basis=None
-                )
+                hessp = make_atoms_hessp(self.atoms, x, delta=self.hessian_delta)
                 cached_eigenpair = lowest_eigenpair(
                     hessp,
                     len(gradient),
                     previous_mode=self._transition_mode,
                     null_basis=basis,
-                    return_dense=True,
                 )
                 if cached_eigenpair[2] is not None:
+                    self.hessian_calls += 1
                     self.hessian = cached_eigenpair[2].copy()
                     if basis.size == 0:
                         self._raw_hessian = cached_eigenpair[2].copy()
@@ -807,7 +673,7 @@ class HessianOptimizerBase(Optimizer):
             hessp=cache.hessp,
             trust_radius=self.trust_radius,
             previous_mode=self._transition_mode,
-            subproblem=cast(str, self._ts_subproblem),
+            subproblem="krylov" if self.method == "trust-krylov" else "ncg",
             null_basis=cache.basis,
             cached_eigenpair=cache.mf_eigenpair,
         )
@@ -1040,26 +906,107 @@ class HessianOptimizerBase(Optimizer):
             else "Optimization converged!"
         )
 
-    def _run_ts_search(self, steps: int | None = None) -> bool:
+    def _run_ts_search(self) -> bool:
         x = self._positions_to_x()
-        self._previous_energy = float(self.atoms.get_potential_energy())
+        step_limit = int(self.max_steps)
+        current_trust = float(self.trust_radius)
+        min_tr = float(self.min_trust_radius)
+        max_tr = float(self.max_trust_radius)
+        prev_energy: float | None = float(self.atoms.get_potential_energy())
         logger.debug("Starting %s transition-state search (%s)", self.method, self._ts_step_mode)
         self._ts_cache = None
-        converged, x, self.trust_radius, self._previous_energy = run_ts_optimization_loop(
-            self,
-            x,
-            compute_step=self._compute_ts_step,
-            converged_message=self._converged_log_message(),
-            previous_energy=self._previous_energy,
-            update_rfo_alpha=(
-                (lambda alpha: setattr(self, "_rfo_alpha", alpha))
-                if self._ts_step_mode == "dense"
-                else None
-            ),
-            accept_transition_mode=lambda mode: setattr(self, "_transition_mode", mode),
+
+        forces: np.ndarray | None = None
+        consecutive_rejections = 0
+        last_rejected_step: np.ndarray | None = None
+        total_trials = 0
+        remaining_budget = max(step_limit - self.nsteps, 0)
+        trial_cap = max(
+            _TRIAL_BUDGET_MULTIPLIER * remaining_budget,
+            remaining_budget + _TRIAL_BUDGET_MIN_EXTRA,
         )
+
+        converged = False
+        try:
+            while self.nsteps < step_limit and total_trials < trial_cap:
+                total_trials += 1
+                step_result = self._compute_ts_step(x)
+
+                step = step_result.step
+                step_norm = float(np.linalg.norm(step))
+                if not np.isfinite(step_norm) or step_norm < ZERO_NORM_TOL:
+                    logger.warning("Step size is zero, stopping optimization")
+                    break
+
+                self.atoms.set_positions(self._x_to_positions(x + step))
+                x_actual = np.asarray(self.atoms.get_positions(), dtype=float).ravel()
+                new_energy = float(self.atoms.get_potential_energy())
+
+                if not np.isfinite(new_energy) or prev_energy is None:
+                    quality = float("nan")
+                else:
+                    quality = compute_step_quality(
+                        new_energy - prev_energy, step_result.predicted_energy_change
+                    )
+
+                actual_step_norm = float(np.linalg.norm(x_actual - x))
+                prev_trust = current_trust
+                current_trust = adjust_trust_radius(
+                    current_trust,
+                    quality,
+                    actual_step_norm if actual_step_norm > 0.0 else step_norm,
+                    min_tr,
+                    max_tr,
+                )
+                self.trust_radius = current_trust
+
+                if (not np.isfinite(quality)) or (quality < _DEFAULT_MIN_STEP_QUALITY):
+                    self.atoms.set_positions(self._x_to_positions(x))
+                    logger.warning("Rejected poor TS step (Q=%.4f)", quality)
+                    consecutive_rejections += 1
+                    if (
+                        current_trust == prev_trust
+                        and last_rejected_step is not None
+                        and np.array_equal(step, last_rejected_step)
+                    ):
+                        break
+                    last_rejected_step = step.copy()
+                    if consecutive_rejections >= _DEFAULT_MAX_CONSECUTIVE_REJECTIONS:
+                        break
+                    continue
+
+                consecutive_rejections = 0
+                last_rejected_step = None
+                x = x_actual.copy()
+                prev_energy = new_energy
+                if self._ts_step_mode == "dense":
+                    self._rfo_alpha = step_result.alpha
+                self._transition_mode = step_result.transition_mode
+
+                self.nsteps += 1
+                forces = self._constrained_forces()
+                self.log(forces)
+                self.call_observers()
+
+                if self.converged(forces.ravel()):
+                    raise ConvergedError("Optimization converged")
+        except ConvergedError:
+            converged = True
+        else:
+            if forces is None:
+                forces = self._constrained_forces()
+            converged = bool(self.converged(forces.ravel()))
+
+        self.trust_radius = current_trust
         self.atoms.set_positions(self._x_to_positions(x))
-        return converged
+
+        if converged:
+            logger.info("%s", self._converged_log_message())
+            return True
+
+        logger.warning("Optimization stopped after %s steps without converging", self.nsteps)
+        logger.warning("Final max force: %.6f eV/Å", max_atomic_force(cast(np.ndarray, forces)))
+        return False
 
     def _reset_geometry_state(self) -> None:
         self.hessian = None
@@ -1067,7 +1014,6 @@ class HessianOptimizerBase(Optimizer):
         self._last_full_hessian_step = -1
         self._last_positions = None
         self._last_gradient = None
-        self._previous_energy = None
         self._previous_fmax = None
         self._prev_step_fmax = None
         self._transition_mode = None
@@ -1075,7 +1021,9 @@ class HessianOptimizerBase(Optimizer):
         self._ts_cache = None
 
     def run(self, fmax: float = DEFAULT_FMAX, steps: int = DEFAULT_HESSIAN_OPT_STEPS) -> bool:  # type: ignore[override]
-        cast(Any, self).fmax = float(fmax)
+        fmax = require_positive_float("fmax", fmax)
+        steps = require_int_at_least("steps", steps, 0)
+        cast(Any, self).fmax = fmax
         self.max_steps = int(steps + self.nsteps)
         self._last_callback_x = None
         self._pending_trial_hessian_state = None
@@ -1105,7 +1053,7 @@ class HessianOptimizerBase(Optimizer):
                 return bool(self.converged(self._constrained_forces().ravel()))
 
             if self.ts_search:
-                return self._run_ts_search(steps)
+                return self._run_ts_search()
 
             self._last_callback_x = x0.copy()
             logger.debug(
@@ -1161,6 +1109,8 @@ class HessianOptimizerBase(Optimizer):
             return False
         finally:
             self._last_run_x = self._positions_to_x().copy()
+            if self._logging_file is not None:
+                self._logging_file.flush()
 
 
 class _NamedSciPyHessianOptimizer(HessianOptimizerBase):

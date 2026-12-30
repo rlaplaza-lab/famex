@@ -133,3 +133,13 @@ class TestGlobalRegistry:
             "ts:interpolate",
             "ts:local",
         }
+        for removed in (
+            "local:minima",
+            "local-minima",
+            "local:ts",
+            "local-ts",
+            "minima:conformers",
+            "local:irc",
+            "local-irc",
+        ):
+            assert removed not in REGISTRY

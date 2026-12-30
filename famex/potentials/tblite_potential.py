@@ -8,9 +8,8 @@ import os
 import sys
 import threading
 from collections.abc import Callable, Iterator
-from typing import Any, cast
+from typing import Any
 
-import numpy as np
 from ase import Atoms
 
 from famex.backends.constants import (
@@ -116,20 +115,15 @@ class TBLitePotential(BasePotential):
 
     def __init__(
         self,
-        method: str | None = None,
         model_name: str | None = None,
         initial_guess: str = DEFAULT_TBLITE_INITIAL_GUESS,
-        guess: str | None = None,
-        verbosity: int | None = None,
         verbose: int | None = None,
         **kwargs: Any,
     ) -> None:
-        resolved = (
-            clean_optional_str(model_name) or clean_optional_str(method) or DEFAULT_TBLITE_MODEL
-        )
+        resolved = clean_optional_str(model_name) or DEFAULT_TBLITE_MODEL
         self.method = resolved
-        self.initial_guess = guess if guess is not None else initial_guess
-        self.verbosity = resolve_tblite_verbosity(verbosity, verbose)
+        self.initial_guess = initial_guess
+        self.verbosity = resolve_tblite_verbosity(verbose)
         self._tblite_kwargs = {
             k: val
             for k in list(kwargs)
@@ -168,8 +162,15 @@ class TBLitePotential(BasePotential):
             )
             self._last_tblite_cm = (charge, mult)
 
-    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
-        charge, mult = self._prepare_atoms_charge_spin(target)
+    def _prepare_evaluation_atoms(
+        self,
+        target: Atoms,
+        *,
+        charge_mult: tuple[int, int] | None = None,
+    ) -> Atoms:
+        charge, mult = (
+            charge_mult if charge_mult is not None else self._prepare_atoms_charge_spin(target)
+        )
         calc = self._require_calc()
         if self._last_tblite_cm != (charge, mult):
             calc.set(charge=charge, multiplicity=mult)
@@ -179,27 +180,3 @@ class TBLitePotential(BasePotential):
     def _invoke_backend_call(self, fn: Callable[[], Any]) -> Any:
         with self._output_context():
             return fn()
-
-    def get_charges(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get Mulliken charges (if supported)."""
-        return cast(
-            np.ndarray,
-            self._get_delegated_property(
-                "charges",
-                "get_charges",
-                atoms,
-                not_supported_msg="Charge calculation not supported by this TBLite method",
-            ),
-        )
-
-    def get_dipole_moment(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Get dipole moment (if supported)."""
-        return cast(
-            np.ndarray,
-            self._get_delegated_property(
-                "dipole",
-                "get_dipole_moment",
-                atoms,
-                not_supported_msg="Dipole moment calculation not supported by this TBLite method",
-            ),
-        )

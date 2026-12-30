@@ -7,10 +7,11 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 from ase import Atoms
 
-from famex.constraints import linear_frozen_mask
+from famex.constraints import clone_constraint, linear_frozen_mask
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
+    copy_atoms_preserving_charge_spin,
     extract_charge_spin_from_atoms,
     reconcile_electronic_states,
     sync_atoms_charge_spin,
@@ -18,8 +19,8 @@ from famex.core.charge_spin import (
 from famex.core.constraint_manager import is_managed_constraint
 from famex.core.exceptions import CALCULATION_ERRORS
 from famex.interpolation.strategies import get_interpolation_strategy
-from famex.io.geometry import Geometry, clone_constraint_preserving_tags, copy_atoms_with_calc
-from famex.io.xyz_io import cached_atoms_energy
+from famex.io.geometry import Geometry
+from famex.io.xyz_io import cached_atoms_energy, cached_calculator_energy
 from famex.optimizers.constants import DEFAULT_PATH_INTERPOLATION, DEFAULT_PATH_NPOINTS
 from famex.potentials.torchsim_batch import evaluate_atoms_batch_properties
 from famex.utils.kabsch import kabsch_rmsd
@@ -82,7 +83,7 @@ class PathManager:
                 raise TypeError(f"PathManager expects Atoms objects, got {type(struct).__name__}")
             if isinstance(struct, Geometry):
                 require_non_periodic(struct, context="PathManager")
-                geom = cast(Geometry, copy_atoms_with_calc(struct))
+                geom = cast(Geometry, copy_atoms_preserving_charge_spin(struct, copy_calc=True))
             else:
                 geom = Geometry(ase_atoms=struct)
             self.structures.append(geom)
@@ -166,12 +167,14 @@ class PathManager:
         eff_calc = self.calculator if self.calculator is not None else start.calc
 
         path_geometries: list[Geometry] = []
+        last_idx = len(path_coords) - 1
         for frame_idx, coords in enumerate(path_coords):
             frame_coords = np.asarray(coords, dtype=float).copy()
-            if frozen_mask is not None and 0 < frame_idx < len(path_coords) - 1:
+            if frozen_mask is not None and 0 < frame_idx < last_idx:
                 frame_coords[frozen_mask] = start_coords[frozen_mask]
+            template = end if frame_idx == last_idx else start
             path_geometries.append(
-                start.with_positions(frame_coords, charge=charge, spin=spin, calculator=eff_calc)
+                template.with_positions(frame_coords, charge=charge, spin=spin, calculator=eff_calc)
             )
         return path_geometries, segment_converged
 
@@ -280,37 +283,48 @@ class PathManager:
         return kabsch_rmsd(p1, p2)
 
     @staticmethod
-    def calculate_rmsd(atoms1: Atoms, atoms2: Atoms, align: bool = True) -> float:
-        """Root-mean-square deviation between two structures, in Å."""
-        return PathManager._rmsd_from_arrays(
-            atoms1.get_atomic_numbers(),
-            atoms1.get_positions(),
-            atoms2.get_atomic_numbers(),
-            atoms2.get_positions(),
-            align=align,
-        )
-
-    @staticmethod
     def _cached_or_eval_energies(structures: list[Atoms]) -> list[float | None]:
-        """Resolve energies for ``structures`` using batched eval, serial calc, or cached energy."""
-        batched = PathManager._try_batch_energies(structures)
-        if batched is not None:
-            return [e if np.isfinite(e) else None for e in batched]
-        energies: list[float | None] = []
+        """Resolve energies using valid cached values first, batch-evaluating only missing ones."""
+        energies: list[float | None] = [None] * len(structures)
+        missing_calc_indices: list[int] = []
+
         for i, atoms in enumerate(structures):
             if atoms.calc is not None:
-                try:
-                    energy = float(atoms.get_potential_energy())
-                    energies.append(energy if np.isfinite(energy) else None)
-                    continue
-                except CALCULATION_ERRORS:
-                    pass
+                cached_calc = cached_calculator_energy(atoms)
+                if cached_calc is not None:
+                    energies[i] = cached_calc
+                else:
+                    missing_calc_indices.append(i)
+            else:
+                val = cached_atoms_energy(atoms)
+                if val is not None:
+                    energies[i] = val
+                else:
+                    logger.debug("Energy unavailable for structure %s", i + 1)
+
+        if not missing_calc_indices:
+            return energies
+
+        missing_structures = [structures[i] for i in missing_calc_indices]
+        batched = PathManager._try_batch_energies(missing_structures)
+        if batched is not None:
+            for idx, energy in zip(missing_calc_indices, batched, strict=True):
+                energies[idx] = energy if np.isfinite(energy) else None
+            return energies
+
+        for idx in missing_calc_indices:
+            atoms = structures[idx]
+            try:
+                energy = float(atoms.get_potential_energy())
+                energies[idx] = energy if np.isfinite(energy) else None
+                continue
+            except CALCULATION_ERRORS:
+                pass
             val = cached_atoms_energy(atoms)
             if val is not None:
-                energies.append(val)
-                continue
-            energies.append(None)
-            logger.debug("Energy unavailable for structure %s", i + 1)
+                energies[idx] = val
+            else:
+                logger.debug("Energy unavailable for structure %s", idx + 1)
         return energies
 
     @staticmethod
@@ -409,9 +423,7 @@ class PathManager:
         for other in struct_list[1:]:
             if managed_first:
                 user_only = [c for c in other.constraints if not is_managed_constraint(c)]
-                other.set_constraint(
-                    user_only + [clone_constraint_preserving_tags(c) for c in managed_first]
-                )
+                other.set_constraint(user_only + [clone_constraint(c) for c in managed_first])
             else:
                 apply_constraints_fn(other)
 
@@ -421,7 +433,7 @@ class PathManager:
         structures: Sequence[Atoms],
     ) -> list[Atoms]:
         """Anchor Explorer-managed constraints on endpoint 0 and clone across all endpoints."""
-        prepared = [copy_atoms_with_calc(a) for a in structures]
+        prepared = [copy_atoms_preserving_charge_spin(a, copy_calc=True) for a in structures]
         PathManager._anchor_managed_constraints(explorer, prepared)
         return prepared
 

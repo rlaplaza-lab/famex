@@ -31,6 +31,7 @@ from famex.io.reaction import (
 from famex.io.reaction_align import (
     clearance_matrix,
     dock_fragments,
+    is_dockable,
     order_fragments_largest_first,
     required_shift_along_direction,
 )
@@ -43,6 +44,7 @@ from famex.optimizers.batched_opt import (
 )
 from famex.utils.kabsch import (
     AXIS_NORM_TOL,
+    align_rigid_with_roll,
     fibonacci_sphere,
     greedy_rmsd_dedup,
     kabsch_rmsd,
@@ -125,6 +127,7 @@ class DockResult:
     n_screened: int
     n_refined: int
     n_opt_steps: int = 0
+    converged: bool = True
 
 
 def _unit_dir(vec: np.ndarray, fallback: np.ndarray | None = None) -> np.ndarray:
@@ -139,12 +142,28 @@ def _unit_dir(vec: np.ndarray, fallback: np.ndarray | None = None) -> np.ndarray
     )
 
 
+def _precompute_clearance_sq(
+    fragments: Sequence[Sequence[int]],
+    radii: np.ndarray,
+    reactive_set: set[tuple[int, int]],
+) -> list[np.ndarray]:
+    """Precompute squared pairwise clearance matrices for each mobile fragment placement step."""
+    placed: list[int] = list(fragments[0])
+    d_min_sq_list: list[np.ndarray] = []
+    for frag in fragments[1:]:
+        d_min = clearance_matrix(placed, list(frag), radii, reactive_set)
+        d_min_sq_list.append(d_min * d_min)
+        placed.extend(frag)
+    return d_min_sq_list
+
+
 def _project_pose_clash_free(
     positions: np.ndarray,
     fragments: Sequence[Sequence[int]],
     radii: np.ndarray,
     reactive_set: set[tuple[int, int]],
     directions: Sequence[np.ndarray],
+    d_min_sq_list: Sequence[np.ndarray] | None = None,
 ) -> np.ndarray:
     """Shift each mobile fragment outward along ``directions[mob_i]`` until clash-free."""
     pos = np.asarray(positions, dtype=np.float64).copy()
@@ -152,7 +171,11 @@ def _project_pose_clash_free(
     for mob_i, frag in enumerate(fragments[1:]):
         guest_idx = np.asarray(frag, dtype=np.intp)
         u_dir = _unit_dir(directions[mob_i])
-        d_min = clearance_matrix(placed, list(frag), radii, reactive_set)
+        if d_min_sq_list is not None:
+            d_min_sq = d_min_sq_list[mob_i]
+        else:
+            d_min = clearance_matrix(placed, list(frag), radii, reactive_set)
+            d_min_sq = d_min * d_min
         shift = required_shift_along_direction(
             pos[np.asarray(placed, dtype=np.intp)],
             placed,
@@ -161,7 +184,7 @@ def _project_pose_clash_free(
             u_dir,
             radii,
             reactive_set,
-            d_min_sq_matrix=d_min * d_min,
+            d_min_sq_matrix=d_min_sq,
         )
         pos[guest_idx] = pos[guest_idx] + shift * u_dir
         placed.extend(frag)
@@ -189,7 +212,12 @@ def _generate_standalone_poses(
         else 1.0
     )
     sphere_dirs = fibonacci_sphere(max(n_poses, 1))
+    n_dirs = len(sphere_dirs)
+    dir_stride = 7
+    while n_dirs > 1 and math.gcd(dir_stride, n_dirs) != 1:
+        dir_stride += 1
     rotations = super_fibonacci_rotations(max(n_poses * n_mobile, 1))
+    d_min_sq_list = _precompute_clearance_sq(fragments, radii, reactive_set)
 
     poses: list[np.ndarray] = []
     for p_idx in range(n_poses):
@@ -199,12 +227,16 @@ def _generate_standalone_poses(
             f_idx = np.asarray(frag, dtype=np.intp)
             f_rel = base_pos[f_idx] - base_pos[f_idx].mean(axis=0)
             rot = rotations[(p_idx * n_mobile + mob_i) % len(rotations)]
-            u_dir = sphere_dirs[(p_idx + 7 * mob_i) % len(sphere_dirs)].copy()
+            u_dir = sphere_dirs[(p_idx + dir_stride * mob_i) % n_dirs].copy()
             if mob_i > 0 and n_poses > 1:
                 u_dir = _unit_dir(u_dir + rng.normal(scale=0.15, size=3))
             pos[f_idx] = f_rel @ rot.T + anchor_centroid + (0.25 * anchor_rad) * u_dir
             dirs.append(u_dir)
-        poses.append(_project_pose_clash_free(pos, fragments, radii, reactive_set, dirs))
+        poses.append(
+            _project_pose_clash_free(
+                pos, fragments, radii, reactive_set, dirs, d_min_sq_list=d_min_sq_list
+            )
+        )
     return poses
 
 
@@ -257,6 +289,7 @@ def _generate_reaction_poses(
     n_mobile = max(len(fragments) - 1, 1)
     n_global = max(n_poses - 1 - n_roll, 0)
     rotations = super_fibonacci_rotations(max(n_global * n_mobile, 1))
+    d_min_sq_list = _precompute_clearance_sq(fragments, radii, reactive_set)
 
     for p_idx in range(1, n_poses):
         pos = base_pos.copy()
@@ -282,7 +315,11 @@ def _generate_reaction_poses(
                 jitter = rng.normal(scale=0.55, size=3)
             pos[f_idx] = f_rel @ rot.T + f_centroid + jitter
             dirs.append(_unit_dir(pos[f_idx].mean(axis=0) - anchor_centroid, fallback=axis))
-        poses.append(_project_pose_clash_free(pos, fragments, radii, reactive_set, dirs))
+        poses.append(
+            _project_pose_clash_free(
+                pos, fragments, radii, reactive_set, dirs, d_min_sq_list=d_min_sq_list
+            )
+        )
     return poses
 
 
@@ -318,9 +355,15 @@ def _optimize_se3_poses(
     max_step: float,
     include_reactive: bool,
     include_ref_tether: bool,
-) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, int]:
+) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, np.ndarray, int]:
     if not seed_poses:
-        return [], np.empty(0, dtype=np.float64), np.empty(0, dtype=bool), 0
+        return (
+            [],
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=bool),
+            np.empty(0, dtype=bool),
+            0,
+        )
     systems = [RigidBodySystem(pos, fragments) for pos in seed_poses]
 
     def _eval(
@@ -345,6 +388,8 @@ def _optimize_se3_poses(
         return e_tot, f_q, ok
 
     def _retract(i: int, q_r: np.ndarray, v_r: np.ndarray) -> Any:
+        if not systems[i].needs_recenter(q_r):
+            return None
         snap = systems[i].snapshot()
         return snap if systems[i].recenter_if_needed(q_r, v_r) else None
 
@@ -365,6 +410,7 @@ def _optimize_se3_poses(
         [systems[i].forward(res.coords[i]) for i in range(len(systems))],
         res.energies,
         res.valid,
+        res.converged,
         int(np.sum(res.steps)),
     )
 
@@ -436,15 +482,16 @@ def _screen_top_poses(
 
 def _polish_poses(
     poses: Sequence[np.ndarray],
+    converged_flags: Sequence[bool],
     template: Atoms,
     fragments: Sequence[Sequence[int]],
     bias: DockingBiasPotential,
     evaluator: BatchedMLIPEvaluator,
     config: RigidDockConfig,
-) -> tuple[list[np.ndarray], int]:
+) -> tuple[list[np.ndarray], list[bool], int]:
     if not (config.polish_unbiased and config.polish_steps > 0):
-        return list(poses), 0
-    pol_poses, _e, pol_ok, pol_steps = _optimize_se3_poses(
+        return list(poses), [bool(c) for c in converged_flags], 0
+    pol_poses, _e, pol_ok, pol_conv, pol_steps = _optimize_se3_poses(
         poses,
         template,
         fragments,
@@ -457,19 +504,52 @@ def _polish_poses(
         include_ref_tether=False,
     )
     numbers = np.asarray(template.get_atomic_numbers(), dtype=int)
-    return (
-        [
-            orig_p
-            if (not ok or _has_interfragment_covalent_bond(pol_p, numbers, fragments))
-            else pol_p
-            for orig_p, pol_p, ok in zip(poses, pol_poses, pol_ok, strict=True)
-        ],
-        pol_steps,
+    out_poses: list[np.ndarray] = []
+    out_conv: list[bool] = []
+    for orig_p, orig_c, pol_p, ok, conv in zip(
+        poses, converged_flags, pol_poses, pol_ok, pol_conv, strict=True
+    ):
+        if not ok or _has_interfragment_covalent_bond(pol_p, numbers, fragments):
+            out_poses.append(orig_p)
+            out_conv.append(bool(orig_c))
+        else:
+            out_poses.append(pol_p)
+            out_conv.append(bool(conv))
+    return out_poses, out_conv, pol_steps
+
+
+def _stamp_dock_pose(
+    template: Atoms,
+    energy: float,
+    rank: int,
+    *,
+    positions: np.ndarray | None = None,
+    interaction_energy: float | None = None,
+) -> Atoms:
+    """Return a copy of ``template`` stamped with MLIP docking energy and rank metadata."""
+    pose: Atoms = template.copy()
+    pose.calc = None
+    if positions is not None:
+        pose.set_positions(positions, apply_constraint=False)
+    e_val = float(energy)
+    if isinstance(pose, Geometry):
+        pose.energy = e_val
+    pose.info.update(
+        {
+            "energy": e_val,
+            "dock_energy_ev": e_val,
+            "dock_mode": "mlip",
+            "dock_rank": rank,
+        }
     )
+    if interaction_energy is not None:
+        pose.info["interaction_energy_ev"] = float(interaction_energy)
+    return pose
 
 
 def _finalize_dock_result(
     poses: Sequence[np.ndarray],
+    converged_flags: Sequence[bool],
     template: Atoms,
     fragments: Sequence[Sequence[int]],
     evaluator: BatchedMLIPEvaluator,
@@ -485,7 +565,7 @@ def _finalize_dock_result(
     )
     ranked = sorted(
         [
-            (float(pure_e[i]), poses[i])
+            (float(pure_e[i]), poses[i], bool(converged_flags[i]))
             for i in range(len(poses))
             if is_valid_trial(bool(pure_ok[i]), float(pure_e[i]), poses[i])
         ],
@@ -505,27 +585,19 @@ def _finalize_dock_result(
         if config.compute_interaction_energy
         else None
     )
-    energies = np.asarray([e for e, _p in deduped], dtype=np.float64)
+    energies = np.asarray([e for e, _p, _c in deduped], dtype=np.float64)
     inter_e = energies - float(sum(frag_e)) if frag_e is not None else None
 
-    out_poses: list[Atoms] = []
-    for rank, (energy, pos) in enumerate(deduped):
-        pose = template.copy()
-        pose.calc = None
-        pose.set_positions(pos, apply_constraint=False)
-        if isinstance(pose, Geometry):
-            pose.energy = float(energy)
-        pose.info.update(
-            {
-                "energy": float(energy),
-                "dock_energy_ev": float(energy),
-                "dock_mode": "mlip",
-                "dock_rank": rank,
-            }
+    out_poses = [
+        _stamp_dock_pose(
+            template,
+            energy,
+            rank,
+            positions=pos,
+            interaction_energy=float(inter_e[rank]) if inter_e is not None else None,
         )
-        if inter_e is not None:
-            pose.info["interaction_energy_ev"] = float(inter_e[rank])
-        out_poses.append(pose)
+        for rank, (energy, pos, _conv) in enumerate(deduped)
+    ]
 
     return DockResult(
         best_atoms=out_poses[0].copy(),
@@ -536,6 +608,7 @@ def _finalize_dock_result(
         n_screened=n_screened,
         n_refined=n_refined,
         n_opt_steps=n_opt_steps,
+        converged=bool(deduped[0][2]),
     )
 
 
@@ -590,7 +663,7 @@ def _run_dock_pipeline(
         include_ref_tether=use_ref,
         config=config,
     )
-    opt_poses, _e, opt_ok, opt_steps = _optimize_se3_poses(
+    opt_poses, _e, opt_ok, opt_conv, opt_steps = _optimize_se3_poses(
         refine_seeds,
         template,
         fragments,
@@ -602,13 +675,26 @@ def _run_dock_pipeline(
         include_reactive=use_rxn,
         include_ref_tether=use_ref,
     )
-    surviving = [p for p, ok in zip(opt_poses, opt_ok, strict=True) if ok]
-    if not surviving:
+    surviving = [
+        (p, bool(conv)) for p, ok, conv in zip(opt_poses, opt_ok, opt_conv, strict=True) if ok
+    ]
+    fell_back = not surviving
+    if fell_back:
         logger.warning("All SE(3) docking optimizations failed; falling back to top screened pose.")
-        surviving = list(refine_seeds[:1])
-    polished, pol_steps = _polish_poses(surviving, template, fragments, bias, evaluator, config)
+        surviving = [(refine_seeds[0], False)]
+    polished, pol_conv, pol_steps = _polish_poses(
+        [p for p, _c in surviving],
+        [c for _p, c in surviving],
+        template,
+        fragments,
+        bias,
+        evaluator,
+        config,
+    )
+    final_conv = [False] * len(polished) if fell_back else pol_conv
     return _finalize_dock_result(
         polished,
+        final_conv,
         template,
         fragments,
         evaluator,
@@ -696,25 +782,16 @@ def dock_reaction_mlip(
         if not ok[0] or not math.isfinite(float(e_arr[0])):
             raise RuntimeError("MLIP rigid docking produced no finite final poses")
         e_val = float(e_arr[0])
-        seeded.calc = None
-        if isinstance(seeded, Geometry):
-            seeded.energy = e_val
-        seeded.info.update(
-            {
-                "energy": e_val,
-                "dock_energy_ev": e_val,
-                "dock_mode": "mlip",
-                "dock_rank": 0,
-            }
-        )
+        stamped = _stamp_dock_pose(seeded, e_val, 0)
         return DockResult(
-            best_atoms=seeded.copy(),
-            poses=[seeded],
+            best_atoms=stamped.copy(),
+            poses=[stamped],
             energies=np.asarray([e_val], dtype=np.float64),
             interaction_energies=None,
             fragment_energies=None,
             n_screened=1,
             n_refined=0,
+            converged=True,
         )
 
     if reactive_pairs is None:
@@ -734,20 +811,87 @@ def dock_reaction_mlip(
     initial_poses = _generate_reaction_poses(
         seeded, fragments, pairs, n_poses, np.random.default_rng(cfg.seed)
     )
+    seeded_pos = np.asarray(seeded.get_positions(), dtype=np.float64)
+    ref_pos = np.asarray(reference.get_positions(), dtype=np.float64)
+    f0 = np.asarray(fragments[0], dtype=np.intp)
+    ref_pos = align_rigid_with_roll(seeded_pos[f0], ref_pos[f0], ref_pos)
     return _run_dock_pipeline(
         seeded,
         fragments,
         initial_poses,
         calculator=calculator,
         reactive_pairs=pairs,
-        reference_positions=np.asarray(reference.get_positions(), dtype=np.float64),
+        reference_positions=ref_pos,
         config=cfg,
     )
+
+
+def dock_reaction_endpoints_mlip(
+    endpoints: Sequence[Atoms],
+    *,
+    calculator: Any,
+    config: RigidDockConfig | None = None,
+    stats_out: dict[str, int] | None = None,
+) -> list[Atoms]:
+    """MLIP rigid-dock multi-fragment reaction endpoints anchored on largest conserved fragments.
+
+    Expects index-matched ``endpoints`` (as returned by :func:`align_endpoints`).
+    Handles unimolecular-to-bimolecular (``A.B>>C`` / ``C>>A.B``) and bilateral
+    multimolecular reactions (``A.B>>C.D``), anchoring both sides on the largest
+    conserved heavy-atom scaffold.
+    """
+    if stats_out is not None:
+        stats_out.setdefault("n_screened", 0)
+        stats_out.setdefault("n_refined", 0)
+        stats_out.setdefault("n_opt_steps", 0)
+    if len(endpoints) < 2:
+        return [a.copy() for a in endpoints]
+
+    def _dock_side(
+        mobile: Atoms, ref: Atoms, reactive_pairs: Sequence[tuple[int, int]] | None = None
+    ) -> Atoms:
+        res = dock_reaction_mlip(
+            mobile, ref, calculator=calculator, reactive_pairs=reactive_pairs, config=config
+        )
+        if stats_out is not None:
+            stats_out["n_screened"] += res.n_screened
+            stats_out["n_refined"] += res.n_refined
+            stats_out["n_opt_steps"] += res.n_opt_steps
+        return res.best_atoms
+
+    reactant = endpoints[0].copy()
+    product = endpoints[-1].copy()
+    r_bonds = get_bonds(reactant)
+    p_bonds = get_bonds(product)
+    r_comps = len(connected_components(len(reactant), r_bonds))
+    p_comps = len(connected_components(len(product), p_bonds))
+
+    formed, broken = bond_changes(list(range(len(reactant))), r_bonds, p_bonds)
+    all_reactive = list({bond_key(i, j) for i, j in (*formed, *broken)})
+    r_reactive = list(formed) if formed else all_reactive
+    p_reactive = list(broken) if broken else all_reactive
+
+    r_out = _dock_side(reactant, product, r_reactive) if r_comps > 1 else reactant
+    p_out = _dock_side(product, r_out, p_reactive) if p_comps > 1 else product
+    middle_out = [
+        _dock_side(extra, r_out)
+        if len(connected_components(len(extra), get_bonds(extra))) > 1 and is_dockable(extra)
+        else extra.copy()
+        for extra in endpoints[1:-1]
+    ]
+
+    formed_lists = serialize_bonds(formed)
+    broken_lists = serialize_bonds(broken)
+    for atoms in (r_out, p_out):
+        atoms.info["formed_bonds"] = [list(pair) for pair in formed_lists]
+        atoms.info["broken_bonds"] = [list(pair) for pair in broken_lists]
+    return [r_out, *middle_out, p_out]
 
 
 __all__ = [
     "DockResult",
     "RigidDockConfig",
     "dock_complex_mlip",
+    "dock_reaction_endpoints_mlip",
     "dock_reaction_mlip",
 ]

@@ -11,17 +11,19 @@ from famex.backends.constants import BACKEND_PET, DEFAULT_PET_MODEL, DEFAULT_PET
 from famex.backends.dependencies import deps
 from famex.backends.model_names import (
     PET_SIZES,
-    backend_model_supports_charge_spin,
     is_pet_checkpoint_spec,
     parse_pet_model_name,
 )
-from famex.potentials._load_utils import validate_optional_model_path
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin, torchsim_force_stress_kwargs
 from famex.utils.device import tensor_to_numpy
 from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
 from famex.utils.logging import get_famex_logger
-from famex.utils.path_security import PathSecurityError, has_unsafe_components
+from famex.utils.path_security import (
+    PathSecurityError,
+    has_unsafe_components,
+    validate_optional_model_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -51,14 +53,6 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
     _torchsim_wrapper_module = "metatomic_torchsim"
     _extra_calc_attrs = ("_hessian_calc",)
     _reload_clear_attrs = ("_exported_atomistic_model",)
-
-    @property
-    def supports_charge_spin(self) -> bool:
-        return backend_model_supports_charge_spin(
-            BACKEND_PET,
-            model_name=self.pet_model or self.model_name,
-            model_path=self.model_path,
-        )
 
     def __init__(
         self,

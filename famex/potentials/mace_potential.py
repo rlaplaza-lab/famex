@@ -11,7 +11,7 @@ import numpy as np
 
 from famex.backends.constants import BACKEND_MACE, DEFAULT_MACE_MODEL, DEFAULT_MACE_SIZE
 from famex.backends.dependencies import deps
-from famex.backends.model_names import backend_model_supports_charge_spin, parse_mace_model_name
+from famex.backends.model_names import parse_mace_model_name
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin, torchsim_force_stress_kwargs
 from famex.utils.device import tensor_to_numpy
@@ -52,10 +52,6 @@ class MACEPotential(TorchSimBatchMixin, BasePotential):
     _default_model_name = DEFAULT_MACE_MODEL
     _use_delegated_calculate = True
     _torchsim_wrapper_module = "torch_sim.models.mace"
-
-    @property
-    def supports_charge_spin(self) -> bool:
-        return backend_model_supports_charge_spin(BACKEND_MACE, model_name=self.model_name)
 
     def _load_calculator(self) -> None:
         if self._calc is not None:

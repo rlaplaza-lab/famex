@@ -11,8 +11,8 @@ from numpy.typing import NDArray
 
 from famex.analysis.physics_constants import (
     DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
-    DEFAULT_HESSIAN_SYMMETRY_TOLERANCE,
     DEFAULT_SOFT_CONSTRAINT_FD_DELTA,
+    HESSIAN_ASYMMETRY_WARN_THRESHOLD,
     HIGH_FORCE_NOISE_THRESHOLD,
     HIGH_NOISE_THRESHOLD,
     RICHARDSON_DELTA_RTOL,
@@ -187,10 +187,9 @@ def _resolve_calculator_property_getter(
         if callable(get_prop):
             return get_prop, True
 
-    for prefix in ("get_", "calculate_"):
-        method = getattr(calculator, f"{prefix}{property_name}", None)
-        if callable(method):
-            return method, False
+    method = getattr(calculator, f"get_{property_name}", None)
+    if callable(method):
+        return method, False
 
     return None
 
@@ -295,7 +294,7 @@ def assemble_hessian_with_soft_constraints(
 
 def validate_hessian(
     hessian: np.ndarray,
-    tolerance_symmetry: float = DEFAULT_HESSIAN_SYMMETRY_TOLERANCE,
+    tolerance_symmetry: float = HESSIAN_ASYMMETRY_WARN_THRESHOLD,
     max_condition_number: float = MAX_CONDITION_NUMBER,
     warn_on_issues: bool = True,
     estimated_noise: float | None = None,

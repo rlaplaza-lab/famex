@@ -7,12 +7,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.constraints import FixAtoms
+from ase.constraints import FixAtoms, FixCartesian, FixInternals
 from ase.io import read as ase_read
 
-from famex.io.modes import _displace, _scaled_mode, write_vibrational_modes
+from famex.constraints import fixed_atom_indices
+from famex.io.modes import (
+    _displace,
+    _scaled_mode,
+    prepare_vibrational_modes,
+    write_vibrational_modes,
+)
 from famex.io.xyz_io import parse_xyz_comment
-from famex.utils.normal_mode_atoms import fixed_atom_indices, mode_atom_indices
+from famex.utils.hessian_ops import mode_atom_indices
 from tests.helpers import h2_atoms, water_c2v_atoms
 
 
@@ -164,7 +170,7 @@ def test_write_vibrational_modes_rejects_unsafe_prefix(tmp_path: Path, bad_prefi
     assert not never_dir.exists()
 
 
-def test_write_vibrational_modes_applies_constraints_once_per_frame(tmp_path: Path) -> None:
+def test_write_vibrational_modes_freezes_without_adjust_positions(tmp_path: Path) -> None:
     calls = 0
 
     class _CountingFixAtoms(FixAtoms):
@@ -177,10 +183,47 @@ def test_write_vibrational_modes_applies_constraints_once_per_frame(tmp_path: Pa
             return self
 
     constrained = h2_atoms(axis="z")
+    orig = constrained.positions.copy()
     constrained.set_constraint(_CountingFixAtoms(indices=[0]))
-    valid_result = {"frequencies": [500.0], "normal_modes": _modes([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])}
-    write_vibrational_modes(constrained, valid_result, tmp_path / "once", nframes=4)
-    assert calls == 4
+    valid_result = {"frequencies": [500.0], "normal_modes": _modes([0.5, 0.0, 0.0, 1.0, 0.0, 0.0])}
+    written = write_vibrational_modes(constrained, valid_result, tmp_path / "once", nframes=4)
+    assert calls == 0
+    frames = ase_read(written[0], index=":")
+    assert all(np.allclose(f.positions[0], orig[0]) for f in frames)
+
+
+def test_write_vibrational_modes_fix_internals_and_fix_cartesian(tmp_path: Path) -> None:
+    """FixInternals allows non-zero mode displacement; FixCartesian zeroes frozen DOFs."""
+    h2_int = h2_atoms(axis="z")
+    r0 = float(h2_int.get_distance(0, 1))
+    h2_int.set_constraint(FixInternals(bonds=[[r0, [0, 1]]]))
+    orig_int = h2_int.positions.copy()
+    result_int = {"frequencies": [900.0], "normal_modes": _modes([0.0, 0.0, -1.0, 0.0, 0.0, 1.0])}
+    prepared = prepare_vibrational_modes(h2_int, result_int, amplitude=0.25, nframes=4)
+    written_int = write_vibrational_modes(
+        h2_int, result_int, tmp_path / "fix_internals", prepared=prepared
+    )
+    frames_int = ase_read(written_int[0], index=":")
+    peak_int = frames_int[1].positions - orig_int
+    assert float(np.linalg.norm(peak_int, axis=1).max()) == pytest.approx(0.25, abs=1e-6)
+
+    # FixCartesian freezes x and z on atom 0, leaving only y active on atom 0.
+    h2_cart = h2_atoms(axis="z")
+    h2_cart.set_constraint(FixCartesian(0, mask=(True, False, True)))
+    orig_cart = h2_cart.positions.copy()
+    written_cart = write_vibrational_modes(
+        h2_cart,
+        {"frequencies": [600.0], "normal_modes": _modes([1.0, 0.5, 2.0, 0.0, 0.0, 0.0])},
+        tmp_path / "fix_cart",
+        amplitude=0.3,
+        nframes=4,
+    )
+    frames_cart = ase_read(written_cart[0], index=":")
+    peak_cart = frames_cart[1].positions - orig_cart
+    assert peak_cart[0, 0] == pytest.approx(0.0, abs=1e-12)
+    assert peak_cart[0, 2] == pytest.approx(0.0, abs=1e-12)
+    assert abs(peak_cart[0, 1]) == pytest.approx(0.3, abs=1e-6)
+    np.testing.assert_allclose(peak_cart[1], 0.0, atol=1e-12)
 
 
 def test_write_vibrational_modes_skips_frozen_only_mode_with_warning(

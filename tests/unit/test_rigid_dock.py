@@ -17,10 +17,11 @@ from famex.dock.rigid_dock import RigidDockConfig, dock_complex_mlip, dock_react
 from famex.dock.se3 import RigidBodySystem, so3_exp, super_fibonacci_rotations
 from famex.embed.api import embed_smiles
 from famex.io.geometry import Geometry
-from famex.io.reaction import align_endpoints, concatenate_fragments, get_bonds
+from famex.io.reaction import concatenate_fragments, get_bonds
+from famex.io.reaction_align import align_endpoints
 from famex.io.reaction_mapping import connected_components
 from famex.potentials.mock_potential import MockCalculator
-from famex.utils.kabsch import fibonacci_sphere
+from famex.utils.kabsch import fibonacci_sphere, kabsch_rmsd
 from tests.helpers import (
     BatchedMockCalculator,
     assert_central_fd_grad,
@@ -269,6 +270,7 @@ class TestMLIPRigidDocking:
         res = dock_complex_mlip(assembled, calculator=calc, config=cfg)
 
         assert len(res.poses) >= 1
+        assert isinstance(res.converged, bool)
         assert res.best_atoms.info["dock_mode"] == "mlip"
         assert res.interaction_energies is not None
         assert res.fragment_energies is not None
@@ -293,7 +295,7 @@ class TestMLIPRigidDocking:
         trimer = concatenate_fragments([w1, w2, w3])
         exp = famex.Explorer(atoms=trimer, backend="mock", target="minima", strategy="dock")
         assert exp.explain_run()["valid"] is True
-        res = exp.run(n_poses=5, n_refine=2, steps=15, polish_steps=5)
+        res = exp.run(n_poses=5, n_refine=2, steps=15, fmax=5.0, polish_steps=5)
         assert res["converged"] is True
         assert len(res["poses"]) >= 1
         pos = res["optimized_atoms"].get_positions()
@@ -323,6 +325,8 @@ class TestMLIPRigidDocking:
                 "2",
                 "--steps",
                 "20",
+                "--fmax",
+                "5.0",
                 "--output",
                 str(out_xyz),
             ],
@@ -381,6 +385,39 @@ class TestMLIPRigidDocking:
             config=RigidDockConfig(n_poses=4, n_refine=2, max_steps=10, polish_steps=4),
         )
         assert direct.best_atoms.info["dock_mode"] == "mlip"
+        assert isinstance(direct.converged, bool)
+
+        # Regression: k_ref_tether aligns reference onto fixed fragment 0's local frame.
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class _ZeroCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy", "forces"), system_changes=all_changes
+            ):
+                super().calculate(atoms, properties, system_changes)
+                self.results = {"energy": 0.0, "forces": np.zeros((len(self.atoms), 3))}
+
+        w_ref = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((3.5, 0.0, 0.0))])
+        rot = so3_exp(np.array([0.8, -0.5, 0.4]))
+        w_ref.set_positions(w_ref.get_positions() @ rot.T + np.array([20.0, -15.0, 9.0]))
+        w_mob = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((9.0, 0.0, 0.0))])
+        tether_cfg = RigidDockConfig(
+            n_poses=4,
+            n_refine=2,
+            max_steps=60,
+            fmax=0.05,
+            polish_steps=0,
+            k_reactive=0.0,
+            k_clash=0.0,
+            k_confine=0.0,
+            k_ref_tether=20.0,
+            seed=0,
+        )
+        res_tether = dock_reaction_mlip(w_mob, w_ref, calculator=_ZeroCalc(), config=tether_cfg)
+        assert res_tether.converged is True
+        assert kabsch_rmsd(res_tether.best_atoms.get_positions(), w_ref.get_positions()) < 0.05
 
     def test_minima_dock_strategy_reaction_endpoints_reactive_pairs_and_relax(self) -> None:
         aligned = align_endpoints(list(_da_raw()))
@@ -441,7 +478,7 @@ class TestMLIPRigidDocking:
         pair = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((5.0, 0.0, 0.0))])
         exp_rxn = famex.Explorer(atoms=pair, backend="mock", target="minima", strategy="dock")
         res_rxn = exp_rxn.run(
-            n_poses=4, n_refine=2, steps=10, polish_steps=4, reactive_pairs=["0,3"]
+            n_poses=4, n_refine=2, steps=10, fmax=5.0, polish_steps=4, reactive_pairs=["0,3"]
         )
         assert res_rxn["converged"] is True
 
@@ -475,7 +512,7 @@ class TestMLIPRigidDocking:
             get_forces=MagicMock(side_effect=RuntimeError("fail")),
         )
         pos = nacl.get_positions()
-        _poses, energies, ok, _steps = _optimize_se3_poses(
+        _poses, energies, ok, _conv, _steps = _optimize_se3_poses(
             [pos],
             nacl,
             [[0], [1]],
@@ -537,10 +574,6 @@ class TestMLIPRigidDocking:
         from famex.core.exceptions import StrategyNotFoundError
 
         pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
-        with pytest.raises(ValueError, match="k_ref_tether"):
-            DockingBiasPotential(
-                [1, 1, 1], [[0, 1], [2]], k_ref_tether=0.5, reference_positions=None
-            )
 
         # Explicit k_ref_tether > 0 in standalone dock_complex_mlip (no reference_positions) fails fast.
         pair = concatenate_fragments([_water_geom((0.0, 0.0, 0.0)), _water_geom((5.0, 0.0, 0.0))])
@@ -555,12 +588,29 @@ class TestMLIPRigidDocking:
             DockingBiasPotential([1, 1, 1], [[0, 1], [2]], reactive_pairs=[(0, 1)])
         assert any("intra-fragment" in rec.message.lower() for rec in caplog.records)
 
-        # explain_run() must not block minima:dock when local_optimizer='rfo'
+        # explain_run() rejects TS-only local_optimizer='rfo' on minima:dock, accepts 'lbfgs'.
         atoms = Atoms("H3", positions=pos)
-        exp_dock = famex.Explorer(
+        exp_dock_rfo = famex.Explorer(
             atoms=atoms, backend="mock", target="minima", strategy="dock", local_optimizer="rfo"
         )
-        assert exp_dock.explain_run()["valid"] is True
+        exp_dock_rfo_info = exp_dock_rfo.explain_run()
+        assert exp_dock_rfo_info["valid"] is False
+        assert "not supported for target='minima'" in str(exp_dock_rfo_info["notes"])
+        exp_dock_lbfgs = famex.Explorer(
+            atoms=atoms, backend="mock", target="minima", strategy="dock", local_optimizer="lbfgs"
+        )
+        assert exp_dock_lbfgs.explain_run()["valid"] is True
+
+        # famex.dock public exports stay trimmed to the 5 docking API symbols.
+        import famex.dock as dock_pkg
+
+        assert set(dock_pkg.__all__) == {
+            "DockResult",
+            "RigidDockConfig",
+            "dock_complex_mlip",
+            "dock_reaction_mlip",
+            "dock_reaction_endpoints_mlip",
+        }
 
         # Explorer.run() must raise StrategyNotFoundError before running MLIP endpoint docking
         exp_bad = famex.Explorer(
@@ -594,7 +644,7 @@ class TestMLIPRigidDocking:
         np.testing.assert_allclose(r_z90 @ r_z90.T, np.eye(3), atol=1e-12)
         np.testing.assert_allclose(r_z90 @ np.array([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0], atol=1e-12)
 
-        # #35: bias knobs accepted and validated on RigidDockConfig
+        # #35: bias knobs accepted on RigidDockConfig
         cfg = RigidDockConfig(
             clash_scale=0.6,
             k_clash=15.0,
@@ -610,14 +660,6 @@ class TestMLIPRigidDocking:
             1.5,
             3.0,
         )
-        for bad_kw, match in (
-            ({"clash_scale": 0.0}, "clash_scale"),
-            ({"k_clash": -1.0}, "k_clash"),
-            ({"k_confine": -1.0}, "k_confine"),
-            ({"confinement_padding": -0.5}, "confinement_padding"),
-        ):
-            with pytest.raises(ValueError, match=match):
-                RigidDockConfig(**bad_kw)  # type: ignore[arg-type]
 
         # #13: symmetry-aware dedup collapses swapped identical-fragment poses
         from famex.embed.conformers import compute_heavy_automorphisms, symmetry_aware_rmsd

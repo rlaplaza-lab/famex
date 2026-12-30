@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import importlib
 import logging
 from collections.abc import Callable, Sequence
@@ -180,12 +179,11 @@ class ProfilerCalculatorWrapper(_CalculatorWrapperBase):
     def _record_calls(self, properties: Sequence[str], count: int = 1) -> None:
         if count <= 0:
             return
-        for prop in ("energy", "forces", "hessian"):
+        if "energy" in properties or "free_energy" in properties:
+            self.profiler.increment_call("energy", count)
+        for prop in ("forces", "hessian"):
             if prop in properties:
-                if count == 1:
-                    self.profiler.increment_call(prop)
-                else:
-                    self.profiler.increment_call(prop, count)
+                self.profiler.increment_call(prop, count)
 
     def calculate(
         self,
@@ -221,12 +219,13 @@ class ProfilerCalculatorWrapper(_CalculatorWrapperBase):
     ) -> Any:
         if not allow_calculation:
             return self.calculator.get_property(name, atoms, allow_calculation=False)
-        needed = name in ("energy", "forces", "hessian") and self.calculation_required(
+        tracked_prop = "energy" if name == "free_energy" else name
+        needed = tracked_prop in ("energy", "forces", "hessian") and self.calculation_required(
             atoms, [name]
         )
         value = self.calculator.get_property(name, atoms, allow_calculation)
         if needed:
-            self.profiler.increment_call(name)
+            self.profiler.increment_call(tracked_prop)
         self._sync_state(atoms)
         return value
 
@@ -493,26 +492,9 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
 
 def unwrap_profiler_calculator(calc: Any) -> Any:
     """Strip ``ProfilerCalculatorWrapper`` layers while preserving outer wrapper chains."""
+    from famex.analysis.symmetry import strip_calculator_wrapper
 
-    def _unwrap(current: Any, seen: set[int]) -> Any:
-        if current is None or id(current) in seen:
-            return current
-        seen.add(id(current))
-        if isinstance(current, ProfilerCalculatorWrapper):
-            return _unwrap(current.calculator, seen)
-        child = getattr(current, "__dict__", {}).get("calculator")
-        if child is None or (inner := _unwrap(child, seen)) is child:
-            return current
-        if isinstance(current, SymmetryCalculatorWrapper):
-            return SymmetryCalculatorWrapper(inner, current.molecular_symmetry)
-        try:
-            cloned = copy.copy(current)
-            cloned.calculator = inner
-            return cloned
-        except (AttributeError, TypeError):
-            return inner
-
-    return _unwrap(calc, set())
+    return strip_calculator_wrapper(calc, lambda c: isinstance(c, ProfilerCalculatorWrapper))
 
 
 def wrap_calculator_with_profiler(atoms: Atoms, profiler: Any) -> None:
@@ -650,25 +632,25 @@ class VerboseOptimizerWrapper:
             if self._logging_file is not None:
                 self._logging_file.close()
 
-    def converged(
-        self, forces: np.ndarray | None = None, *, gradient: np.ndarray | None = None
-    ) -> bool:
+    def converged(self, forces: np.ndarray | None = None) -> bool:
         prev_fmax = self.wrapped_optimizer.fmax
         restore_fmax = prev_fmax is None
         if restore_fmax:
             self.wrapped_optimizer.fmax = self.fmax  # type: ignore[assignment]
         try:
-            vec = forces if forces is not None else gradient
-            if vec is None:
+            if forces is None:
                 return bool(self.wrapped_optimizer.converged())
-            return bool(self.wrapped_optimizer.converged(np.asarray(vec).ravel()))
+            return bool(self.wrapped_optimizer.converged(np.asarray(forces).ravel()))
         finally:
             if restore_fmax:
                 self.wrapped_optimizer.fmax = prev_fmax
 
     def log(self, forces: np.ndarray | None = None) -> None:
         if forces is None:
-            self.wrapped_optimizer.log(self.atoms.get_forces())
+            if hasattr(self.wrapped_optimizer, "pes"):
+                cast(Any, self.wrapped_optimizer).log()
+            else:
+                self.wrapped_optimizer.log(self.atoms.get_forces())
         else:
             self.wrapped_optimizer.log(forces)
 

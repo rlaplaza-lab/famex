@@ -283,7 +283,8 @@ def _normalize_sdf_and_extract_bonds(
 
     bonds: list[tuple[int, int]] = []
     prop_start = _V2000_HEADER_LINES + n_atoms
-    if n_bonds >= 0 and len(out_lines) >= prop_start + n_bonds:
+    parsed_bonds = n_bonds >= 0 and len(out_lines) >= prop_start + n_bonds
+    if parsed_bonds:
         bond_start = prop_start
         prop_start = bond_start + n_bonds
         for bond_idx in range(n_bonds):
@@ -317,7 +318,7 @@ def _normalize_sdf_and_extract_bonds(
         isotope_masses[atom_idx] = isotope_mass_amu(symbol, mass_num)
 
     masses = [isotope_masses.get(i, 0.0) for i in range(n_atoms)] if isotope_masses else []
-    bond_lists = serialize_bonds(bonds) if bonds else None
+    bond_lists = serialize_bonds(bonds) if parsed_bonds else None
     return "\n".join(out_lines) + "\n", bond_lists, masses
 
 

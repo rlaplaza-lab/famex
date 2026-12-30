@@ -14,6 +14,13 @@ from famex.constraints import (
     linear_frozen_mask,
     project_holonomic_tangent,
 )
+from famex.core.charge_spin import (
+    DEFAULT_CHARGE,
+    DEFAULT_MULTIPLICITY,
+    copy_atoms_preserving_charge_spin,
+    ensure_atoms_charge_spin,
+    extract_charge_spin_from_atoms,
+)
 from famex.interpolation.band_fire import (
     FIREBandStepper,
     compute_neb_forces,
@@ -23,7 +30,6 @@ from famex.interpolation.band_fire import (
     run_interior_fire_relaxation,
     unflatten_band_positions,
 )
-from famex.io.geometry import copy_atoms_with_calc
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_NEB_SPRING_CONSTANT,
@@ -31,7 +37,6 @@ from famex.optimizers.constants import (
 )
 from famex.strategies.helpers import (
     BatchBandEvaluator,
-    StrategyUtils,
     copy_labeled_frame,
     interpolate_and_preflight,
     neb_method_name,
@@ -64,8 +69,11 @@ class NEBOptimizer:
 
         self.images: list[Atoms] = []
         for atoms in images:
-            copied = copy_atoms_with_calc(atoms)
-            StrategyUtils.ensure_charge_spin_info(copied)
+            copied = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
+            resolved_charge, resolved_spin = extract_charge_spin_from_atoms(
+                copied, default_charge=DEFAULT_CHARGE, default_spin=DEFAULT_MULTIPLICITY
+            )
+            ensure_atoms_charge_spin(copied, resolved_charge, resolved_spin, overwrite=False)
             self.images.append(copied)
 
         self.spring_constant, self.spring_constant_lower = resolve_neb_spring_bounds(
@@ -83,7 +91,6 @@ class NEBOptimizer:
         self.iteration_frames: list[Atoms] = []
 
         self._evaluator = BatchBandEvaluator.for_images(self.images, profiler=profiler)
-        self.calculator = self._evaluator.calculator
         self._fire = FIREBandStepper.from_kwargs(kwargs)
         if kwargs:
             raise TypeError(f"Unknown keyword arguments for NEBOptimizer: {sorted(kwargs)}")
@@ -170,7 +177,7 @@ class NEBOptimizer:
                 zero_f0 = np.zeros_like(self.images[0].positions, dtype=float)
                 zero_f_end = np.zeros_like(self.images[-1].positions, dtype=float)
                 if self.supports_batch:
-                    all_energies, all_forces = self._calculate_energies_forces(self.images)
+                    all_energies, all_forces = self._evaluator.evaluate(self.images)
                     endpoint_energies = (float(all_energies[0]), float(all_energies[-1]))
                     endpoint_forces = (zero_f0, zero_f_end)
                     return list(self.compute_forces(all_energies, all_forces)[1:-1])
@@ -179,7 +186,7 @@ class NEBOptimizer:
                     float(self.images[-1].get_potential_energy()),
                 )
                 endpoint_forces = (zero_f0, zero_f_end)
-            int_energies, int_forces = self._calculate_energies_forces(self.images[1:-1])
+            int_energies, int_forces = self._evaluator.evaluate(self.images[1:-1])
             energies = [endpoint_energies[0], *int_energies, endpoint_energies[1]]
             forces_list = [endpoint_forces[0], *int_forces, endpoint_forces[1]]
             return list(self.compute_forces(energies, forces_list)[1:-1])
@@ -229,11 +236,6 @@ class NEBOptimizer:
         else:
             logger.warning("%s did not converge within %d steps", method_name, self.steps)
         return self.images, converged
-
-    def _calculate_energies_forces(
-        self, images: list[Atoms] | None = None
-    ) -> tuple[list[float], list[np.ndarray]]:
-        return self._evaluator.evaluate(self.images if images is None else images)
 
 
 def run_neb_band(

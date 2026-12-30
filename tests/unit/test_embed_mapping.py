@@ -15,10 +15,8 @@ from famex.io.reaction import get_bonds, split_reaction_smiles
 
 # 2-Methyloxirane + water → 1,2-propanediol (opening at CH2).
 _EPOXIDE_R = "[CH3:1][CH:2]1[CH2:3][O:4]1.[O:5]([H:6])[H:7]"
-_EPOXIDE_P = "[CH3:1][CH:2]([O:4][H:6])[CH2:3][O:5][H:7]"
 _EPOXIDE_P_SCRAMBLED = "[O:5]([H:7])[CH2:3][CH:2]([CH3:1])[O:4][H:6]"
 _EPOXIDE_R_UNMAPPED = "CC1CO1.O"
-_EPOXIDE_P_UNMAPPED = "CC(O)CO"
 _EPOXIDE_P_UNMAPPED_SCRAMBLED = "OCC(C)O"
 
 
@@ -112,8 +110,9 @@ class TestUnifiedPairMapping:
             assert 1.8 <= dist <= 3.5
 
     def test_substituted_epoxide_opening(self) -> None:
-        r_mapped, p_mapped, mapped = _pair_symbols(_EPOXIDE_R, _EPOXIDE_P)
-        assert len(mapped) == 13
+        r_mapped, p_mapped = _epoxide_pair(mapped=True)
+        mapped = list(r_mapped.get_chemical_symbols())
+        assert mapped == list(p_mapped.get_chemical_symbols()) and len(mapped) == 13
         assert mapped.count("C") == 3 and mapped.count("O") == 2
         assert r_mapped.info["atom_map"] == p_mapped.info["atom_map"]
 
@@ -161,13 +160,9 @@ class TestEmbedAndCLI:
 
         runner = CliRunner()
         for extra_args, ok, needle in (
-            ([_EPOXIDE_R_UNMAPPED, _EPOXIDE_P_UNMAPPED_SCRAMBLED], True, ""),
-            ([f"{_EPOXIDE_R_UNMAPPED}>>{_EPOXIDE_P_UNMAPPED}"], True, ""),
-            (
-                [f"{_EPOXIDE_R_UNMAPPED}>>{_EPOXIDE_P_UNMAPPED}", _EPOXIDE_P_UNMAPPED_SCRAMBLED],
-                False,
-                "single string",
-            ),
+            (["C=O.O", "OC(O)"], True, "Target: path"),
+            (["C=O.O>>OC(O)"], True, "Strategy: interpolate"),
+            (["C=O.O>>OC(O)", "OC(O)"], False, "single string"),
         ):
             res = runner.invoke(
                 main,
@@ -182,8 +177,7 @@ class TestEmbedAndCLI:
                 ],
             )
             assert (res.exit_code == 0) is ok, res.output
-            if needle:
-                assert needle in res.output
+            assert needle in res.output
 
     def test_unmapped_h2_and_proton_hydrogens_pair_via_leftovers(self) -> None:
         r_eth, p_eth, elements = _pair_symbols("C=C.[H][H]", "CC")

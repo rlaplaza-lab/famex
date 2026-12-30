@@ -57,6 +57,8 @@ class AdaptiveDeltaResult(NamedTuple):
     hessian_half: NDArray[np.float64]
     asymmetry: float | None
     asymmetry_half: float | None
+    raw_hessian: NDArray[np.float64]
+    raw_hessian_half: NDArray[np.float64]
 
 
 def estimate_richardson_noise(
@@ -187,7 +189,7 @@ def estimate_force_noise(
     )
 
 
-def search_optimal_delta_with_raw(
+def search_optimal_delta(
     atoms: Atoms,
     calculator: CalculatorProtocol,
     delta_range: tuple[float, float] = ADAPTIVE_FD_DELTA_RANGE,
@@ -198,8 +200,14 @@ def search_optimal_delta_with_raw(
     n_workers: int | None = None,
     verbose: int = 0,
     allow_batch: bool = True,
-) -> tuple[AdaptiveDeltaResult, NDArray[np.float64] | None, NDArray[np.float64] | None]:
-    """Return ``(AdaptiveDeltaResult, raw_coarse, raw_fine)`` for adaptive delta search."""
+) -> AdaptiveDeltaResult:
+    """Golden-section search in log-delta space for the minimum-noise FD step size.
+
+    ``delta_range = (min_delta, max_delta)`` bounds all evaluated displacements:
+    the fine step is searched in ``[min_delta, max_delta / 2]`` so the paired
+    Richardson coarse step ``coarse_delta = 2 * fine_delta`` stays within
+    ``[2 * min_delta, max_delta]``.
+    """
     require_non_empty_molecular_atoms(atoms, context="search_optimal_delta")
     min_delta, max_delta = validate_adaptive_delta_params(delta_range, target_noise, max_iterations)
     if n_workers is not None:
@@ -212,8 +220,6 @@ def search_optimal_delta_with_raw(
     order = RICHARDSON_ORDERS[method]
 
     best: AdaptiveDeltaResult | None = None
-    best_raw_coarse: NDArray[np.float64] | None = None
-    best_raw_fine: NDArray[np.float64] | None = None
     phi = (math.sqrt(5.0) - 1.0) / 2.0
     log_low, log_high = math.log(min_delta), math.log(max_delta / 2.0)
 
@@ -223,43 +229,7 @@ def search_optimal_delta_with_raw(
     noise2: float | None = None
     eval1_done = False
     eval2_done = False
-    hessian_cache: dict[
-        str, tuple[NDArray[np.float64], float | None, NDArray[np.float64] | None]
-    ] = {}
     log_progress = logger.info if verbose >= 1 else logger.debug
-
-    def _eval_cached(
-        step_delta: float,
-    ) -> tuple[NDArray[np.float64], float | None, NDArray[np.float64] | None]:
-        key = f"{float(step_delta):.12g}"
-        cached = hessian_cache.get(key)
-        if cached is not None:
-            return cached
-        raw_holder: list[NDArray[np.float64] | None] = []
-        if _compute_hessian_at_delta is _DEFAULT_COMPUTE_HESSIAN_AT_DELTA:
-            computed_pair = _compute_hessian_at_delta(
-                atoms,
-                calculator,
-                step_delta,
-                method,
-                indices,
-                n_workers=n_workers,
-                allow_batch=allow_batch,
-                _raw_out=raw_holder,
-            )
-        else:
-            computed_pair = _compute_hessian_at_delta(
-                atoms,
-                calculator,
-                step_delta,
-                method,
-                indices,
-                n_workers=n_workers,
-                allow_batch=allow_batch,
-            )
-        entry = (computed_pair[0], computed_pair[1], raw_holder[0] if raw_holder else None)
-        hessian_cache[key] = entry
-        return entry
 
     for iteration in range(int(max_iterations)):
         if not eval1_done:
@@ -277,8 +247,24 @@ def search_optimal_delta_with_raw(
 
         noise_estimate: float | None = None
         try:
-            hessian_coarse, asym_coarse, raw_coarse = _eval_cached(coarse_delta)
-            hessian_fine, asym_fine, raw_fine = _eval_cached(fine_delta)
+            hessian_coarse, asym_coarse, raw_coarse = _compute_hessian_at_delta(
+                atoms,
+                calculator,
+                coarse_delta,
+                method,
+                indices,
+                n_workers=n_workers,
+                allow_batch=allow_batch,
+            )
+            hessian_fine, asym_fine, raw_fine = _compute_hessian_at_delta(
+                atoms,
+                calculator,
+                fine_delta,
+                method,
+                indices,
+                n_workers=n_workers,
+                allow_batch=allow_batch,
+            )
             noise_estimate = estimate_richardson_noise(
                 hessian_coarse, hessian_fine, order=order, ratio=2.0
             )
@@ -295,9 +281,9 @@ def search_optimal_delta_with_raw(
                     hessian_half=hessian_fine,
                     asymmetry=asym_coarse,
                     asymmetry_half=asym_fine,
+                    raw_hessian=raw_coarse,
+                    raw_hessian_half=raw_fine,
                 )
-                best_raw_coarse = raw_coarse
-                best_raw_fine = raw_fine
             if noise_estimate <= target_noise:
                 break
         except CALCULATION_ERRORS as exc:
@@ -335,40 +321,6 @@ def search_optimal_delta_with_raw(
         best.half_delta,
         best.delta,
         best.noise,
-    )
-    return best, best_raw_coarse, best_raw_fine
-
-
-def search_optimal_delta(
-    atoms: Atoms,
-    calculator: CalculatorProtocol,
-    delta_range: tuple[float, float] = ADAPTIVE_FD_DELTA_RANGE,
-    method: str = "central",
-    target_noise: float = DEFAULT_TARGET_FORCE_NOISE,
-    max_iterations: int = DEFAULT_ADAPTIVE_FD_MAX_ITER,
-    indices: list[int] | None = None,
-    n_workers: int | None = None,
-    verbose: int = 0,
-    allow_batch: bool = True,
-) -> AdaptiveDeltaResult:
-    """Golden-section search in log-delta space for the minimum-noise FD step size.
-
-    ``delta_range = (min_delta, max_delta)`` bounds all evaluated displacements:
-    the fine step is searched in ``[min_delta, max_delta / 2]`` so the paired
-    Richardson coarse step ``coarse_delta = 2 * fine_delta`` stays within
-    ``[2 * min_delta, max_delta]``.
-    """
-    best, _, _ = search_optimal_delta_with_raw(
-        atoms=atoms,
-        calculator=calculator,
-        delta_range=delta_range,
-        method=method,
-        target_noise=target_noise,
-        max_iterations=max_iterations,
-        indices=indices,
-        n_workers=n_workers,
-        verbose=verbose,
-        allow_batch=allow_batch,
     )
     return best
 
@@ -408,8 +360,7 @@ def _compute_hessian_at_delta(
     n_workers: int | None = None,
     *,
     allow_batch: bool = True,
-    _raw_out: list[NDArray[np.float64] | None] | None = None,
-) -> tuple[NDArray[np.float64], float | None]:
+) -> tuple[NDArray[np.float64], float | None, NDArray[np.float64]]:
     hessian_calc = HessianCalculator(
         atoms=atoms,
         calculator=calculator,
@@ -421,12 +372,12 @@ def _compute_hessian_at_delta(
         _skip_delta_check=True,
     )
     hessian = hessian_calc.calculate_numerical_hessian(allow_batch=allow_batch)
-    if _raw_out is not None:
-        _raw_out.append(hessian_calc._last_raw_hessian)
-    return hessian, hessian_calc.last_raw_asymmetry
-
-
-_DEFAULT_COMPUTE_HESSIAN_AT_DELTA = _compute_hessian_at_delta
+    raw_hessian = (
+        hessian_calc._last_raw_hessian
+        if hessian_calc._last_raw_hessian is not None
+        else np.asarray(hessian, dtype=np.float64)
+    )
+    return hessian, hessian_calc.last_raw_asymmetry, raw_hessian
 
 
 __all__ = [

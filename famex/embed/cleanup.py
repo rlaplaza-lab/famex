@@ -24,7 +24,7 @@ from famex.embed.typing import (
     bond_force_constant,
     resolve_ideal_bonds,
 )
-from famex.embed.typing import NORM_EPS as _NORM_EPS
+from famex.utils.kabsch import AXIS_NORM_TOL
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import bond_key
 
@@ -213,7 +213,6 @@ def _improper_planar_energy(
     imp_a: np.ndarray,
     imp_b: np.ndarray,
     imp_d: np.ndarray,
-    k_oop: float = _IMPROPER_K_OOP,
 ) -> float:
     """Singularity-free polynomial out-of-plane restraint ``0.5 * k_oop * ((u . (v x w)))^2``."""
     if imp_c.size == 0:
@@ -223,13 +222,13 @@ def _improper_planar_energy(
     w = coords[imp_d] - coords[imp_c]
     vw, wu, uv = np.cross(v, w), np.cross(w, u), np.cross(u, v)
     vol = np.einsum("ij,ij->i", u, vw)
-    scale = (k_oop * vol)[:, None]
+    scale = (_IMPROPER_K_OOP * vol)[:, None]
     ga, gb, gd = scale * vw, scale * wu, scale * uv
     np.add.at(grad, imp_a, ga)
     np.add.at(grad, imp_b, gb)
     np.add.at(grad, imp_d, gd)
     np.add.at(grad, imp_c, -(ga + gb + gd))
-    return 0.5 * k_oop * float(np.sum(vol * vol))
+    return 0.5 * _IMPROPER_K_OOP * float(np.sum(vol * vol))
 
 
 def chiral_volume_energy(
@@ -386,7 +385,7 @@ class UFFModel:
         i_keep, j_keep, sep_keep = i_idx[keep], j_idx[keep], separation[keep]
         xs = np.asarray([p.x for p in params], dtype=float)
         ds = np.asarray([p.d for p in params], dtype=float)
-        x_ij = np.sqrt(np.maximum(xs[i_keep] * xs[j_keep], _NORM_EPS))
+        x_ij = np.sqrt(np.maximum(xs[i_keep] * xs[j_keep], AXIS_NORM_TOL))
         depth = np.sqrt(np.maximum(ds[i_keep] * ds[j_keep], 0.0))
         valid = depth > 0.0
         self.pair_i = np.asarray(i_keep[valid], dtype=np.intp)
@@ -404,8 +403,8 @@ class UFFModel:
         if self.bond_i.size > 0:
             vec = coords[self.bond_j] - coords[self.bond_i]
             dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
-            tiny = dist < _NORM_EPS
-            dist_use = np.where(tiny, _NORM_EPS, dist)
+            tiny = dist < AXIS_NORM_TOL
+            dist_use = np.where(tiny, AXIS_NORM_TOL, dist)
             hat = np.zeros_like(vec)
             hat[~tiny] = vec[~tiny] / dist_use[~tiny, None]
             hat[tiny, 0] = 1.0
@@ -420,7 +419,7 @@ class UFFModel:
             v2 = coords[self.ang_k] - coords[self.ang_j]
             n1 = np.sqrt(np.einsum("ij,ij->i", v1, v1))
             n2 = np.sqrt(np.einsum("ij,ij->i", v2, v2))
-            valid = (n1 >= _NORM_EPS) & (n2 >= _NORM_EPS)
+            valid = (n1 >= AXIS_NORM_TOL) & (n2 >= AXIS_NORM_TOL)
             if np.any(valid):
                 ai, aj, ak = self.ang_i[valid], self.ang_j[valid], self.ang_k[valid]
                 n1_v, n2_v = n1[valid], n2[valid]
@@ -451,7 +450,7 @@ class UFFModel:
                         d_theta[mask] = k_m * np.sum((exp_terms / denom[:, None]) * diffs, axis=1)
 
                 energy += float(np.sum(ang_energy))
-                sin_use = np.maximum(np.sin(theta), _NORM_EPS)
+                sin_use = np.maximum(np.sin(theta), AXIS_NORM_TOL)
                 g1 = (d_theta / (n1_v * sin_use))[:, None] * (cos_t[:, None] * u1 - u2)
                 g2 = (d_theta / (n2_v * sin_use))[:, None] * (cos_t[:, None] * u2 - u1)
                 np.add.at(grad, ai, g1)

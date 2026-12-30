@@ -57,7 +57,8 @@ if TYPE_CHECKING:
     from famex.io.geometry import Geometry, read_gaussian_input, read_geometry, write_geometry
     from famex.io.path_manager import PathManager
     from famex.io.pubchem import fetch_pubchem
-    from famex.io.reaction import align_endpoints, load_complex
+    from famex.io.reaction import load_complex
+    from famex.io.reaction_align import align_endpoints
     from famex.potentials import BasePotential, MockCalculator
     from famex.potentials.aimnet2_potential import AIMNet2Potential
     from famex.potentials.mace_potential import MACEPotential
@@ -70,14 +71,6 @@ if TYPE_CHECKING:
     from famex.utils.profiler import PerformanceProfiler
 
 __version__ = "0.9.2"
-__author__ = "FAMEX Development Team"
-
-# Ensure headless operation by default to avoid GUI popups from ASE/matplotlib
-import os as _os
-
-_os.environ.setdefault("MPLBACKEND", "Agg")
-# Qt-based backends should also be headless when unset without forcing DISPLAY=""
-_os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     # core
@@ -108,7 +101,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "write_geometry": (f"{__name__}.io.geometry", "write_geometry"),
     "read_gaussian_input": (f"{__name__}.io.geometry", "read_gaussian_input"),
     "PathManager": (f"{__name__}.io.path_manager", "PathManager"),
-    "align_endpoints": (f"{__name__}.io.reaction", "align_endpoints"),
+    "align_endpoints": (f"{__name__}.io.reaction_align", "align_endpoints"),
     "load_complex": (f"{__name__}.io.reaction", "load_complex"),
     # frequency analysis
     "FrequencyAnalysis": (f"{__name__}.analysis.frequency", "FrequencyAnalysis"),

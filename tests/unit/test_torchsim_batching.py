@@ -23,11 +23,12 @@ from famex.analysis.symmetry import (
     unique_displaced_atoms,
 )
 from famex.constraints.constraints import HarmonicAngleASEConstraint, HarmonicBondASEConstraint
+from famex.core.exceptions import ConfigurationError
 from famex.io.path_manager import PathManager
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.potentials import torchsim_batch as tsb
 from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
-from famex.strategies.helpers import StrategyUtils
+from famex.strategies.helpers import BatchBandEvaluator
 from famex.strategies.neb_optimizer import NEBOptimizer
 from tests.helpers import CountingBatchCalculator, StatefulDummyBasePotential
 
@@ -155,7 +156,7 @@ def test_neb_and_gsm_issue_one_batch_per_iteration() -> None:
     strategy.right_string = gsm_images[3:][::-1]
     strategy.supports_batch = True
     strategy.optimize_perpendicular(fmax=1e-12, max_steps=4)
-    assert gsm_calc.batch_calls == 6 and gsm_calc.single_calls == 0
+    assert gsm_calc.batch_calls == 5 and gsm_calc.single_calls == 0
 
 
 def test_symmetry_wrapper_projection_and_reduced_fd(water_c2v: Atoms) -> None:
@@ -265,39 +266,6 @@ def test_heterogeneous_batch_torchsim(
         assert res["energy"] == pytest.approx(e_exp, abs=1e-12)
         assert res["forces"].shape == (len(atoms), 3)
         np.testing.assert_allclose(res["forces"], f_exp, atol=1e-12, rtol=0.0)
-
-
-def test_heterogeneous_batch_aimnet2_groups_without_torch(methane_molecule: Atoms) -> None:
-    """AIMNet2Potential.calculate_batch groups non-contiguous equal-size systems and preserves order."""
-    from famex.potentials.aimnet2_potential import AIMNet2Potential
-    from tests.helpers import h2_atoms, water_simple_atoms
-
-    het_atoms = [h2_atoms(0.74), water_simple_atoms(), methane_molecule.copy(), h2_atoms(0.85)]
-    for a in het_atoms:
-        a.info = {"charge": 0, "spin": 1}
-
-    seen_shapes: list[tuple[int, ...]] = []
-
-    def _det_aimnet_base(data: dict[str, Any], forces: bool = False) -> dict[str, Any]:
-        coords = np.asarray(data["coord"], dtype=float)
-        seen_shapes.append(coords.shape)
-        e_out = np.array([0.5 * float(np.sum(c * c)) for c in coords], dtype=float)
-        out: dict[str, Any] = {"energy": e_out}
-        if forces:
-            out["forces"] = -coords
-        return out
-
-    pot = AIMNet2Potential(model_name="aimnet2", device="cpu")
-    pot._calc = SimpleNamespace(base_calc=_det_aimnet_base)
-
-    aim_res = pot.calculate_batch([a.copy() for a in het_atoms], properties=["energy", "forces"])
-    assert len(aim_res) == len(het_atoms)
-    assert sorted(seen_shapes) == [(1, 3, 3), (1, 5, 3), (2, 2, 3)]
-    for atoms, entry in zip(het_atoms, aim_res, strict=True):
-        pos = atoms.get_positions()
-        assert entry["energy"] == pytest.approx(0.5 * float(np.sum(pos * pos)), abs=1e-6)
-        assert entry["forces"].shape == (len(atoms), 3)
-        np.testing.assert_allclose(entry["forces"], -pos, atol=1e-6)
 
 
 def test_fire_step_batch_matches_ase_fire_unclipped_and_clips_per_atom() -> None:
@@ -493,8 +461,6 @@ def test_unsupported_properties_missing_payloads_and_periodic_guards(
 
     assert tsb.evaluate_atoms_batch_properties([h2], _MissingEnergyCalc()) is None
 
-    from famex.core.exceptions import ConfigurationError
-
     cfg_calc = SimpleNamespace(
         supports_batch_evaluation=True,
         calculate_batch=lambda *_a, **_k: (_ for _ in ()).throw(ConfigurationError("bad batch")),
@@ -524,8 +490,6 @@ def test_unsupported_properties_missing_payloads_and_periodic_guards(
         tsb.atoms_to_sim_state([periodic, h2], device="cpu", dtype=None)
 
     # Regression: _estimate_single_forward_bytes must propagate ConfigurationError.
-    from famex.core.exceptions import ConfigurationError
-
     fake_ts = _make_fake_torchsim()
     monkeypatch.setitem(sys.modules, "torch_sim", fake_ts)
     monkeypatch.setitem(
@@ -558,13 +522,13 @@ def test_batch_and_serial_do_not_double_count_harmonic_constraints(water_c2v: At
 
     batch_calc = CountingBatchCalculator(supports_batch=True)
     serial_calc = CountingBatchCalculator(supports_batch=False)
-    e_b, f_b, used_b = StrategyUtils.calculate_batch_energies_forces(
-        _pair(batch_calc), batch_calc, True
-    )
-    e_s, f_s, used_s = StrategyUtils.calculate_batch_energies_forces(
-        _pair(serial_calc), serial_calc, False
-    )
-    assert used_b is True and used_s is False
+    ev_b = BatchBandEvaluator(batch_calc, enabled=True)
+    e_b, f_b = ev_b.evaluate(_pair(batch_calc))
+    ev_s = BatchBandEvaluator(serial_calc, enabled=False)
+    e_s, f_s = ev_s.evaluate(_pair(serial_calc))
+    assert ev_b.supports_batch is True and ev_s.supports_batch is False
+    assert batch_calc.batch_calls == 1 and batch_calc.single_calls == 0
+    assert serial_calc.batch_calls == 0 and serial_calc.single_calls == 2
     np.testing.assert_allclose(e_b, e_s, atol=1e-12, rtol=0.0)
     for fb, fs in zip(f_b, f_s, strict=True):
         np.testing.assert_allclose(fb, fs, atol=1e-12, rtol=0.0)

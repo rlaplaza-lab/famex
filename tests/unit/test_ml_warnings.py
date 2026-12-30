@@ -232,27 +232,24 @@ class TestSuppressAndQuietContexts:
 
     def test_quiet_backend_loading_modes_and_nesting(self) -> None:
         assert not is_in_quiet_context()
-        with quiet_backend_loading("mock", show_model_info=False):
-            with quiet_backend_loading("mock", show_model_info=False):
+        with quiet_backend_loading("mock"):
+            with quiet_backend_loading("mock"):
                 assert is_in_quiet_context()
             assert is_in_quiet_context()
         assert not is_in_quiet_context()
 
-        with (
-            patch("famex.utils.logging.print_model_info") as mock_print,
-            patch("famex.utils.ml_warnings.suppress_ml_warnings") as mock_suppress,
-        ):
-            mock_suppress.return_value.__enter__ = MagicMock(return_value=[])
+        with patch("famex.utils.ml_warnings.suppress_ml_warnings") as mock_suppress:
+            mock_suppress.return_value.__enter__ = MagicMock(return_value=None)
             mock_suppress.return_value.__exit__ = MagicMock(return_value=None)
 
-            with quiet_backend_loading("test_backend"):
+            with quiet_backend_loading("test_backend", verbose=1):
                 pass
-            assert mock_suppress.called and mock_print.called
+            assert mock_suppress.called
 
-            mock_print.reset_mock()
-            with quiet_backend_loading("test_backend", show_model_info=False):
+            mock_suppress.reset_mock()
+            with quiet_backend_loading("test_backend", verbose=2):
                 pass
-            assert not mock_print.called
+            assert not mock_suppress.called
 
     def test_verbose_filter_blocks_propagated_child_loggers_and_survives_reset(
         self, monkeypatch: pytest.MonkeyPatch

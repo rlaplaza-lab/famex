@@ -198,8 +198,17 @@ def reject_empty_or_dot_path(raw: str, *, label: str = "output path") -> str:
     return trimmed
 
 
-def _reject_symlinked_ancestors(target: Path, *, action: str) -> None:
-    """Reject symlinked ancestor directories on absolute paths (allowing macOS system links)."""
+def _reject_symlinked_parents(target: Path, *, action: str) -> None:
+    """Reject symlinked parent directories for both relative and absolute paths."""
+    if not target.is_absolute():
+        cursor = Path.cwd()
+        for part in target.parent.parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise PathSecurityError(
+                    f"Refusing to {action} through symlinked directory: {cursor}"
+                )
+        return
     platform_root_symlinks = (
         frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
         if sys.platform == "darwin"
@@ -225,35 +234,26 @@ def validate_output_path(output_file: str | Path) -> Path:
     """Validate output file path for security and return a normalized ``Path``."""
     try:
         raw_str = os.fspath(output_file)
-        output_path = Path(output_file)
     except (TypeError, ValueError) as e:
         raise PathSecurityError(f"Invalid output path: {e}") from e
 
-    reject_empty_or_dot_path(str(raw_str), label="output path")
+    trimmed = reject_empty_or_dot_path(str(raw_str), label="output path")
+    output_path = Path(trimmed)
     if has_unsafe_components(output_path):
         raise PathSecurityError(f"Unsafe output path detected: {output_path}")
 
     try:
         if output_path.is_symlink():
             raise PathSecurityError(f"Refusing to write output through symlink: {output_path}")
+        _reject_symlinked_parents(output_path, action="write output")
         if not output_path.is_absolute():
-            cwd = Path.cwd()
-            cursor = cwd
-            for part in output_path.parent.parts:
-                cursor = cursor / part
-                if cursor.is_symlink():
-                    raise PathSecurityError(
-                        f"Refusing to write output through symlinked directory: {cursor}"
-                    )
-            cwd_resolved = cwd.resolve()
+            cwd_resolved = Path.cwd().resolve()
             try:
                 (cwd_resolved / output_path.parent).resolve().relative_to(cwd_resolved)
             except ValueError as e:
                 raise PathSecurityError(
                     f"Unsafe output path detected (escapes working directory): {output_path}"
                 ) from e
-        else:
-            _reject_symlinked_ancestors(output_path, action="write output")
     except PathSecurityError:
         raise
     except OSError as e:
@@ -405,25 +405,24 @@ def validate_optional_model_path(model_path: str | None, *, must_exist: bool) ->
         return None
     if not isinstance(model_path, str) or not model_path.strip():
         raise PathSecurityError(f"Unsafe model path: {model_path!r}")
-    if has_unsafe_components(model_path):
-        raise PathSecurityError(
-            f"Unsafe model path detected (path traversal attempt): {model_path}"
-        )
-    if os.path.islink(model_path):
-        raise PathSecurityError(f"Symlink model path not allowed: {model_path}")
-    if os.path.isabs(model_path):
-        _reject_symlinked_ancestors(Path(model_path), action="load model")
+    cleaned = model_path.strip()
+    if has_unsafe_components(cleaned):
+        raise PathSecurityError(f"Unsafe model path detected (path traversal attempt): {cleaned}")
+    target = Path(cleaned)
+    if target.is_symlink():
+        raise PathSecurityError(f"Symlink model path not allowed: {cleaned}")
+    _reject_symlinked_parents(target, action="load model")
 
     resolved = validate_safe_path(
-        model_path,
-        base_dir=None if os.path.isabs(model_path) else os.getcwd(),
+        cleaned,
+        base_dir=None if target.is_absolute() else os.getcwd(),
         must_exist=must_exist,
         allow_absolute=True,
     )
     if not must_exist:
-        return model_path
+        return cleaned
     if not resolved.is_file():
-        raise ValueError(f"Model path is not a file: {model_path}")
+        raise ValueError(f"Model path is not a file: {cleaned}")
     return str(resolved)
 
 

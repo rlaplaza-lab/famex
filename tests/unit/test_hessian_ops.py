@@ -21,7 +21,7 @@ from famex.utils.hessian_ops import (
     project_hessian,
     symmetrize_hessian,
 )
-from tests.helpers import QuadraticCalculator, water_c2v_atoms
+from tests.helpers import water_c2v_atoms
 
 
 def test_principal_moments_and_axes_empty_input() -> None:
@@ -242,7 +242,7 @@ def test_frequencies_from_hessian_svd_projection_with_collinear_and_1d_extra_bas
 
 
 _GEOMETRY_CASES: list[tuple[str, list[list[float]], list[int], bool, int]] = [
-    ("H", [[0, 0, 0]], [0], True, 3),
+    ("H", [[0, 0, 0]], [0], False, 3),
     ("H2", [[0, 0, 0], [0.74, 0, 0]], [0, 1], True, 5),
     ("OCO", [[-1.16, 0, 0], [0, 0, 0], [1.16, 0, 0]], [0, 1, 2], True, 5),
     ("HCN", [[-1.06, 0, 0], [0, 0, 0], [1.15, 0, 0]], [0, 1, 2], True, 5),
@@ -338,9 +338,15 @@ def test_linear_tr_basis_and_noisy_co2_frequencies() -> None:
     assert len(vib_from_spring) == 4 and np.all(vib_from_spring > 400.0)
     assert vib_from_spring[0] == pytest.approx(vib_from_spring[1], abs=1e-4)
 
-    fa = FrequencyAnalysis(co2_noisy, QuadraticCalculator(k=1.0), verbose=0)
+    class _DirectHessCalc:
+        implemented_properties = ["hessian"]
+
+        def get_property(self, name: str, atoms=None):
+            assert name == "hessian"
+            return spring_h.copy()
+
+    fa = FrequencyAnalysis(co2_noisy, _DirectHessCalc(), verbose=0)
     assert fa.nfree == 5
-    fa.set_hessian(spring_h)
     fa_freqs = np.sort(fa.get_frequencies())
     assert len(fa_freqs) == 4 and np.all(fa_freqs > 400.0)
     assert fa_freqs[0] == pytest.approx(fa_freqs[1], abs=1e-4)

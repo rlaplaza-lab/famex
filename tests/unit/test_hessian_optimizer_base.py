@@ -18,7 +18,6 @@ from famex.optimizers.hessian_optimizer_base import (
     TrustExact,
     TrustKrylov,
     extract_linear_frozen_dofs,
-    run_ts_optimization_loop,
 )
 from famex.optimizers.ts_step import TSStepResult
 from famex.potentials.mock_potential import MockCalculator
@@ -130,8 +129,11 @@ class TestHessianOptimizerBaseValidationAndConstraints:
         opt_ncg = HessianOptimizerBase(h2o_molecule_with_mock, method="newton-cg", logfile=None)
         assert opt_ncg.method == "Newton-CG"
 
-        opt_tk = HessianOptimizerBase(h2o_molecule_with_mock, method="trust_krylov", logfile=None)
+        opt_tk = HessianOptimizerBase(h2o_molecule_with_mock, method="TRUST-KRYLOV", logfile=None)
         assert opt_tk.method == "trust-krylov"
+
+        with pytest.raises(ValueError, match="Invalid method"):
+            HessianOptimizerBase(h2o_molecule_with_mock, method="trust_krylov", logfile=None)
 
         with pytest.raises(ValueError, match="ts_search=True"):
             HessianOptimizerBase(
@@ -238,13 +240,19 @@ def test_partial_fixatoms_ts_basis_and_constrained_forces() -> None:
 
 
 def test_ts_driver_survives_single_rejection_at_min_trust_radius() -> None:
-    """Continue past a single rejected step at min_trust_radius when max rejections is 3."""
+    """Continue past a single rejected step at min_trust_radius when a new step is proposed."""
     atoms = h2_atoms(0.1)
     atoms.calc = QuadraticCalculator(k=2.0)
-    opt = HessianOptimizerBase(atoms, method="trust-exact", ts_search=True, verbose=0)
-    opt.fmax = 1e-3
+    opt = HessianOptimizerBase(
+        atoms,
+        method="trust-exact",
+        ts_search=True,
+        trust_radius=1e-3,
+        min_trust_radius=1e-3,
+        max_trust_radius=0.2,
+        verbose=0,
+    )
 
-    x0 = atoms.get_positions().ravel().copy()
     init_energy = float(atoms.get_potential_energy())
     calls = 0
 
@@ -259,19 +267,10 @@ def test_ts_driver_survives_single_rejection_at_min_trust_radius() -> None:
             return TSStepResult(step=bad_step, predicted_energy_change=-0.1, transition_mode=mode)
         return TSStepResult(step=-x, predicted_energy_change=-init_energy, transition_mode=mode)
 
-    converged, x_final, final_trust, _ = run_ts_optimization_loop(
-        opt,
-        x0,
-        compute_step=_compute_step,
-        max_steps=5,
-        trust_radius=1e-3,
-        min_trust_radius=1e-3,
-        max_trust_radius=0.2,
-        previous_energy=init_energy,
-        max_consecutive_rejections=3,
-    )
-    assert calls == 2 and converged is True and opt.nsteps == 1 and final_trust >= 1e-3
-    np.testing.assert_allclose(x_final, 0.0, atol=1e-12)
+    opt._compute_ts_step = _compute_step  # type: ignore[method-assign]
+    converged = opt.run(fmax=1e-3, steps=5)
+    assert calls == 2 and converged is True and opt.nsteps == 1 and opt.trust_radius >= 1e-3
+    np.testing.assert_allclose(atoms.get_positions().ravel(), 0.0, atol=1e-12)
 
 
 def test_scipy_trust_krylov_small_max_trust_radius_and_partial_fd_hessian() -> None:
@@ -366,8 +365,6 @@ class TestRFOTransitionState:
 
         opt_zero = RFOTransitionState(atoms, logfile=None, hessian_update_freq=5)
         opt_zero.nsteps = 2
-        opt_zero._previous_energy = -9999.0
-        expected_e = float(atoms.get_potential_energy())
         zero_res = TSStepResult(
             step=np.zeros(n), predicted_energy_change=0.0, transition_mode=np.zeros(n), alpha=1.0
         )
@@ -376,7 +373,7 @@ class TestRFOTransitionState:
             return_value=zero_res,
         ):
             assert opt_zero.run(fmax=1e-12, steps=QUICK_STEPS) is False
-        assert opt_zero.nsteps == 2 and opt_zero._previous_energy == pytest.approx(expected_e)
+        assert opt_zero.nsteps == 2 and not hasattr(opt_zero, "_previous_energy")
 
     def test_ts_driver_rejection_sync_and_non_finite_energy(
         self, water_dissociation_ts_with_mock
@@ -389,6 +386,8 @@ class TestRFOTransitionState:
         observed: list[int] = []
         opt.attach(lambda: observed.append(opt.nsteps))
         opt._rfo_alpha = 2.0
+        opt.fmax = 1e-12
+        opt.max_steps = 5
         x0 = opt._positions_to_x()
         n = len(x0)
 
@@ -405,43 +404,47 @@ class TestRFOTransitionState:
         def _step_res(step: np.ndarray, mode: np.ndarray, de: float = 0.0) -> TSStepResult:
             return TSStepResult(step=step, predicted_energy_change=de, transition_mode=mode)
 
-        with patch.object(atoms, "get_potential_energy", return_value=10.0):
-            conv, x_final, final_trust, _ = run_ts_optimization_loop(
-                opt,
-                x0,
-                compute_step=_step,
-                max_steps=5,
-                previous_energy=0.0,
-                update_rfo_alpha=lambda a: setattr(opt, "_rfo_alpha", a),
-            )
-        assert conv is False and np.allclose(x_final, x0)
+        opt._compute_ts_step = _step  # type: ignore[method-assign]
+        with patch.object(
+            atoms,
+            "get_potential_energy",
+            side_effect=lambda: 0.0 if np.allclose(atoms.get_positions().ravel(), x0) else 10.0,
+        ):
+            conv = opt._run_ts_search()
+        assert conv is False and np.allclose(atoms.get_positions().ravel(), x0)
         assert len(seen_radii) >= 2 and seen_radii[1] < seen_radii[0]
-        assert final_trust == pytest.approx(0.01) and opt._rfo_alpha == pytest.approx(2.0)
+        assert opt.trust_radius == pytest.approx(0.01) and opt._rfo_alpha == pytest.approx(2.0)
         assert observed == [] and opt.hessian_calls == 1
 
         for bad_e in (float("nan"), float("inf"), float("-inf")):
             opt_bad = RFOTransitionState(
-                atoms, logfile=None, trust_radius=0.04, min_trust_radius=0.02
+                atoms,
+                logfile=None,
+                trust_radius=0.04,
+                min_trust_radius=0.02,
+                max_trust_radius=0.1,
             )
-            with patch.object(atoms, "get_potential_energy", return_value=bad_e):
-                c_bad, xf_bad, _, _ = run_ts_optimization_loop(
-                    opt_bad,
-                    x0,
-                    compute_step=lambda _x, _o=opt_bad: _step_res(
-                        np.eye(n)[0] * _o.trust_radius, np.eye(n)[0], -0.01
-                    ),
-                    max_steps=3,
-                    max_trust_radius=0.1,
-                    previous_energy=0.0,
-                )
-            assert c_bad is False and np.allclose(xf_bad, x0)
+            opt_bad.fmax = 1e-12
+            opt_bad.max_steps = 3
+            opt_bad._compute_ts_step = lambda _x, _o=opt_bad: _step_res(  # type: ignore[method-assign]
+                np.eye(n)[0] * _o.trust_radius, np.eye(n)[0], -0.01
+            )
+            with patch.object(
+                atoms,
+                "get_potential_energy",
+                side_effect=lambda _be=bad_e: (
+                    0.0 if np.allclose(atoms.get_positions().ravel(), x0) else _be
+                ),
+            ):
+                c_bad = opt_bad._run_ts_search()
+            assert c_bad is False and np.allclose(atoms.get_positions().ravel(), x0)
 
     def test_ts_driver_constrained_no_drift_and_logs_euclidean_force(
         self, water_dissociation_ts_with_mock
     ) -> None:
         atoms = water_dissociation_ts_with_mock
         atoms.set_constraint(FixAtoms(indices=[0]))
-        opt = RFOTransitionState(atoms, logfile=None, trust_radius=0.05)
+        opt = RFOTransitionState(atoms, logfile=None, trust_radius=0.05, max_trust_radius=0.1)
         x0 = opt._positions_to_x()
         n = len(x0)
         assert np.allclose(
@@ -451,21 +454,22 @@ class TestRFOTransitionState:
         )
         proposed = np.zeros(n)
         proposed[0], proposed[3] = 0.05, 0.01
+        opt.fmax = 1e-12
+        opt.max_steps = 1
+        opt._compute_ts_step = lambda _x: TSStepResult(  # type: ignore[method-assign]
+            step=proposed, predicted_energy_change=0.0, transition_mode=np.eye(n)[3]
+        )
         with patch.object(atoms, "get_potential_energy", return_value=0.0):
-            _, x_final, _, _ = run_ts_optimization_loop(
-                opt,
-                x0,
-                compute_step=lambda _x: TSStepResult(
-                    step=proposed, predicted_energy_change=0.0, transition_mode=np.eye(n)[3]
-                ),
-                max_steps=1,
-                max_trust_radius=0.1,
-                previous_energy=0.0,
-            )
+            opt._run_ts_search()
+        x_final = atoms.get_positions().ravel()
         assert np.allclose(x_final[:3], x0[:3]) and x_final[3] == pytest.approx(x0[3] + 0.01)
 
         opt2 = RFOTransitionState(atoms, logfile=None)
         opt2.fmax = 1e-6
+        opt2.max_steps = 1
+        opt2._compute_ts_step = lambda _x: TSStepResult(  # type: ignore[method-assign]
+            step=np.zeros(n), predicted_energy_change=0.0, transition_mode=np.zeros(n)
+        )
         with (
             patch.object(
                 atoms,
@@ -474,15 +478,7 @@ class TestRFOTransitionState:
             ),
             patch("famex.optimizers.hessian_optimizer_base.logger") as mock_logger,
         ):
-            run_ts_optimization_loop(
-                opt2,
-                opt2._positions_to_x(),
-                compute_step=lambda _x: TSStepResult(
-                    step=np.zeros(n), predicted_energy_change=0.0, transition_mode=np.zeros(n)
-                ),
-                max_steps=1,
-                previous_energy=0.0,
-            )
+            opt2._run_ts_search()
         final_call = mock_logger.warning.call_args_list[-1]
         assert "Final max force" in final_call.args[0]
         assert final_call.args[1] == pytest.approx(np.sqrt(3.0))

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA
 from famex.backends.constants import BACKEND_GENERIC
+from famex.backends.model_names import backend_model_supports_charge_spin
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
@@ -49,6 +50,8 @@ logger = get_famex_logger(__name__)
 
 _OPTIONAL_PROPERTY_GETTERS: dict[str, str] = {
     "hessian": "get_hessian",
+}
+_DELEGATED_PROPERTY_METHODS: dict[str, str] = {
     "charges": "get_charges",
     "dipole": "get_dipole_moment",
 }
@@ -62,7 +65,6 @@ class BasePotential(Calculator):
     _default_model_name: str | None = None
     _use_delegated_calculate: bool = False
     _calculate_hessian_first: bool = False
-    _supports_charge_spin: bool = True
     _extra_calc_attrs: tuple[str, ...] = ()
     _reload_clear_attrs: tuple[str, ...] = ()
 
@@ -120,8 +122,6 @@ class BasePotential(Calculator):
                 "Ignoring unknown %s kwargs: %s", type(self).__name__, ", ".join(unknown_kwargs)
             )
 
-        self._supports_batch_evaluation = False
-
     def _subclass_logger(self) -> Any:
         return getattr(sys.modules.get(type(self).__module__), "logger", logger)
 
@@ -134,7 +134,11 @@ class BasePotential(Calculator):
     @property
     def supports_charge_spin(self) -> bool:
         """Return True when the active backend/model consumes charge and spin metadata."""
-        return bool(self._supports_charge_spin)
+        return backend_model_supports_charge_spin(
+            self.backend,
+            model_name=self.model_name,
+            model_path=getattr(self, "model_path", None),
+        )
 
     def _warn_if_charge_spin_unsupported(self, charge: int, mult: int) -> None:
         if not self.supports_charge_spin and (
@@ -184,7 +188,6 @@ class BasePotential(Calculator):
         self._calc = None
         for attr in (*self._extra_calc_attrs, *self._reload_clear_attrs):
             setattr(self, attr, None)
-        self._supports_batch_evaluation = False
         release_cuda_cache(run_gc=True)
 
     def _upgrade_for_hessian(self, *, attr_updates: dict[str, Any], needs_reload: bool) -> Any:
@@ -222,7 +225,10 @@ class BasePotential(Calculator):
             if prepare_fn is not None
             else self._prepare_atoms_charge_spin(target)
         )
-        return target, self._get_cached_hessian(target), prepared
+        cached = self._get_cached_hessian(target)
+        if cached is None and self._results_are_stale(target):
+            self._clear_results_cache()
+        return target, cached, prepared
 
     def _clear_results_cache(self) -> None:
         self.results = {}
@@ -263,9 +269,12 @@ class BasePotential(Calculator):
         if target is not None:
             require_non_periodic(target, self.__class__.__name__)
             self.atoms = target
-            new_cm = charge_mult if charge_mult is not None else self._resolve_charge_mult(target)
-            self._reset_backend_if_electronic_state_changed(new_cm)
-            self._backend_charge_mult = new_cm
+            if charge_mult is None:
+                new_cm = self._prepare_atoms_charge_spin(target)
+            else:
+                new_cm = charge_mult
+                self._reset_backend_if_electronic_state_changed(new_cm)
+                self._backend_charge_mult = new_cm
             if self._results_are_stale(target, charge_mult=new_cm):
                 self._clear_results_cache()
             return new_cm
@@ -389,8 +398,14 @@ class BasePotential(Calculator):
             )
         return calc
 
-    def _prepare_evaluation_atoms(self, target: Atoms) -> Atoms:
-        self._prepare_atoms_charge_spin(target)
+    def _prepare_evaluation_atoms(
+        self,
+        target: Atoms,
+        *,
+        charge_mult: tuple[int, int] | None = None,
+    ) -> Atoms:
+        if charge_mult is None:
+            self._prepare_atoms_charge_spin(target)
         return target
 
     def _backend_for_property(self, target: Atoms) -> Any | None:
@@ -412,10 +427,13 @@ class BasePotential(Calculator):
             v = backend_results.get(k)
             if v is None:
                 continue
-            if hasattr(v, "detach"):
+            if k in {"energy", "free_energy"}:
+                if hasattr(v, "detach") or hasattr(v, "__array__"):
+                    recorded[k] = float(tensor_to_numpy(v, dtype=np.float64).reshape(-1)[0])
+                else:
+                    recorded[k] = float(v)
+            elif hasattr(v, "detach") or hasattr(v, "__array__"):
                 recorded[k] = tensor_to_numpy(v, dtype=np.float64).copy()
-            elif isinstance(v, np.ndarray):
-                recorded[k] = v.copy()
             else:
                 recorded[k] = v
         if recorded:
@@ -462,10 +480,19 @@ class BasePotential(Calculator):
 
         if hessian_first and hessian_fn is not None:
             hessian_fn(target)
+            if (
+                "free_energy" in ef_props
+                and "free_energy" not in self.implemented_properties
+                and "free_energy" not in self.results
+                and "energy" in self.results
+            ):
+                self._record_results(
+                    target, charge_mult=cm, free_energy=float(self.results["energy"])
+                )
             ef_props = [p for p in ef_props if p not in self.results]
 
         if ef_props:
-            eval_atoms = self._prepare_evaluation_atoms(target)
+            eval_atoms = self._prepare_evaluation_atoms(target, charge_mult=cm)
             calc = self._backend_for_property(target) or self._require_calc()
             want_free_energy = (
                 "free_energy" in ef_props and "free_energy" not in self.implemented_properties
@@ -538,10 +565,11 @@ class BasePotential(Calculator):
 
         getter = getattr(backend, backend_method, None) if backend is not None else None
         if callable(getter):
-            eval_atoms = self._prepare_evaluation_atoms(target)
+            eval_atoms = self._prepare_evaluation_atoms(target, charge_mult=cm)
             raw = self._invoke_backend_call(lambda: getter(eval_atoms, *extra_args))
             if (
                 allow_cache
+                and prop in {"energy", "forces"}
                 and backend is not None
                 and isinstance(getattr(backend, "results", None), dict)
                 and callable(getattr(backend, "calculation_required", None))
@@ -565,6 +593,8 @@ class BasePotential(Calculator):
             prev_cm = self._results_charge_mult if not allow_cache else None
             self.calculate(target, properties=[prop], system_changes=all_changes)
             raw = self.results.get(prop)
+            if raw is None and prop == "free_energy":
+                raw = self.results.get("energy")
             if not allow_cache and prev_results is not None:
                 self.results = prev_results
                 self._results_atoms_copy = prev_atoms
@@ -580,11 +610,13 @@ class BasePotential(Calculator):
             raise RuntimeError(
                 f"{self.backend or self.__class__.__name__} calculator did not return {prop}"
             )
-        should_record = allow_cache and (not used_fallback or self._results_atoms_copy is None)
+        should_record = allow_cache and (
+            not used_fallback or self._results_atoms_copy is None or prop not in self.results
+        )
         if as_scalar:
             scalar = (
                 float(tensor_to_numpy(raw, dtype=np.float64).reshape(-1)[0])
-                if hasattr(raw, "detach")
+                if hasattr(raw, "detach") or hasattr(raw, "__array__")
                 else float(raw)
             )
             if should_record:
@@ -603,10 +635,10 @@ class BasePotential(Calculator):
         return cast(
             float,
             self._get_delegated_property(
-                "energy",
+                "free_energy" if force_consistent else "energy",
                 "get_potential_energy",
                 atoms,
-                allow_cache=not force_consistent,
+                allow_cache=True,
                 allow_calculate_fallback=True,
                 as_scalar=True,
                 extra_args=(force_consistent,),
@@ -687,9 +719,14 @@ class BasePotential(Calculator):
                 cached_val = self.results.get("energy")
             return cached_val.copy() if isinstance(cached_val, np.ndarray) else cached_val
 
+        delegated_method = _DELEGATED_PROPERTY_METHODS.get(name)
         getter_name = _OPTIONAL_PROPERTY_GETTERS.get(name)
         getter = getattr(self, getter_name, None) if getter_name is not None else None
-        if name not in {"energy", "free_energy", "forces"} and not callable(getter):
+        if (
+            name not in {"energy", "free_energy", "forces"}
+            and delegated_method is None
+            and not callable(getter)
+        ):
             raise PropertyNotImplementedError(
                 f"Property '{name}' not supported by {self.__class__.__name__}"
             )
@@ -701,21 +738,19 @@ class BasePotential(Calculator):
         if name == "forces":
             return self.get_forces(atoms)
         if name == "free_energy":
-            target = atoms if atoms is not None else self._require_atoms()
-            require_non_periodic(target, self.__class__.__name__)
-            if (
-                not self._results_are_stale(target)
-                and (cached_fe := self.results.get("free_energy")) is not None
-            ):
-                return float(cached_fe)
-            fe = self.get_potential_energy(target, force_consistent=True)
-            self._record_results(target, free_energy=fe)
-            return fe
+            return self.get_potential_energy(atoms, force_consistent=True)
+        if delegated_method is not None:
+            return self._get_delegated_property(
+                name,
+                delegated_method,
+                atoms,
+                allow_calculate_fallback=True,
+            )
         return cast("Callable[[Atoms | None], Any]", getter)(atoms)
 
     @property
     def supports_batch_evaluation(self) -> bool:
-        return self._supports_batch_evaluation
+        return False
 
     def calculate_batch(
         self,
@@ -741,21 +776,13 @@ class BasePotential(Calculator):
             return np.asarray(cached, dtype=np.float64).copy()
         return None
 
-    def _finalize_hessian(
-        self,
-        hessian_np: np.ndarray,
-        *,
-        symmetrize: bool = True,
-    ) -> np.ndarray:
+    def _finalize_hessian(self, hessian_np: np.ndarray) -> np.ndarray:
         target = self._require_atoms()
         hessian_np = coerce_square_hessian_shape(
             np.asarray(hessian_np, dtype=np.float64),
             len(target),
         )
-        if symmetrize:
-            hessian_np = symmetrize_hessian(hessian_np)
-        else:
-            hessian_np = hessian_np.copy()
+        hessian_np = symmetrize_hessian(hessian_np)
         self._record_results(target, hessian=hessian_np)
         return hessian_np.copy()
 
@@ -798,7 +825,6 @@ class BasePotential(Calculator):
         backend_label: str,
         extra_exceptions: tuple[type[BaseException], ...] = (),
         finalize: bool = True,
-        symmetrize: bool = True,
     ) -> np.ndarray:
         caught_errors: tuple[type[BaseException], ...] = (
             *extra_exceptions,
@@ -816,7 +842,7 @@ class BasePotential(Calculator):
             )
             self.atoms = target
             hessian = self._hessian_via_finite_differences()
-        return self._finalize_hessian(hessian, symmetrize=symmetrize) if finalize else hessian
+        return self._finalize_hessian(hessian) if finalize else hessian
 
     def _get_hessian_with_fallback(
         self,

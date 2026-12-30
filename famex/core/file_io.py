@@ -137,7 +137,6 @@ def _write_safely(
     for frame in frames:
         require_non_periodic(frame, context=pbc_context)
     prepared = prepare_output_file(output_file)
-    append_mode = bool(write_kwargs.get("append", False))
 
     if is_xyz_target(output_file, format):
         try:
@@ -147,6 +146,8 @@ def _write_safely(
             raise
         except (OSError, ValueError, TypeError) as e:
             raise RuntimeError(f"Failed to save XYZ {entity_label} to {output_file}: {e}") from e
+
+    append_mode = bool(write_kwargs.get("append", False))
 
     from ase.io.formats import UnknownFileTypeError, filetype, get_compression
 
@@ -177,6 +178,18 @@ def _write_safely(
     except PathSecurityError:
         raise
     except _ASE_WRITE_ERRORS as first_exc:
+        has_sanitizable = any(
+            bool(frame.constraints)
+            or (
+                isinstance(getattr(frame, "info", None), dict)
+                and any(k not in {"charge", "spin"} for k in frame.info)
+            )
+            for frame in frames
+        )
+        if not has_sanitizable:
+            raise RuntimeError(
+                f"Failed to save {entity_label} to {prepared}: {first_exc}"
+            ) from first_exc
         logger.warning(
             "Write of %s to %s failed (%s); retrying with sanitized copy",
             entity_label,

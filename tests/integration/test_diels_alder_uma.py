@@ -8,7 +8,8 @@ import pytest
 
 from famex.core.explorer import Explorer
 from famex.io.geometry import read_geometry
-from famex.io.reaction import align_endpoints, load_complex, split_reaction_smiles
+from famex.io.reaction import load_complex, split_reaction_smiles
+from famex.io.reaction_align import align_endpoints
 from tests.helpers import requires_backend
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "diels_alder"

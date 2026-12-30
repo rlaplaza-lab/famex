@@ -92,12 +92,10 @@ class TestGeometryProperties:
 
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
         assert geom.coords3d.shape == (2, 3) and np.allclose(geom.coords3d, [[0, 0, 0], [1, 0, 0]])
-        assert geom.coords.shape == (6,) and np.allclose(geom.coords, [0, 0, 0, 1, 0, 0])
+        assert not hasattr(geom, "coords")
 
         geom.coords3d = np.array([[2, 0, 0], [3, 0, 0]])
         assert np.allclose(geom.get_positions(), [[2, 0, 0], [3, 0, 0]])
-        geom.coords = [4, 0, 0, 5, 0, 0]
-        assert np.allclose(geom.get_positions(), [[4, 0, 0], [5, 0, 0]])
 
         assert geom.energy is None and geom.get_forces() is None
         geom.energy = -2.0

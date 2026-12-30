@@ -25,11 +25,11 @@ from famex.backends.registry import create_calculator
 from tests.constants import (
     DEFAULT_DELTA,
     HESSIAN_SYMMETRY_TOL,
-    LOOSE_DELTA,
-    TIGHT_DELTA,
 )
 from tests.helpers import h2_atoms, requires_backend, water_c2v_atoms
 
+TIGHT_DELTA = 0.001
+LOOSE_DELTA = 0.02
 UMA_MACE_HESSIAN_TOL = (0.001, 0.01)
 UMA_MACE_FREQUENCY_TOL = (0.01, 5.0)
 # Float32 autograd noise tolerance for PET / Orb analytical-vs-FD Hessian parity.
@@ -37,7 +37,6 @@ PET_ORB_HESSIAN_TOL = (5e-2, 1e-1)
 FD_CENTRAL_TOL = (0.002, 0.02)
 FD_5POINT_TOL = (0.001, 0.01)
 FAIRCHEM_LOOP_REPRO_TOL = (1e-5, 1e-5)
-HESSIAN_NEAR_SYMMETRY_TOL = 0.01
 ADAPTIVE_HESSIAN_ASYMMETRY_TOL = 0.001
 
 
@@ -145,13 +144,12 @@ class TestBackendHessianConsistency:
 @pytest.mark.integration
 @pytest.mark.slow
 class TestUMAHessianMethodsAndReload:
-    @pytest.mark.parametrize("symmetrize", [True, False], ids=["sym", "no_sym"])
-    def test_uma_auto_hessian_reproducible(self, uma_water_with_hessian, symmetrize):
+    def test_uma_auto_hessian_reproducible(self, uma_water_with_hessian):
         atoms = uma_water_with_hessian
         atoms.calc.reset()
-        hessian1 = atoms.calc.get_hessian(atoms, symmetrize=symmetrize)
+        hessian1 = atoms.calc.get_hessian(atoms)
         atoms.calc.reset()
-        hessian2 = atoms.calc.get_hessian(atoms, symmetrize=symmetrize)
+        hessian2 = atoms.calc.get_hessian(atoms)
 
         np.testing.assert_allclose(
             hessian1,
@@ -164,10 +162,8 @@ class TestUMAHessianMethodsAndReload:
         atoms = water_molecule.copy()
         atoms.calc = get_backend_calculator_with_hessian("uma")
 
-        hessian_sym = atoms.calc.get_hessian(atoms, symmetrize=True)
-        hessian_no_sym = atoms.calc.get_hessian(atoms, symmetrize=False)
+        hessian_sym = atoms.calc.get_hessian(atoms)
         assert np.max(np.abs(hessian_sym - hessian_sym.T)) < HESSIAN_SYMMETRY_TOL
-        assert np.max(np.abs(hessian_no_sym - hessian_no_sym.T)) < HESSIAN_NEAR_SYMMETRY_TOL
 
         hc_rich = HessianCalculator(
             atoms,

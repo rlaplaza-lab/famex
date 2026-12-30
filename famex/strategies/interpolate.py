@@ -24,7 +24,6 @@ from famex.strategies.helpers import (
 )
 from famex.strategies.kwargs_policy import (
     LOCAL_OPTIMIZATION_RUN_KEYS,
-    TS_INTERPOLATE_RUN_KEYS,
     reject_unknown_kwargs,
     take_allowed_kwargs,
 )
@@ -56,7 +55,8 @@ class PathInterpolateStrategy(BaseStrategy):
         reject_unknown_kwargs(kwargs, frozenset(), context="path:interpolate")
         prepared = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
         manager = PathManager(prepared)
-        path = manager.interpolate(npoints=npoints, method=method)
+        with profiler_section(self.profiler, "interpolation"):
+            path = manager.interpolate(npoints=npoints, method=method)
         converged = True if manager.last_converged is None else manager.last_converged
         result = self.prepare_result(
             optimized_atoms=path, steps_taken=0, converged=converged, trajectory=list(path)
@@ -94,8 +94,15 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         run_extra = take_allowed_kwargs(
             kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:interpolate"
         )
-        prepared = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
-        initial_path = PathManager(prepared).interpolate(npoints=npoints, method=method)
+        initial_path = interpolate_and_preflight(
+            atoms_list,
+            self.explorer,
+            npoints=npoints,
+            method=method,
+            method_name="minima interpolation",
+            profiler=self.profiler,
+            attach_calculators=False,
+        )
 
         local_result = LocalMinimaStrategy(explorer=self.explorer, profiler=self.profiler).run(
             atoms_list=initial_path,
@@ -134,6 +141,8 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
         calculate_frequencies: bool = False,
         cleanup_frequencies: bool | None = None,
         require_ts: bool | None = None,
+        ts_refinement_steps: int | None = None,
+        ts_refinement_fmax: float | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         setup = prepare_ts_run(
@@ -142,8 +151,10 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
             fmax=fmax,
             steps=steps,
             kwargs=kwargs,
-            allowed_keys=TS_INTERPOLATE_RUN_KEYS,
+            allowed_keys=LOCAL_OPTIMIZATION_RUN_KEYS,
             context="ts:interpolate",
+            ts_refinement_steps=ts_refinement_steps,
+            ts_refinement_fmax=ts_refinement_fmax,
         )
         npoints = require_int_at_least("npoints", npoints, 3)
 
