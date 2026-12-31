@@ -8,6 +8,7 @@ Enhanced with TinyFF-inspired pairwise interactions for more realistic behavior.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import combinations
 from typing import Any
 
 import numpy as np
@@ -134,85 +135,71 @@ class MockCalculator(BasePotential):
         energy = 0.0
         k, k_angle = float(self.force_constant), float(self.k_angle)
 
-        neighbors: dict[int, list[tuple[int, float, float, np.ndarray, float]]] = {
-            idx: [] for idx in range(natoms)
-        }
-        active_bond_count = 0
+        neighbors: list[list[tuple[int, float, float, np.ndarray, float]]] = [
+            [] for _ in range(natoms)
+        ]
 
-        for i in range(natoms):
-            for j in range(i + 1, natoms):
-                r0 = float(covalent_radii[numbers[i]] + covalent_radii[numbers[j]])
-                cutoff = max(r0 * BOND_TOLERANCE_FACTOR, MIN_BOND_CUTOFF)
-                r_eq = r0 if r0 > 0 else _DEFAULT_FALLBACK_REQ
+        for i, j in combinations(range(natoms), 2):
+            r0 = float(covalent_radii[numbers[i]] + covalent_radii[numbers[j]])
+            cutoff = max(r0 * BOND_TOLERANCE_FACTOR, MIN_BOND_CUTOFF)
+            r_eq = r0 if r0 > 0 else _DEFAULT_FALLBACK_REQ
 
-                rij = positions[i] - positions[j]
+            rij = positions[i] - positions[j]
+            dist = float(np.linalg.norm(rij))
+            if dist == 0.0:
+                rij = np.random.default_rng(0).normal(scale=_ZERO_DIST_JITTER_SCALE, size=3)
                 dist = float(np.linalg.norm(rij))
-                if dist == 0.0:
-                    rij = np.random.default_rng(0).normal(scale=_ZERO_DIST_JITTER_SCALE, size=3)
-                    dist = float(np.linalg.norm(rij))
-                uij = rij / dist
+            uij = rij / dist
 
-                w_bond, dw_bond = _quintic_switch(
-                    dist, BOND_SWITCH_ON_RATIO * cutoff, BOND_SWITCH_OFF_RATIO * cutoff
-                )
-                if w_bond > 0.0:
-                    active_bond_count += 1
+            w_bond, dw_bond = _quintic_switch(
+                dist, BOND_SWITCH_ON_RATIO * cutoff, BOND_SWITCH_OFF_RATIO * cutoff
+            )
+            if w_bond > 0.0:
+                if dist >= _MIN_ANGLE_BOND_LENGTH:
                     neighbors[i].append((j, w_bond, dw_bond, -uij, dist))
                     neighbors[j].append((i, w_bond, dw_bond, uij, dist))
-                    dr = dist - r_eq
-                    bond_energy, bond_force_mag = 0.5 * k * dr * dr, -k * dr
-                else:
-                    bond_energy, bond_force_mag = 0.0, 0.0
+                dr = dist - r_eq
+                bond_energy, bond_force_mag = 0.5 * k * dr * dr, -k * dr
+            else:
+                bond_energy, bond_force_mag = 0.0, 0.0
 
-                if w_bond < 1.0 and self.use_nonbonded and dist < self.lj_cutoff:
-                    nb_energy, nb_force_mag = self._lennard_jones_energy_force(
-                        dist, self.epsilon, self.sigma
+            nb_energy, nb_force_mag = (
+                self._lennard_jones_energy_force(dist, self.epsilon, self.sigma)
+                if w_bond < 1.0 and self.use_nonbonded
+                else (0.0, 0.0)
+            )
+            energy += w_bond * bond_energy + (1.0 - w_bond) * nb_energy
+            fij = (
+                w_bond * bond_force_mag
+                + (1.0 - w_bond) * nb_force_mag
+                - dw_bond * (bond_energy - nb_energy)
+            ) * uij
+            forces[i] += fij
+            forces[j] -= fij
+
+        if k_angle != 0.0:
+            for j, neigh in enumerate(neighbors):
+                for (i, w1, dw1, r1_norm, n1), (k_idx, w2, dw2, r2_norm, n2) in combinations(
+                    neigh, 2
+                ):
+                    cos_angle = max(-1.0, min(1.0, float(np.dot(r1_norm, r2_norm))))
+                    dcos = cos_angle - _EQ_ANGLE_COS
+                    ang_e = 0.5 * k_angle * dcos * dcos
+                    w_ang = w1 * w2
+                    energy += w_ang * ang_e
+
+                    force_mag = -w_ang * k_angle * dcos
+                    fi = (
+                        force_mag * (r2_norm - cos_angle * r1_norm) / n1
+                        - (dw1 * w2 * ang_e) * r1_norm
                     )
-                else:
-                    nb_energy, nb_force_mag = 0.0, 0.0
-
-                energy += w_bond * bond_energy + (1.0 - w_bond) * nb_energy
-                pair_force_mag = (
-                    w_bond * bond_force_mag
-                    + (1.0 - w_bond) * nb_force_mag
-                    - dw_bond * (bond_energy - nb_energy)
-                )
-                if pair_force_mag != 0.0:
-                    fij = pair_force_mag * uij
-                    forces[i] += fij
-                    forces[j] -= fij
-
-        if active_bond_count > 1 and k_angle != 0.0:
-            for j in range(natoms):
-                neigh = neighbors[j]
-                if len(neigh) < 2:
-                    continue
-                for a in range(len(neigh)):
-                    i, w1, dw1, r1_norm, n1 = neigh[a]
-                    if n1 < _MIN_ANGLE_BOND_LENGTH:
-                        continue
-                    for b in range(a + 1, len(neigh)):
-                        k_idx, w2, dw2, r2_norm, n2 = neigh[b]
-                        if n2 < _MIN_ANGLE_BOND_LENGTH:
-                            continue
-
-                        cos_angle = max(-1.0, min(1.0, float(np.dot(r1_norm, r2_norm))))
-                        dcos = cos_angle - _EQ_ANGLE_COS
-                        ang_e = 0.5 * k_angle * dcos * dcos
-                        w_ang = w1 * w2
-                        energy += w_ang * ang_e
-
-                        force_mag = -w_ang * k_angle * dcos
-                        fi = force_mag * (r2_norm - cos_angle * r1_norm) / n1
-                        fk = force_mag * (r1_norm - cos_angle * r2_norm) / n2
-                        if dw1 != 0.0 and ang_e != 0.0:
-                            fi += -(dw1 * w2 * ang_e) * r1_norm
-                        if dw2 != 0.0 and ang_e != 0.0:
-                            fk += -(w1 * dw2 * ang_e) * r2_norm
-
-                        forces[i] += fi
-                        forces[j] -= fi + fk
-                        forces[k_idx] += fk
+                    fk = (
+                        force_mag * (r1_norm - cos_angle * r2_norm) / n2
+                        - (w1 * dw2 * ang_e) * r2_norm
+                    )
+                    forces[i] += fi
+                    forces[j] -= fi + fk
+                    forces[k_idx] += fk
 
         recorded: dict[str, Any] = {"energy": float(energy), "forces": forces}
         if "free_energy" in props:

@@ -55,6 +55,42 @@ def _find_sub_spec_via_meta_path(fullname: str, locations: Any) -> Any:
     return None
 
 
+def _probe_module_available(package_name: str) -> bool:
+    """Probe whether ``package_name`` (possibly dotted) can be located without importing it."""
+    parts = package_name.split(".")
+    if not package_name or any(not part for part in parts):
+        return False
+    if package_name in sys.modules:
+        return sys.modules[package_name] is not None
+
+    spec: Any = None
+    for idx in range(len(parts)):
+        prefix = ".".join(parts[: idx + 1])
+        if prefix in sys.modules:
+            mod: Any = sys.modules[prefix]
+            if mod is None:
+                return False
+            mod_spec = getattr(mod, "__spec__", None)
+            if mod_spec is None and (mod_path := getattr(mod, "__path__", None)) is not None:
+                mod_spec = importlib.machinery.ModuleSpec(prefix, loader=None, is_package=True)
+                mod_spec.submodule_search_locations = list(mod_path)
+            if mod_spec is not None:
+                spec = mod_spec
+                continue
+            if idx == 0:
+                return False
+        if idx == 0:
+            spec = importlib.util.find_spec(prefix)
+        else:
+            locations = spec.submodule_search_locations
+            spec = (
+                _find_sub_spec_via_meta_path(prefix, locations) if locations is not None else None
+            )
+        if spec is None:
+            return False
+    return True
+
+
 class DependencyManager:
     """Manages optional dependencies with lazy loading and consistent error handling."""
 
@@ -103,50 +139,7 @@ class DependencyManager:
                 return self._availability_cache[package_name]
             gen = self._cache_generation
         try:
-            if not package_name or any(not part for part in package_name.split(".")):
-                available = False
-            elif package_name in sys.modules:
-                available = sys.modules[package_name] is not None
-            elif "." in package_name:
-                parts = package_name.split(".")
-                spec: Any = None
-                available = True
-                for idx in range(len(parts)):
-                    prefix = ".".join(parts[: idx + 1])
-                    if prefix in sys.modules:
-                        mod: Any = sys.modules[prefix]
-                        if mod is None:
-                            available = False
-                            break
-                        mod_spec = getattr(mod, "__spec__", None)
-                        if (
-                            mod_spec is None
-                            and (mod_path := getattr(mod, "__path__", None)) is not None
-                        ):
-                            mod_spec = importlib.machinery.ModuleSpec(
-                                prefix, loader=None, is_package=True
-                            )
-                            mod_spec.submodule_search_locations = list(mod_path)
-                        if mod_spec is not None:
-                            spec = mod_spec
-                            continue
-                        if idx == 0:
-                            available = False
-                            break
-                    if idx == 0:
-                        spec = importlib.util.find_spec(prefix)
-                    else:
-                        locations = spec.submodule_search_locations if spec is not None else None
-                        spec = (
-                            _find_sub_spec_via_meta_path(prefix, locations)
-                            if locations is not None
-                            else None
-                        )
-                    if spec is None:
-                        available = False
-                        break
-            else:
-                available = importlib.util.find_spec(package_name) is not None
+            available = _probe_module_available(package_name)
         except (ImportError, ValueError, AttributeError):
             available = False
         with self._lock:

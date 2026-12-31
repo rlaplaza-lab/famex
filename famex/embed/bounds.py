@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from itertools import combinations
 
 import numpy as np
 from scipy.sparse.csgraph import floyd_warshall
@@ -204,40 +205,35 @@ def distance_bounds(
     np.fill_diagonal(upper, 0.0)
     kind = np.zeros((m, m), dtype=np.int8)
 
+    def _set_bound(a: int, b: int, lo: float, hi: float, level: int) -> None:
+        cur = int(kind[a, b])
+        if 0 < cur < level:
+            return
+        if cur == level:
+            lo, hi = _merge_bound_interval(float(lower[a, b]), float(upper[a, b]), lo, hi)
+        lower[a, b] = lower[b, a] = lo
+        upper[a, b] = upper[b, a] = hi
+        kind[a, b] = kind[b, a] = level
+
     ideal = resolve_ideal_bonds(graph, params, ideal_bonds)
     bond_windows: dict[tuple[int, int], tuple[float, float]] = {}
     for i, j, _order in graph.bonds:
         if i not in g2l or j not in g2l:
             continue
-        key = bond_key(i, j)
-        length = ideal[key]
+        length = ideal[bond_key(i, j)]
         lo, hi = length * _BOND_WINDOW_LO, length * _BOND_WINDOW_HI
         a, b = g2l[i], g2l[j]
-        lower[a, b] = lower[b, a] = lo
-        upper[a, b] = upper[b, a] = hi
-        kind[a, b] = kind[b, a] = 1
+        _set_bound(a, b, lo, hi, 1)
         bond_windows[bond_key(a, b)] = (lo, hi)
 
     neigh = graph.neighbor_lists
     for center in indices:
         nbs = [nb for nb in neigh[center] if nb in g2l]
         ang_lo, ang_hi = _angle_window(params[center].theta, params[center].cn)
-        for left, atom_i in enumerate(nbs):
-            r_ic = ideal[bond_key(atom_i, center)]
-            for atom_k in nbs[left + 1 :]:
-                a, b = g2l[atom_i], g2l[atom_k]
-                if kind[a, b] == 1:
-                    continue
-                d_lo = _pair_distance(r_ic, ideal[bond_key(center, atom_k)], ang_lo)
-                d_hi = _pair_distance(r_ic, ideal[bond_key(center, atom_k)], ang_hi)
-                new_lo, new_hi = min(d_lo, d_hi), max(d_lo, d_hi)
-                if kind[a, b] == 2:
-                    new_lo, new_hi = _merge_bound_interval(
-                        float(lower[a, b]), float(upper[a, b]), new_lo, new_hi
-                    )
-                lower[a, b] = lower[b, a] = new_lo
-                upper[a, b] = upper[b, a] = new_hi
-                kind[a, b] = kind[b, a] = 2
+        for atom_i, atom_k in combinations(nbs, 2):
+            r_ic, r_ck = ideal[bond_key(atom_i, center)], ideal[bond_key(center, atom_k)]
+            d_lo, d_hi = _pair_distance(r_ic, r_ck, ang_lo), _pair_distance(r_ic, r_ck, ang_hi)
+            _set_bound(g2l[atom_i], g2l[atom_k], min(d_lo, d_hi), max(d_lo, d_hi), 2)
 
     stereo = expand_ez_lookup(graph.ez, neigh)
     for j, k, order in graph.bonds:
@@ -245,27 +241,19 @@ def distance_bounds(
             continue
         r_jk = ideal[bond_key(j, k)]
         is_planar_pi = is_planar_pi_bond(order, params[j].theta, params[k].theta)
+        cn_b, cn_c = (0, 0) if is_planar_pi else (params[j].cn, params[k].cn)
         for atom_a, atom_b in torsion_quartets(neigh, j, k, allowed=g2l):
-            a, b = g2l[atom_a], g2l[atom_b]
-            if kind[a, b] in {1, 2}:
-                continue
-            new_lo, new_hi = _torsion_window(
+            lo, hi = _torsion_window(
                 ideal[bond_key(atom_a, j)],
                 r_jk,
                 ideal[bond_key(k, atom_b)],
                 params[j].theta,
                 params[k].theta,
                 stereo.get((atom_a, j, k, atom_b)),
-                cn_b=0 if is_planar_pi else params[j].cn,
-                cn_c=0 if is_planar_pi else params[k].cn,
+                cn_b=cn_b,
+                cn_c=cn_c,
             )
-            if kind[a, b] == 3:
-                new_lo, new_hi = _merge_bound_interval(
-                    float(lower[a, b]), float(upper[a, b]), new_lo, new_hi
-                )
-            lower[a, b] = lower[b, a] = new_lo
-            upper[a, b] = upper[b, a] = new_hi
-            kind[a, b] = kind[b, a] = 3
+            _set_bound(g2l[atom_a], g2l[atom_b], lo, hi, 3)
 
     xs = np.asarray([params[global_i].x for global_i in indices], dtype=float)
     vdw_lower = _VDW_LOWER_SCALE * np.sqrt(np.maximum(np.outer(xs, xs), 1e-8))

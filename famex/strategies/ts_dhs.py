@@ -76,6 +76,16 @@ def _distance_constrained_minimize_with_steps(
 
     pivot_pos = pivot.positions.copy()
     frozen_mask = linear_frozen_mask(atoms)
+    radial_frozen = np.where(frozen_mask, atoms.positions - pivot_pos, 0.0)
+    frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
+    rem_sq = target_dist * target_dist - frozen_sq
+    if rem_sq < -ZERO_NORM_TOL:
+        raise ValueError(
+            f"Frozen atoms already exceed target distance {target_dist:.4f} Å "
+            f"(frozen_norm={float(np.sqrt(frozen_sq)):.4f} Å)"
+        )
+    target_free_norm = float(np.sqrt(max(0.0, rem_sq)))
+    sphere_tol = CONSTRAINT_TANGENT_NORM_FLOOR * max(1.0, target_dist)
     step_scale = _DHS_INIT_STEP_SCALE
     micro_steps = 0
 
@@ -85,67 +95,46 @@ def _distance_constrained_minimize_with_steps(
         tangential = project_holonomic_perpendicular_force(
             atoms, forces, atoms.positions - pivot_pos
         )
-        if max_atomic_force(tangential) < fmax:
-            return True, micro_steps, energy, forces
-
         tangential_norm = float(np.linalg.norm(tangential))
-        if tangential_norm < ZERO_NORM_TOL:
+        if max_atomic_force(tangential) < fmax or tangential_norm < ZERO_NORM_TOL:
             return True, micro_steps, energy, forces
 
         base_pos = atoms.positions.copy()
         accepted = False
         trial_scale = min(step_scale, trust_radius / tangential_norm)
-        radial_frozen = np.where(frozen_mask, base_pos - pivot_pos, 0.0)
-        frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
-        rem_sq = target_dist * target_dist - frozen_sq
-        if rem_sq < -ZERO_NORM_TOL:
-            raise ValueError(
-                f"Frozen atoms already exceed target distance {target_dist:.4f} Å "
-                f"(frozen_norm={float(np.sqrt(frozen_sq)):.4f} Å)"
-            )
-        target_free_norm = float(np.sqrt(max(0.0, rem_sq)))
 
         for _bt in range(_DHS_MAX_BACKTRACKS):
-            step = trial_scale * tangential
-
-            atoms.set_positions(base_pos + step)
+            atoms.set_positions(base_pos + trial_scale * tangential)
             projected_ok = False
-            sphere_tol = CONSTRAINT_TANGENT_NORM_FLOOR * max(1.0, target_dist)
             for _proj_iter in range(CONSTRAINT_HOLONOMIC_MAX_SWEEPS):
-                radial = atoms.positions - pivot_pos
-                radial_free = np.where(frozen_mask, 0.0, radial)
+                radial_free = np.where(frozen_mask, 0.0, atoms.positions - pivot_pos)
                 free_norm = float(np.linalg.norm(radial_free))
                 if free_norm <= ZERO_NORM_TOL:
                     projected_ok = (
                         abs(_euclidean_distance(atoms, pivot) - target_dist) <= sphere_tol
                     )
                     break
-                projected_pos = (
+                atoms.set_positions(
                     pivot_pos + radial_frozen + radial_free * (target_free_norm / free_norm)
                 )
-                atoms.set_positions(projected_pos)
                 if abs(_euclidean_distance(atoms, pivot) - target_dist) <= sphere_tol:
                     projected_ok = True
                     break
 
-            if not projected_ok:
-                trial_scale *= 0.5
-                if trial_scale * tangential_norm < _DHS_MIN_TRIAL_STEP:
+            if projected_ok:
+                trial_forces = np.asarray(atoms.get_forces(), dtype=float)
+                trial_energy = float(atoms.get_potential_energy())
+                if (
+                    np.isfinite(trial_energy)
+                    and np.all(np.isfinite(trial_forces))
+                    and trial_energy <= energy + ZERO_NORM_TOL
+                ):
+                    energy, forces = trial_energy, trial_forces
+                    step_scale = min(_DHS_MAX_STEP_SCALE, trial_scale * _DHS_STEP_GROWTH_FACTOR)
+                    accepted = True
+                    micro_steps += 1
                     break
-                continue
 
-            trial_forces = np.asarray(atoms.get_forces(), dtype=float)
-            trial_energy = float(atoms.get_potential_energy())
-            if (
-                np.isfinite(trial_energy)
-                and np.all(np.isfinite(trial_forces))
-                and trial_energy <= energy + ZERO_NORM_TOL
-            ):
-                energy, forces = trial_energy, trial_forces
-                step_scale = min(_DHS_MAX_STEP_SCALE, trial_scale * _DHS_STEP_GROWTH_FACTOR)
-                accepted = True
-                micro_steps += 1
-                break
             trial_scale *= 0.5
             if trial_scale * tangential_norm < _DHS_MIN_TRIAL_STEP:
                 break

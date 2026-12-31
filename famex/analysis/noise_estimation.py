@@ -77,8 +77,10 @@ def estimate_force_noise(
     for _ in range(n_samp):
         perturb = np.zeros_like(atoms.positions, dtype=np.float64)
         perturb[selected_idx] = generator.normal(0.0, pert_size, size=(len(selected_idx), 3))
-        atoms_batch.append(unconstrained_atoms_copy(atoms, positions=atoms.positions + perturb))
-        atoms_batch.append(unconstrained_atoms_copy(atoms, positions=atoms.positions - perturb))
+        atoms_batch.extend(
+            unconstrained_atoms_copy(atoms, positions=atoms.positions + s * perturb)
+            for s in (1.0, -1.0)
+        )
 
     evaluator = BatchedMLIPEvaluator(raw_calculator, chunk_size=DEFAULT_HESSIAN_BATCH_CHUNK_SIZE)
     _, forces_all, valid = evaluator.evaluate(atoms_batch, properties=("forces",))
@@ -159,6 +161,11 @@ def search_optimal_delta(
     eval2_done = False
     log_progress = logger.info if verbose >= 1 else logger.debug
 
+    def _eval_h(d: float) -> NDArray[np.float64]:
+        return _compute_hessian_at_delta(
+            atoms, calculator, d, method, indices, n_workers=n_workers, allow_batch=allow_batch
+        )
+
     for iteration in range(int(max_iterations)):
         slot, fine_delta = (1, math.exp(x1)) if not eval1_done else (2, math.exp(x2))
         coarse_delta = 2.0 * fine_delta
@@ -171,24 +178,7 @@ def search_optimal_delta(
 
         noise_estimate: float | None = None
         try:
-            raw_coarse = _compute_hessian_at_delta(
-                atoms,
-                calculator,
-                coarse_delta,
-                method,
-                indices,
-                n_workers=n_workers,
-                allow_batch=allow_batch,
-            )
-            raw_fine = _compute_hessian_at_delta(
-                atoms,
-                calculator,
-                fine_delta,
-                method,
-                indices,
-                n_workers=n_workers,
-                allow_batch=allow_batch,
-            )
+            raw_coarse, raw_fine = _eval_h(coarse_delta), _eval_h(fine_delta)
             noise_estimate = rms_error(richardson_error(raw_coarse, raw_fine, 2.0, order))
             if not np.isfinite(noise_estimate):
                 raise ValueError(f"Non-finite Richardson noise estimate: {noise_estimate}")
@@ -196,11 +186,7 @@ def search_optimal_delta(
 
             if best is None or noise_estimate < best.noise:
                 best = AdaptiveDeltaResult(
-                    delta=coarse_delta,
-                    half_delta=fine_delta,
-                    noise=noise_estimate,
-                    raw_hessian=raw_coarse,
-                    raw_hessian_half=raw_fine,
+                    coarse_delta, fine_delta, noise_estimate, raw_coarse, raw_fine
                 )
             if noise_estimate <= target_noise:
                 break
@@ -213,22 +199,22 @@ def search_optimal_delta(
         else:
             noise2, eval2_done = noise_estimate, True
 
-        if eval1_done and eval2_done:
-            if noise1 is None and noise2 is None:
-                log_high = x1
-                x1 = log_high - phi * (log_high - log_low)
-                x2 = log_low + phi * (log_high - log_low)
-                noise1 = noise2 = None
-                eval1_done = eval2_done = False
-            elif noise2 is None or (noise1 is not None and noise1 <= noise2):
-                log_high, x2, noise2, eval2_done = x2, x1, noise1, True
-                x1, noise1, eval1_done = log_high - phi * (log_high - log_low), None, False
-            else:
-                log_low, x1, noise1, eval1_done = x1, x2, noise2, True
-                x2, noise2, eval2_done = log_low + phi * (log_high - log_low), None, False
+        if not (eval1_done and eval2_done):
+            continue
+        if noise1 is None and noise2 is None:
+            log_high = x1
+            x1, x2 = log_high - phi * (log_high - log_low), log_low + phi * (log_high - log_low)
+            noise1 = noise2 = None
+            eval1_done = eval2_done = False
+        elif noise2 is None or (noise1 is not None and noise1 <= noise2):
+            log_high, x2, noise2, eval2_done = x2, x1, noise1, True
+            x1, noise1, eval1_done = log_high - phi * (log_high - log_low), None, False
+        else:
+            log_low, x1, noise1, eval1_done = x1, x2, noise2, True
+            x2, noise2, eval2_done = log_low + phi * (log_high - log_low), None, False
 
-            if math.exp(log_high) - math.exp(log_low) < min_delta * _DELTA_SEARCH_STOP_FRACTION:
-                break
+        if math.exp(log_high) - math.exp(log_low) < min_delta * _DELTA_SEARCH_STOP_FRACTION:
+            break
 
     if best is None:
         raise RuntimeError(

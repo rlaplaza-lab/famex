@@ -31,6 +31,66 @@ class DockingBiasPotential:
     orientation tether.
     """
 
+    def _check_coords(self, arr: np.ndarray, name: str) -> np.ndarray:
+        pos = np.asarray(arr, dtype=np.float64)
+        if pos.shape != (self.n_atoms, 3):
+            raise ValueError(f"{name} shape {pos.shape} does not match ({self.n_atoms}, 3)")
+        return pos
+
+    def _parse_reactive_pairs(
+        self, reactive_pairs: Sequence[tuple[int, int]], frag_of: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        rxn_set: set[tuple[int, int]] = set()
+        intra_pairs: list[tuple[int, int]] = []
+        for a_raw, b_raw in reactive_pairs:
+            a_i, b_i = int(a_raw), int(b_raw)
+            if not (0 <= a_i < self.n_atoms and 0 <= b_i < self.n_atoms):
+                raise ValueError(
+                    f"Reactive pair {(a_i, b_i)} out of range for {self.n_atoms} atoms"
+                )
+            if frag_of[a_i] != frag_of[b_i]:
+                rxn_set.add(bond_key(a_i, b_i))
+            else:
+                intra_pairs.append(bond_key(a_i, b_i))
+        if intra_pairs:
+            logger.warning(
+                "Ignoring intra-fragment reactive_pairs %s (fragments are rigid).", intra_pairs
+            )
+        rxn = sorted(rxn_set)
+        return (
+            np.asarray([p[0] for p in rxn], dtype=np.intp),
+            np.asarray([p[1] for p in rxn], dtype=np.intp),
+        )
+
+    def _resolve_confinement_radii(
+        self,
+        confinement_radii: Sequence[float] | None,
+        positions: np.ndarray | None,
+        confinement_padding: float,
+    ) -> np.ndarray | None:
+        if confinement_radii is not None:
+            radii = np.asarray(confinement_radii, dtype=float)
+        elif positions is not None:
+            pos = self._check_coords(positions, "positions")
+            frag_radii = [
+                float(np.max(np.linalg.norm((pts := pos[f]) - pts.mean(axis=0), axis=1)))
+                if len(f) > 1
+                else 1.5
+                for f in self.fragments
+            ]
+            r0 = frag_radii[0] if frag_radii else 1.5
+            radii = np.asarray(
+                [r0 + rf + float(confinement_padding) for rf in frag_radii[1:]], dtype=float
+            )
+        else:
+            return None
+        expected_mob = max(len(self.fragments) - 1, 0)
+        if radii.shape != (expected_mob,):
+            raise ValueError(
+                f"confinement_radii length {radii.size} does not match {expected_mob} mobile fragments"
+            )
+        return radii
+
     def __init__(
         self,
         atomic_numbers: Sequence[int],
@@ -57,85 +117,31 @@ class DockingBiasPotential:
         for f_idx, f_atoms in enumerate(self.fragments):
             frag_of[f_atoms] = f_idx
 
-        cross_parts = [
-            (np.repeat(f_a, f_b.size), np.tile(f_b, f_a.size))
-            for fa, f_a in enumerate(self.fragments)
-            for f_b in self.fragments[fa + 1 :]
-            if f_a.size and f_b.size
-        ]
-        empty_idx = np.empty(0, dtype=np.intp)
-        self.clash_i = np.concatenate([p[0] for p in cross_parts]) if cross_parts else empty_idx
-        self.clash_j = np.concatenate([p[1] for p in cross_parts]) if cross_parts else empty_idx
-        self.clash_d = (
-            float(clash_scale) * (radii[self.clash_i] + radii[self.clash_j])
-            if self.clash_i.size
-            else np.empty(0, dtype=float)
-        )
+        iu, ju = np.triu_indices(self.n_atoms, k=1)
+        cross = (frag_of[iu] >= 0) & (frag_of[ju] >= 0) & (frag_of[iu] != frag_of[ju])
+        self.clash_i = np.asarray(iu[cross], dtype=np.intp)
+        self.clash_j = np.asarray(ju[cross], dtype=np.intp)
+        self.clash_d = float(clash_scale) * (radii[self.clash_i] + radii[self.clash_j])
         self.k_clash = float(k_clash)
 
-        rxn_set: set[tuple[int, int]] = set()
-        intra_pairs: list[tuple[int, int]] = []
-        for a_raw, b_raw in reactive_pairs:
-            a_i, b_i = int(a_raw), int(b_raw)
-            if not (0 <= a_i < self.n_atoms and 0 <= b_i < self.n_atoms):
-                raise ValueError(
-                    f"Reactive pair {(a_i, b_i)} out of range for {self.n_atoms} atoms"
-                )
-            if frag_of[a_i] != frag_of[b_i]:
-                rxn_set.add(bond_key(a_i, b_i))
-            else:
-                intra_pairs.append(bond_key(a_i, b_i))
-        if intra_pairs:
-            logger.warning(
-                "Ignoring intra-fragment reactive_pairs %s (fragments are rigid).", intra_pairs
-            )
-        rxn = sorted(rxn_set)
-        self.rxn_i = np.asarray([p[0] for p in rxn], dtype=np.intp)
-        self.rxn_j = np.asarray([p[1] for p in rxn], dtype=np.intp)
-        r0_rxn = radii[self.rxn_i] + radii[self.rxn_j] if rxn else np.empty(0, dtype=float)
+        self.rxn_i, self.rxn_j = self._parse_reactive_pairs(reactive_pairs, frag_of)
+        r0_rxn = radii[self.rxn_i] + radii[self.rxn_j]
         self.rxn_d_lo = float(reactive_window_scale[0]) * r0_rxn
         self.rxn_d_hi = float(reactive_window_scale[1]) * r0_rxn
         self.k_reactive = float(k_reactive)
 
         self.k_confine = float(k_confine)
-        if confinement_radii is not None:
-            self.confinement_radii: np.ndarray | None = np.asarray(confinement_radii, dtype=float)
-        elif positions is not None:
-            pos = np.asarray(positions, dtype=np.float64)
-            if pos.ndim != 2 or pos.shape != (self.n_atoms, 3):
-                raise ValueError(f"positions shape {pos.shape} does not match ({self.n_atoms}, 3)")
-            frag_radii = [
-                float(np.max(np.linalg.norm((pts := pos[f]) - pts.mean(axis=0), axis=1)))
-                if len(f) > 1
-                else 1.5
-                for f in self.fragments
-            ]
-            r0 = frag_radii[0] if frag_radii else 1.5
-            self.confinement_radii = np.asarray(
-                [r0 + rf + float(confinement_padding) for rf in frag_radii[1:]], dtype=float
-            )
-        else:
-            self.confinement_radii = None
-        expected_mob = max(len(self.fragments) - 1, 0)
-        if self.confinement_radii is not None and self.confinement_radii.shape != (expected_mob,):
-            raise ValueError(
-                f"confinement_radii length {self.confinement_radii.size} does not match {expected_mob} mobile fragments"
-            )
+        self.confinement_radii = self._resolve_confinement_radii(
+            confinement_radii, positions, confinement_padding
+        )
         self.k_ref_tether = float(k_ref_tether)
         if self.k_ref_tether > 0.0 and reference_positions is None:
             raise ValueError("k_ref_tether > 0 requires reference_positions")
         self.reference_positions: np.ndarray | None = (
-            np.asarray(reference_positions, dtype=np.float64).copy()
+            self._check_coords(reference_positions, "reference_positions").copy()
             if reference_positions is not None and self.k_ref_tether > 0.0
             else None
         )
-        if self.reference_positions is not None and self.reference_positions.shape != (
-            self.n_atoms,
-            3,
-        ):
-            raise ValueError(
-                f"reference_positions shape {self.reference_positions.shape} does not match ({self.n_atoms}, 3)"
-            )
 
     def energy_grad(
         self,

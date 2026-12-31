@@ -49,6 +49,36 @@ _ASE_LOCAL_OPTIMIZERS: frozenset[str] = frozenset(
 )
 
 
+def sum_step_counts(raw_steps: Any) -> int:
+    """Sum finite integer step counts from a scalar or sequence."""
+    items = raw_steps if isinstance(raw_steps, list | tuple) else (raw_steps,)
+    return sum(int(s) for s in items if is_finite_number(s))
+
+
+def resolve_frequency_options(
+    explorer: Any, run_extra: Mapping[str, Any], cleanup_frequencies: bool | None = None
+) -> tuple[float, bool]:
+    """Resolve ``(temperature, cleanup_frequencies)`` from run kwargs and explorer defaults."""
+    temperature = resolve_optional_param(
+        run_extra.get("temperature"), STANDARD_TEMPERATURE_K, require_positive_float, "temperature"
+    )
+    raw_cleanup = (
+        run_extra.get("cleanup_frequencies") if cleanup_frequencies is None else cleanup_frequencies
+    )
+    return temperature, bool(
+        getattr(explorer, "cleanup_frequencies", False) if raw_cleanup is None else raw_cleanup
+    )
+
+
+def resolve_require_ts(explorer: Any, require_ts: bool | None) -> bool:
+    """Resolve ``require_ts`` flag from explicit argument or ``explorer.ts_kwargs``."""
+    return bool(
+        (getattr(explorer, "ts_kwargs", None) or {}).get("require_ts", False)
+        if require_ts is None
+        else require_ts
+    )
+
+
 def get_step_count(optimizer: Any) -> int | None:
     """Return the integer step count recorded on ``optimizer``, or ``None``."""
     raw = (
@@ -267,19 +297,9 @@ def run_ts_refinement(
     if cleanup_frequencies is not None:
         forwarded["cleanup_frequencies"] = cleanup_frequencies
     raw_require_ts = require_ts if require_ts is not None else forwarded.get("require_ts")
-    resolved_require_ts = bool(
-        (getattr(strategy.explorer, "ts_kwargs", None) or {}).get("require_ts", False)
-        if raw_require_ts is None
-        else raw_require_ts
-    )
-    temperature = resolve_optional_param(
-        forwarded.get("temperature"), STANDARD_TEMPERATURE_K, require_positive_float, "temperature"
-    )
-    raw_cleanup = forwarded.get("cleanup_frequencies")
-    effective_cleanup = bool(
-        getattr(strategy.explorer, "cleanup_frequencies", False)
-        if raw_cleanup is None
-        else raw_cleanup
+    resolved_require_ts = resolve_require_ts(strategy.explorer, raw_require_ts)
+    temperature, effective_cleanup = resolve_frequency_options(
+        strategy.explorer, forwarded, cleanup_frequencies
     )
 
     profiler = getattr(strategy, "profiler", None)
@@ -292,10 +312,9 @@ def run_ts_refinement(
     total_local_steps = 0
 
     for rank, candidate in enumerate(candidates):
-        if rank > 0:
-            logger.info("Trying fallback TS candidate #%d", rank + 1)
         run_kwargs = dict(forwarded)
         if rank > 0:
+            logger.info("Trying fallback TS candidate #%d", rank + 1)
             run_kwargs.pop("initial_hessian", None)
             run_kwargs["include_explorer_hessian"] = False
         run_kwargs["require_ts"] = False
@@ -309,8 +328,7 @@ def run_ts_refinement(
             record_history=setup.record_history,
             **run_kwargs,
         )
-        raw_steps = ts_result.get("steps_taken")
-        total_local_steps += int(raw_steps) if is_finite_number(raw_steps) else 0
+        total_local_steps += sum_step_counts(ts_result.get("steps_taken"))
         cand_converged = bool(ts_result.get("converged", False))
         raw_freq = ts_result.get("frequency_analysis")
         is_valid_saddle = ts_has_one_imaginary_mode(
@@ -349,13 +367,13 @@ def run_ts_refinement(
 
     precomputed_freq: dict[str, Any] | None = None
     effective_ts_result: dict[str, Any] = best_ts_result
-    if multi and not calculate_frequencies and not resolved_require_ts and not effective_cleanup:
+    if multi and not (calculate_frequencies or resolved_require_ts or effective_cleanup):
         effective_ts_result = dict(best_ts_result)
-        raw_best_freq = effective_ts_result.get("frequency_analysis")
+        raw_best_freq = effective_ts_result.pop("frequency_analysis", None)
         if validate_ts and isinstance(raw_best_freq, dict):
             precomputed_freq = raw_best_freq
-        for key in ("frequency_analysis", "is_ts", "free_energy_correction"):
-            effective_ts_result.pop(key, None)
+        effective_ts_result.pop("is_ts", None)
+        effective_ts_result.pop("free_energy_correction", None)
 
     need_require_freq = resolved_require_ts and not isinstance(
         effective_ts_result.get("frequency_analysis"), dict

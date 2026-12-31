@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -389,6 +388,92 @@ def _make_null_shifted_hessp(
     return _shifted
 
 
+def _dense_lowest_eigenpairs(
+    hessp: HessianVectorProduct, n: int, active_null: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if active_null is not None:
+        u, s, _ = np.linalg.svd(active_null, full_matrices=True)
+        q_free = u[:, int(np.sum(s > _SVD_RANK_TOL)) :]
+    else:
+        q_free = np.eye(n, dtype=float)
+    if q_free.shape[1] == 0:
+        return np.zeros((n, n)), np.empty(0), np.empty((n, 0))
+    h_q = np.column_stack(
+        [np.asarray(hessp(q_free[:, j]), dtype=float) for j in range(q_free.shape[1])]
+    )
+    h_sub = symmetrize_hessian(q_free.T @ h_q)
+    vals, vecs_sub = np.linalg.eigh(h_sub)
+    if active_null is None:
+        return h_sub, vals, vecs_sub
+    return symmetrize_hessian(q_free @ h_sub @ q_free.T), vals, q_free @ vecs_sub
+
+
+def _arpack_lowest_eigenpairs(
+    hessp: HessianVectorProduct,
+    n: int,
+    n_free: int,
+    previous: np.ndarray | None,
+    null_threshold: float,
+    active_null: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    v0: np.ndarray | None = None
+    for seed in (previous, np.random.default_rng(0).standard_normal(n)):
+        if seed is None:
+            continue
+        cand = project_gradient(seed, active_null) if active_null is not None else seed.copy()
+        cand_norm = float(np.linalg.norm(cand))
+        if cand_norm > ZERO_NORM_TOL:
+            v0 = cand / cand_norm
+            break
+    if v0 is None:
+        return None
+
+    matvec_fn = _make_null_shifted_hessp(hessp, active_null) if active_null is not None else hessp
+    target_pairs = _ARPACK_PAIRS_WITH_NULL if active_null is not None else _ARPACK_PAIRS_NO_NULL
+    n_pairs = min(target_pairs, max(n_free - 1, 1))
+    op = LinearOperator((n, n), matvec=matvec_fn, dtype=float)
+    arpack_maxiter = max(_ARPACK_MIN_MAXITER, _ARPACK_DIM_MAXITER_FACTOR * n)
+
+    eigenvalues = eigenvectors = None
+    for attempt_maxiter, attempt_ncv in (
+        (arpack_maxiter, None),
+        (2 * arpack_maxiter, min(n, max(4 * n_pairs + 1, _ARPACK_RETRY_MIN_NCV))),
+    ):
+        try:
+            eigenvalues, eigenvectors = eigsh(
+                op,
+                k=n_pairs,
+                which="SA",
+                tol=_ARPACK_TOL,
+                maxiter=attempt_maxiter,
+                ncv=attempt_ncv,
+                v0=v0,
+            )
+            break
+        except ArpackNoConvergence:
+            continue
+    if eigenvalues is None or eigenvectors is None:
+        logger.warning(
+            "ARPACK eigsh did not converge after retry (maxiter=%d, n=%d); "
+            "falling back to dense Hessian assembly.",
+            2 * arpack_maxiter,
+            n,
+        )
+        return None
+
+    if active_null is not None:
+        free_cols = (
+            np.linalg.norm(active_null.T @ eigenvectors, axis=0) < _FREE_EIGENVECTOR_NULL_TOL
+        )
+        if not np.any(free_cols):
+            return None
+        eigenvalues, eigenvectors = eigenvalues[free_cols], eigenvectors[:, free_cols]
+    if not np.any(np.abs(eigenvalues) > null_threshold):
+        return None
+    order = np.argsort(eigenvalues)
+    return eigenvalues[order], eigenvectors[:, order]
+
+
 def lowest_eigenpair(
     hessp: HessianVectorProduct,
     n: int,
@@ -399,7 +484,6 @@ def lowest_eigenpair(
     """Lowest vibrational Hessian eigenpair, or the previous mode by overlap."""
     if n <= 0:
         raise ValueError(f"System dimension n must be positive, got {n}")
-
     prev_norm = float(np.linalg.norm(previous_mode)) if previous_mode is not None else 0.0
     previous = (
         np.asarray(previous_mode, dtype=float) / prev_norm
@@ -407,104 +491,23 @@ def lowest_eigenpair(
         else None
     )
     active_null = null_basis if (null_basis is not None and null_basis.size > 0) else None
-
-    def _dense_fallback() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if active_null is not None:
-            u, s, _ = np.linalg.svd(active_null, full_matrices=True)
-            q_free = u[:, int(np.sum(s > _SVD_RANK_TOL)) :]
-        else:
-            q_free = np.eye(n, dtype=float)
-        if q_free.shape[1] == 0:
-            return (
-                np.zeros((n, n), dtype=float),
-                np.empty(0, dtype=float),
-                np.empty((n, 0), dtype=float),
-            )
-        h_q = np.column_stack(
-            [np.asarray(hessp(q_free[:, j]), dtype=float) for j in range(q_free.shape[1])]
-        )
-        h_sub = symmetrize_hessian(q_free.T @ h_q)
-        vals, vecs_sub = np.linalg.eigh(h_sub)
-        if active_null is None:
-            return h_sub, vals, vecs_sub
-        return symmetrize_hessian(q_free @ h_sub @ q_free.T), vals, q_free @ vecs_sub
-
-    dense_h: np.ndarray | None = None
     n_free = n - (active_null.shape[1] if active_null is not None else 0)
     if n_free <= 0:
         return 0.0, np.zeros(n, dtype=float), None
-    if n <= _DENSE_EIGENPAIR_DIM_LIMIT or n_free <= _DENSE_EIGENPAIR_DIM_LIMIT:
-        dense_h, eigenvalues, eigenvectors = _dense_fallback()
+
+    dense_h: np.ndarray | None = None
+    arpack_res = (
+        None
+        if n_free <= _DENSE_EIGENPAIR_DIM_LIMIT
+        else _arpack_lowest_eigenpairs(hessp, n, n_free, previous, null_threshold, active_null)
+    )
+    if arpack_res is not None:
+        eigenvalues, eigenvectors = arpack_res
     else:
-        matvec_fn = (
-            _make_null_shifted_hessp(hessp, active_null) if active_null is not None else hessp
-        )
-        target_pairs = _ARPACK_PAIRS_WITH_NULL if active_null is not None else _ARPACK_PAIRS_NO_NULL
-        n_pairs = min(target_pairs, max(n_free - 1, 1))
-        op = LinearOperator((n, n), matvec=matvec_fn, dtype=float)
-
-        v0: np.ndarray | None = None
-        for seed in (previous, np.random.default_rng(0).standard_normal(n)):
-            if seed is None:
-                continue
-            cand = project_gradient(seed, active_null) if active_null is not None else seed.copy()
-            cand_norm = float(np.linalg.norm(cand))
-            if cand_norm > ZERO_NORM_TOL:
-                v0 = cand / cand_norm
-                break
-
-        need_dense = v0 is None
-        eigenvalues = np.empty(0, dtype=float)
-        eigenvectors = np.empty((0, 0), dtype=float)
-        if not need_dense:
-            arpack_maxiter = max(_ARPACK_MIN_MAXITER, _ARPACK_DIM_MAXITER_FACTOR * n)
-            converged = False
-            for attempt_maxiter, attempt_ncv in (
-                (arpack_maxiter, None),
-                (2 * arpack_maxiter, min(n, max(4 * n_pairs + 1, _ARPACK_RETRY_MIN_NCV))),
-            ):
-                eigsh_kwargs: dict[str, Any] = {
-                    "k": n_pairs,
-                    "which": "SA",
-                    "tol": _ARPACK_TOL,
-                    "maxiter": attempt_maxiter,
-                    "v0": v0,
-                }
-                if attempt_ncv is not None:
-                    eigsh_kwargs["ncv"] = attempt_ncv
-                try:
-                    eigenvalues, eigenvectors = eigsh(op, **eigsh_kwargs)
-                    converged = True
-                    break
-                except ArpackNoConvergence:
-                    continue
-            if not converged:
-                need_dense = True
-                logger.warning(
-                    "ARPACK eigsh did not converge after retry (maxiter=%d, n=%d); "
-                    "falling back to dense Hessian assembly.",
-                    2 * arpack_maxiter,
-                    n,
-                )
-
-        if not need_dense and active_null is not None:
-            free_cols = (
-                np.linalg.norm(active_null.T @ eigenvectors, axis=0) < _FREE_EIGENVECTOR_NULL_TOL
-            )
-            if np.any(free_cols):
-                eigenvalues, eigenvectors = eigenvalues[free_cols], eigenvectors[:, free_cols]
-            else:
-                need_dense = True
-        if need_dense or not np.any(np.abs(eigenvalues) > null_threshold):
-            dense_h, eigenvalues, eigenvectors = _dense_fallback()
-
-        order = np.argsort(eigenvalues)
-        eigenvalues, eigenvectors = eigenvalues[order], eigenvectors[:, order]
-
+        dense_h, eigenvalues, eigenvectors = _dense_lowest_eigenpairs(hessp, n, active_null)
     if eigenvalues.size == 0:
         return 0.0, np.zeros(n, dtype=float), None
-
-    _idx, mode, eigenvalue = select_transition_mode(
+    _, mode, eigenvalue = select_transition_mode(
         eigenvalues, eigenvectors, previous, null_threshold=null_threshold
     )
     return eigenvalue, mode, dense_h

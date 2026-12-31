@@ -28,6 +28,7 @@ from famex.strategies.helpers import (
     compute_diagonalized_frequencies,
     profiler_section,
     resolve_and_validate_minima_optimizer,
+    sum_step_counts,
     validate_ts_structure,
 )
 from famex.strategies.kwargs_policy import IRC_RUN_KEYS, take_allowed_kwargs
@@ -35,7 +36,6 @@ from famex.strategies.local import LocalOptimizationConfig, run_local_optimizati
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
     ZERO_NORM_TOL,
-    is_finite_number,
     require_non_negative_float,
     require_positive_float,
     require_positive_int,
@@ -284,6 +284,72 @@ class LocalIRCStrategy(BaseStrategy):
             )
         return candidates, initial_evals, evaluator
 
+    def _polish_irc_endpoints(
+        self,
+        pending: list[tuple[str, Atoms, int]],
+        evaluator: BatchedMLIPEvaluator,
+        paths: dict[str, list[Atoms]],
+        prev_e: dict[str, float],
+        converged: dict[str, bool],
+        *,
+        fmax: float,
+        local_optimizer_name: str,
+        verbose: int,
+    ) -> int:
+        if not pending:
+            return 0
+        p_labels = [lbl for lbl, _, _ in pending]
+        budgets = [b for _, _, b in pending]
+        groups = (
+            [([a for _, a, _ in pending], budgets[0])]
+            if len(pending) > 1 and len(set(budgets)) == 1
+            else [([a], b) for _, a, b in pending]
+        )
+        polished: list[Atoms] = []
+        polish_steps = 0
+        for g_atoms, g_budget in groups:
+            if g_budget <= 0:
+                polished.extend(g_atoms)
+                continue
+            g_pol, step_counts, _, _ = run_local_optimization_pass(
+                self,
+                g_atoms,
+                LocalOptimizationConfig(
+                    fmax=fmax,
+                    steps=g_budget,
+                    local_optimizer_name=local_optimizer_name,
+                    verbose=verbose,
+                    calculate_frequencies=False,
+                    temperature=STANDARD_TEMPERATURE_K,
+                    stationary_point_target="minima",
+                    use_manager_symmetry=False,
+                    include_explorer_hessian=False,
+                    reuse_existing_calculator=True,
+                ),
+                local_optimizer_name,
+            )
+            polish_steps += sum_step_counts(step_counts)
+            polished.extend(g_pol)
+
+        pol_e, pol_f, pol_ok = evaluator.evaluate(polished)
+        for label, p_atoms, e_val, f_val, ok_val in zip(
+            p_labels, polished, pol_e, pol_f, pol_ok, strict=True
+        ):
+            if not bool(ok_val):
+                continue
+            p_e, p_f = float(e_val), np.asarray(f_val, dtype=float)
+            is_monotone = p_e <= prev_e[label] + _IRC_DISPLACE_ENERGY_TOL
+            differs = not paths[label] or not np.allclose(
+                p_atoms.positions,
+                paths[label][-1].positions,
+                atol=CONSTRAINT_TANGENT_NORM_FLOOR,
+                rtol=0.0,
+            )
+            if is_monotone and differs:
+                paths[label].append(self._snapshot_irc_frame(p_atoms, energy=p_e))
+            converged[label] = is_monotone and max_atomic_force(p_f) < fmax
+        return polish_steps
+
     def _follow_irc_branches(
         self,
         branch_starts: dict[str, Atoms],
@@ -299,70 +365,69 @@ class LocalIRCStrategy(BaseStrategy):
     ) -> tuple[dict[str, list[Atoms]], dict[str, bool], int]:
         total_irc_steps = 0
         labels = tuple(branch_starts)
-        tips: dict[str, Atoms] = {
-            label: copy_atoms_preserving_charge_spin(start, copy_calc=True)
-            for label, start in branch_starts.items()
+        tips = {
+            lbl: copy_atoms_preserving_charge_spin(start, copy_calc=True)
+            for lbl, start in branch_starts.items()
         }
         paths: dict[str, list[Atoms]] = {label: [] for label in labels}
-        active = dict.fromkeys(labels, True)
-        converged = dict.fromkeys(labels, False)
-        eff_steps = dict.fromkeys(labels, step_size)
+        active_labels: list[str] = []
+        converged, eff_steps, accepted_steps = (
+            dict.fromkeys(labels, False),
+            dict.fromkeys(labels, step_size),
+            dict.fromkeys(labels, 0),
+        )
         min_damped = _IRC_MIN_DAMPING_RATIO * step_size
         prev_mw: dict[str, np.ndarray] = {}
         prev_e: dict[str, float] = {}
         cur_f: dict[str, np.ndarray] = {}
-        pending_polish: list[tuple[str, Atoms]] = []
+        pending_polish: list[tuple[str, Atoms, int]] = []
 
         for label in labels:
-            e_init, f_arr = (
-                float(initial_evals[label][0]),
-                np.asarray(initial_evals[label][1], dtype=float),
-            )
+            e_init = float(initial_evals[label][0])
+            f_arr = np.asarray(initial_evals[label][1], dtype=float)
             if not (np.isfinite(e_init) and np.all(np.isfinite(f_arr))):
                 logger.warning(
                     "IRC %s initial displaced geometry returned non-finite energy/forces; stopping branch",
                     label,
                 )
-                active[label] = False
                 continue
-            prev_mw[label] = self._mw_forces(f_arr, sqrt_m)
-            prev_e[label] = e_init
-            cur_f[label] = f_arr
+            active_labels.append(label)
+            prev_mw[label], prev_e[label], cur_f[label] = (
+                self._mw_forces(f_arr, sqrt_m),
+                e_init,
+                f_arr,
+            )
             paths[label].append(self._snapshot_irc_frame(tips[label], energy=e_init))
 
-        accepted_steps = dict.fromkeys(labels, 0)
-        while any(active.values()):
-            step_labels: list[str] = []
+        while active_labels:
             next_tips: dict[str, Atoms] = {}
-            for label in labels:
-                if not active[label]:
-                    continue
+            for label in active_labels:
                 if max_atomic_force(cur_f[label]) < fmax:
-                    active[label] = False
                     converged[label] = True
+                elif accepted_steps[label] >= max_steps:
                     continue
-                if accepted_steps[label] >= max_steps:
-                    active[label] = False
-                    continue
-                mw_norm = float(np.linalg.norm(prev_mw[label]))
-                if mw_norm < CONSTRAINT_TANGENT_NORM_FLOOR:
-                    pending_polish.append((label, tips[label]))
-                    active[label] = False
-                    continue
-                advanced = copy_atoms_preserving_charge_spin(tips[label], copy_calc=True)
-                advanced.set_positions(
-                    tips[label].get_positions()
-                    + eff_steps[label] * (prev_mw[label] / mw_norm) / sqrt_m
-                )
-                step_labels.append(label)
-                next_tips[label] = advanced
+                elif (
+                    mw_norm := float(np.linalg.norm(prev_mw[label]))
+                ) < CONSTRAINT_TANGENT_NORM_FLOOR:
+                    pending_polish.append(
+                        (label, tips[label], max(0, max_steps - accepted_steps[label]))
+                    )
+                else:
+                    advanced = copy_atoms_preserving_charge_spin(tips[label], copy_calc=True)
+                    advanced.set_positions(
+                        tips[label].get_positions()
+                        + eff_steps[label] * (prev_mw[label] / mw_norm) / sqrt_m
+                    )
+                    next_tips[label] = advanced
 
-            if not step_labels:
+            active_labels = list(next_tips)
+            if not active_labels:
                 break
 
-            b_e, b_f, b_ok = evaluator.evaluate([next_tips[label] for label in step_labels])
-            accepted_count = 0
-            for label, e_val, f_val, ok_val in zip(step_labels, b_e, b_f, b_ok, strict=True):
+            b_e, b_f, b_ok = evaluator.evaluate(list(next_tips.values()))
+            for label, e_val, f_val, ok_val in zip(
+                list(active_labels), b_e, b_f, b_ok, strict=True
+            ):
                 if not bool(ok_val):
                     eff_steps[label] *= 0.5
                     if eff_steps[label] < min_damped:
@@ -370,8 +435,7 @@ class LocalIRCStrategy(BaseStrategy):
                             "IRC %s branch encountered non-finite energy/forces; stopping branch",
                             label,
                         )
-                        active[label] = False
-                        converged[label] = False
+                        active_labels.remove(label)
                     continue
                 e_new, f_arr = float(e_val), np.asarray(f_val, dtype=float)
                 mw_new = self._mw_forces(f_arr, sqrt_m)
@@ -382,8 +446,10 @@ class LocalIRCStrategy(BaseStrategy):
                     eff_steps[label] *= 0.5
                     if eff_steps[label] < min_damped:
                         best_tip = next_tips[label] if e_new <= prev_e[label] else tips[label]
-                        pending_polish.append((label, best_tip))
-                        active[label] = False
+                        pending_polish.append(
+                            (label, best_tip, max(0, max_steps - accepted_steps[label]))
+                        )
+                        active_labels.remove(label)
                     continue
 
                 paths[label].append(self._snapshot_irc_frame(next_tips[label], energy=e_new))
@@ -395,64 +461,20 @@ class LocalIRCStrategy(BaseStrategy):
                 )
                 eff_steps[label] = min(step_size, eff_steps[label] * _IRC_STEP_GROWTH_FACTOR)
                 accepted_steps[label] += 1
-                accepted_count += 1
+                total_irc_steps += 1
 
-            if accepted_count > 0:
-                total_irc_steps += accepted_count
-                if self.profiler is not None:
-                    self.profiler.increment_call("optimizer_steps", accepted_count)
-
-        if pending_polish:
-            p_labels = [lbl for lbl, _ in pending_polish]
-            budgets = [max(0, max_steps - accepted_steps[lbl]) for lbl in p_labels]
-            groups = (
-                [([a for _, a in pending_polish], budgets[0])]
-                if len(pending_polish) > 1 and len(set(budgets)) == 1
-                else [([a], b) for (_, a), b in zip(pending_polish, budgets, strict=True)]
-            )
-            polished: list[Atoms] = []
-            for g_atoms, g_budget in groups:
-                if g_budget > 0:
-                    g_pol, step_counts, _, _ = run_local_optimization_pass(
-                        self,
-                        g_atoms,
-                        LocalOptimizationConfig(
-                            fmax=fmax,
-                            steps=g_budget,
-                            local_optimizer_name=local_optimizer_name,
-                            verbose=verbose,
-                            calculate_frequencies=False,
-                            temperature=STANDARD_TEMPERATURE_K,
-                            stationary_point_target="minima",
-                            use_manager_symmetry=False,
-                            include_explorer_hessian=False,
-                            reuse_existing_calculator=True,
-                        ),
-                        local_optimizer_name,
-                    )
-                    total_irc_steps += sum(int(c) for c in step_counts if is_finite_number(c))
-                    polished.extend(g_pol)
-                else:
-                    polished.extend(g_atoms)
-
-            pol_e, pol_f, pol_ok = evaluator.evaluate(polished)
-            for label, p_atoms, e_val, f_val, ok_val in zip(
-                p_labels, polished, pol_e, pol_f, pol_ok, strict=True
-            ):
-                if not bool(ok_val):
-                    converged[label] = False
-                    continue
-                p_e, p_f = float(e_val), np.asarray(f_val, dtype=float)
-                is_monotone = p_e <= prev_e[label] + _IRC_DISPLACE_ENERGY_TOL
-                differs = not paths[label] or not np.allclose(
-                    p_atoms.positions,
-                    paths[label][-1].positions,
-                    atol=CONSTRAINT_TANGENT_NORM_FLOOR,
-                    rtol=0.0,
-                )
-                if is_monotone and differs:
-                    paths[label].append(self._snapshot_irc_frame(p_atoms, energy=p_e))
-                converged[label] = is_monotone and max_atomic_force(p_f) < fmax
+        if total_irc_steps and self.profiler is not None:
+            self.profiler.increment_call("optimizer_steps", total_irc_steps)
+        total_irc_steps += self._polish_irc_endpoints(
+            pending_polish,
+            evaluator,
+            paths,
+            prev_e,
+            converged,
+            fmax=fmax,
+            local_optimizer_name=local_optimizer_name,
+            verbose=verbose,
+        )
 
         return paths, converged, total_irc_steps
 

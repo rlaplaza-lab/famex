@@ -8,13 +8,13 @@ from typing import Any
 
 from ase import Atoms
 
-from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.embed.conformers import ConformerConfig, generate_conformers
 from famex.optimizers.constants import DEFAULT_FMAX
 from famex.strategies.helpers import (
     profiler_section,
+    resolve_frequency_options,
     run_single_point_frequencies_no_cleanup,
     warn_if_constraints_ignored,
 )
@@ -69,16 +69,8 @@ class GlobalMinimaStrategy(BaseStrategy):
             kwargs, _GLOBAL_MINIMA_ALLOWED_KEYS, context="minima:global"
         )
         record_history = bool(run_extra.pop("record_history", False))
-        temp_raw = run_extra.get("temperature")
-        temperature = (
-            STANDARD_TEMPERATURE_K
-            if temp_raw is None
-            else require_positive_float("temperature", temp_raw)
-        )
-        effective_cleanup = bool(
-            getattr(self.explorer, "cleanup_frequencies", False)
-            if cleanup_frequencies is None
-            else cleanup_frequencies
+        temperature, effective_cleanup = resolve_frequency_options(
+            self.explorer, run_extra, cleanup_frequencies
         )
         warn_if_constraints_ignored(self.explorer, atoms_seq, "minima:global conformer search")
 

@@ -399,6 +399,47 @@ def _values_equal(first: Any, other: Any) -> bool:
         return False
 
 
+def _merge_fragment_metadata(fragments: Sequence[Atoms], geom: Geometry) -> None:
+    """Concatenate compatible per-atom arrays and copy unanimous custom ``info`` keys."""
+    all_extra_keys = sorted(
+        {k for frag in fragments for k in frag.arrays if k not in _STANDARD_ARRAYS}
+    )
+    dropped_array_keys: list[str] = []
+    for key in all_extra_keys:
+        if all(key in frag.arrays for frag in fragments):
+            parts = [np.asarray(frag.arrays[key]) for frag in fragments]
+            if len({p.shape[1:] for p in parts}) == 1:
+                geom.arrays[key] = np.concatenate(parts, axis=0)
+                continue
+        dropped_array_keys.append(key)
+    if dropped_array_keys:
+        logger.warning(
+            "concatenate_fragments omitted partial or incompatible per-atom arrays: %s",
+            ", ".join(dropped_array_keys),
+        )
+
+    frag_infos: list[dict[str, Any]] = [
+        info if isinstance(info := getattr(frag, "info", None), dict) else {} for frag in fragments
+    ]
+    custom_sets = [
+        {k for k in info if k not in _HANDLED_INFO_KEYS and not str(k).startswith("_famex_")}
+        for info in frag_infos
+    ]
+    common_keys = set.intersection(*custom_sets)
+    dropped_info_keys = list(set.union(*custom_sets) - common_keys)
+    for key in sorted(common_keys):
+        first_val = frag_infos[0][key]
+        if all(_values_equal(first_val, info[key]) for info in frag_infos[1:]):
+            geom.info[key] = copy.deepcopy(first_val)
+        else:
+            dropped_info_keys.append(key)
+    if dropped_info_keys:
+        logger.warning(
+            "concatenate_fragments omitted partial or conflicting per-fragment info keys: %s",
+            ", ".join(sorted(dropped_info_keys)),
+        )
+
+
 def concatenate_fragments(
     fragments: Sequence[Atoms],
     *,
@@ -431,23 +472,23 @@ def concatenate_fragments(
         atoms.info["bonds"] = serialize_bonds(get_bonds(atoms))
         return atoms
 
-    (
-        summed_charge,
-        combined_spin,
-        any_c_explicit,
-        all_singlet_explicit,
-        spin_ambiguous,
-    ) = _combine_fragment_charge_and_spin(fragments)
+    summed_charge, combined_spin, any_c_explicit, all_singlet_explicit, spin_ambiguous = (
+        _combine_fragment_charge_and_spin(fragments)
+    )
+    if charge is not None and (ow_c or not any_c_explicit):
+        resolved_charge, want_charge = int(charge), True
+    else:
+        resolved_charge, want_charge = summed_charge, any_c_explicit
 
-    use_override_charge = charge is not None and (ow_c or not any_c_explicit)
-    use_override_spin = spin is not None and (ow_s or not all_singlet_explicit)
-    if spin_ambiguous and not use_override_spin:
+    if spin is not None and (ow_s or not all_singlet_explicit):
+        resolved_spin: int | None = int(spin)
+    elif spin_ambiguous:
         raise ValueError(
             "Cannot infer total spin multiplicity when combining fragments with explicit "
             "open-shell or partial spin states; pass spin=... (or --default-spin) explicitly."
         )
-    resolved_charge = int(charge) if (charge is not None and use_override_charge) else summed_charge
-    resolved_spin = int(spin) if (spin is not None and use_override_spin) else combined_spin
+    else:
+        resolved_spin = combined_spin
 
     symbols: list[str] = []
     masses_parts: list[np.ndarray] = []
@@ -458,16 +499,14 @@ def concatenate_fragments(
     merged_constraints: list[Any] = []
     skipped_constraint_types: list[str] = []
     offset = 0
-    total_atoms = sum(len(frag) for frag in fragments)
-    assembled_pos: NDArray[np.floating] = np.empty((total_atoms, 3), dtype=float)
+    assembled_pos: NDArray[np.floating] = np.empty((sum(len(f) for f in fragments), 3), dtype=float)
     assembled_numbers: list[int] = []
 
     for frag in fragments:
-        frag_symbols = list(frag.get_chemical_symbols())
         frag_numbers = [int(z) for z in frag.get_atomic_numbers()]
         has_custom_masses = has_custom_masses or frag.has("masses")
         masses_parts.append(np.asarray(frag.get_masses(), dtype=float))
-        frag_pos = _place_fragment(
+        assembled_pos[offset : offset + len(frag)] = _place_fragment(
             assembled_pos[:offset], assembled_numbers, frag.get_positions(), frag_numbers
         )
         bonds.extend(bond_key(i + offset, j + offset) for i, j in get_bonds(frag))
@@ -479,86 +518,31 @@ def concatenate_fragments(
             atom_map.extend(frag_map)
         if frag.constraints:
             shifted, skipped = remap_constraints(
-                frag.constraints,
-                partial(operator.add, offset),
-                skip_unsupported=True,
+                frag.constraints, partial(operator.add, offset), skip_unsupported=True
             )
             merged_constraints.extend(shifted)
-            for name in skipped:
-                if name not in skipped_constraint_types:
-                    skipped_constraint_types.append(name)
-        symbols.extend(frag_symbols)
-        assembled_pos[offset : offset + len(frag)] = frag_pos
+            skipped_constraint_types.extend(skipped)
+        symbols.extend(frag.get_chemical_symbols())
         assembled_numbers.extend(frag_numbers)
         offset += len(frag)
 
     coords = assembled_pos - assembled_pos.mean(axis=0) if len(assembled_pos) else assembled_pos
     geom = Geometry(atoms=symbols, positions=coords)
-    want_charge = use_override_charge or any_c_explicit
-    want_spin = (use_override_spin or all_singlet_explicit) and resolved_spin is not None
-    if want_charge or want_spin:
+    if want_charge or resolved_spin is not None:
         set_explicit_charge_spin(
-            geom,
-            charge=resolved_charge if want_charge else None,
-            spin=resolved_spin if want_spin else None,
+            geom, charge=resolved_charge if want_charge else None, spin=resolved_spin
         )
-    if has_custom_masses and masses_parts:
+    if has_custom_masses:
         geom.set_masses(np.concatenate(masses_parts))
     if merged_constraints:
         geom.set_constraint(merged_constraints)
     if skipped_constraint_types:
         logger.warning(
             "concatenate_fragments omitted non-offsettable fragment constraints: %s",
-            ", ".join(skipped_constraint_types),
+            ", ".join(dict.fromkeys(skipped_constraint_types)),
         )
 
-    all_extra_keys = sorted(
-        {k for frag in fragments for k in frag.arrays if k not in _STANDARD_ARRAYS}
-    )
-    dropped_array_keys: list[str] = []
-    for key in all_extra_keys:
-        if all(key in frag.arrays for frag in fragments):
-            parts = [np.asarray(frag.arrays[key]) for frag in fragments]
-            trailing_shapes = {p.shape[1:] for p in parts}
-            if len(trailing_shapes) == 1:
-                geom.arrays[key] = np.concatenate(parts, axis=0)
-            else:
-                dropped_array_keys.append(key)
-        else:
-            dropped_array_keys.append(key)
-    if dropped_array_keys:
-        logger.warning(
-            "concatenate_fragments omitted partial or incompatible per-atom arrays: %s",
-            ", ".join(dropped_array_keys),
-        )
-
-    custom_info_keys = sorted(
-        {
-            k
-            for frag in fragments
-            if isinstance(getattr(frag, "info", None), dict)
-            for k in frag.info
-            if k not in _HANDLED_INFO_KEYS and not str(k).startswith("_famex_")
-        }
-    )
-    dropped_info_keys: list[str] = []
-    for key in custom_info_keys:
-        if not all(
-            isinstance(getattr(frag, "info", None), dict) and key in frag.info for frag in fragments
-        ):
-            dropped_info_keys.append(key)
-            continue
-        first_val = fragments[0].info[key]
-        if all(_values_equal(first_val, frag.info[key]) for frag in fragments[1:]):
-            geom.info[key] = copy.deepcopy(first_val)
-        else:
-            dropped_info_keys.append(key)
-    if dropped_info_keys:
-        logger.warning(
-            "concatenate_fragments omitted partial or conflicting per-fragment info keys: %s",
-            ", ".join(dropped_info_keys),
-        )
-
+    _merge_fragment_metadata(fragments, geom)
     geom.info["bonds"] = serialize_bonds(bonds)
     geom.info["assembled_from_fragments"] = True
     if have_any_map:

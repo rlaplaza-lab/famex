@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -60,6 +60,29 @@ class AtomParams:
     cn: int
 
 
+_UFF_FIXED_TYPES: dict[str, str] = {"H": "H_", "F": "F_", "Cl": "Cl", "Br": "Br", "I": "I_"}
+_SULFUR_TYPES: dict[int, str] = {2: "S_3+2", 3: "S_3+4", 4: "S_3+6"}
+
+
+def _cno(elem: str, is_r: bool, is_1: bool, is_2: bool) -> str:
+    return f"{elem}_{'R' if is_r else ('1' if is_1 else ('2' if is_2 else '3'))}"
+
+
+_UFF_TYPERS: dict[str, Callable[[bool, int, int, int, int], str | None]] = {
+    "C": lambda ar, d, t, cn, q: _cno("C", ar, bool(t or d >= 2), bool(d or (cn == 3 and q >= 0))),
+    "N": lambda ar, d, t, cn, _: _cno(
+        "N", bool(ar or (d and cn >= 3)), bool(t or d >= 2 or cn <= 1), bool(d or cn == 2)
+    ),
+    "O": lambda ar, d, t, _c, _q: _cno("O", ar, bool(t), bool(d)),
+    "S": lambda ar, _d, _t, cn, _: "S_R" if (ar and cn <= 2) else _SULFUR_TYPES.get(max(cn, 2)),
+    "P": lambda _a, d, _t, cn, _: (
+        "P_3+3" if cn <= 3 and d == 0 else ("P_3+5" if (cn == 3 and d == 1) or cn == 4 else None)
+    ),
+    "B": lambda _a, _d, _t, cn, _: "B_2" if cn <= 3 else "B_3",
+    "Si": lambda _a, _d, _t, cn, _: "Si3" if cn == 4 else None,
+}
+
+
 def uff_type_name(
     element: str,
     aromatic: bool,
@@ -68,41 +91,13 @@ def uff_type_name(
     charge: int = 0,
 ) -> str | None:
     """Map an atom to a tabulated UFF type, or ``None`` to synthesize one."""
+    if (fixed := _UFF_FIXED_TYPES.get(element)) is not None:
+        return fixed
+    if (typer := _UFF_TYPERS.get(element)) is None:
+        return None
     n_double = sum(1 for order in orders if DOUBLE_ORDER_THRESHOLD <= order < _TRIPLE_ORDER_LO)
     n_triple = sum(1 for order in orders if order >= _TRIPLE_ORDER_LO)
-    if element in {"H", "F", "Cl", "Br", "I"}:
-        return {"H": "H_", "F": "F_", "Cl": "Cl", "Br": "Br", "I": "I_"}[element]
-    if element == "C":
-        if aromatic:
-            return "C_R"
-        if n_triple or n_double >= 2:
-            return "C_1"
-        return "C_2" if (n_double or (cn == 3 and charge >= 0)) else "C_3"
-    if element == "N":
-        if aromatic or (n_double and cn >= 3):
-            return "N_R"
-        if n_triple or n_double >= 2 or cn <= 1:
-            return "N_1"
-        return "N_2" if (n_double or cn == 2) else "N_3"
-    if element == "O":
-        if aromatic:
-            return "O_R"
-        if n_triple:
-            return "O_1"
-        return "O_2" if n_double else "O_3"
-    if element == "S":
-        if aromatic and cn <= 2:
-            return "S_R"
-        return {2: "S_3+2", 3: "S_3+4", 4: "S_3+6"}.get(max(cn, 2))
-    if element == "P":
-        if cn <= 3 and n_double == 0:
-            return "P_3+3"
-        return "P_3+5" if ((cn == 3 and n_double == 1) or cn == 4) else None
-    if element == "B":
-        return "B_2" if cn <= 3 else "B_3"
-    if element == "Si":
-        return "Si3" if cn == 4 else None
-    return None
+    return typer(aromatic, n_double, n_triple, cn, charge)
 
 
 @lru_cache(maxsize=1)

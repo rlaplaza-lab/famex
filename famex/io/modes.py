@@ -189,10 +189,9 @@ def _select_mode_indices(
 ) -> list[int]:
     n_modes = int(frequencies.shape[0])
     if mode_indices is not None:
-        selected = validate_unique_index_list(
+        return validate_unique_index_list(
             mode_indices, n_modes, name="Mode", allow_empty=False, deduplicate=True
         )
-        return selected
 
     if which == "imaginary":
         selected = [

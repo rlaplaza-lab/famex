@@ -143,8 +143,8 @@ class FrequencyAnalysis:
         self._projected_rot_dofs = 0
 
         self.atoms = atoms.copy()
-        if self._orig_constraints:
-            kept_constraints = [
+        self.atoms.set_constraint(
+            [
                 c
                 for c in self._orig_constraints
                 if (
@@ -153,36 +153,13 @@ class FrequencyAnalysis:
                     else self._respect_constraints
                 )
             ]
-            self.atoms.set_constraint(kept_constraints)
-        else:
-            self.atoms.set_constraint()
+        )
         self.calculator = calculator
         self.atoms.calc = calculator
         self.delta = float(delta)
         self.richardson = richardson
         self.delta2 = float(delta2) if delta2 is not None else None
-
-        if self._respect_constraints and indices is None and self._orig_constraints:
-            from ase.constraints import FixBondLengths, FixCartesian, FixInternals
-
-            fixed_set = {int(i) for i in fixed_atom_indices(atoms)}
-            for constraint in self._orig_constraints:
-                if isinstance(constraint, (FixCartesian, FixInternals, FixBondLengths)):
-                    logger.warning(
-                        "FrequencyAnalysis(respect_constraints=True) does not reduce "
-                        "coordinate subspace for %s; computing full-atom frequencies.",
-                        type(constraint).__name__,
-                    )
-            if len(fixed_set) == len(atoms):
-                self.indices: list[int] = []
-            elif 0 < len(fixed_set) < len(atoms):
-                self.indices = validate_indices(
-                    atoms, [i for i in range(len(atoms)) if i not in fixed_set]
-                )
-            else:
-                self.indices = validate_indices(atoms, None)
-        else:
-            self.indices = validate_indices(atoms, indices)
+        self.indices = self._resolve_active_indices(atoms, indices)
 
         self.verbose = verbose
         max_nfree = 3 * len(self.indices)
@@ -198,6 +175,64 @@ class FrequencyAnalysis:
 
         self._hessian: np.ndarray | None = None
         self._reset_cached_results()
+
+    def _resolve_active_indices(self, atoms: Atoms, indices: list[int] | None) -> list[int]:
+        if not (self._respect_constraints and indices is None and self._orig_constraints):
+            return validate_indices(atoms, indices)
+        from ase.constraints import FixBondLengths, FixCartesian, FixInternals
+
+        for constraint in self._orig_constraints:
+            if isinstance(constraint, (FixCartesian, FixInternals, FixBondLengths)):
+                logger.warning(
+                    "FrequencyAnalysis(respect_constraints=True) does not reduce "
+                    "coordinate subspace for %s; computing full-atom frequencies.",
+                    type(constraint).__name__,
+                )
+        fixed_set = {int(i) for i in fixed_atom_indices(atoms)}
+        active = [i for i in range(len(atoms)) if i not in fixed_set]
+        return validate_indices(atoms, active) if active else []
+
+    def _resolve_auto_method(self) -> str:
+        if (
+            not self._include_soft_constraints
+            and len(self.indices) == len(self.atoms)
+            and has_calculator_property(self.calculator, "frequencies")
+        ):
+            return "direct_frequencies"
+        if has_calculator_property(self.calculator, "hessian"):
+            return "direct"
+        if check_calculator_batch_support(unwrap_symmetry_calculator(self.calculator)):
+            return "batch"
+        return "finite_differences"
+
+    def _validate_current_hessian(self, hessian: np.ndarray) -> None:
+        val_kwargs: dict[str, Any] = {
+            "warn_on_issues": True,
+            "tolerance_symmetry": HESSIAN_ASYMMETRY_WARN_THRESHOLD,
+            "pre_symmetrization_asymmetry": self._last_raw_asymmetry,
+            "estimated_noise": self._last_estimated_noise,
+            "force_noise_estimate": (
+                None
+                if self._last_method_used == "energy_finite_differences"
+                else self._last_force_noise_estimate
+            ),
+            "check_conditioning": self._validate_conditioning,
+        }
+        if self._validate_conditioning:
+            full_dim = 3 * len(self.atoms)
+            basis = (
+                self._full_tr_basis()
+                if self._should_project_full_tr() and hessian.shape == (full_dim, full_dim)
+                else self._residual_free_rotation_basis()
+            )
+            if basis.size > 0:
+                val_kwargs["null_basis"] = basis
+        results = validate_hessian(hessian, **val_kwargs)
+        if not results["is_valid"]:
+            logger.warning(
+                "Hessian validation detected issues. Results may be unreliable. Validation results: %s",
+                results,
+            )
 
     @property
     def last_method_used(self) -> str | None:
@@ -249,22 +284,8 @@ class FrequencyAnalysis:
             hessian = self._calculate_hessian_autoselect()
         else:
             if method == "auto":
-                raw_calc = unwrap_symmetry_calculator(self.calculator)
-                if (
-                    not self._include_soft_constraints
-                    and len(self.indices) == len(self.atoms)
-                    and has_calculator_property(self.calculator, "frequencies")
-                ):
-                    method = "direct_frequencies"
-                elif has_calculator_property(self.calculator, "hessian"):
-                    method = "direct"
-                elif check_calculator_batch_support(raw_calc):
-                    method = "batch"
-                else:
-                    method = "finite_differences"
-
+                method = self._resolve_auto_method()
             self._last_method_used = method
-
             if method == "direct_frequencies":
                 self._hessian = None
                 raw_direct = get_calculator_property(self.calculator, "frequencies", self.atoms)
@@ -272,7 +293,6 @@ class FrequencyAnalysis:
                 self._frequencies = normalize_frequencies_cm1(self._direct_frequencies)
                 self._is_calculated = True
                 return None
-
             if method == "direct":
                 raw_hessian = self._calculate_raw_direct_hessian()
                 self._last_raw_asymmetry = max_hessian_asymmetry(raw_hessian)
@@ -289,42 +309,10 @@ class FrequencyAnalysis:
 
         if self._include_soft_constraints:
             hessian = assemble_hessian_with_soft_constraints(
-                self.atoms,
-                hessian,
-                indices=self.indices,
-                constraints=self.atoms.constraints,
+                self.atoms, hessian, indices=self.indices, constraints=self.atoms.constraints
             )
         self._hessian = hessian
-
-        val_kwargs: dict[str, Any] = {
-            "warn_on_issues": True,
-            "tolerance_symmetry": HESSIAN_ASYMMETRY_WARN_THRESHOLD,
-            "pre_symmetrization_asymmetry": self._last_raw_asymmetry,
-            "estimated_noise": self._last_estimated_noise,
-            "force_noise_estimate": (
-                None
-                if self._last_method_used == "energy_finite_differences"
-                else self._last_force_noise_estimate
-            ),
-            "check_conditioning": self._validate_conditioning,
-        }
-        if self._validate_conditioning:
-            if self._should_project_full_tr() and self._hessian.shape == (
-                3 * len(self.atoms),
-                3 * len(self.atoms),
-            ):
-                basis = self._full_tr_basis()
-            else:
-                basis = self._residual_free_rotation_basis()
-            if basis.size > 0:
-                val_kwargs["null_basis"] = basis
-        results = validate_hessian(self._hessian, **val_kwargs)
-        if not results["is_valid"]:
-            logger.warning(
-                "Hessian validation detected issues. Results may be unreliable. Validation results: %s",
-                results,
-            )
-
+        self._validate_current_hessian(hessian)
         return self._hessian
 
     def _run_fd_hessian(

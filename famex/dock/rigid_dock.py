@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import starmap
+from operator import itemgetter
 from typing import Any
 
 import numpy as np
@@ -125,6 +127,14 @@ class DockResult:
     converged: bool = True
 
 
+def _unit_vector(vec: np.ndarray, fallback: np.ndarray | None = None) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float64)
+    norm = float(np.linalg.norm(arr))
+    if norm >= AXIS_NORM_TOL:
+        return arr / norm
+    return np.array([1.0, 0.0, 0.0]) if fallback is None else fallback
+
+
 def _precompute_clearance_sq(
     fragments: Sequence[Sequence[int]],
     radii: np.ndarray,
@@ -153,9 +163,7 @@ def _project_pose_clash_free(
     placed: list[int] = list(fragments[0])
     for mob_i, frag in enumerate(fragments[1:]):
         guest_idx = np.asarray(frag, dtype=np.intp)
-        d_vec = np.asarray(directions[mob_i], dtype=np.float64)
-        norm = float(np.linalg.norm(d_vec))
-        u_dir = d_vec / norm if norm >= AXIS_NORM_TOL else np.array([1.0, 0.0, 0.0])
+        u_dir = _unit_vector(directions[mob_i])
         shift = required_shift_along_direction(
             pos[np.asarray(placed, dtype=np.intp)],
             placed,
@@ -193,9 +201,65 @@ def _approach_axes(
             if vecs
             else base_pos[np.asarray(frag, dtype=np.intp)].mean(axis=0) - anchor_centroid
         )
-        norm = float(np.linalg.norm(raw))
-        axes.append(raw / norm if norm >= AXIS_NORM_TOL else np.array([1.0, 0.0, 0.0]))
+        axes.append(_unit_vector(raw))
     return axes
+
+
+def _generate_reaction_poses(
+    base_pos: np.ndarray,
+    mobile_info: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    anchor_centroid: np.ndarray,
+    axes: Sequence[np.ndarray],
+    n_poses: int,
+    rng: np.random.Generator,
+) -> Iterator[tuple[np.ndarray, list[np.ndarray]]]:
+    n_roll, n_mobile = n_poses // 2, len(mobile_info)
+    rotations = super_fibonacci_rotations(max((n_poses - 1 - n_roll) * n_mobile, 1))
+    for p_idx in range(1, n_poses):
+        pos, dirs = base_pos.copy(), []
+        for mob_i, (f_idx, f_cen, f_rel) in enumerate(mobile_info):
+            axis = axes[mob_i]
+            if p_idx <= n_roll:
+                roll = rodrigues_rotation_matrix(axis, (2.0 * math.pi * p_idx) / (n_roll + 1))
+                tilt_ax = rng.normal(size=3)
+                tilt_ax -= float(np.dot(tilt_ax, axis)) * axis
+                tilt_norm = float(np.linalg.norm(tilt_ax))
+                tilt = (
+                    rodrigues_rotation_matrix(tilt_ax / tilt_norm, float(rng.uniform(-0.65, 0.65)))
+                    if tilt_norm > AXIS_NORM_TOL
+                    else np.eye(3)
+                )
+                rot, jitter = tilt @ roll, rng.normal(scale=0.35, size=3)
+            else:
+                rot = rotations[((p_idx - n_roll - 1) * n_mobile + mob_i) % len(rotations)]
+                jitter = rng.normal(scale=0.55, size=3)
+            pos[f_idx] = f_rel @ rot.T + f_cen + jitter
+            dirs.append(_unit_vector(pos[f_idx].mean(axis=0) - anchor_centroid, fallback=axis))
+        yield pos, dirs
+
+
+def _generate_complex_poses(
+    base_pos: np.ndarray,
+    mobile_info: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    anchor_centroid: np.ndarray,
+    anchor_rad: float,
+    n_poses: int,
+    rng: np.random.Generator,
+) -> Iterator[tuple[np.ndarray, list[np.ndarray]]]:
+    sphere_dirs = fibonacci_sphere(max(n_poses, 1))
+    n_dirs, n_mobile = len(sphere_dirs), len(mobile_info)
+    dir_stride = next(s for s in range(7, n_dirs + 8) if n_dirs <= 1 or math.gcd(s, n_dirs) == 1)
+    rotations = super_fibonacci_rotations(max(n_poses * n_mobile, 1))
+    for p_idx in range(n_poses):
+        pos, dirs = base_pos.copy(), []
+        for mob_i, (f_idx, _f_cen, f_rel) in enumerate(mobile_info):
+            rot = rotations[(p_idx * n_mobile + mob_i) % len(rotations)]
+            u_dir = sphere_dirs[(p_idx + dir_stride * mob_i) % n_dirs].copy()
+            if mob_i > 0 and n_poses > 1:
+                u_dir = _unit_vector(u_dir + rng.normal(scale=0.15, size=3))
+            pos[f_idx] = f_rel @ rot.T + anchor_centroid + (0.25 * anchor_rad) * u_dir
+            dirs.append(u_dir)
+        yield pos, dirs
 
 
 def _generate_poses(
@@ -212,81 +276,38 @@ def _generate_poses(
     if reaction_guided and n_poses <= 1:
         return [base_pos.copy()]
 
-    radii = np.asarray(
-        [covalent_radius_for_z(int(z)) for z in atoms.get_atomic_numbers()], dtype=float
-    )
-    reactive_set = {bond_key(a, b) for a, b in reactive_pairs}
+    radii = np.asarray([covalent_radius_for_z(int(z)) for z in atoms.get_atomic_numbers()])
+    reactive_set = set(starmap(bond_key, reactive_pairs))
     d_min_sq_list = _precompute_clearance_sq(fragments, radii, reactive_set)
     anchor_idx = np.asarray(fragments[0], dtype=np.intp)
     anchor_centroid = base_pos[anchor_idx].mean(axis=0)
     mobile_info = [
         (
-            f_idx := np.asarray(frag, dtype=np.intp),
-            f_cen := base_pos[f_idx].mean(axis=0),
-            base_pos[f_idx] - f_cen,
+            f_idx := np.asarray(f, dtype=np.intp),
+            c := base_pos[f_idx].mean(axis=0),
+            base_pos[f_idx] - c,
         )
-        for frag in fragments[1:]
+        for f in fragments[1:]
     ]
-    n_mobile = len(mobile_info)
-    poses: list[np.ndarray] = [base_pos.copy()] if reaction_guided else []
-
     if reaction_guided:
         axes = _approach_axes(base_pos, fragments, reactive_pairs)
-        n_roll = n_poses // 2
-        rotations = super_fibonacci_rotations(max((n_poses - 1 - n_roll) * n_mobile, 1))
-        pose_range = range(1, n_poses)
+        raw_poses = _generate_reaction_poses(
+            base_pos, mobile_info, anchor_centroid, axes, n_poses, rng
+        )
     else:
         anchor_rad = (
             float(np.max(np.linalg.norm(base_pos[anchor_idx] - anchor_centroid, axis=1)))
             if len(anchor_idx) > 1
             else 1.0
         )
-        sphere_dirs = fibonacci_sphere(max(n_poses, 1))
-        n_dirs = len(sphere_dirs)
-        dir_stride = 7
-        while n_dirs > 1 and math.gcd(dir_stride, n_dirs) != 1:
-            dir_stride += 1
-        rotations = super_fibonacci_rotations(max(n_poses * n_mobile, 1))
-        pose_range = range(n_poses)
-
-    for p_idx in pose_range:
-        pos = base_pos.copy()
-        dirs: list[np.ndarray] = []
-        for mob_i, (f_idx, f_cen, f_rel) in enumerate(mobile_info):
-            if reaction_guided:
-                axis = axes[mob_i]
-                if p_idx <= n_roll:
-                    roll = rodrigues_rotation_matrix(axis, (2.0 * math.pi * p_idx) / (n_roll + 1))
-                    tilt_ax = rng.normal(size=3)
-                    tilt_ax -= float(np.dot(tilt_ax, axis)) * axis
-                    tilt_norm = float(np.linalg.norm(tilt_ax))
-                    tilt = (
-                        rodrigues_rotation_matrix(
-                            tilt_ax / tilt_norm, float(rng.uniform(-0.65, 0.65))
-                        )
-                        if tilt_norm > AXIS_NORM_TOL
-                        else np.eye(3)
-                    )
-                    rot, jitter = tilt @ roll, rng.normal(scale=0.35, size=3)
-                else:
-                    rot = rotations[((p_idx - n_roll - 1) * n_mobile + mob_i) % len(rotations)]
-                    jitter = rng.normal(scale=0.55, size=3)
-                pos[f_idx] = f_rel @ rot.T + f_cen + jitter
-                raw_dir = pos[f_idx].mean(axis=0) - anchor_centroid
-                norm = float(np.linalg.norm(raw_dir))
-                dirs.append(raw_dir / norm if norm >= AXIS_NORM_TOL else axis)
-            else:
-                rot = rotations[(p_idx * n_mobile + mob_i) % len(rotations)]
-                u_dir = sphere_dirs[(p_idx + dir_stride * mob_i) % n_dirs].copy()
-                if mob_i > 0 and n_poses > 1:
-                    cand = u_dir + rng.normal(scale=0.15, size=3)
-                    norm = float(np.linalg.norm(cand))
-                    u_dir = cand / norm if norm >= AXIS_NORM_TOL else np.array([1.0, 0.0, 0.0])
-                pos[f_idx] = f_rel @ rot.T + anchor_centroid + (0.25 * anchor_rad) * u_dir
-                dirs.append(u_dir)
-        poses.append(
-            _project_pose_clash_free(pos, fragments, radii, reactive_set, dirs, d_min_sq_list)
+        raw_poses = _generate_complex_poses(
+            base_pos, mobile_info, anchor_centroid, anchor_rad, n_poses, rng
         )
+    poses = [base_pos.copy()] if reaction_guided else []
+    poses.extend(
+        _project_pose_clash_free(pos, fragments, radii, reactive_set, dirs, d_min_sq_list)
+        for pos, dirs in raw_poses
+    )
     return poses
 
 
@@ -496,7 +517,7 @@ class _DockPipeline:
                 scored.append((float(e_mlip[idx]) + e_b, idx))
         if not scored:
             raise RuntimeError("MLIP rigid docking screening produced no finite energies")
-        scored.sort(key=lambda item: item[0])
+        scored.sort(key=itemgetter(0))
         selected, _n_dups, _n_win = greedy_rmsd_dedup(
             [initial_poses[idx] for _score, idx in scored],
             self._pose_dist,
@@ -549,7 +570,7 @@ class _DockPipeline:
                 for i in range(len(poses))
                 if is_valid_trial(bool(pure_ok[i]), float(pure_e[i]), poses[i])
             ],
-            key=lambda item: item[0],
+            key=itemgetter(0),
         )
         if not ranked:
             raise RuntimeError("MLIP rigid docking produced no finite final poses")
@@ -777,7 +798,7 @@ def dock_reaction_endpoints_mlip(
     p_comps = len(connected_components(len(product), p_bonds))
 
     formed, broken = bond_changes(list(range(len(reactant))), r_bonds, p_bonds)
-    all_reactive = list({bond_key(i, j) for i, j in (*formed, *broken)})
+    all_reactive = list(set(starmap(bond_key, (*formed, *broken))))
     r_reactive = list(formed) if formed else all_reactive
     p_reactive = list(broken) if broken else all_reactive
 

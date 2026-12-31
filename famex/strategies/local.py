@@ -8,7 +8,6 @@ from typing import Any, cast
 
 from ase import Atoms
 
-from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.analysis.symmetry import (
     molecular_symmetry_from_calculator,
     unwrap_symmetry_calculator,
@@ -41,16 +40,14 @@ from famex.strategies.helpers import (
     profiler_section,
     resolve_and_validate_minima_optimizer,
     resolve_and_validate_ts_setup,
+    resolve_frequency_options,
+    resolve_require_ts,
     run_frequency_analysis_for_atoms,
     validate_ts_structure,
 )
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS, take_allowed_kwargs
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import (
-    require_int_at_least,
-    require_positive_float,
-    resolve_optional_param,
-)
+from famex.utils.validation import require_int_at_least, require_positive_float
 
 logger = get_famex_logger(__name__)
 
@@ -198,32 +195,28 @@ class LocalOptimizationConfig:
         return "Transition state" if self.stationary_point_target == "ts" else "Minima"
 
 
-def run_local_optimization_pass(
+_LocalPassResult = tuple[list[Atoms], list[int | None], list[bool], list[Atoms]]
+
+
+def _copy_atoms_reusing_calc(atoms: Atoms, *, use_manager_symmetry: bool) -> Atoms:
+    copied = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
+    if not use_manager_symmetry and copied.calc is not None:
+        copied.calc = unwrap_symmetry_calculator(copied.calc)
+    return copied
+
+
+def _try_batched_lbfgs_pass(
     strategy: Any,
     atoms_list: list[Atoms],
     config: LocalOptimizationConfig,
     resolved_optimizer: str,
-) -> tuple[list[Atoms], list[int | None], list[bool], list[Atoms]]:
-    """Run batched LBFGS (when eligible) or serial local optimization across ``atoms_list``."""
-    is_ts = config.stationary_point_target == "ts"
-    needs_hessian = strategy.explorer._needs_hessian(
-        calculate_frequencies=bool(config.calculate_frequencies or config.require_ts),
-        cleanup_frequencies=config.cleanup_frequencies,
-        local_optimizer_name=resolved_optimizer,
-        stationary_point_target=config.stationary_point_target,
-    ) or (is_ts and config.validate_ts)
-
-    def _copy_reusing_calc(atoms: Atoms) -> Atoms:
-        copied = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
-        if not config.use_manager_symmetry and copied.calc is not None:
-            copied.calc = unwrap_symmetry_calculator(copied.calc)
-        return copied
-
-    prepared: list[Atoms] | None = None
+    *,
+    needs_hessian: bool,
+) -> tuple[_LocalPassResult | None, list[Atoms] | None]:
     if (
-        not is_ts
-        and len(atoms_list) > 1
-        and can_use_batched_lbfgs(
+        config.stationary_point_target == "ts"
+        or len(atoms_list) <= 1
+        or not can_use_batched_lbfgs(
             strategy.explorer,
             atoms_list,
             local_optimizer_name=resolved_optimizer,
@@ -234,39 +227,62 @@ def run_local_optimization_pass(
             use_explorer_optimizer_kwargs=config.use_explorer_optimizer_kwargs,
         )
     ):
-        prepared = (
-            [_copy_reusing_calc(a) for a in atoms_list]
-            if config.reuse_existing_calculator
-            else [a.copy() for a in atoms_list]
-        )
-        missing = (
-            [img for img in prepared if img.calc is None]
-            if config.reuse_existing_calculator
-            else prepared
-        )
-        if missing:
-            with profiler_section(strategy.profiler, "calculator_setup"):
-                PathManager.attach_calculators(
-                    strategy.explorer,
-                    missing,
-                    needs_hessian=needs_hessian,
-                    use_manager_symmetry=config.use_manager_symmetry,
-                )
-        calc = next((a.calc for a in prepared if a.calc is not None), None)
-        from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
+        return None, None
 
-        with profiler_section(strategy.profiler, "optimization"):
-            batched = try_optimize_independent_lbfgs(
-                calc, prepared, fmax=config.fmax, max_steps=config.steps
+    prepared = [
+        _copy_atoms_reusing_calc(a, use_manager_symmetry=config.use_manager_symmetry)
+        if config.reuse_existing_calculator
+        else a.copy()
+        for a in atoms_list
+    ]
+    missing = [img for img in prepared if img.calc is None]
+    if missing:
+        with profiler_section(strategy.profiler, "calculator_setup"):
+            PathManager.attach_calculators(
+                strategy.explorer,
+                missing,
+                needs_hessian=needs_hessian,
+                use_manager_symmetry=config.use_manager_symmetry,
             )
-        if batched is not None:
-            batched_atoms, conv_flags, step_counts_b = batched
-            for src, dst in zip(prepared, batched_atoms, strict=True):
-                if dst.calc is None and src.calc is not None:
-                    dst.calc = src.calc
-            if strategy.profiler is not None:
-                strategy.profiler.increment_call("optimizer_steps", sum(step_counts_b))
-            return list(batched_atoms), list(step_counts_b), conv_flags, []
+    calc = next((a.calc for a in prepared if a.calc is not None), None)
+    from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
+
+    with profiler_section(strategy.profiler, "optimization"):
+        batched = try_optimize_independent_lbfgs(
+            calc, prepared, fmax=config.fmax, max_steps=config.steps
+        )
+    if batched is None:
+        return None, prepared
+
+    batched_atoms, conv_flags, step_counts_b = batched
+    for src, dst in zip(prepared, batched_atoms, strict=True):
+        if dst.calc is None and src.calc is not None:
+            dst.calc = src.calc
+    if strategy.profiler is not None:
+        strategy.profiler.increment_call("optimizer_steps", sum(step_counts_b))
+    return (list(batched_atoms), list(step_counts_b), conv_flags, []), prepared
+
+
+def run_local_optimization_pass(
+    strategy: Any,
+    atoms_list: list[Atoms],
+    config: LocalOptimizationConfig,
+    resolved_optimizer: str,
+) -> _LocalPassResult:
+    """Run batched LBFGS (when eligible) or serial local optimization across ``atoms_list``."""
+    is_ts = config.stationary_point_target == "ts"
+    needs_hessian = strategy.explorer._needs_hessian(
+        calculate_frequencies=bool(config.calculate_frequencies or config.require_ts),
+        cleanup_frequencies=config.cleanup_frequencies,
+        local_optimizer_name=resolved_optimizer,
+        stationary_point_target=config.stationary_point_target,
+    ) or (is_ts and config.validate_ts)
+
+    batched_result, prepared = _try_batched_lbfgs_pass(
+        strategy, atoms_list, config, resolved_optimizer, needs_hessian=needs_hessian
+    )
+    if batched_result is not None:
+        return batched_result
 
     opt_kwargs_base = (
         build_optimizer_kwargs(
@@ -280,12 +296,8 @@ def run_local_optimization_pass(
         else {}
     )
     opt_verbose = opt_kwargs_base.pop("verbose", config.verbose)
-    opt_profiler = (
-        strategy.profiler
-        if strategy.profiler is not None
-        else opt_kwargs_base.pop("profiler", None)
-    )
-    opt_kwargs_base.pop("profiler", None)
+    kw_profiler = opt_kwargs_base.pop("profiler", None)
+    opt_profiler = strategy.profiler if strategy.profiler is not None else kw_profiler
 
     results: list[Atoms] = []
     step_counts: list[int | None] = []
@@ -296,7 +308,9 @@ def run_local_optimization_pass(
         if prepared is not None:
             atoms_copy = prepared[image_index]
         elif config.reuse_existing_calculator and atoms.calc is not None:
-            atoms_copy = _copy_reusing_calc(atoms)
+            atoms_copy = _copy_atoms_reusing_calc(
+                atoms, use_manager_symmetry=config.use_manager_symmetry
+            )
             strategy.explorer.apply_constraints(atoms_copy)
         else:
             atoms_copy = atoms.copy()
@@ -571,20 +585,10 @@ def _run_local_strategy(
         if run_extra.get("verbose") is None
         else run_extra["verbose"]
     )
-    resolved_cleanup = bool(
-        getattr(strategy.explorer, "cleanup_frequencies", False)
-        if cleanup_frequencies is None
-        else cleanup_frequencies
+    temperature, resolved_cleanup = resolve_frequency_options(
+        strategy.explorer, run_extra, cleanup_frequencies
     )
-    resolved_require_ts = (
-        bool(
-            (getattr(strategy.explorer, "ts_kwargs", None) or {}).get("require_ts", False)
-            if require_ts is None
-            else require_ts
-        )
-        if is_ts
-        else False
-    )
+    resolved_require_ts = resolve_require_ts(strategy.explorer, require_ts) if is_ts else False
     return run_local_optimization_common(
         strategy,
         atoms_list,
@@ -594,12 +598,7 @@ def _run_local_strategy(
             local_optimizer_name=local_opt,
             verbose=resolved_verbose,
             calculate_frequencies=calculate_frequencies,
-            temperature=resolve_optional_param(
-                run_extra.get("temperature"),
-                STANDARD_TEMPERATURE_K,
-                require_positive_float,
-                "temperature",
-            ),
+            temperature=temperature,
             stationary_point_target=target,
             cleanup_frequencies=resolved_cleanup,
             record_history=bool(run_extra.get("record_history", False)),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
@@ -125,7 +126,7 @@ def conserved_components(
     p_set = (
         product_bond_set
         if product_bond_set is not None
-        else {bond_key(i, j) for i, j in product_bonds}
+        else set(itertools.starmap(bond_key, product_bonds))
     )
     conserved = [
         bond_key(i, j)
@@ -305,30 +306,30 @@ def assign_hydrogens(
     if Counter(r_symbols[i] for i in unmapped_r) != Counter(p_symbols[i] for i in unmapped_p):
         raise ValueError("Hydrogen counts do not match after heavy-atom mapping")
 
+    p_parent = [i if i in used_p else -1 for i in range(n)]
     r_by_parent: dict[int, list[int]] = defaultdict(list)
     p_by_parent: dict[int, list[int]] = defaultdict(list)
-    for r_idx in unmapped_r:
-        if r_symbols[r_idx] == "H":
-            heavies = [nb for nb in r_neigh[r_idx] if r_symbols[nb] != "H" and mapping[nb] >= 0]
-            if len(heavies) == 1:
-                r_by_parent[mapping[heavies[0]]].append(r_idx)
-    for p_idx in unmapped_p:
-        if p_symbols[p_idx] == "H":
-            heavies = [nb for nb in p_neigh[p_idx] if p_symbols[nb] != "H" and nb in used_p]
-            if len(heavies) == 1:
-                p_by_parent[heavies[0]].append(p_idx)
+    for unmapped, syms, neigh, pmap, bucket in (
+        (unmapped_r, r_symbols, r_neigh, mapping, r_by_parent),
+        (unmapped_p, p_symbols, p_neigh, p_parent, p_by_parent),
+    ):
+        for idx in unmapped:
+            if syms[idx] == "H":
+                parents = [pmap[nb] for nb in neigh[idx] if syms[nb] != "H" and pmap[nb] >= 0]
+                if len(parents) == 1:
+                    bucket[parents[0]].append(idx)
 
     for key in sorted(set(r_by_parent) & set(p_by_parent)):
         _pair_by_distance(r_by_parent[key], p_by_parent[key], r_pos, p_pos, mapping, used_p)
 
-    leftover_r = [i for i in unmapped_r if mapping[i] < 0]
-    leftover_p = [j for j in unmapped_p if j not in used_p]
     r_by_el: dict[str, list[int]] = defaultdict(list)
     p_by_el: dict[str, list[int]] = defaultdict(list)
-    for i in leftover_r:
-        r_by_el[r_symbols[i]].append(i)
-    for j in leftover_p:
-        p_by_el[p_symbols[j]].append(j)
+    for i in unmapped_r:
+        if mapping[i] < 0:
+            r_by_el[r_symbols[i]].append(i)
+    for j in unmapped_p:
+        if j not in used_p:
+            p_by_el[p_symbols[j]].append(j)
     for el in sorted(r_by_el):
         _pair_by_distance(r_by_el[el], p_by_el[el], r_pos, p_pos, mapping, used_p)
 
@@ -487,10 +488,11 @@ def _search_heavy_atom_mapping(
 
     def _consider(score: int, hmatch: int) -> None:
         nonlocal best_heavy, best_score, best_hmatch, best_rmsd
-        if score < best_score or (score == best_score and hmatch < best_hmatch):
+        cand_key, best_key = (score, hmatch), (best_score, best_hmatch)
+        if cand_key < best_key:
             return
         heavy_map = [mapping[i] for i in heavy_r]
-        if best_heavy is None or score > best_score or hmatch > best_hmatch:
+        if best_heavy is None or cand_key > best_key:
             best_score, best_hmatch, best_rmsd, best_heavy = score, hmatch, None, heavy_map
             return
         if best_rmsd is None:
@@ -561,7 +563,6 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
             )
         return mapping_from_atom_maps(reactant, product, r_map, p_map, r_bonds, p_bonds)
 
-    identity = list(range(n))
     r_hcounts = hydrogen_counts(r_symbols, r_bonds)
     p_hcounts = hydrogen_counts(p_symbols, p_bonds)
     r_pos = np.asarray(reactant.get_positions(), dtype=float)
@@ -586,12 +587,6 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
             product_bond_set=frag_p_bond_set,
         )
 
-    if r_symbols == p_symbols:
-        identity_score = conserved_bonds(identity, r_bonds, p_bond_set)
-        identity_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[i])
-    else:
-        identity_score, identity_hmatch = -1, -1
-
     max_possible_heavy = min(len(heavy_bonds), len(heavy_p_bond_set))
 
     best_heavy: list[int] | None = None
@@ -613,9 +608,7 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
             r_classes[key_fn(r_symbols[i], r_hcounts[i])].append(i)
         for i in heavy_p:
             p_classes[key_fn(p_symbols[i], p_hcounts[i])].append(i)
-        if set(r_classes) != set(p_classes) or any(
-            len(r_classes[k]) != len(p_classes[k]) for k in r_classes
-        ):
+        if {k: len(v) for k, v in r_classes.items()} != {k: len(v) for k, v in p_classes.items()}:
             continue
         best_heavy, best_score, best_hmatch, best_rmsd, exceeded = _search_heavy_atom_mapping(
             n=n,
@@ -650,16 +643,18 @@ def solve_mapping(reactant: Atoms, product: Atoms) -> list[int]:
         mapping, set(best_heavy), r_symbols, p_symbols, r_bonds, p_bonds, r_pos, aligned_p
     )
 
-    if identity_score >= 0:
-        complete_score = conserved_bonds(mapping, r_bonds, p_bond_set)
-        complete_hmatch = sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[mapping[i]])
-        if identity_score > complete_score or (
-            identity_score == complete_score and identity_hmatch > complete_hmatch
-        ):
-            return identity
-        if (
-            identity_score == complete_score
-            and identity_hmatch == complete_hmatch
+    if r_symbols == p_symbols:
+        identity = list(range(n))
+        identity_key = (
+            conserved_bonds(identity, r_bonds, p_bond_set),
+            sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[i]),
+        )
+        complete_key = (
+            conserved_bonds(mapping, r_bonds, p_bond_set),
+            sum(1 for i in range(n) if r_hcounts[i] == p_hcounts[mapping[i]]),
+        )
+        if identity_key > complete_key or (
+            identity_key == complete_key
             and any(_rmsd_tie_break_better(_frag_rmsd(identity), _frag_rmsd(mapping)))
             and any(
                 _rmsd_tie_break_better(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -287,8 +288,8 @@ class PathManager:
                 and e_i >= energies[idx + 1]
             )
             (peaks if is_peak else non_peaks).append((idx, e_i))
-        peaks.sort(key=lambda item: item[1], reverse=True)
-        non_peaks.sort(key=lambda item: item[1], reverse=True)
+        peaks.sort(key=operator.itemgetter(1), reverse=True)
+        non_peaks.sort(key=operator.itemgetter(1), reverse=True)
         ranked = peaks + non_peaks
         if not ranked and nimages > 0:
             mid = nimages // 2

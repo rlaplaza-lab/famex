@@ -20,6 +20,7 @@ from famex.embed.cleanup import (
     chiral_volume_energy,
     topo_distance_matrix,
     torsion_energy,
+    unpack_cols,
 )
 from famex.embed.dgeom import MAX_EZ_PENALTY, compute_ez_penalty, count_chiral_violations
 from famex.embed.parse import ChiralCenter, EZBond, MolGraph
@@ -78,23 +79,17 @@ def _build_ez_arrays(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     adj = adjacency_lists(n, canon_bonds)
     lookup = expand_ez_lookup(ez, [tuple(sorted(nbs)) for nbs in adj])
-    quartets: list[tuple[int, int, int, int, float]] = []
+    quartets: list[tuple[int, int, int, int, float, float, float]] = []
     seen: set[tuple[int, int, int, int]] = set()
     for (a, j, k, b), label in sorted(lookup.items()):
         if (a, j, k, b) in seen or (b, k, j, a) in seen:
             continue
         seen.add((a, j, k, b))
-        quartets.append((a, j, k, b, -1.0 if label == "cis" else 1.0))
-    m = len(quartets)
-    return (
-        np.asarray([q[0] for q in quartets], dtype=np.intp),
-        np.asarray([q[1] for q in quartets], dtype=np.intp),
-        np.asarray([q[2] for q in quartets], dtype=np.intp),
-        np.asarray([q[3] for q in quartets], dtype=np.intp),
-        np.zeros(m, dtype=float),
-        np.full(m, float(v1_ez), dtype=float),
-        np.asarray([q[4] for q in quartets], dtype=float),
+        quartets.append((a, j, k, b, 0.0, float(v1_ez), -1.0 if label == "cis" else 1.0))
+    tor_i, tor_j, tor_k, tor_l, tor_v2, tor_v1, tor_v1_sign = unpack_cols(
+        quartets, (np.intp, np.intp, np.intp, np.intp, float, float, float)
     )
+    return tor_i, tor_j, tor_k, tor_l, tor_v2, tor_v1, tor_v1_sign
 
 
 class GraphRestraintModel:
@@ -142,16 +137,8 @@ class GraphRestraintModel:
             np.where(is_13, _NB_13_SCALE * r_nb, _NB_PRECOND_LONG_SCALE * r_nb), dtype=float
         )
 
-        self.chi_a, self.chi_b, self.chi_c, self.chi_d, self.chi_vmin = build_chiral_arrays(chiral)
-        (
-            self.tor_i,
-            self.tor_j,
-            self.tor_k,
-            self.tor_l,
-            self.tor_v2,
-            self.tor_v1,
-            self.tor_v1_sign,
-        ) = _build_ez_arrays(self.n_atoms, canon_bonds, ez, _DEFAULT_EZ_V1)
+        self._chiral = build_chiral_arrays(chiral)
+        self._torsions = _build_ez_arrays(self.n_atoms, canon_bonds, ez, _DEFAULT_EZ_V1)
 
     @classmethod
     def from_molgraph(cls, graph: MolGraph) -> GraphRestraintModel:
@@ -177,55 +164,24 @@ class GraphRestraintModel:
         energy = 0.0
 
         if w_topo > 0.0:
-            if harmonic_bonds:
-                energy += accumulate_pair_flat_bottom(
-                    pos,
-                    self.bond_i,
-                    self.bond_j,
-                    self.bond_r0,
-                    self.bond_r0,
-                    w_topo * _DEFAULT_HARMONIC_BOND_K,
-                    grad,
-                )
-            else:
-                energy += accumulate_pair_flat_bottom(
-                    pos,
-                    self.bond_i,
-                    self.bond_j,
-                    self.bond_r_lo,
-                    self.bond_r_hi,
-                    w_topo * _DEFAULT_BOND_K,
-                    grad,
-                )
+            r_lo, r_hi, k_bond = (
+                (self.bond_r0, self.bond_r0, _DEFAULT_HARMONIC_BOND_K)
+                if harmonic_bonds
+                else (self.bond_r_lo, self.bond_r_hi, _DEFAULT_BOND_K)
+            )
+            energy += accumulate_pair_flat_bottom(
+                pos, self.bond_i, self.bond_j, r_lo, r_hi, w_topo * k_bond, grad
+            )
             d_cut = self.nb_d_precond if harmonic_bonds else self.nb_d_homotopy
             energy += accumulate_pair_flat_bottom(
                 pos, self.nb_i, self.nb_j, d_cut, None, w_topo * _DEFAULT_NB_K, grad
             )
 
         if w_stereo > 0.0:
-            if self.chi_a.size > 0:
-                energy += chiral_volume_energy(
-                    pos,
-                    grad,
-                    self.chi_a,
-                    self.chi_b,
-                    self.chi_c,
-                    self.chi_d,
-                    self.chi_vmin,
-                    k_chiral=w_stereo * _DEFAULT_CHIRAL_K,
-                )
-            if self.tor_i.size > 0:
-                energy += torsion_energy(
-                    pos,
-                    grad,
-                    self.tor_i,
-                    self.tor_j,
-                    self.tor_k,
-                    self.tor_l,
-                    self.tor_v2,
-                    w_stereo * self.tor_v1,
-                    self.tor_v1_sign,
-                )
+            energy += chiral_volume_energy(
+                pos, grad, *self._chiral, k_chiral=w_stereo * _DEFAULT_CHIRAL_K
+            )
+            energy += torsion_energy(pos, grad, *self._torsions, v1_scale=w_stereo)
         return float(energy), grad
 
 

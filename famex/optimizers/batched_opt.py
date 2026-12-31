@@ -574,38 +574,31 @@ def run_batched_fire(
             & np.isfinite(e_act)
             & np.all(np.isfinite(f_act), axis=1)
         )
-        for local_i, traj_i in enumerate(act):
-            t_idx = int(traj_i)
-            if not ok_act[local_i]:
-                if x_prev is not None:
-                    x[t_idx] = x_prev[local_i]
-                if rollback_fn is not None and retract_snapshots and t_idx in retract_snapshots:
-                    rollback_fn(t_idx, retract_snapshots[t_idx])
-                if (
-                    x_prev is not None
-                    and max_step_retries > 0
-                    and consecutive_failures[t_idx] < max_step_retries
-                ):
-                    consecutive_failures[t_idx] += 1
-                    v[t_idx] = 0.0
-                    v_init[t_idx] = False
-                    dt_arr[t_idx] = max(dt_arr[t_idx] * fdec, dtmin)
-                    alpha_arr[t_idx] = astart
-                    n_pos_arr[t_idx] = 0
-                    continue
-                valid[t_idx] = False
-                continue
-            consecutive_failures[t_idx] = 0
-            if x_prev is not None:
-                steps_taken[t_idx] += 1
-            energies[t_idx] = float(e_act[local_i])
-            forces_all[t_idx] = f_act[local_i]
-
         good = act[ok_act]
         if good.size > 0:
+            consecutive_failures[good] = 0
+            if x_prev is not None:
+                steps_taken[good] += 1
+            energies[good], forces_all[good] = e_act[ok_act], f_act[ok_act]
             f_norms = _row_max_norm(forces_all[good], atom_ndim=resolved_atom_ndim)
-            max_forces[good] = f_norms
-            converged[good] = f_norms < fmax
+            max_forces[good], converged[good] = f_norms, f_norms < fmax
+
+        bad_local = np.flatnonzero(~ok_act)
+        if x_prev is None:
+            valid[act[bad_local]] = False
+        else:
+            for local_i in bad_local:
+                t_idx = int(act[local_i])
+                x[t_idx] = x_prev[local_i]
+                if rollback_fn is not None and retract_snapshots and t_idx in retract_snapshots:
+                    rollback_fn(t_idx, retract_snapshots[t_idx])
+                if max_step_retries > 0 and consecutive_failures[t_idx] < max_step_retries:
+                    consecutive_failures[t_idx] += 1
+                    v[t_idx], v_init[t_idx] = 0.0, False
+                    dt_arr[t_idx] = max(dt_arr[t_idx] * fdec, dtmin)
+                    alpha_arr[t_idx], n_pos_arr[t_idx] = astart, 0
+                else:
+                    valid[t_idx] = False
         return np.flatnonzero(valid & ~converged)
 
     active = np.flatnonzero(valid)
@@ -636,13 +629,15 @@ def run_batched_fire(
         )
         x_prev = x[active].copy()
         x_next = x_prev + disp
-        retract_snapshots: dict[int, Any] | None = None
-        if retract_fn is not None:
-            retract_snapshots = {}
-            for local_i, traj_i in enumerate(active):
-                snap = retract_fn(int(traj_i), x_next[local_i], v_next[local_i])
-                if snap is not None:
-                    retract_snapshots[int(traj_i)] = snap
+        retract_snapshots: dict[int, Any] | None = (
+            {
+                int(t): s
+                for i, t in enumerate(active)
+                if (s := retract_fn(int(t), x_next[i], v_next[i])) is not None
+            }
+            if retract_fn is not None
+            else None
+        )
 
         v[active], v_init[active] = v_next, v_init_cur
         dt_arr[active], alpha_arr[active], n_pos_arr[active] = dt_cur, alpha_cur, npos_cur

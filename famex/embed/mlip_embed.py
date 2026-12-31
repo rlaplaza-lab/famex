@@ -7,6 +7,7 @@ or UFF atom-typing tables.
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -359,7 +360,7 @@ def _rank_component_trials(
         scored.append((bucket, float(energies[idx]), pos, topo_ok, stereo_ok))
     if not scored:
         raise RuntimeError("MLIP embedding produced no finite geometries")
-    scored.sort(key=lambda item: (item[0], item[1]))
+    scored.sort(key=operator.itemgetter(0, 1))
     return [(pos, energy, topo_ok, stereo_ok) for _b, energy, pos, topo_ok, stereo_ok in scored]
 
 

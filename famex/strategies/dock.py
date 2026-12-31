@@ -8,7 +8,6 @@ from typing import Any
 
 from ase import Atoms
 
-from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.dock.rigid_dock import (
@@ -28,13 +27,15 @@ from famex.optimizers.constants import (
 from famex.strategies.helpers import (
     attach_frequency_fields,
     profiler_section,
+    resolve_frequency_options,
     run_single_point_frequencies_no_cleanup,
+    sum_step_counts,
     warn_if_constraints_ignored,
 )
 from famex.strategies.kwargs_policy import DOCK_MINIMA_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.local import LocalMinimaStrategy
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import is_finite_number, require_int_at_least, require_positive_float
+from famex.utils.validation import require_int_at_least, require_positive_float
 
 logger = get_famex_logger(__name__)
 
@@ -139,16 +140,8 @@ class DockMinimaStrategy(BaseStrategy):
         self.validate_inputs(atoms_seq)
         fmax = require_positive_float("fmax", fmax)
         run_extra = take_allowed_kwargs(kwargs, _DOCK_MINIMA_ALLOWED_KEYS, context="minima:dock")
-        temp_raw = run_extra.get("temperature")
-        temperature = (
-            STANDARD_TEMPERATURE_K
-            if temp_raw is None
-            else require_positive_float("temperature", temp_raw)
-        )
-        effective_cleanup = bool(
-            getattr(self.explorer, "cleanup_frequencies", False)
-            if cleanup_frequencies is None
-            else cleanup_frequencies
+        temperature, effective_cleanup = resolve_frequency_options(
+            self.explorer, run_extra, cleanup_frequencies
         )
 
         raw_base_cfg = getattr(self.explorer, "dock_config", None)
@@ -215,19 +208,15 @@ class DockMinimaStrategy(BaseStrategy):
         )
 
         if relax_docked:
-            bilateral_endpoints = (
-                docked_endpoints
-                if dock_res is None and docked_endpoints is not None and len(docked_endpoints) >= 2
-                else None
-            )
-            relax_targets = (
-                [bilateral_endpoints[0], bilateral_endpoints[-1]]
-                if bilateral_endpoints is not None
-                else [best]
-            )
             raw_v = run_extra.get("verbose")
-            local_res = LocalMinimaStrategy(explorer=self.explorer, profiler=self.profiler).run(
-                atoms_list=relax_targets,
+            best, docked_endpoints, relax_steps, converged = self._relax_docked_result(
+                best,
+                docked_endpoints,
+                mobile_idx,
+                extra,
+                bilateral=(
+                    dock_res is None and docked_endpoints is not None and len(docked_endpoints) >= 2
+                ),
                 fmax=fmax,
                 steps=relax_steps_budget,
                 calculate_frequencies=calculate_frequencies,
@@ -237,43 +226,6 @@ class DockMinimaStrategy(BaseStrategy):
                 local_optimizer_name=run_extra.get("local_optimizer_name", "default"),
                 verbose=int(getattr(self.explorer, "verbose", 1) if raw_v is None else raw_v),
             )
-            if local_res.get("optimization_trajectory") is not None:
-                extra["optimization_trajectory"] = local_res["optimization_trajectory"]
-            if local_res.get("frequency_cleanup") is not None:
-                extra["frequency_cleanup"] = local_res["frequency_cleanup"]
-            raw_steps = local_res.get("steps_taken")
-            relax_steps = sum(
-                int(s)
-                for s in (raw_steps if isinstance(raw_steps, list) else [raw_steps])
-                if is_finite_number(s)
-            )
-            raw_conv = local_res.get("converged", True)
-            converged = (
-                all(bool(c) for c in raw_conv) if isinstance(raw_conv, list) else bool(raw_conv)
-            )
-            if bilateral_endpoints is not None:
-                opt_pair = local_res["optimized_atoms"]
-                best = opt_pair[0]
-                docked_endpoints = list(bilateral_endpoints)
-                docked_endpoints[0], docked_endpoints[-1] = opt_pair[0].copy(), opt_pair[1].copy()
-                poses = list(docked_endpoints)
-                extra["poses"] = poses
-                if "frequency_analysis" in local_res:
-                    extra.update(
-                        {
-                            k: local_res[k]
-                            for k in ("frequency_analysis", "is_minimum", "free_energy_correction")
-                            if k in local_res
-                        }
-                    )
-            else:
-                best = local_res["optimized_atoms"]
-                attach_frequency_fields(
-                    extra, local_res.get("frequency_analysis"), result_key="is_minimum"
-                )
-                if docked_endpoints is not None:
-                    docked_endpoints = list(docked_endpoints)
-                    docked_endpoints[mobile_idx] = best.copy()
         else:
             if record_history and len(poses) >= 2:
                 extra["optimization_trajectory"] = list(poses)
@@ -302,10 +254,57 @@ class DockMinimaStrategy(BaseStrategy):
             optimized_atoms=best,
             steps_taken=dock_opt_steps + relax_steps,
             converged=converged,
-            trajectory=list(poses),
+            trajectory=list(extra["poses"]),
             **extra,
         )
         return self._merge_profiler_results(result)
+
+    def _relax_docked_result(
+        self,
+        best: Atoms,
+        docked_endpoints: list[Atoms] | None,
+        mobile_idx: int,
+        extra: dict[str, Any],
+        *,
+        bilateral: bool,
+        **local_kwargs: Any,
+    ) -> tuple[Atoms, list[Atoms] | None, int, bool]:
+        relax_targets = (
+            [docked_endpoints[0], docked_endpoints[-1]]
+            if bilateral and docked_endpoints is not None
+            else [best]
+        )
+        local_res = LocalMinimaStrategy(explorer=self.explorer, profiler=self.profiler).run(
+            atoms_list=relax_targets, **local_kwargs
+        )
+        for key in ("optimization_trajectory", "frequency_cleanup"):
+            if local_res.get(key) is not None:
+                extra[key] = local_res[key]
+        raw_conv = local_res.get("converged", True)
+        converged = all(bool(c) for c in raw_conv) if isinstance(raw_conv, list) else bool(raw_conv)
+        if bilateral and docked_endpoints is not None:
+            opt_pair = local_res["optimized_atoms"]
+            best = opt_pair[0]
+            docked_endpoints = list(docked_endpoints)
+            docked_endpoints[0], docked_endpoints[-1] = opt_pair[0].copy(), opt_pair[1].copy()
+            extra["poses"] = list(docked_endpoints)
+            if "frequency_analysis" in local_res:
+                extra.update(
+                    {
+                        k: local_res[k]
+                        for k in ("frequency_analysis", "is_minimum", "free_energy_correction")
+                        if k in local_res
+                    }
+                )
+        else:
+            best = local_res["optimized_atoms"]
+            attach_frequency_fields(
+                extra, local_res.get("frequency_analysis"), result_key="is_minimum"
+            )
+            if docked_endpoints is not None:
+                docked_endpoints = list(docked_endpoints)
+                docked_endpoints[mobile_idx] = best.copy()
+        return best, docked_endpoints, sum_step_counts(local_res.get("steps_taken")), converged
 
 
 REGISTRY.register(DockMinimaStrategy)

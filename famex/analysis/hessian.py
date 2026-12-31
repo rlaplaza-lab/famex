@@ -559,6 +559,33 @@ class HessianCalculator:
             return self._compute_richardson_extrapolated_derivative(atom_j, coord_j)
         return self._compute_derivative_at_delta(atom_j, coord_j, self.delta, forces_ref), None
 
+    def _collect_hessian_columns(
+        self,
+        hessian: NDArray[np.float64],
+        entries: Iterable[tuple[int, Callable[[], tuple[np.ndarray, float | None]]]],
+        start_time: float,
+    ) -> float:
+        n_coords = hessian.shape[1]
+        richardson_sq_sum = 0.0
+        for completed, (j, get_col) in enumerate(entries, start=1):
+            try:
+                col, err_sq = get_col()
+                hessian[:, j] = col
+                if err_sq is not None:
+                    richardson_sq_sum += err_sq
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"Failed to compute Hessian column for atom {self.indices[j // 3]}, "
+                    f"coordinate {COORD_NAMES[j % 3]} (index {j}/{n_coords - 1}): {exc}"
+                ) from exc
+            elapsed = time.perf_counter() - start_time
+            rate = completed / elapsed if elapsed > 0 else 0.0
+            eta = (n_coords - completed) / rate if rate > 0 else 0.0
+            logger.debug(
+                "Completed %s/%s columns (%.2f cols/s, ETA: %.1fs)", completed, n_coords, rate, eta
+            )
+        return richardson_sq_sum
+
     def _calculate_hessian_fixed(self) -> np.ndarray:
         n_coords = 3 * len(self.indices)
         hessian = np.zeros((n_coords, n_coords), dtype=np.float64)
@@ -575,37 +602,6 @@ class HessianCalculator:
             logger.warning("Calculator has no copy() method; computing Hessian serially")
 
         start_time = time.perf_counter()
-        richardson_sq_sum = 0.0
-
-        def _collect_columns(
-            entries: Iterable[tuple[int, Callable[[], tuple[np.ndarray, float | None]]]],
-            on_error: Callable[[], None] | None = None,
-        ) -> None:
-            nonlocal richardson_sq_sum
-            for completed, (j, get_col) in enumerate(entries, start=1):
-                try:
-                    col, err_sq = get_col()
-                    hessian[:, j] = col
-                    if err_sq is not None:
-                        richardson_sq_sum += err_sq
-                except RuntimeError as exc:
-                    if on_error is not None:
-                        on_error()
-                    raise RuntimeError(
-                        f"Failed to compute Hessian column for atom {self.indices[j // 3]}, "
-                        f"coordinate {COORD_NAMES[j % 3]} (index {j}/{n_coords - 1}): {exc}"
-                    ) from exc
-                elapsed = time.perf_counter() - start_time
-                rate = completed / elapsed if elapsed > 0 else 0.0
-                eta = (n_coords - completed) / rate if rate > 0 else 0.0
-                logger.debug(
-                    "Completed %s/%s columns (%.2f cols/s, ETA: %.1fs)",
-                    completed,
-                    n_coords,
-                    rate,
-                    eta,
-                )
-
         self._raw_calculator = unwrap_symmetry_calculator(self.calculator)
         self._in_parallel_execution = use_parallel
         self._worker_local = threading.local() if use_parallel else None
@@ -617,24 +613,25 @@ class HessianCalculator:
                         executor.submit(self._compute_hessian_column, j, forces_ref): j
                         for j in range(n_coords)
                     }
-
-                    def _cancel_pending() -> None:
-                        for pending in futures:
-                            pending.cancel()
-
                     logger.info("Computing %s columns in parallel...", n_coords)
                     try:
-                        _collect_columns(
+                        richardson_sq_sum = self._collect_hessian_columns(
+                            hessian,
                             ((futures[f], f.result) for f in as_completed(futures)),
-                            on_error=_cancel_pending,
+                            start_time,
                         )
                     except BaseException:
-                        _cancel_pending()
+                        for pending in futures:
+                            pending.cancel()
                         raise
             else:
-                _collect_columns(
-                    (j, partial(self._compute_hessian_column, j, forces_ref))
-                    for j in range(n_coords)
+                richardson_sq_sum = self._collect_hessian_columns(
+                    hessian,
+                    (
+                        (j, partial(self._compute_hessian_column, j, forces_ref))
+                        for j in range(n_coords)
+                    ),
+                    start_time,
                 )
         finally:
             self._raw_calculator = None

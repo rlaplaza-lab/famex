@@ -7,6 +7,7 @@ import datetime
 import email.utils
 import ipaddress
 import socket
+import string
 import sys
 import time
 from collections.abc import Collection, Mapping, Sequence
@@ -38,7 +39,7 @@ _MAX_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _MIN_REQUEST_TIMEOUT_S = 0.001
 _RETRY_AFTER_CAP_S = 60.0
-_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_HEX_DIGITS = frozenset(string.hexdigits)
 _REDIRECT_HEADER_ALLOWLIST = frozenset(
     {"user-agent", "accept", "accept-encoding", "accept-language"}
 )
@@ -235,7 +236,9 @@ class _PinnedPublicHTTPSAdapter(HTTPAdapter):
         return manager
 
 
-def _parse_retry_after_seconds(raw: str) -> float | None:
+def _parse_retry_after_seconds(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
     stripped = raw.strip()
     if not stripped:
         return None
@@ -360,6 +363,57 @@ def _remaining_or_timeout(deadline: float | None, timeout_msg: str) -> float | N
     return remaining
 
 
+def _fetch_following_redirects(
+    session: requests.Session,
+    url: str,
+    timeout: float,
+    deadline: float | None,
+    timeout_msg: str,
+    allow_redirects: bool,
+    stream: bool,
+    label: str,
+) -> tuple[requests.Response, str]:
+    """Perform one GET attempt, validating and following up to ``_MAX_REDIRECTS`` hops."""
+    current_url, initial_netloc = url, urlparse(url).netloc.lower()
+    for _hop in range((_MAX_REDIRECTS if allow_redirects else 0) + 1):
+        rem = _remaining_or_timeout(deadline, timeout_msg)
+        req_timeout = min(timeout, max(_MIN_REQUEST_TIMEOUT_S, rem)) if rem is not None else timeout
+        get_kwargs: dict[str, Any] = {
+            "timeout": req_timeout,
+            "allow_redirects": False,
+            "stream": stream,
+        }
+        if urlparse(current_url).netloc.lower() != initial_netloc:
+            s_headers = getattr(session, "headers", None)
+            extra = (
+                {
+                    str(k): None
+                    for k in s_headers
+                    if str(k).lower() not in _REDIRECT_HEADER_ALLOWLIST
+                }
+                if isinstance(s_headers, Mapping)
+                else {}
+            )
+            get_kwargs["headers"] = {
+                "Authorization": None,
+                "Proxy-Authorization": None,
+                "Cookie": None,
+                **extra,
+            }
+            get_kwargs["auth"] = _NO_AUTH
+        response = session.get(current_url, **get_kwargs)
+        if not (allow_redirects and response.status_code in _REDIRECT_STATUS_CODES):
+            return response, current_url
+        headers = getattr(response, "headers", None)
+        location = headers.get("Location") if headers is not None else None
+        _close_response(response)
+        if not isinstance(location, str) or not location:
+            raise DownloadError(f"Redirect without Location header while downloading {label}")
+        current_url = urljoin(current_url, location)
+        validate_https_public_url(current_url, context_label=label, is_redirect=True)
+    raise DownloadError(f"Too many redirects while downloading {label}")
+
+
 def get_with_retries(
     url: str,
     *,
@@ -402,80 +456,36 @@ def get_with_retries(
         else f"Timed out while fetching {display_initial_url}"
     )
     deadline = time.monotonic() + max_total_seconds if max_total_seconds > 0 else None
+    stream = bool(allow_redirects or max_bytes is not None or deadline is not None)
 
     try:
         for delay in delays:
             _remaining_or_timeout(deadline, timeout_msg)
             effective_delay = delay
             try:
-                current_url = url
-                initial_netloc = urlparse(url).netloc.lower()
-                for _hop in range((_MAX_REDIRECTS if allow_redirects else 0) + 1):
-                    remaining = _remaining_or_timeout(deadline, timeout_msg)
-                    req_timeout = (
-                        min(timeout, max(_MIN_REQUEST_TIMEOUT_S, remaining))
-                        if remaining is not None
-                        else timeout
-                    )
-                    get_kwargs: dict[str, Any] = {
-                        "timeout": req_timeout,
-                        "allow_redirects": False,
-                        "stream": bool(
-                            allow_redirects or max_bytes is not None or deadline is not None
-                        ),
-                    }
-                    if urlparse(current_url).netloc.lower() != initial_netloc:
-                        drop_headers: dict[str, str | None] = {
-                            "Authorization": None,
-                            "Proxy-Authorization": None,
-                            "Cookie": None,
-                        }
-                        session_headers = getattr(active, "headers", None)
-                        if isinstance(session_headers, Mapping):
-                            for header_name in session_headers:
-                                if str(header_name).lower() not in _REDIRECT_HEADER_ALLOWLIST:
-                                    drop_headers[str(header_name)] = None
-                        get_kwargs["headers"] = drop_headers
-                        get_kwargs["auth"] = _NO_AUTH
-                    response = active.get(current_url, **get_kwargs)
-                    if allow_redirects and response.status_code in _REDIRECT_STATUS_CODES:
-                        headers = getattr(response, "headers", None)
-                        location = headers.get("Location") if headers is not None else None
-                        _close_response(response)
-                        if not isinstance(location, str) or not location:
-                            raise DownloadError(
-                                f"Redirect without Location header while downloading {label}"
-                            )
-                        current_url = urljoin(current_url, location)
-                        validate_https_public_url(
-                            current_url, context_label=label, is_redirect=True
-                        )
-                        continue
-                    break
-                else:
-                    raise DownloadError(f"Too many redirects while downloading {label}")
-
+                response, current_url = _fetch_following_redirects(
+                    active, url, timeout, deadline, timeout_msg, allow_redirects, stream, label
+                )
                 last_error = None
                 if response.status_code not in retry_codes:
                     if max_bytes is not None or (
-                        get_kwargs["stream"] and isinstance(response, requests.Response)
+                        stream and isinstance(response, requests.Response)
                     ):
                         _enforce_max_bytes(response, current_url, max_bytes, deadline=deadline)
                     return response
 
                 last_status = int(response.status_code)
-                if delay is not None:
-                    headers = getattr(response, "headers", None)
-                    retry_after_raw = headers.get("Retry-After") if headers is not None else None
-                    if isinstance(retry_after_raw, str):
-                        retry_after_s = _parse_retry_after_seconds(retry_after_raw)
-                        if retry_after_s is not None:
-                            effective_delay = max(delay, min(retry_after_s, _RETRY_AFTER_CAP_S))
+                headers = getattr(response, "headers", None)
+                retry_after = _parse_retry_after_seconds(
+                    headers.get("Retry-After") if headers is not None else None
+                )
                 _close_response(response)
                 if delay is None:
                     raise DownloadError(
                         f"Failed to GET {display_initial_url}: HTTP {last_status} after retries"
                     )
+                if retry_after is not None:
+                    effective_delay = max(delay, min(retry_after, _RETRY_AFTER_CAP_S))
             except requests.RequestException as exc:
                 last_error = exc
                 if delay is None:

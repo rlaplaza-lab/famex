@@ -6,6 +6,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from functools import cached_property
+from operator import attrgetter
 from typing import Any
 
 from ase.data import atomic_numbers
@@ -190,6 +191,114 @@ def _normalize_extended_stereo_tags(smiles: str) -> str:
     return _BRACKET_ATOM_RE.sub(_rewrite_bracket, smiles)
 
 
+def _parse_chiral_centers(
+    mol: Any,
+    raw_ids: list[int],
+    id_map: dict[int, int],
+    elements: list[str],
+    implicit_h: list[int],
+    *,
+    add_h: bool,
+    text: str,
+) -> list[ChiralCenter]:
+    chiral: list[ChiralCenter] = []
+    for old in raw_ids:
+        raw_chiral = mol.nodes[old].get("rs_isomer")
+        if raw_chiral is None or raw_chiral == ():
+            continue
+        center = id_map[old]
+        neighs = _chiral_neighbors(raw_chiral)
+        if neighs is None:
+            raise ValueError(
+                f"Unsupported or unparseable chiral stereochemistry {raw_chiral!r} on atom "
+                f"{center} ({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
+            )
+        # Upstream pysmiles unconditionally runs ``neighbours.insert(1, node)`` for
+        # bracket hydrogens, even when the chiral atom has no preceding SMILES neighbor
+        # (OpenSMILES puts that hydrogen at index 0), inverting @ <-> @@.
+        nb1 = mol.nodes.get(neighs[1])
+        is_bracket_h = neighs[1] == old or (
+            add_h and nb1 is not None and nb1.get("element") == "H" and "_atom_str" not in nb1
+        )
+        if is_bracket_h and "_atom_str" in mol.nodes[old] and all(int(nb) > old for nb in mol[old]):
+            neighs = (neighs[1], neighs[0], neighs[2], neighs[3])
+        try:
+            mapped = (id_map[neighs[0]], id_map[neighs[1]], id_map[neighs[2]], id_map[neighs[3]])
+        except KeyError as exc:
+            raise ValueError(
+                f"Unmapped chiral neighbor {exc} on atom {center} ({elements[center]}) in "
+                f"SMILES {text!r}; try embedder='rdkit'"
+            ) from exc
+        allow_implicit_h_center = not add_h and implicit_h[center] == 1
+        if len(set(mapped)) != 4 or (center in mapped and not allow_implicit_h_center):
+            raise ValueError(
+                f"Unsupported non-tetrahedral chiral specification on atom {center} "
+                f"({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
+            )
+        chiral.append(ChiralCenter(center=center, neighbors=mapped))
+    return sorted(chiral, key=attrgetter("center"))
+
+
+def _parse_ez_bonds(
+    mol: Any,
+    raw_ids: list[int],
+    id_map: dict[int, int],
+    bond_orders: dict[tuple[int, int], float],
+    *,
+    text: str,
+) -> list[EZBond]:
+    ez: list[EZBond] = []
+    seen_ez: dict[tuple[int, int, int, int], str] = {}
+    records = (
+        record
+        for old in raw_ids
+        if (raw := mol.nodes[old].get("ez_isomer"))
+        for record in ([raw] if isinstance(raw, tuple) else raw)
+    )
+    for record in records:
+        if not isinstance(record, tuple) or len(record) < 5:
+            raise ValueError(
+                f"Unparseable E/Z stereochemistry record {record!r} in SMILES {text!r}; "
+                "try embedder='rdkit'"
+            )
+        kind = str(record[4])
+        if kind not in {"cis", "trans"}:
+            raise ValueError(
+                f"Unsupported E/Z stereochemistry kind {kind!r} in SMILES {text!r}; "
+                "try embedder='rdkit'"
+            )
+        try:
+            lig_a, anchor_a, anchor_b, lig_b = (id_map[int(record[idx])] for idx in range(4))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Unparseable E/Z stereochemistry indices {record!r} in SMILES {text!r}; "
+                "try embedder='rdkit'"
+            ) from exc
+        if len({lig_a, anchor_a, anchor_b, lig_b}) != 4:
+            raise ValueError(
+                f"Degenerate E/Z stereochemistry quartet {record!r} in SMILES {text!r}; "
+                "try embedder='rdkit'"
+            )
+        for u_idx, v_idx in ((lig_a, anchor_a), (anchor_a, anchor_b), (anchor_b, lig_b)):
+            if bond_key(u_idx, v_idx) not in bond_orders:
+                raise ValueError(
+                    f"E/Z stereochemistry references missing bond ({u_idx}, {v_idx}) in "
+                    f"SMILES {text!r}; try embedder='rdkit'"
+                )
+        quartet = (lig_a, anchor_a, anchor_b, lig_b)
+        existing = seen_ez.get(quartet) or seen_ez.get((lig_b, anchor_b, anchor_a, lig_a))
+        if existing is not None:
+            if existing != kind:
+                raise ValueError(
+                    f"Contradictory E/Z stereochemistry ({existing!r} vs {kind!r}) on "
+                    f"quartet {quartet} in SMILES {text!r}"
+                )
+            continue
+        seen_ez[quartet] = kind
+        ez.append(EZBond(lig_a, anchor_a, anchor_b, lig_b, kind))
+    return sorted(ez, key=attrgetter("ligand_a", "anchor_a", "anchor_b", "ligand_b", "kind"))
+
+
 def parse_smiles(
     smiles: str,
     *,
@@ -279,118 +388,10 @@ def parse_smiles(
             continue
         bond_orders[bond_key(i, j)] = order
 
-    chiral: list[ChiralCenter] = []
-    for old in raw_ids:
-        raw_chiral = mol.nodes[old].get("rs_isomer")
-        if raw_chiral is None or raw_chiral == ():
-            continue
-        center = id_map[old]
-        neighs = _chiral_neighbors(raw_chiral)
-        if neighs is None:
-            raise ValueError(
-                f"Unsupported or unparseable chiral stereochemistry {raw_chiral!r} on atom "
-                f"{center} ({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
-            )
-        # Upstream pysmiles unconditionally runs ``neighbours.insert(1, node)`` for
-        # bracket hydrogens, even when the chiral atom has no preceding SMILES neighbor
-        # (OpenSMILES puts that hydrogen at index 0), inverting @ <-> @@.
-        if (
-            "_atom_str" in mol.nodes[old]
-            and all(int(nb) > old for nb in mol[old])
-            and (
-                neighs[1] == old
-                or (
-                    add_h
-                    and neighs[1] in mol.nodes
-                    and mol.nodes[neighs[1]].get("element") == "H"
-                    and "_atom_str" not in mol.nodes[neighs[1]]
-                )
-            )
-        ):
-            neighs = (neighs[1], neighs[0], neighs[2], neighs[3])
-        try:
-            mapped = tuple(id_map[n] for n in neighs)
-        except KeyError as exc:
-            raise ValueError(
-                f"Unmapped chiral neighbor {exc} on atom {center} ({elements[center]}) in "
-                f"SMILES {text!r}; try embedder='rdkit'"
-            ) from exc
-        allow_implicit_h_center = not add_h and implicit_h[center] == 1
-        if len(set(mapped)) != 4 or (center in mapped and not allow_implicit_h_center):
-            raise ValueError(
-                f"Unsupported non-tetrahedral chiral specification on atom {center} "
-                f"({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
-            )
-        chiral.append(
-            ChiralCenter(center=center, neighbors=(mapped[0], mapped[1], mapped[2], mapped[3]))
-        )
-    chiral.sort(key=lambda spec: spec.center)
-
-    ez: list[EZBond] = []
-    seen_ez: dict[tuple[int, int, int, int], str] = {}
-    for old in raw_ids:
-        raw = mol.nodes[old].get("ez_isomer")
-        if raw is None or raw in ([], ()):
-            continue
-        records = [raw] if isinstance(raw, tuple) else list(raw)
-        for record in records:
-            if not isinstance(record, tuple) or len(record) < 5:
-                raise ValueError(
-                    f"Unparseable E/Z stereochemistry record {record!r} in SMILES {text!r}; "
-                    "try embedder='rdkit'"
-                )
-            kind = str(record[4])
-            if kind not in {"cis", "trans"}:
-                raise ValueError(
-                    f"Unsupported E/Z stereochemistry kind {kind!r} in SMILES {text!r}; "
-                    "try embedder='rdkit'"
-                )
-            try:
-                lig_a = id_map[int(record[0])]
-                anchor_a = id_map[int(record[1])]
-                anchor_b = id_map[int(record[2])]
-                lig_b = id_map[int(record[3])]
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Unparseable E/Z stereochemistry indices {record!r} in SMILES {text!r}; "
-                    "try embedder='rdkit'"
-                ) from exc
-            if len({lig_a, anchor_a, anchor_b, lig_b}) != 4:
-                raise ValueError(
-                    f"Degenerate E/Z stereochemistry quartet {record!r} in SMILES {text!r}; "
-                    "try embedder='rdkit'"
-                )
-            for u_idx, v_idx in ((lig_a, anchor_a), (anchor_a, anchor_b), (anchor_b, lig_b)):
-                if bond_key(u_idx, v_idx) not in bond_orders:
-                    raise ValueError(
-                        f"E/Z stereochemistry references missing bond ({u_idx}, {v_idx}) in "
-                        f"SMILES {text!r}; try embedder='rdkit'"
-                    )
-            quartet = (lig_a, anchor_a, anchor_b, lig_b)
-            reverse_quartet = (lig_b, anchor_b, anchor_a, lig_a)
-            existing = seen_ez.get(quartet) or seen_ez.get(reverse_quartet)
-            if existing is not None:
-                if existing != kind:
-                    raise ValueError(
-                        f"Contradictory E/Z stereochemistry ({existing!r} vs {kind!r}) on "
-                        f"quartet {quartet} in SMILES {text!r}"
-                    )
-                continue
-            seen_ez[quartet] = kind
-            ez.append(
-                EZBond(
-                    ligand_a=lig_a,
-                    anchor_a=anchor_a,
-                    anchor_b=anchor_b,
-                    ligand_b=lig_b,
-                    kind=kind,
-                )
-            )
-    ez.sort(
-        key=lambda spec: (spec.ligand_a, spec.anchor_a, spec.anchor_b, spec.ligand_b, spec.kind)
+    chiral = _parse_chiral_centers(
+        mol, raw_ids, id_map, elements, implicit_h, add_h=add_h, text=text
     )
-
-    total_charge = int(sum(charges))
+    ez = _parse_ez_bonds(mol, raw_ids, id_map, bond_orders, text=text)
     return MolGraph(
         elements=elements,
         numbers=numbers,
@@ -399,7 +400,7 @@ def parse_smiles(
         bond_orders=bond_orders,
         chiral=chiral,
         ez=ez,
-        total_charge=total_charge,
+        total_charge=int(sum(charges)),
         implicit_h=implicit_h,
         atom_maps=atom_maps,
         isotopes=isotopes,

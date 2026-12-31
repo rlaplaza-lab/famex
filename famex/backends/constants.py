@@ -14,6 +14,14 @@ STANDARD_TEMPERATURE_K: float = 298.15
 EmbedderName = Literal["pysmiles", "rdkit", "mlip"]
 EMBEDDERS: tuple[EmbedderName, ...] = ("pysmiles", "rdkit", "mlip")
 DEFAULT_EMBEDDER: EmbedderName = "pysmiles"
+CALCULATOR_OPTION_KEYS: tuple[str, ...] = (
+    "backend",
+    "model_name",
+    "model_path",
+    "device",
+    "task_name",
+    "dftd3_functional",
+)
 
 BACKEND_GENERIC = "generic"
 BACKEND_MOCK = "mock"

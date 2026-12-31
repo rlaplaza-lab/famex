@@ -456,18 +456,18 @@ class BasePotential(Calculator):
                 prop in {"energy", "forces"}
                 and isinstance(getattr(backend, "results", None), dict)
                 and callable(getattr(backend, "calculation_required", None))
+                and (
+                    co_computed := [
+                        k
+                        for k in ("energy", "forces")
+                        if k != prop
+                        and k in self.implemented_properties
+                        and backend.results.get(k) is not None
+                        and not backend.calculation_required(eval_atoms, [k])
+                    ]
+                )
             ):
-                if co_computed := [
-                    k
-                    for k in ("energy", "forces")
-                    if k != prop
-                    and k in self.implemented_properties
-                    and backend.results.get(k) is not None
-                    and not backend.calculation_required(eval_atoms, [k])
-                ]:
-                    self._record_requested_results(
-                        target, backend.results, co_computed, charge_mult=cm
-                    )
+                self._record_requested_results(target, backend.results, co_computed, charge_mult=cm)
         else:
             used_fallback = True
             self.calculate(target, properties=[prop], system_changes=all_changes)

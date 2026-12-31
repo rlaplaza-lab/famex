@@ -12,6 +12,7 @@ from click.core import ParameterSource
 from famex.backends.constants import ALL_BACKENDS as KNOWN_BACKENDS
 from famex.backends.constants import (
     BACKEND_UMA,
+    CALCULATOR_OPTION_KEYS,
     DEFAULT_CHARGE,
     DEFAULT_EMBEDDER,
     DEFAULT_MULTIPLICITY,
@@ -71,12 +72,7 @@ _PRODUCT_REQUIRED_STRATEGIES: frozenset[str] = frozenset(
 )
 _PATH_MULTI_STRUCTURE_STRATEGIES: frozenset[str] = frozenset({"interpolate", "neb", "cineb"})
 _EXPLORER_OPT_KEYS: tuple[str, ...] = (
-    "backend",
-    "model_name",
-    "model_path",
-    "device",
-    "task_name",
-    "dftd3_functional",
+    *CALCULATOR_OPTION_KEYS,
     "default_charge",
     "default_spin",
     "local_optimizer",

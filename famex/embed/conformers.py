@@ -6,6 +6,8 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import starmap
+from operator import itemgetter
 from typing import Any, Literal
 
 import numpy as np
@@ -195,29 +197,27 @@ def identify_rotatable_bonds(
         return []
     adj = [tuple(sorted(nbs)) for nbs in adjacency_lists(n_atoms, bonds)]
     rotatable: list[RotatableBond] = []
-    for raw_i, raw_j in sorted({bond_key(i, j) for i, j in bonds}):
-        if bond_orders is not None and float(bond_orders.get(bond_key(raw_i, raw_j), 1.0)) > 1.25:
+    for raw_i, raw_j in sorted(set(starmap(bond_key, bonds))):
+        if bond_orders is not None and float(bond_orders.get((raw_i, raw_j), 1.0)) > 1.25:
             continue
-        if len(adj[raw_i]) <= 1 or len(adj[raw_j]) <= 1:
-            continue
-        side_j, is_bridge = split_bond_side(adj, raw_j, raw_i)
         if (
-            not is_bridge
+            min(len(adj[raw_i]), len(adj[raw_j])) <= 1
             or _is_symmetric_terminal_group(raw_i, raw_j, symbols, adj)
             or _is_symmetric_terminal_group(raw_j, raw_i, symbols, adj)
         ):
             continue
-
-        heavy_i = [nb for nb in adj[raw_i] if nb != raw_j and symbols[nb] != "H"]
-        heavy_j = [nb for nb in adj[raw_j] if nb != raw_i and symbols[nb] != "H"]
-        if not heavy_i or not heavy_j:
-            ends = (
-                (raw_i, raw_j)
-                if (not heavy_i and not heavy_j)
-                else (raw_i if not heavy_i else raw_j,)
-            )
-            if not (include_polar_h and any(symbols[end] in _POLAR_H_PARENTS for end in ends)):
-                continue
+        side_j, is_bridge = split_bond_side(adj, raw_j, raw_i)
+        if not is_bridge:
+            continue
+        h_only_ends = [
+            e
+            for e, o in ((raw_i, raw_j), (raw_j, raw_i))
+            if not any(nb != o and symbols[nb] != "H" for nb in adj[e])
+        ]
+        if h_only_ends and not (
+            include_polar_h and any(symbols[e] in _POLAR_H_PARENTS for e in h_only_ends)
+        ):
+            continue
 
         side_i, _ = split_bond_side(adj, raw_i, raw_j)
         a_idx, b_idx, branch = (
@@ -407,10 +407,10 @@ def _deduplicate_candidates(
     if not candidates:
         return [], 0, 0
     return greedy_rmsd_dedup(
-        sorted(candidates, key=lambda item: item[0]),
+        sorted(candidates, key=itemgetter(0)),
         lambda a, b: symmetry_aware_rmsd(a[1], b[1], heavy_indices, automorphisms),
         rmsd_tol,
-        energy_fn=lambda item: item[0],
+        energy_fn=itemgetter(0),
         energy_tol=energy_tol,
         energy_window=energy_window,
     )
@@ -542,7 +542,7 @@ def _relax_and_filter_batch(
             continue
         accepted.append((e_val, centered))
         accepted_conv.append((e_val, conv_flag))
-    best_converged = min(accepted_conv, key=lambda item: item[0])[1] if accepted_conv else False
+    best_converged = min(accepted_conv, key=itemgetter(0))[1] if accepted_conv else False
     return accepted, n_rej_topo, n_rej_stereo, n_failed_opt, n_opt_steps, best_converged
 
 
@@ -590,12 +590,9 @@ def _prepare_base_inputs(
     """Parse SMILES or wrap 3D ``Atoms`` into template, base coords, bonds, and optional graph."""
     eff_spin = spin if spin is not None else cfg.spin
 
-    def _seed_spin(mol: MolGraph, cand_spin: int | None) -> int | None:
-        return (
-            cand_spin
-            if (cand_spin is not None and cand_spin >= 1 and len(mol.connected_components()) == 1)
-            else None
-        )
+    def _seed_spin(mol_graph: MolGraph, cand_spin: int | None) -> int | None:
+        ok = (cand_spin or 0) >= 1 and len(mol_graph.connected_components()) == 1
+        return cand_spin if ok else None
 
     if isinstance(structure_or_smiles, str):
         smiles = structure_or_smiles.strip()
@@ -861,7 +858,7 @@ def generate_conformers(
         )
         eff_cfg = replace(cfg, preserve_topology=False, preserve_stereo=False)
         coarse_ok = [(e, pos) for e, pos, _conv in coarse_rejected]
-        best_converged = min(coarse_rejected, key=lambda item: item[0])[2]
+        best_converged = min(coarse_rejected, key=itemgetter(0))[2]
 
     survivors, n_pruned, n_window = _deduplicate_candidates(
         coarse_ok,

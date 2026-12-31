@@ -51,7 +51,10 @@ _LBFGS_GTOL = 1e-4
 _ENERGY_IMPROVE_TOL = 1e-6
 
 
-def _unpack_cols(rows: Sequence[Sequence[Any]], dtypes: Sequence[Any]) -> tuple[np.ndarray, ...]:
+_EZ_SIGN: dict[str, float] = {"cis": -1.0, "trans": 1.0}
+
+
+def unpack_cols(rows: Sequence[Sequence[Any]], dtypes: Sequence[Any]) -> tuple[np.ndarray, ...]:
     if not rows:
         return tuple(np.empty(0, dtype=dt) for dt in dtypes)
     arr = np.asarray(rows, dtype=float).T
@@ -202,6 +205,8 @@ def torsion_energy(
     tor_v2: np.ndarray,
     tor_v1: np.ndarray,
     tor_v1_sign: np.ndarray,
+    *,
+    v1_scale: float = 1.0,
 ) -> float:
     """Vectorized 2-fold planar pi barrier + 1-fold E/Z restraint with Blondel-Karplus gradients."""
     if tor_i.size == 0:
@@ -227,7 +232,9 @@ def torsion_energy(
     n1_v, n2_v = n1[valid], n2[valid]
     n1_sq_v, n2_sq_v, b1_sq_v = n1_sq[valid], n2_sq[valid], b1_sq[valid]
     b1_norm_v = np.sqrt(b1_sq_v)
-    v2_v, v1_v, s1_v = tor_v2[valid], tor_v1[valid], tor_v1_sign[valid]
+    v2_v = tor_v2[valid]
+    v1_v = tor_v1[valid] if v1_scale == 1.0 else v1_scale * tor_v1[valid]
+    s1_v = tor_v1_sign[valid]
 
     n1_hat = n1_v / np.sqrt(n1_sq_v)[:, None]
     n2_hat = n2_v / np.sqrt(n2_sq_v)[:, None]
@@ -315,6 +322,31 @@ def chiral_volume_energy(
     return 0.5 * k_chiral * float(np.sum(diff_v * diff_v))
 
 
+def _build_torsion_rows(
+    graph: MolGraph,
+    params: Sequence[AtomParams],
+) -> list[tuple[int, int, int, int, float, float, float]]:
+    neigh = graph.neighbor_lists
+    stereo = expand_ez_lookup(graph.ez, neigh)
+    rows: list[tuple[int, int, int, int, float, float, float]] = []
+    for j, k, order in graph.bonds:
+        quartets = torsion_quartets(neigh, j, k)
+        if not quartets:
+            continue
+        base_v2 = (
+            (_PLANAR_V2_DOUBLE if order >= DOUBLE_ORDER_THRESHOLD else _PLANAR_V2_AROMATIC)
+            / len(quartets)
+            if is_planar_pi_bond(order, params[j].theta, params[k].theta)
+            else 0.0
+        )
+        for a, b in quartets:
+            sign = _EZ_SIGN.get(stereo.get((a, j, k, b), ""), 0.0)
+            v1 = _EZ_V1_BARRIER if sign != 0.0 else 0.0
+            if base_v2 > 0.0 or v1 > 0.0:
+                rows.append((a, j, k, b, base_v2, v1, sign))
+    return rows
+
+
 class UFFModel:
     """Cached vectorized bond, angle, torsion, improper, and nonbonded terms for one graph."""
 
@@ -332,7 +364,7 @@ class UFFModel:
             (i, j, (r0 := ideal[bond_key(i, j)]), bond_force_constant(params[i], params[j], r0))
             for i, j, _o in graph.bonds
         ]
-        self.bond_i, self.bond_j, self.bond_r0, self.bond_k = _unpack_cols(
+        self.bond_i, self.bond_j, self.bond_r0, self.bond_k = unpack_cols(
             bond_rows, (np.intp, np.intp, float, float)
         )
 
@@ -354,28 +386,9 @@ class UFFModel:
             for i, j, k in graph.angle_indices()
         ]
         self.ang_i, self.ang_j, self.ang_k, self.ang_theta0, self.ang_kang, self.ang_cn = (
-            _unpack_cols(ang_rows, (np.intp, np.intp, np.intp, float, float, int))
+            unpack_cols(ang_rows, (np.intp, np.intp, np.intp, float, float, int))
         )
 
-        neigh = graph.neighbor_lists
-        stereo = expand_ez_lookup(graph.ez, neigh)
-        tor_rows: list[tuple[int, int, int, int, float, float, float]] = []
-        for j, k, order in graph.bonds:
-            quartets = torsion_quartets(neigh, j, k)
-            if not quartets:
-                continue
-            base_v2 = (
-                (_PLANAR_V2_DOUBLE if order >= DOUBLE_ORDER_THRESHOLD else _PLANAR_V2_AROMATIC)
-                / len(quartets)
-                if is_planar_pi_bond(order, params[j].theta, params[k].theta)
-                else 0.0
-            )
-            for a, b in quartets:
-                label = stereo.get((a, j, k, b))
-                v1 = _EZ_V1_BARRIER if label in {"cis", "trans"} else 0.0
-                if base_v2 > 0.0 or v1 > 0.0:
-                    sign = -1.0 if label == "cis" else (1.0 if label == "trans" else 0.0)
-                    tor_rows.append((a, j, k, b, base_v2, v1, sign))
         (
             self.tor_i,
             self.tor_j,
@@ -384,17 +397,20 @@ class UFFModel:
             self.tor_v2,
             self.tor_v1,
             self.tor_v1_sign,
-        ) = _unpack_cols(tor_rows, (np.intp, np.intp, np.intp, np.intp, float, float, float))
+        ) = unpack_cols(
+            _build_torsion_rows(graph, params),
+            (np.intp, np.intp, np.intp, np.intp, float, float, float),
+        )
 
         imp_rows = [
             (center, nbs[0], nbs[1], nbs[2])
-            for center, nbs in enumerate(neigh)
+            for center, nbs in enumerate(graph.neighbor_lists)
             if len(nbs) == 3
             and params[center].cn == 3
             and _IMPROPER_THETA_RANGE[0] <= params[center].theta <= _IMPROPER_THETA_RANGE[1]
             and graph.elements[center] not in PYRAMIDAL_ELEMENTS
         ]
-        self.imp_c, self.imp_a, self.imp_b, self.imp_d = _unpack_cols(
+        self.imp_c, self.imp_a, self.imp_b, self.imp_d = unpack_cols(
             imp_rows, (np.intp, np.intp, np.intp, np.intp)
         )
 

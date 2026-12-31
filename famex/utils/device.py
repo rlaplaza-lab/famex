@@ -199,13 +199,12 @@ def release_cuda_cache(*, run_gc: bool = True) -> None:
     """Best-effort GC + PyTorch CUDA cache release without importing torch eagerly."""
     if run_gc:
         gc.collect()
-    cuda = getattr(sys.modules.get("torch"), "cuda", None)
-    if cuda is None:
+    if (cuda := getattr(sys.modules.get("torch"), "cuda", None)) is None:
         return
     with contextlib.suppress(RuntimeError, AttributeError):
-        if callable(getattr(cuda, "is_available", None)) and cuda.is_available():
-            if callable(empty_cache := getattr(cuda, "empty_cache", None)):
-                empty_cache()
+        avail = getattr(cuda, "is_available", None)
+        if callable(avail) and avail() and callable(fn := getattr(cuda, "empty_cache", None)):
+            fn()
 
 
 def free_cuda_memory_bytes(device: Any) -> int | None:

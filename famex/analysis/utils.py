@@ -254,6 +254,36 @@ def assemble_hessian_with_soft_constraints(
     return symmetrize_hessian(combined)
 
 
+def _check_hessian_conditioning(
+    arr_f64: NDArray[np.float64],
+    results: dict[str, bool | float | tuple[int, ...]],
+    max_condition_number: float,
+    warn: Callable[..., None],
+    positions: np.ndarray | None,
+    masses: np.ndarray | None,
+    null_basis: np.ndarray | None,
+) -> None:
+    cond_val, vibrational, n_null = condition_number_and_vibrational_eigenvalues(
+        arr_f64, positions=positions, masses=masses, null_basis=null_basis
+    )
+    n_nonzero = int(np.count_nonzero(vibrational)) if len(vibrational) else 0
+    results["condition_number"] = cond_val
+    if arr_f64.shape[0] > n_null and n_nonzero == 0:
+        results["is_well_conditioned"] = results["is_valid"] = False
+        warn(
+            "Hessian has no non-zero vibrational eigenvalues (all zero). "
+            "This indicates a flat or degenerate PES."
+        )
+    elif n_nonzero > 0 and cond_val > max_condition_number:
+        results["is_well_conditioned"] = results["is_valid"] = False
+        warn(
+            "Hessian is ill-conditioned. Condition number: %.2e. Maximum acceptable: %.2e. "
+            "This may lead to numerical instability in frequency calculations.",
+            cond_val,
+            max_condition_number,
+        )
+
+
 def validate_hessian(
     hessian: np.ndarray,
     tolerance_symmetry: float = HESSIAN_ASYMMETRY_WARN_THRESHOLD,
@@ -315,29 +345,23 @@ def validate_hessian(
             "Hessian must be a 2D square matrix: got shape %s. Expected (3N, 3N).",
             hessian_arr.shape,
         )
-        results["is_valid"] = False
-        results["is_symmetric"] = False
+        results["is_valid"] = results["is_symmetric"] = False
         return results
     if hessian_arr.size == 0:
         _warn("Hessian is empty: shape %s.", hessian_arr.shape)
-        results["is_valid"] = False
-        results["is_symmetric"] = False
+        results["is_valid"] = results["is_symmetric"] = False
         return results
 
     arr_f64 = np.asarray(hessian_arr, dtype=np.float64)
-    has_nan = bool(np.any(np.isnan(arr_f64)))
-    has_inf = bool(np.any(np.isinf(arr_f64)))
-    results["has_nan"] = has_nan
-    results["has_inf"] = has_inf
-
+    has_nan, has_inf = bool(np.any(np.isnan(arr_f64))), bool(np.any(np.isinf(arr_f64)))
+    results["has_nan"], results["has_inf"] = has_nan, has_inf
     if has_nan:
         _warn("Hessian contains NaN values. This indicates a calculation error.")
     if has_inf:
         _warn("Hessian contains infinite values. This indicates a calculation error.")
 
     if has_nan or has_inf:
-        results["is_valid"] = False
-        results["is_symmetric"] = False
+        results["is_valid"] = results["is_symmetric"] = False
         results["condition_number"] = float("inf")
         results["max_asymmetry"] = float("nan")
     else:
@@ -345,9 +369,8 @@ def validate_hessian(
         if pre_symmetrization_asymmetry is not None:
             pre_asym = float(pre_symmetrization_asymmetry)
             max_asymmetry = max(max_asymmetry, pre_asym) if np.isfinite(pre_asym) else pre_asym
-        results["max_asymmetry"] = max_asymmetry
         is_symmetric = bool(np.isfinite(max_asymmetry) and max_asymmetry <= tolerance_symmetry)
-        results["is_symmetric"] = is_symmetric
+        results["max_asymmetry"], results["is_symmetric"] = max_asymmetry, is_symmetric
         if not is_symmetric:
             results["is_valid"] = False
             _warn(
@@ -356,33 +379,11 @@ def validate_hessian(
                 max_asymmetry,
                 tolerance_symmetry,
             )
-
+        results["is_well_conditioned"] = True
         if check_conditioning:
-            cond_val, vibrational, n_null = condition_number_and_vibrational_eigenvalues(
-                arr_f64, positions=positions, masses=masses, null_basis=null_basis
+            _check_hessian_conditioning(
+                arr_f64, results, max_condition_number, _warn, positions, masses, null_basis
             )
-            n_nonzero = int(np.count_nonzero(vibrational)) if len(vibrational) else 0
-            results["condition_number"] = cond_val
-            if arr_f64.shape[0] > n_null and n_nonzero == 0:
-                results["is_well_conditioned"] = False
-                results["is_valid"] = False
-                _warn(
-                    "Hessian has no non-zero vibrational eigenvalues (all zero). "
-                    "This indicates a flat or degenerate PES."
-                )
-            elif n_nonzero > 0 and cond_val > max_condition_number:
-                results["is_well_conditioned"] = False
-                results["is_valid"] = False
-                _warn(
-                    "Hessian is ill-conditioned. Condition number: %.2e. Maximum acceptable: %.2e. "
-                    "This may lead to numerical instability in frequency calculations.",
-                    cond_val,
-                    max_condition_number,
-                )
-            else:
-                results["is_well_conditioned"] = True
-        else:
-            results["is_well_conditioned"] = True
 
     if estimated_noise is not None and estimated_noise > HIGH_NOISE_THRESHOLD:
         _warn(

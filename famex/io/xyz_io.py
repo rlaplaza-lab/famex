@@ -371,18 +371,16 @@ def _select_raw_xyz_comments(
 ) -> list[str | None]:
     """Read and slice raw XYZ comments matching ``comment_selector`` and ``expected_count``."""
     last_only = comment_selector == -1
-    if isinstance(comment_selector, int) and comment_selector >= 0:
-        max_frames: int | None = comment_selector + 1
-    elif (
-        isinstance(comment_selector, slice)
-        and (comment_selector.step is None or comment_selector.step > 0)
-        and (comment_selector.start is None or comment_selector.start >= 0)
-        and comment_selector.stop is not None
-        and comment_selector.stop >= 0
-    ):
-        max_frames = comment_selector.stop
+    max_frames: int | None = None
+    if isinstance(comment_selector, int):
+        if comment_selector >= 0:
+            max_frames = comment_selector + 1
     else:
-        max_frames = None
+        step = 1 if comment_selector.step is None else comment_selector.step
+        start = 0 if comment_selector.start is None else comment_selector.start
+        stop = comment_selector.stop
+        if step > 0 and start >= 0 and stop is not None and stop >= 0:
+            max_frames = stop
     raw_comments = _extract_raw_xyz_comments(filename, max_frames=max_frames, last_only=last_only)
     if not raw_comments:
         return [None] * expected_count
@@ -404,6 +402,10 @@ def _select_raw_xyz_comments(
 
 def _sanitize_info_value(value: Any) -> Any:
     """Sanitize ``atoms.info`` values for safe single-line extxyz serialization."""
+    if isinstance(value, np.ndarray):
+        if np.issubdtype(value.dtype, np.number) and not np.all(np.isfinite(value)):
+            return None
+        value = value.tolist()
     if value is None:
         return None
     if isinstance(value, (bool, np.bool_)):
@@ -413,14 +415,6 @@ def _sanitize_info_value(value: Any) -> Any:
     if isinstance(value, (float, np.floating)):
         val = float(value)
         return val if math.isfinite(val) else None
-    if isinstance(value, str):
-        return CTRL_CHARS_RE.sub(" ", value).strip()
-    if isinstance(value, Path):
-        return CTRL_CHARS_RE.sub(" ", str(value)).strip()
-    if isinstance(value, np.ndarray):
-        if np.issubdtype(value.dtype, np.number) and not np.all(np.isfinite(value)):
-            return None
-        return _sanitize_info_value(value.tolist())
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
@@ -551,20 +545,18 @@ def _hydrate_geometry_from_frame(
     spc_forces: np.ndarray | None = None
     if isinstance(atoms.calc, SinglePointCalculator):
         spc_energy = optional_finite_float(atoms.calc.results.get("energy"))
-        raw_forces = atoms.calc.results.get("forces")
-        if raw_forces is not None:
+        if (raw_forces := atoms.calc.results.get("forces")) is not None:
             f_arr = np.asarray(raw_forces, dtype=float)
             if f_arr.shape == (len(atoms), 3) and np.all(np.isfinite(f_arr)):
                 spc_forces = f_arr.copy()
         atoms.calc = None
 
-    if not is_extxyz:
-        for k in [k for k, v in orig_info.items() if v is True]:
+    flag_keys = (
+        ("charge", *_SPIN_ALIAS_KEYS, "energy", "comment") if is_extxyz else tuple(orig_info)
+    )
+    for k in flag_keys:
+        if orig_info.get(k) is True:
             del orig_info[k]
-    else:
-        for meta_key in ("charge", *_SPIN_ALIAS_KEYS, "energy", "comment"):
-            if orig_info.get(meta_key) is True:
-                del orig_info[meta_key]
 
     info_charge, info_spin = _sanitize_charge_spin_dict(orig_info, filename, strict=strict)
     has_extxyz_charge = is_extxyz and info_charge is not None
@@ -576,29 +568,28 @@ def _hydrate_geometry_from_frame(
         geom._forces = spc_forces
 
     info_comment = orig_info.get("comment")
-    if isinstance(info_comment, str) and info_comment.strip():
-        comment_source = info_comment
-    elif raw_line is not None and not is_extxyz:
-        comment_source = raw_line
-    else:
-        comment_source = ""
+    comment_source = (
+        info_comment
+        if isinstance(info_comment, str) and info_comment.strip()
+        else (raw_line if raw_line is not None and not is_extxyz else "")
+    )
 
-    if not is_extxyz and raw_line is not None and raw_line.strip():
-        if _extract_free_text_comment(raw_line) and "comment" not in geom.info:
-            geom.info["comment"] = raw_line.strip()
+    if (
+        not is_extxyz
+        and raw_line is not None
+        and "comment" not in geom.info
+        and _extract_free_text_comment(raw_line)
+    ):
+        geom.info["comment"] = raw_line.strip()
 
     metadata = parse_xyz_comment(comment_source)
-    extxyz_energy = (
-        spc_energy
-        if spc_energy is not None
-        else (optional_finite_float(orig_info.get("energy")) if is_extxyz else None)
-    )
     comment_energy = optional_finite_float(metadata.get("energy"))
-    resolved_energy = (
-        extxyz_energy
-        if (is_extxyz and extxyz_energy is not None)
-        else (comment_energy if comment_energy is not None else extxyz_energy)
+    energy_candidates = (
+        (spc_energy, optional_finite_float(orig_info.get("energy")), comment_energy)
+        if is_extxyz
+        else (comment_energy, spc_energy)
     )
+    resolved_energy = next((e for e in energy_candidates if e is not None), None)
     if resolved_energy is not None:
         geom.energy = resolved_energy
         geom.info["energy"] = resolved_energy
@@ -615,12 +606,10 @@ def _hydrate_geometry_from_frame(
         if key in metadata and key not in geom.info:
             geom.info[key] = metadata[key]
 
-    if validate or strict:
-        issues = validate_xyz_structure(geom, strict=strict)
-        if issues:
-            if strict:
-                raise ValueError(f"XYZ validation failed for {filename}: {'; '.join(issues)}")
-            logger.warning("XYZ validation issues in %s: %s", filename, "; ".join(issues))
+    if (validate or strict) and (issues := validate_xyz_structure(geom, strict=strict)):
+        if strict:
+            raise ValueError(f"XYZ validation failed for {filename}: {'; '.join(issues)}")
+        logger.warning("XYZ validation issues in %s: %s", filename, "; ".join(issues))
 
     return geom
 
@@ -684,6 +673,53 @@ def copy_extra_arrays(source: Atoms, target: Atoms, *, order: Sequence[int] | No
             )
 
 
+def _prepare_xyz_write_frame(
+    atom: Atoms, frame_energy: float | None, dropped_constraints: list[str]
+) -> Atoms:
+    """Build one sanitized non-periodic ASE frame and record any omitted constraint types."""
+    require_non_periodic(atom, context="write_xyz_with_metadata")
+    charge, spin, resolved_energy = _resolve_comment_charge_spin_energy(atom, frame_energy)
+    raw_info = _atoms_info(atom)
+    clean_info: dict[str, Any] = {
+        CTRL_CHARS_RE.sub("_", key_str): clean_v
+        for k, v in raw_info.items()
+        if not (key_str := str(k)).startswith(_INTERNAL_INFO_KEY_PREFIX)
+        and (clean_v := _sanitize_info_value(v)) is not None
+    }
+    clean_info["comment"] = _format_xyz_comment_parts(raw_info, charge, spin, resolved_energy)
+    if charge is not None:
+        clean_info["charge"] = int(charge)
+    if spin is not None:
+        clean_info["spin"] = int(spin)
+        clean_info.pop("mult", None)
+        clean_info.pop("multiplicity", None)
+    if resolved_energy is not None:
+        clean_info["energy"] = float(resolved_energy)
+        clean_info.pop("potential_energy", None)
+    else:
+        clean_info.pop("energy", None)
+
+    frame_atoms = Atoms(
+        symbols=atom.get_chemical_symbols(), positions=atom.get_positions(), pbc=False
+    )
+    copy_extra_arrays(atom, frame_atoms)
+    xyz_constraints: list[Any] = []
+    for c in getattr(atom, "constraints", ()):
+        if isinstance(c, (FixAtoms, FixCartesian)):
+            xyz_constraints.append(c.copy())
+        else:
+            dropped_constraints.append(type(c).__name__)
+    if xyz_constraints:
+        frame_atoms.set_constraint(xyz_constraints)
+        # ASE's extxyz writer derives move_mask from FixAtoms/FixCartesian
+        # and raises ValueError if a pre-existing move_mask array is also present.
+        frame_atoms.arrays.pop("move_mask", None)
+    if (cached_forces := _cached_forces_for_write(atom)) is not None:
+        frame_atoms.arrays["forces"] = cached_forces
+    frame_atoms.info = clean_info
+    return frame_atoms
+
+
 def write_xyz_with_metadata(
     atoms: Atoms | Geometry | Sequence[Atoms | Geometry],
     filename: str | Path,
@@ -732,68 +768,17 @@ def write_xyz_with_metadata(
     else:
         per_frame_energies = [raw_energy]
 
-    prepared_atoms: list[Atoms] = []
     dropped_constraint_types: list[str] = []
-    for atom, frame_energy in zip(atoms_list, per_frame_energies, strict=True):
-        charge, spin, resolved_energy = _resolve_comment_charge_spin_energy(atom, frame_energy)
-        raw_info = _atoms_info(atom)
-        comment = _format_xyz_comment_parts(raw_info, charge, spin, resolved_energy)
-        clean_info: dict[str, Any] = {}
-        for k, v in raw_info.items():
-            key_str = str(k)
-            if key_str.startswith(_INTERNAL_INFO_KEY_PREFIX):
-                continue
-            clean_k = CTRL_CHARS_RE.sub("_", key_str)
-            clean_v = _sanitize_info_value(v)
-            if clean_v is not None:
-                clean_info[clean_k] = clean_v
-
-        clean_info["comment"] = comment
-        if charge is not None:
-            clean_info["charge"] = int(charge)
-        if spin is not None:
-            clean_info["spin"] = int(spin)
-            clean_info.pop("mult", None)
-            clean_info.pop("multiplicity", None)
-        if resolved_energy is not None:
-            clean_info["energy"] = float(resolved_energy)
-            clean_info.pop("potential_energy", None)
-        else:
-            clean_info.pop("energy", None)
-
-        require_non_periodic(atom, context="write_xyz_with_metadata")
-        frame_atoms = Atoms(
-            symbols=atom.get_chemical_symbols(),
-            positions=atom.get_positions(),
-            pbc=False,
-        )
-        raw_constraints = list(getattr(atom, "constraints", ()))
-        xyz_constraints = [
-            c.copy() for c in raw_constraints if isinstance(c, (FixAtoms, FixCartesian))
-        ]
-        for c in raw_constraints:
-            if not isinstance(c, (FixAtoms, FixCartesian)):
-                cls_name = type(c).__name__
-                if cls_name not in dropped_constraint_types:
-                    dropped_constraint_types.append(cls_name)
-        if xyz_constraints:
-            frame_atoms.set_constraint(xyz_constraints)
-        copy_extra_arrays(atom, frame_atoms)
-        if xyz_constraints:
-            # ASE's extxyz writer derives move_mask from FixAtoms/FixCartesian
-            # and raises ValueError if a pre-existing move_mask array is also present.
-            frame_atoms.arrays.pop("move_mask", None)
-        cached_forces = _cached_forces_for_write(atom)
-        if cached_forces is not None:
-            frame_atoms.arrays["forces"] = cached_forces
-        frame_atoms.info = clean_info
-        prepared_atoms.append(frame_atoms)
+    prepared_atoms = [
+        _prepare_xyz_write_frame(atom, frame_energy, dropped_constraint_types)
+        for atom, frame_energy in zip(atoms_list, per_frame_energies, strict=True)
+    ]
 
     if dropped_constraint_types:
         logger.warning(
             "XYZ format only serializes FixAtoms and FixCartesian constraints; "
             "omitting %s when writing %s.",
-            ", ".join(dropped_constraint_types),
+            ", ".join(dict.fromkeys(dropped_constraint_types)),
             target_path,
         )
 

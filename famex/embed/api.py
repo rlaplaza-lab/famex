@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import operator
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast, overload
 
 import numpy as np
 
-from famex.backends.constants import BACKEND_UMA, DEFAULT_EMBEDDER, EMBEDDERS, EmbedderName
+from famex.backends.constants import (
+    BACKEND_UMA,
+    CALCULATOR_OPTION_KEYS,
+    DEFAULT_EMBEDDER,
+    EMBEDDERS,
+    EmbedderName,
+)
 from famex.embed.dgeom import (
     MAX_EZ_PENALTY,
     compute_ez_penalty,
@@ -112,7 +119,7 @@ def _embed_pysmiles(
             f"Distance geometry produced {len(ranked)} conformer(s) for {smiles!r}; "
             f"requested {n_conf}"
         )
-    ranked.sort(key=lambda item: item[0])
+    ranked.sort(key=operator.itemgetter(0))
     if n_conf > 1:
         from famex.embed.conformers import (
             PRE_DEDUP_RMSD,
@@ -175,16 +182,6 @@ def _embed_pysmiles(
     ]
 
 
-_MLIP_EMBED_BACKEND_KEYS: tuple[str, ...] = (
-    "backend",
-    "model_name",
-    "model_path",
-    "device",
-    "task_name",
-    "dftd3_functional",
-)
-
-
 def extract_mlip_embed_kwargs(
     source: Mapping[str, Any],
     *,
@@ -197,7 +194,7 @@ def extract_mlip_embed_kwargs(
         return {}
     if dry_run:
         return {"dry_run": True}
-    out = {k: source[k] for k in _MLIP_EMBED_BACKEND_KEYS if k in source and source[k] is not None}
+    out = {k: source[k] for k in CALCULATOR_OPTION_KEYS if k in source and source[k] is not None}
     if embed_config is not None:
         out["embed_config"] = embed_config
     return out

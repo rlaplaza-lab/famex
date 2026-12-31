@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -181,6 +182,38 @@ def required_shift_along_direction(
     return s
 
 
+def _unit_vec(vec: np.ndarray) -> np.ndarray | None:
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > AXIS_NORM_TOL else None
+
+
+def _candidate_dock_directions(
+    new_pos: np.ndarray,
+    anchor_coords: np.ndarray,
+    guest_coords: np.ndarray,
+    cross_reactive: Sequence[tuple[int, int]],
+    mob_adj: Sequence[Sequence[int]],
+    symbols: Sequence[str],
+) -> list[np.ndarray]:
+    candidate_dirs: list[np.ndarray] = []
+    mean_vec = np.zeros(3, dtype=float)
+    for a_idx, b_idx in cross_reactive:
+        if (u := _unit_vec(new_pos[b_idx] - new_pos[a_idx])) is not None:
+            mean_vec += u
+        nbs = mob_adj[a_idx]
+        candidate_dirs.extend(
+            u
+            for nb in nbs
+            if (symbols[nb] != "H" or len(nbs) == 1)
+            and (u := _unit_vec(new_pos[a_idx] - new_pos[nb])) is not None
+        )
+    if (u := _unit_vec(mean_vec)) is not None:
+        candidate_dirs.insert(0, u)
+    if (u := _unit_vec(guest_coords.mean(axis=0) - anchor_coords.mean(axis=0))) is not None:
+        candidate_dirs.append(u)
+    return [*candidate_dirs, *_CARDINAL_DIRS]
+
+
 def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
     """Rigidly dock intact covalent molecules of ``mobile`` onto ``reference``.
 
@@ -195,12 +228,12 @@ def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
     n = len(out)
     if len(reference) != n:
         raise ValueError("Pose alignment requires index-matched endpoints")
-    if list(out.get_chemical_symbols()) != list(reference.get_chemical_symbols()):
+    symbols = list(out.get_chemical_symbols())
+    if symbols != list(reference.get_chemical_symbols()):
         raise ValueError("Pose alignment requires index-matched endpoints with identical elements")
     if n == 0:
         return out
 
-    symbols = list(out.get_chemical_symbols())
     mov_pos = np.asarray(out.get_positions(), dtype=float)
     ref_pos = np.asarray(reference.get_positions(), dtype=float)
     mob_bonds = get_bonds(out)
@@ -208,7 +241,7 @@ def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
     identity = list(range(n))
 
     mols = connected_components(n, mob_bonds)
-    ref_bond_set = {bond_key(i, j) for i, j in ref_bonds}
+    ref_bond_set = set(itertools.starmap(bond_key, ref_bonds))
     new_pos = mov_pos.copy()
     for mol in mols:
         subpieces = conserved_components(
@@ -229,7 +262,7 @@ def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
         return out
 
     formed, broken = bond_changes(identity, mob_bonds, ref_bonds)
-    reactive_set = {bond_key(i, j) for i, j in (*formed, *broken)}
+    reactive_set = set(itertools.starmap(bond_key, (*formed, *broken)))
     radii = np.asarray(
         [covalent_radius_for_z(int(z)) for z in out.get_atomic_numbers()], dtype=float
     )
@@ -242,38 +275,16 @@ def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
         guest_set, placed_set = set(guest_mol), set(placed_atoms)
         anchor_coords = new_pos[np.asarray(placed_atoms, dtype=int)]
         guest_coords = new_pos[np.asarray(guest_mol, dtype=int)]
-
-        candidate_dirs: list[np.ndarray] = []
         cross_reactive = sorted(
             (a, b) if a in placed_set else (b, a)
             for a, b in reactive_set
             if (a in placed_set and b in guest_set) or (b in placed_set and a in guest_set)
         )
+        candidate_dirs = _candidate_dock_directions(
+            new_pos, anchor_coords, guest_coords, cross_reactive, mob_adj, symbols
+        )
 
-        if cross_reactive:
-            mean_vec = np.zeros(3, dtype=float)
-            for a_idx, b_idx in cross_reactive:
-                vec = new_pos[b_idx] - new_pos[a_idx]
-                norm = float(np.linalg.norm(vec))
-                if norm > AXIS_NORM_TOL:
-                    mean_vec += vec / norm
-                for nb in mob_adj[a_idx]:
-                    if symbols[nb] != "H" or len(mob_adj[a_idx]) == 1:
-                        lg_vec = -(new_pos[nb] - new_pos[a_idx])
-                        lg_norm = float(np.linalg.norm(lg_vec))
-                        if lg_norm > AXIS_NORM_TOL:
-                            candidate_dirs.append(lg_vec / lg_norm)
-            mean_norm = float(np.linalg.norm(mean_vec))
-            if mean_norm > AXIS_NORM_TOL:
-                candidate_dirs.insert(0, mean_vec / mean_norm)
-
-        cent_vec = guest_coords.mean(axis=0) - anchor_coords.mean(axis=0)
-        cent_norm = float(np.linalg.norm(cent_vec))
-        if cent_norm > AXIS_NORM_TOL:
-            candidate_dirs.append(cent_vec / cent_norm)
-        candidate_dirs.extend(_CARDINAL_DIRS)
-
-        best_guest_coords = guest_coords
+        best_offset = np.zeros(3, dtype=float)
         best_metric = float("inf")
         guest_local = {idx: k for k, idx in enumerate(guest_mol)} if cross_reactive else {}
         d_min_mat = clearance_matrix(placed_atoms, guest_mol, radii, reactive_set)
@@ -293,21 +304,21 @@ def dock_fragments(mobile: Atoms, reference: Atoms) -> Atoms:
                 dist_sq_matrix=dist_sq_mat,
                 d_min_sq_matrix=d_min_sq_mat,
             )
-            if cross_reactive:
-                shifted_guest = guest_coords + shift * u_dir
-                metric = max(
-                    float(np.linalg.norm(shifted_guest[guest_local[b_idx]] - new_pos[a_idx]))
+            offset = shift * u_dir
+            metric = (
+                max(
+                    float(
+                        np.linalg.norm(guest_coords[guest_local[b_idx]] + offset - new_pos[a_idx])
+                    )
                     for a_idx, b_idx in cross_reactive
                 )
-            else:
-                metric = shift
+                if cross_reactive
+                else shift
+            )
             if metric < best_metric - _ALIGN_METRIC_IMPROVE_TOL:
-                best_metric = metric
-                best_guest_coords = (
-                    shifted_guest if cross_reactive else guest_coords + shift * u_dir
-                )
+                best_metric, best_offset = metric, offset
 
-        new_pos[np.asarray(guest_mol, dtype=int)] = best_guest_coords
+        new_pos[np.asarray(guest_mol, dtype=int)] = guest_coords + best_offset
         placed_atoms.extend(guest_mol)
 
     new_pos += ref_pos.mean(axis=0) - new_pos.mean(axis=0)
@@ -396,16 +407,17 @@ def align_endpoints(
         endpoint_bond_lists.append((serialize_bonds(formed), serialize_bonds(broken)))
         reordered_endpoints.append(reordered)
 
-    product = reordered_endpoints[-1]
-    product_bonds = endpoint_bond_lists[-1]
-    p_dockable = is_dockable(product)
-    r_comps = len(connected_components(len(reactant), r_bonds))
-    p_comps = len(connected_components(len(product), get_bonds(product)))
-    use_mlip_dock = resolved_dock_mode == "mlip"
-
+    product, product_bonds = reordered_endpoints[-1], endpoint_bond_lists[-1]
+    p_dockable, use_mlip_dock = is_dockable(product), resolved_dock_mode == "mlip"
     r_out, p_out = reactant, product
+    middle_out: list[Atoms] = list(reordered_endpoints[:-1])
     if not use_mlip_dock:
-        if p_dockable and r_dockable and p_comps > r_comps:
+        if (
+            r_dockable
+            and p_dockable
+            and len(connected_components(len(product), get_bonds(product)))
+            > len(connected_components(len(reactant), r_bonds))
+        ):
             p_out = dock_fragments(product, reactant)
             r_out = dock_fragments(reactant, p_out)
         else:
@@ -413,11 +425,7 @@ def align_endpoints(
                 r_out = dock_fragments(reactant, product)
             if p_dockable:
                 p_out = dock_fragments(product, r_out)
-
-    middle_out = [
-        dock_fragments(extra, r_out) if (not use_mlip_dock and is_dockable(extra)) else extra
-        for extra in reordered_endpoints[:-1]
-    ]
+        middle_out = [dock_fragments(e, r_out) if is_dockable(e) else e for e in middle_out]
     endpoints = [r_out, *middle_out, p_out]
     for atoms, (formed_lists, broken_lists) in zip(
         endpoints, [product_bonds, *endpoint_bond_lists], strict=True

@@ -9,7 +9,6 @@ from typing import Any, cast
 import numpy as np
 from ase import Atoms
 
-from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
 from famex.constraints import (
     has_nonlinear_holonomic_constraints,
     project_holonomic_perpendicular_force,
@@ -39,15 +38,17 @@ from famex.strategies.helpers import (
     finalize_ts_frequency_result,
     prepare_ts_run,
     profiler_section,
+    resolve_frequency_options,
+    resolve_require_ts,
     run_single_point_frequencies_no_cleanup,
     run_ts_refinement,
+    sum_step_counts,
 )
 from famex.strategies.kwargs_policy import LOCAL_OPTIMIZATION_RUN_KEYS
 from famex.strategies.local import LocalMinimaStrategy
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
     ZERO_NORM_TOL,
-    is_finite_number,
     require_int_at_least,
     require_non_negative_float,
     require_positive_float,
@@ -233,6 +234,29 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             )
         self._energies_valid_for_current_images = False
 
+    def _frontier_ready(self, cur_val: float | None, side: str, perp_thresh: float) -> bool:
+        if cur_val is None:
+            return False
+        prev_val = self._prev_frontier_perp.get(side)
+        self._prev_frontier_perp[side] = cur_val
+        if cur_val <= perp_thresh:
+            self._relaxed_growth_streak[side] = 0
+            return True
+        streak = self._relaxed_growth_streak.get(side, 0)
+        if streak >= _GSM_MAX_RELAXED_GROWTH_STREAK:
+            return False
+        improved = prev_val is not None and cur_val < prev_val * _GSM_FRONTIER_IMPROVE_RATIO
+        if len(self.images) < _GSM_EARLY_GROWTH_SIZE:
+            relaxed = cur_val <= self.perp_thresh_relaxed
+        else:
+            relaxed = improved and cur_val <= max(
+                self.perp_thresh_relaxed, perp_thresh * _GSM_RELAXED_MULTIPLIER
+            )
+        if not relaxed:
+            return False
+        self._relaxed_growth_streak[side] = 0 if improved else streak + 1
+        return True
+
     def reparametrize(
         self,
         perp_thresh: float = DEFAULT_FMAX,
@@ -264,41 +288,18 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 )
 
             lf_val, rf_val = _frontier_metric(rf_init - 1), _frontier_metric(rf_init)
-            prev_frontier = self._prev_frontier_perp
-            relaxed_streak = self._relaxed_growth_streak
-
-            def _frontier_ready(cur_val: float | None, side: str) -> bool:
-                if cur_val is None:
-                    return False
-                prev_val = prev_frontier.get(side)
-                prev_frontier[side] = cur_val
-                strict = cur_val <= perp_thresh
-                improved = prev_val is not None and cur_val < prev_val * _GSM_FRONTIER_IMPROVE_RATIO
-                relaxed = False
-                if not strict and relaxed_streak.get(side, 0) < _GSM_MAX_RELAXED_GROWTH_STREAK:
-                    if len(self.images) < _GSM_EARLY_GROWTH_SIZE:
-                        relaxed = cur_val <= self.perp_thresh_relaxed
-                    elif improved and cur_val <= max(
-                        self.perp_thresh_relaxed,
-                        perp_thresh * _GSM_RELAXED_MULTIPLIER,
-                    ):
-                        relaxed = True
-                if strict:
-                    relaxed_streak[side] = 0
-                elif relaxed:
-                    relaxed_streak[side] = 0 if improved else relaxed_streak.get(side, 0) + 1
-                return strict or relaxed
-
             for side, val, target_string in (
                 ("left", lf_val, self.left_string),
                 ("right", rf_val, self.right_string),
             ):
-                if len(self.images) < self.max_nodes and _frontier_ready(val, side):
+                if len(self.images) < self.max_nodes and self._frontier_ready(
+                    val, side, perp_thresh
+                ):
                     ref_idx = len(self.left_string) - 1 if side == "left" else len(self.left_string)
                     target_string.append(self.get_new_image(ref_idx))
                     self._set_images_from_strings()
                     self._energies_valid_for_current_images = False
-                    prev_frontier[side] = None
+                    self._prev_frontier_perp[side] = None
                     logger.info("Added new %s frontier node.", side)
                     self.reparam_in = 0
 
@@ -656,11 +657,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             raise ValueError(f"reparam_check must be 'rms' or 'norm', got {self.reparam_check!r}")
         self.sk = 1.0 / max(self.max_nodes - 1, 1)
         max_candidates = require_positive_int("ts_refinement_candidates", ts_refinement_candidates)
-        resolved_require_ts = bool(
-            (getattr(self.explorer, "ts_kwargs", None) or {}).get("require_ts", False)
-            if require_ts is None
-            else require_ts
-        )
+        resolved_require_ts = resolve_require_ts(self.explorer, require_ts)
 
         if self.profiler is not None:
             self.profiler.snapshot_memory()
@@ -690,12 +687,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             )
             opt_pair = opt_res["optimized_atoms"]
             reactant, product = cast(Atoms, opt_pair[0]), cast(Atoms, opt_pair[1])
-            raw_ep_steps = opt_res.get("steps_taken")
-            endpoint_steps = sum(
-                int(s)
-                for s in (raw_ep_steps if isinstance(raw_ep_steps, list) else [raw_ep_steps])
-                if is_finite_number(s)
-            )
+            endpoint_steps = sum_step_counts(opt_res.get("steps_taken"))
         elif self.explorer is not None:
             PathManager.attach_calculators(self.explorer, [reactant, product])
 
@@ -764,16 +756,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             **extra_result,
             **({"search_path": [img.copy() for img in full_path]} if setup.record_history else {}),
         )
-        temperature = resolve_optional_param(
-            run_extra.get("temperature"),
-            STANDARD_TEMPERATURE_K,
-            require_positive_float,
-            "temperature",
-        )
-        effective_cleanup = bool(
-            getattr(self.explorer, "cleanup_frequencies", False)
-            if cleanup_frequencies is None
-            else cleanup_frequencies
+        temperature, effective_cleanup = resolve_frequency_options(
+            self.explorer, run_extra, cleanup_frequencies
         )
         finalize_ts_frequency_result(
             result,
