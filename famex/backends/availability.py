@@ -9,13 +9,9 @@ from famex.backends.constants import (
     BACKEND_MOCK,
     BACKEND_PACKAGE_NAMES,
     BACKEND_REQUIREMENTS,
-    ML_BACKENDS,
     normalize_backend_name,
 )
 from famex.backends.dependencies import deps
-from famex.utils.logging import get_famex_logger
-
-logger = get_famex_logger(__name__)
 
 
 class BackendAvailabilityChecker:
@@ -102,36 +98,12 @@ get_available_backends = _checker.get_available_backends
 clear_reason_cache = _checker.clear_cache
 
 
-def clear_availability_cache(*, clear_load_errors: bool = True) -> None:
+def clear_availability_cache() -> None:
     """Clear the availability cache, dependency sentinel cache, and CUDA probe cache."""
     from famex.backends.registry import calculator_registry
     from famex.utils.device import is_cuda_available
 
     deps.clear_failed_cache()
-    if clear_load_errors:
-        calculator_registry.clear_load_errors()
+    calculator_registry.clear_load_errors()
     is_cuda_available.cache_clear()
     _checker.clear_cache()
-
-
-def get_available_ml_backends(verbose: bool = False) -> list[str]:
-    """Get list of ML backends that are available (excludes mock, tblite, and pyscf)."""
-    available = [b for b in ML_BACKENDS if is_backend_available(b)]
-    if verbose:
-        for backend in ML_BACKENDS:
-            if backend in available:
-                logger.info("  %s", backend)
-            else:
-                logger.info("  %s (%s)", backend, get_availability_reason(backend))
-    return available
-
-
-def filter_available_backends(requested_backends: list[str], verbose: bool = False) -> list[str]:
-    """Filter a list of requested backends to only include those that are available."""
-    available = [b for b in requested_backends if is_backend_available(b)]
-    if verbose:
-        if unavailable := [b for b in requested_backends if b not in available]:
-            logger.info("Unavailable backends (skipped): %s", unavailable)
-        if available:
-            logger.info("Available backends: %s", available)
-    return available

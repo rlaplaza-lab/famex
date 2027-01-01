@@ -117,26 +117,17 @@ class BatchedMLIPEvaluator:
         allow_batch: bool | None = None,
         chunk_size: int | None = None,
         profiler: Any | None = None,
+        shared_calculator: bool = True,
     ) -> None:
         self.chunk_size: int | None = (
             None if chunk_size is None else require_positive_int("chunk_size", chunk_size)
         )
         self.profiler = profiler
+        self._shared_calculator = shared_calculator
         if profiler is not None and calculator is not None:
-            from famex.analysis.symmetry import iter_unwrapped_calculators
-            from famex.optimizers.ase_wrappers import (
-                ProfilerCalculatorWrapper,
-                unwrap_profiler_calculator,
-            )
+            from famex.optimizers.ase_wrappers import wrap_calc_with_profiler
 
-            profilers = [
-                inner
-                for inner in iter_unwrapped_calculators(calculator)
-                if isinstance(inner, ProfilerCalculatorWrapper)
-            ]
-            if not (len(profilers) == 1 and profilers[0].profiler is profiler):
-                base = unwrap_profiler_calculator(calculator) if profilers else calculator
-                calculator = ProfilerCalculatorWrapper(base, profiler)
+            calculator = wrap_calc_with_profiler(calculator, profiler)
         self.calculator = calculator
         if calculator is None or allow_batch is False:
             self.supports_batch = False
@@ -202,7 +193,8 @@ class BatchedMLIPEvaluator:
             calc,
             allow_batch=(False if not shared else enabled),
             chunk_size=chunk_size,
-            profiler=(effective_profiler if shared else None),
+            profiler=(effective_profiler if shared else profiler),
+            shared_calculator=shared,
         )
 
     def _evaluate_batch_chunks(
@@ -229,6 +221,27 @@ class BatchedMLIPEvaluator:
             entries.extend(chunk_entries)
         return entries
 
+    def _serial_target(
+        self, atoms: Atoms, *, always_copy: bool, prefer_atoms_calc: bool = False
+    ) -> Atoms:
+        calc = (
+            self.calculator
+            if (
+                self.calculator is not None
+                and (atoms.calc is None or (not prefer_atoms_calc and self._shared_calculator))
+            )
+            else atoms.calc
+        )
+        if self.profiler is not None and calc is not None:
+            from famex.optimizers.ase_wrappers import wrap_calc_with_profiler
+
+            calc = wrap_calc_with_profiler(calc, self.profiler)
+        if always_copy or calc is not atoms.calc:
+            target: Atoms = atoms.copy()
+            target.calc = calc
+            return target
+        return atoms
+
     def _evaluate_serial_one(
         self,
         atoms: Atoms,
@@ -236,8 +249,7 @@ class BatchedMLIPEvaluator:
         want_energy: bool,
         want_forces: bool,
     ) -> tuple[float, np.ndarray, bool]:
-        work = atoms.copy()
-        work.calc = self.calculator
+        work = self._serial_target(atoms, always_copy=True)
         try:
             raw_f = work.get_forces() if want_forces else None
             raw_e = work.get_potential_energy() if want_energy else None
@@ -341,11 +353,7 @@ class BatchedMLIPEvaluator:
         energies_serial: list[float] = []
         forces_serial: list[np.ndarray] = []
         for idx, atoms in enumerate(items):
-            if atoms.calc is None and self.calculator is not None:
-                target = atoms.copy()
-                target.calc = self.calculator
-            else:
-                target = atoms
+            target = self._serial_target(atoms, always_copy=False, prefer_atoms_calc=True)
             raw_f = target.get_forces() if want_f else None
             raw_e = target.get_potential_energy() if want_e else None
             e_i, f_i, ok_i = _unpack_eval_entry(
@@ -679,12 +687,31 @@ def relax_batch_unrestrained(
     if ev.supports_batch and not any(a.constraints for a in items):
         from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
 
+        lbfgs_results: list[dict[str, Any]] = []
         batched = try_optimize_independent_lbfgs(
-            calculator, items, fmax=fmax, max_steps=max_steps, max_step=max_step
+            ev.calculator,
+            items,
+            fmax=fmax,
+            max_steps=max_steps,
+            max_step=max_step,
+            out_results=lbfgs_results,
         )
         if batched is not None:
             opt_atoms, _conv_flags, lbfgs_steps = batched
-            energies, forces_list, valid = ev.evaluate(opt_atoms, properties=("energy", "forces"))
+            if len(lbfgs_results) == len(opt_atoms):
+                unpacked = [
+                    _unpack_eval_entry(
+                        len(a), r.get("energy"), r.get("forces"), want_energy=True, want_forces=True
+                    )
+                    for a, r in zip(opt_atoms, lbfgs_results, strict=True)
+                ]
+                energies = np.asarray([u[0] for u in unpacked], dtype=np.float64)
+                forces_list = [u[1] for u in unpacked]
+                valid = np.asarray([u[2] for u in unpacked], dtype=bool)
+            else:
+                energies, forces_list, valid = ev.evaluate(
+                    opt_atoms, properties=("energy", "forces")
+                )
             conv_arr = np.array(
                 [
                     bool(valid[idx]) and max_atomic_force(f_arr) < fmax
@@ -697,6 +724,7 @@ def relax_batch_unrestrained(
             return list(opt_atoms), energies, conv_arr, valid
 
     init_coords = [np.asarray(a.get_positions(), dtype=np.float64) for a in items]
+    has_constraints = any(bool(a.constraints) for a in items)
 
     def _eval(
         active_idx: np.ndarray, x_active: np.ndarray
@@ -709,8 +737,20 @@ def relax_batch_unrestrained(
         e_arr, f_list, ok_arr = ev.evaluate(batch_atoms, properties=("energy", "forces"))
         return e_arr, np.stack([f.reshape(-1) for f in f_list], axis=0), ok_arr
 
+    def _retract(traj_i: int, x_row: np.ndarray, _v_row: np.ndarray) -> None:
+        work = items[traj_i]
+        if work.constraints:
+            work.set_positions(x_row.reshape(-1, 3))
+            x_row[:] = work.get_positions().reshape(-1)
+
     res = run_batched_fire(
-        init_coords, _eval, fmax=fmax, max_steps=max_steps, max_step=max_step, per_atom_3d=True
+        init_coords,
+        _eval,
+        fmax=fmax,
+        max_steps=max_steps,
+        max_step=max_step,
+        per_atom_3d=True,
+        retract_fn=_retract if has_constraints else None,
     )
     for idx, atoms_i in enumerate(items):
         atoms_i.set_positions(res.coords[idx])
@@ -722,9 +762,6 @@ def relax_batch_unrestrained(
 __all__ = [
     "BatchEvalFn",
     "BatchedMLIPEvaluator",
-    "BatchedOptResult",
-    "RetractFn",
-    "RollbackFn",
     "atoms_batch_from_coords",
     "fire_step_batch",
     "is_valid_trial",

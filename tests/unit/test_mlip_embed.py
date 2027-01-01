@@ -200,7 +200,10 @@ class TestMLIPDGFreeEmbedding:
         g = geoms[0]
         assert g.info["embedder"] == "mlip"
         assert np.all(np.isfinite(g.get_positions()))
-        assert np.isfinite(float(g.info["mlip_energy"]))
+        if "." in smiles:
+            assert "mlip_energy" not in g.info
+        else:
+            assert np.isfinite(float(g.info["mlip_energy"]))
         assert calc.batch_calls > 0
         graph = parse_smiles(smiles)
         if graph.chiral or graph.ez:
@@ -317,33 +320,15 @@ class TestMLIPDGFreeEmbedding:
         )
         assert np.linalg.norm(res.coords[0]) == pytest.approx(0.1, abs=1e-12)
 
-    def test_dg_init_mode_errors_and_restraint_helpers(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Cover init_mode='dg', DG error propagation, resolve_ideal_bonds, make_restrained_eval_fn."""
+    def test_restraint_helpers_and_reject_removed_dg_init_mode(self) -> None:
+        """Cover removed init_mode='dg' rejection, resolve_ideal_bonds, make_restrained_eval_fn."""
         from famex.embed.restraints import make_restrained_eval_fn
         from famex.embed.typing import assign_parameters, resolve_ideal_bonds
 
+        with pytest.raises(ValueError, match="init_mode"):
+            MLIPEmbedConfig(init_mode="dg")  # type: ignore[arg-type]
+
         calc = BatchedMockCalculator()
-        cfg = MLIPEmbedConfig(
-            n_trials=2,
-            init_mode="dg",
-            homotopy_steps_stage1=6,
-            homotopy_steps_stage2=4,
-            polish_steps=6,
-        )
-        geoms = embed_with_mlip("CCO", calculator=calc, n_conf=1, seed=0, config=cfg)
-        assert len(geoms) == 1
-        assert np.all(np.isfinite(geoms[0].get_positions()))
-
-        # DG embedding failure propagates directly without silent spectral fallback.
-        monkeypatch.setattr(
-            "famex.embed.dgeom.embed_coordinates",
-            lambda *_a, **_k: (_ for _ in ()).throw(ValueError("dg failed")),
-        )
-        with pytest.raises(ValueError, match="dg failed"):
-            embed_with_mlip("CCO", calculator=calc, n_conf=1, seed=0, config=cfg)
-
         g_co = parse_smiles("CO")
         ideal = resolve_ideal_bonds(g_co, assign_parameters(g_co))
         assert (0, 1) in ideal

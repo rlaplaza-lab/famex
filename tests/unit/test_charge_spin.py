@@ -11,7 +11,6 @@ from famex.core.charge_spin import (
     apply_charge_spin_override,
     copy_atoms_preserving_charge_spin,
     effective_uma_default_spin,
-    ensure_atoms_charge_spin,
     extract_charge_spin_from_atoms,
     normalize_uma_task_name,
     reconcile_electronic_states,
@@ -157,7 +156,7 @@ def test_charge_spin_no_inference_and_strict_parity(
     assert extract_charge_spin_from_atoms(h2, default_charge=0, default_spin=1) == (0, 1)
 
     h2._mult_explicit = True  # type: ignore[attr-defined]
-    ensure_atoms_charge_spin(h2, charge=0, spin=0, overwrite=True)
+    set_explicit_charge_spin(h2, charge=0, spin=0)
     assert h2.info["spin"] == 0
     assert h2._mult_explicit is False
 
@@ -301,27 +300,9 @@ def test_calculator_manager_charge_spin_validation_and_warnings(
     h2_stamped.info["mult"] = 3
     assert resolve_charge_and_spin(h2_stamped) == (0, 3)
 
-    # Regression: ensure_atoms_charge_spin(..., overwrite=False) preserves mult alias & validates it.
-    h2_alias = h2_atoms()
-    h2_alias.info = {"mult": 3}
-    ensure_atoms_charge_spin(h2_alias, charge=0, spin=1, overwrite=False)
-    assert h2_alias.info["spin"] == 3
-    assert "mult" not in h2_alias.info
-
-    h2_bad_alias = h2_atoms()
-    h2_bad_alias.info = {"mult": "garbage"}
-    with pytest.raises(ValueError, match="Invalid mult value"):
-        ensure_atoms_charge_spin(h2_bad_alias, charge=0, spin=1, overwrite=False)
-
-    # Regression: negative spin rejected by parity check; mult alias overrides FAMEX-stamped spin.
+    # Regression: negative spin rejected by parity check.
     with pytest.raises(ValueError, match="Spin multiplicity must be >= 0"):
         validate_electron_spin_parity(Atoms("H2"), charge=0, spin=-2)
-    h2_stamped_override = h2_atoms()
-    mgr_std.create_and_attach_calculator(h2_stamped_override)
-    h2_stamped_override.info["mult"] = 3
-    ensure_atoms_charge_spin(h2_stamped_override, charge=0, spin=1, overwrite=False)
-    assert h2_stamped_override.info["spin"] == 3
-    assert "mult" not in h2_stamped_override.info
 
     # Regression: DEBUG log on standard defaults (structure 0) must not suppress WARNING on
     # non-standard defaults (structure 1).

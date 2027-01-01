@@ -159,15 +159,6 @@ def _load_mol(smiles: str, *, explicit_hydrogen: bool) -> Any:
         raise ValueError(f"Invalid SMILES {smiles!r}: {exc}") from exc
 
 
-def _chiral_neighbors(value: Any) -> tuple[int, int, int, int] | None:
-    if not isinstance(value, tuple) or len(value) != 4:
-        return None
-    try:
-        return (int(value[0]), int(value[1]), int(value[2]), int(value[3]))
-    except (TypeError, ValueError):
-        return None
-
-
 _BRACKET_ATOM_RE = re.compile(r"\[[^\]]+\]")
 _BRACKET_CHIRAL_RE = re.compile(r"^\[(?:\d+)?(?:[A-Z][a-z]?|[a-z]{1,2})(@@?)(?:H(\d*))?")
 _BRACKET_EXPLICIT_H_RE = re.compile(r"^\[(?:\d+)?H(?![a-z])")
@@ -348,12 +339,6 @@ def _parse_chiral_centers(
         if raw_chiral is None or raw_chiral == ():
             continue
         center = id_map[old]
-        neighs = _chiral_neighbors(raw_chiral)
-        if neighs is None:
-            raise ValueError(
-                f"Unsupported or unparseable chiral stereochemistry {raw_chiral!r} on atom "
-                f"{center} ({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
-            )
         # Upstream pysmiles places ring-closure bonds before the preceding SMILES atom,
         # orders multiple ring closures by closing order rather than digit order, and
         # unconditionally inserts bracket H at slot 1 even for leading chiral atoms.

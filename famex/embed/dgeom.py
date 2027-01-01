@@ -142,8 +142,8 @@ def separate_clashes(coords: np.ndarray, min_dist: float = _CLASH_MIN_DIST) -> N
     if len(coords) < 2 or not np.all(np.isfinite(coords)):
         return
     for _ in range(_CLASH_PASSES):
-        pairs = sorted(cKDTree(coords).query_pairs(r=min_dist))
-        if not pairs:
+        pairs = cKDTree(coords).query_pairs(r=min_dist, output_type="ndarray")
+        if pairs.size == 0:
             return
         for i, j in pairs:
             vec = coords[j] - coords[i]
@@ -255,9 +255,7 @@ def split_bond_side(
     return out, is_bridge
 
 
-def enforce_ez(
-    coords: np.ndarray, graph: MolGraph, *, threshold: float = _EZ_ROTATE_THRESHOLD
-) -> bool:
+def enforce_ez(coords: np.ndarray, graph: MolGraph) -> bool:
     """Rotate acyclic double bonds trapped in the opposite E/Z basin; return True if rotated."""
     if not graph.ez:
         return False
@@ -269,7 +267,7 @@ def enforce_ez(
             continue
         phi = _dihedral(coords, spec.ligand_a, spec.anchor_a, spec.anchor_b, spec.ligand_b)
         delta = _wrap((0.0 if spec.kind == "cis" else math.pi) - phi)
-        if abs(delta) < threshold:
+        if abs(delta) < _EZ_ROTATE_THRESHOLD:
             continue
         rotate_atoms(
             coords,
@@ -359,6 +357,23 @@ def _reflect_one_center(
         coords[subset] = saved
         return False
 
+    def _try_swap_rotate(subset: Sequence[int], unit_a: np.ndarray, unit_b: np.ndarray) -> bool:
+        """Proper 180° rotation (det=+1) swapping two branches while preserving inner chiralities."""
+        axis = unit_a + unit_b
+        if float(np.linalg.norm(axis)) < AXIS_NORM_TOL:
+            e = np.zeros(3, dtype=np.float64)
+            e[int(np.argmin(np.abs(unit_a)))] = 1.0
+            axis = np.cross(unit_a, e)
+        saved = coords[subset].copy()
+        rotate_atoms(coords, subset, center_pos, axis, math.pi)
+        if (
+            _spec_volume(coords, neighbors) > _MIN_CHIRAL_VOLUME
+            and count_chiral_violations(coords, graph) < before_violations
+        ):
+            return True
+        coords[subset] = saved
+        return False
+
     free_branches = [item for item in ranked if not item[1]]
     for idx_a in range(len(free_branches)):
         nb_a, branch_a = free_branches[idx_a][3], free_branches[idx_a][4]
@@ -373,8 +388,8 @@ def _reflect_one_center(
                 continue
             vec_b = coords[nb_b] - center_pos
             norm_b = float(np.linalg.norm(vec_b))
-            if norm_b >= AXIS_NORM_TOL and _try_reflect(
-                branch_a + branch_b, unit_a - vec_b / norm_b
+            if norm_b >= AXIS_NORM_TOL and _try_swap_rotate(
+                branch_a + branch_b, unit_a, vec_b / norm_b
             ):
                 return True
 

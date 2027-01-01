@@ -232,7 +232,7 @@ class _PinnedPublicHTTPSAdapter(HTTPAdapter):
 
     def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
         manager = super().proxy_manager_for(proxy, **proxy_kwargs)
-        manager.pool_classes_by_scheme = dict(self._POOLS)
+        manager.pool_classes_by_scheme = {**manager.pool_classes_by_scheme, **self._POOLS}
         return manager
 
 
@@ -363,6 +363,11 @@ def _remaining_or_timeout(deadline: float | None, timeout_msg: str) -> float | N
     return remaining
 
 
+def _canonical_https_origin(url: str) -> tuple[str, int]:
+    parsed = urlparse(url)
+    return ((parsed.hostname or "").rstrip(".").lower(), parsed.port or 443)
+
+
 def _fetch_following_redirects(
     session: requests.Session,
     url: str,
@@ -374,7 +379,7 @@ def _fetch_following_redirects(
     label: str,
 ) -> tuple[requests.Response, str]:
     """Perform one GET attempt, validating and following up to ``_MAX_REDIRECTS`` hops."""
-    current_url, initial_netloc = url, urlparse(url).netloc.lower()
+    current_url, initial_origin = url, _canonical_https_origin(url)
     for _hop in range((_MAX_REDIRECTS if allow_redirects else 0) + 1):
         rem = _remaining_or_timeout(deadline, timeout_msg)
         req_timeout = min(timeout, max(_MIN_REQUEST_TIMEOUT_S, rem)) if rem is not None else timeout
@@ -383,7 +388,8 @@ def _fetch_following_redirects(
             "allow_redirects": False,
             "stream": stream,
         }
-        if urlparse(current_url).netloc.lower() != initial_netloc:
+        cross_origin = _canonical_https_origin(current_url) != initial_origin
+        if cross_origin:
             s_headers = getattr(session, "headers", None)
             extra = (
                 {
@@ -401,7 +407,15 @@ def _fetch_following_redirects(
                 **extra,
             }
             get_kwargs["auth"] = _NO_AUTH
-        response = session.get(current_url, **get_kwargs)
+        if cross_origin and isinstance(session, requests.Session) and len(session.cookies) > 0:
+            saved_cookies = session.cookies
+            session.cookies = requests.cookies.RequestsCookieJar()
+            try:
+                response = session.get(current_url, **get_kwargs)
+            finally:
+                session.cookies = saved_cookies
+        else:
+            response = session.get(current_url, **get_kwargs)
         if not (allow_redirects and response.status_code in _REDIRECT_STATUS_CODES):
             return response, current_url
         headers = getattr(response, "headers", None)

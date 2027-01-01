@@ -196,9 +196,14 @@ def identify_rotatable_bonds(
     if n_atoms < 4 or not bonds:
         return []
     adj = [tuple(sorted(nbs)) for nbs in adjacency_lists(n_atoms, bonds)]
+    norm_orders = (
+        {bond_key(i, j): float(v) for (i, j), v in bond_orders.items()}
+        if bond_orders is not None
+        else None
+    )
     rotatable: list[RotatableBond] = []
     for raw_i, raw_j in sorted(set(starmap(bond_key, bonds))):
-        if bond_orders is not None and float(bond_orders.get((raw_i, raw_j), 1.0)) > 1.25:
+        if norm_orders is not None and norm_orders.get((raw_i, raw_j), 1.0) > 1.25:
             continue
         if (
             min(len(adj[raw_i]), len(adj[raw_j])) <= 1
@@ -388,8 +393,12 @@ def _perturb_coords(
 def _compute_boltzmann_weights(energies_ev: np.ndarray, temperature: float) -> np.ndarray:
     if energies_ev.size == 0:
         return np.empty(0, dtype=np.float64)
+    from famex.analysis.physics_constants import QUASIHARMONIC_LOG_CLIP
+
     shifted = energies_ev - float(np.min(energies_ev))
-    exps = np.exp(-np.clip(shifted / max(float(kB * temperature), 1e-12), 0.0, 700.0))
+    exps = np.exp(
+        -np.clip(shifted / max(float(kB * temperature), 1e-12), 0.0, QUASIHARMONIC_LOG_CLIP)
+    )
     total = float(np.sum(exps))
     return exps / total if total > 0.0 else np.full(energies_ev.size, 1.0 / energies_ev.size)
 
@@ -425,28 +434,32 @@ def _seed_pool_from_base(
     automorphisms: Sequence[np.ndarray],
 ) -> list[np.ndarray]:
     """Expand base 3D structures into ``n_init`` pre-deduplicated conformational seeds."""
-    pool = [np.asarray(c, dtype=np.float64).copy() for c in base_coords_list]
+    raw_base = [
+        np.asarray(c, dtype=np.float64).copy() for c in base_coords_list if np.all(np.isfinite(c))
+    ]
+    if not raw_base:
+        raise RuntimeError("Conformer seeding produced no finite coordinates")
+
+    def _rmsd(a: np.ndarray, b: np.ndarray) -> float:
+        return symmetry_aware_rmsd(a, b, heavy_indices, automorphisms)
+
+    pool, _, _ = greedy_rmsd_dedup(raw_base, _rmsd, PRE_DEDUP_RMSD)
     needed = max(0, n_init - len(pool))
     if needed > 0:
         angles = _latin_hypercube_angles(needed, len(rot_bonds), rng) if rot_bonds else None
-        for i in range(needed):
-            pool.append(
-                _perturb_coords(
-                    pool[i % len(base_coords_list)],
-                    rot_bonds,
-                    deltas=angles[i] if angles is not None else None,
-                    rng=rng,
-                    jitter_scale=0.18,
-                )
+        base_for_perturb = list(pool)
+        pool.extend(
+            _perturb_coords(
+                base_for_perturb[i % len(base_for_perturb)],
+                rot_bonds,
+                deltas=angles[i] if angles is not None else None,
+                rng=rng,
+                jitter_scale=0.18,
             )
-
-    finite_initial = [pos for pos in pool[:n_init] if np.all(np.isfinite(pos))]
-    if not finite_initial:
-        raise RuntimeError("Conformer seeding produced no finite coordinates")
-    kept, _n_dups, _n_win = greedy_rmsd_dedup(
-        finite_initial,
-        lambda a, b: symmetry_aware_rmsd(a, b, heavy_indices, automorphisms),
-        PRE_DEDUP_RMSD,
+            for i in range(needed)
+        )
+    kept, _, _ = greedy_rmsd_dedup(
+        [pos for pos in pool[:n_init] if np.all(np.isfinite(pos))], _rmsd, PRE_DEDUP_RMSD
     )
     return kept
 
@@ -478,10 +491,14 @@ def _relax_and_filter_batch(
     n_opt_steps = 0
     n_failed_opt = 0
     cur_coords = [np.asarray(c, dtype=np.float64).copy() for c in coords_batch]
-    if eff_guard > 0 and expected_bonds:
+    w_topo = 0.5 if config.preserve_topology else 0.0
+    w_stereo = 0.5 if config.preserve_stereo else 0.0
+    if eff_guard > 0 and expected_bonds and (w_topo > 0.0 or w_stereo > 0.0):
         guarded = run_batched_fire(
             cur_coords,
-            make_restrained_eval_fn(template, evaluator, restraint, w_topo=0.5, w_stereo=0.5),
+            make_restrained_eval_fn(
+                template, evaluator, restraint, w_topo=w_topo, w_stereo=w_stereo
+            ),
             fmax=max(eff_fmax, 0.25),
             max_steps=eff_guard,
             max_step=config.max_step,
@@ -667,7 +684,9 @@ def _run_basin_hopping(
     automorphisms: Sequence[np.ndarray],
     cfg: ConformerConfig,
     rng: np.random.Generator,
-) -> tuple[list[tuple[float, np.ndarray]], int, int, int, int, int, int, int]:
+    *,
+    best_converged: bool = False,
+) -> tuple[list[tuple[float, np.ndarray]], int, int, int, int, int, int, int, bool]:
     """Run iterative Boltzmann-weighted torsion-kick basin-hopping rounds."""
     n_gen = n_rt = n_rs = n_failed = n_pruned = n_window = n_opt_steps = stalls = 0
     for _ in range(cfg.max_basin_rounds):
@@ -689,7 +708,7 @@ def _run_basin_hopping(
             )
 
         n_gen += len(kicks)
-        new_ok, r_t, r_s, r_fail, r_steps, _r_conv = _relax_and_filter_batch(
+        new_ok, r_t, r_s, r_fail, r_steps, r_conv = _relax_and_filter_batch(
             kicks, template, evaluator, restraint, expected_bonds, graph, cfg
         )
         n_rt += r_t
@@ -697,16 +716,19 @@ def _run_basin_hopping(
         n_failed += r_fail
         n_opt_steps += r_steps
         prev_len, prev_emin = len(survivors), survivors[0][0]
+        new_best_e = min((e for e, _p in new_ok), default=float("inf"))
         merged, pruned_r, window_r = _deduplicate_candidates(
             [*survivors, *new_ok],
             heavy_indices=heavy_indices,
             automorphisms=automorphisms,
             rmsd_tol=cfg.rmsd_tol,
-            energy_tol=0.0,
+            energy_tol=cfg.energy_tol,
             energy_window=cfg.energy_window,
         )
         n_pruned += pruned_r
         n_window += window_r
+        if new_best_e < prev_emin:
+            best_converged = r_conv
         improved = len(merged) > prev_len or (
             bool(merged) and merged[0][0] < prev_emin - cfg.energy_tol
         )
@@ -714,7 +736,7 @@ def _run_basin_hopping(
         stalls = 0 if improved else stalls + 1
         if stalls >= cfg.stall_rounds or not survivors:
             break
-    return survivors, n_gen, n_rt, n_rs, n_failed, n_pruned, n_window, n_opt_steps
+    return survivors, n_gen, n_rt, n_rs, n_failed, n_pruned, n_window, n_opt_steps, best_converged
 
 
 def _build_ensemble(
@@ -865,11 +887,11 @@ def generate_conformers(
         heavy_indices=heavy_indices,
         automorphisms=automorphisms,
         rmsd_tol=cfg.rmsd_tol,
-        energy_tol=0.0,
+        energy_tol=cfg.energy_tol,
         energy_window=cfg.energy_window,
     )
     if cfg.search_mode == "basin_hopping" and survivors:
-        survivors, bh_gen, bh_rt, bh_rs, bh_fail, bh_pruned, bh_window, bh_steps = (
+        survivors, bh_gen, bh_rt, bh_rs, bh_fail, bh_pruned, bh_window, bh_steps, best_converged = (
             _run_basin_hopping(
                 survivors,
                 rot_bonds,
@@ -882,6 +904,7 @@ def generate_conformers(
                 automorphisms,
                 eff_cfg,
                 rng,
+                best_converged=best_converged,
             )
         )
         n_generated += bh_gen

@@ -78,13 +78,7 @@ def _distance_constrained_minimize_with_steps(
     frozen_mask = linear_frozen_mask(atoms)
     radial_frozen = np.where(frozen_mask, atoms.positions - pivot_pos, 0.0)
     frozen_sq = float(np.dot(radial_frozen.ravel(), radial_frozen.ravel()))
-    rem_sq = target_dist * target_dist - frozen_sq
-    if rem_sq < -ZERO_NORM_TOL:
-        raise ValueError(
-            f"Frozen atoms already exceed target distance {target_dist:.4f} Å "
-            f"(frozen_norm={float(np.sqrt(frozen_sq)):.4f} Å)"
-        )
-    target_free_norm = float(np.sqrt(max(0.0, rem_sq)))
+    target_free_norm = float(np.sqrt(max(0.0, target_dist * target_dist - frozen_sq)))
     sphere_tol = CONSTRAINT_TANGENT_NORM_FLOOR * max(1.0, target_dist)
     step_scale = _DHS_INIT_STEP_SCALE
     micro_steps = 0
@@ -179,9 +173,6 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
         ts_refinement_fmax: float | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        if len(atoms_list) != 2:
-            self.validate_inputs(atoms_list)
-            raise ValueError(f"DHS requires exactly 2 structures, got {len(atoms_list)}")
         constrain_steps = require_int_at_least("constrain_steps", constrain_steps, 0)
         large_step = require_positive_float("large_step", large_step)
         small_step = require_positive_float("small_step", small_step)
@@ -198,6 +189,8 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
             context="ts:dhs",
             ts_refinement_steps=ts_refinement_steps,
             ts_refinement_fmax=ts_refinement_fmax,
+            exact_count=2,
+            exact_count_label="DHS",
         )
         constrain_fmax_val = resolve_optional_param(
             constrain_fmax, setup.fmax, require_positive_float, "constrain_fmax"

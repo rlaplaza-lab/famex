@@ -312,16 +312,6 @@ def test_analysis_utils_public_helpers_and_exports() -> None:
     from famex.constraints import HarmonicBondASEConstraint
     from famex.optimizers.batched_opt import BatchedMLIPEvaluator
 
-    for name in (
-        "CopyableCalculator",
-        "atom_indices_to_dofs",
-        "unconstrained_atoms_copy",
-        "displaced_atoms",
-        "validate_adaptive_delta_params",
-        "assemble_hessian_with_soft_constraints",
-    ):
-        assert name in au.__all__
-
     np.testing.assert_array_equal(au.atom_indices_to_dofs([0, 2]), [0, 1, 2, 6, 7, 8])
 
     water = Atoms("OHH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]])

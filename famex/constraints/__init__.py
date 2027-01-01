@@ -11,12 +11,10 @@ from famex.constraints.constraints import (
     apply_ase_force_constraints,
     apply_holonomic_force_constraints,
     clone_constraint,
-    copy_managed_constraint_attrs,
     fixed_atom_indices,
     free_atom_indices,
     has_external_lab_tether,
     has_nonlinear_holonomic_constraints,
-    is_additive_restraint,
     is_external_lab_tether,
     is_nonlinear_holonomic_constraint,
     linear_frozen_mask,
@@ -25,8 +23,6 @@ from famex.constraints.constraints import (
     project_holonomic_perpendicular_force,
     project_holonomic_tangent,
     remap_constraints,
-    remap_fix_internals,
-    remap_index_attr,
 )
 
 __all__ = [
@@ -40,12 +36,10 @@ __all__ = [
     "apply_ase_force_constraints",
     "apply_holonomic_force_constraints",
     "clone_constraint",
-    "copy_managed_constraint_attrs",
     "fixed_atom_indices",
     "free_atom_indices",
     "has_external_lab_tether",
     "has_nonlinear_holonomic_constraints",
-    "is_additive_restraint",
     "is_external_lab_tether",
     "is_nonlinear_holonomic_constraint",
     "linear_frozen_mask",
@@ -54,6 +48,4 @@ __all__ = [
     "project_holonomic_perpendicular_force",
     "project_holonomic_tangent",
     "remap_constraints",
-    "remap_fix_internals",
-    "remap_index_attr",
 ]

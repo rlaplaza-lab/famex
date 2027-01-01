@@ -142,15 +142,6 @@ class TestUnifiedPairMapping:
 
 class TestEmbedAndCLI:
     def test_embed_pairs(self) -> None:
-        mapped_r, mapped_p = _epoxide_pair(mapped=True)
-        assert list(mapped_r.symbols) == list(mapped_p.symbols)
-        assert len(mapped_r) == 13
-        assert mapped_r.info["atom_map"] == mapped_p.info["atom_map"]
-        assert sorted(m for m in mapped_r.info["atom_map"] if m is not None) == list(range(1, 8))
-
-        mcs_r, mcs_p = _epoxide_pair(mapped=False)
-        assert list(mcs_r.symbols) == list(mcs_p.symbols)
-
         rxn_r, rxn_p = smiles_pair_to_atoms("[C:1][O:2]>>[O:2][C:1]")
         assert list(rxn_r.symbols) == list(rxn_p.symbols)
         assert rxn_r.info["atom_map"] == rxn_p.info["atom_map"]

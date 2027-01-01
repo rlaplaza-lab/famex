@@ -106,11 +106,27 @@ def relevant_imaginary_count(
             else 0
         )
     ts_analysis = frequency_result.get("ts_analysis")
-    if not isinstance(ts_analysis, dict):
-        return 0
-    return int(ts_analysis.get("n_imaginary_frequencies", 0)) + int(
-        ts_analysis.get("n_moderate_negative_frequencies", 0)
+    return (
+        int(ts_analysis.get("n_imaginary_frequencies", 0)) if isinstance(ts_analysis, dict) else 0
     )
+
+
+def _cleanup_candidate_rank(
+    frequency_result: dict[str, Any],
+    target: StationaryPointTarget,
+    *,
+    is_clean: bool,
+    converged: bool,
+    desired_count: int,
+) -> tuple[bool, bool, int, int]:
+    n_imag = relevant_imaginary_count(frequency_result, target)
+    ts_analysis = frequency_result.get("ts_analysis")
+    n_mod = (
+        int(ts_analysis.get("n_moderate_negative_frequencies", 0))
+        if target == "ts" and isinstance(ts_analysis, dict)
+        else 0
+    )
+    return (is_clean, converged, -abs(n_imag - desired_count), -n_mod)
 
 
 def stationary_point_is_clean(
@@ -362,7 +378,13 @@ def run_frequency_cleanup(
     best_positions = atoms.positions.copy()
     best_freq_result = frequency_result
     best_converged: bool | None = init_converged
-    best_key = (False, already_force_converged, -abs(init_imag - desired_count))
+    best_key = _cleanup_candidate_rank(
+        frequency_result,
+        target,
+        is_clean=False,
+        converged=already_force_converged,
+        desired_count=desired_count,
+    )
     found_clean = False
 
     for attempt_idx in range(1, max_attempts + 1):
@@ -438,7 +460,13 @@ def run_frequency_cleanup(
         )
 
         if (
-            cand_key := (is_clean, bool(current_converged), -abs(n_imag_after - desired_count))
+            cand_key := _cleanup_candidate_rank(
+                frequency_result,
+                target,
+                is_clean=is_clean,
+                converged=bool(current_converged),
+                desired_count=desired_count,
+            )
         ) > best_key:
             best_key, best_positions = cand_key, atoms.positions.copy()
             best_freq_result, best_converged = frequency_result, current_converged

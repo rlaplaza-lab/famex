@@ -40,7 +40,8 @@ from famex.utils.validation import (
 )
 
 logger = get_famex_logger(__name__)
-_DELTA_SEARCH_STOP_FRACTION = 0.1  # Stop golden-section search when interval < 0.1 * min_delta
+# Stop golden-section search in log-delta space once relative bracket width < 10%.
+_DELTA_SEARCH_LOG_STOP_TOL = math.log1p(0.1)
 # Symmetric ±δ cancels H·δ; residual 0.5*(F+ + F-) - F0 has variance (1/4 + 1/4 + 1) * σ_F².
 _SYMMETRIC_PERTURBATION_VARIANCE_FACTOR = 1.5
 
@@ -161,9 +162,29 @@ def search_optimal_delta(
     eval2_done = False
     log_progress = logger.info if verbose >= 1 else logger.debug
 
-    def _eval_h(d: float) -> NDArray[np.float64]:
-        return _compute_hessian_at_delta(
-            atoms, calculator, d, method, indices, n_workers=n_workers, allow_batch=allow_batch
+    forward_ref_forces: NDArray[np.float64] | None = None
+    if method == "forward":
+        ref_atoms = unconstrained_atoms_copy(atoms, calc=unwrap_symmetry_calculator(calculator))
+        raw_ref = np.asarray(ref_atoms.get_forces(), dtype=np.float64)
+        if np.all(np.isfinite(raw_ref)):
+            forward_ref_forces = raw_ref[indices].ravel()
+
+    def _eval_pair(
+        coarse_d: float, fine_d: float
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        hc = HessianCalculator(
+            atoms=atoms,
+            calculator=calculator,
+            delta=coarse_d,
+            method=method,
+            indices=indices,
+            verbose=0,
+            n_workers=n_workers,
+            _skip_delta_check=True,
+            _finalize=False,
+        )
+        return hc.calculate_richardson_pair(
+            fine_d, allow_batch=allow_batch, forces_ref=forward_ref_forces
         )
 
     for iteration in range(int(max_iterations)):
@@ -178,7 +199,7 @@ def search_optimal_delta(
 
         noise_estimate: float | None = None
         try:
-            raw_coarse, raw_fine = _eval_h(coarse_delta), _eval_h(fine_delta)
+            raw_coarse, raw_fine = _eval_pair(coarse_delta, fine_delta)
             noise_estimate = rms_error(richardson_error(raw_coarse, raw_fine, 2.0, order))
             if not np.isfinite(noise_estimate):
                 raise ValueError(f"Non-finite Richardson noise estimate: {noise_estimate}")
@@ -213,7 +234,7 @@ def search_optimal_delta(
             log_low, x1, noise1, eval1_done = x1, x2, noise2, True
             x2, noise2, eval2_done = log_low + phi * (log_high - log_low), None, False
 
-        if math.exp(log_high) - math.exp(log_low) < min_delta * _DELTA_SEARCH_STOP_FRACTION:
+        if log_high - log_low < _DELTA_SEARCH_LOG_STOP_TOL:
             break
 
     if best is None:
@@ -229,59 +250,8 @@ def search_optimal_delta(
     return best
 
 
-def estimate_optimal_delta(
-    atoms: Atoms,
-    calculator: CalculatorProtocol,
-    delta_range: tuple[float, float] = ADAPTIVE_FD_DELTA_RANGE,
-    method: str = "central",
-    target_noise: float = DEFAULT_TARGET_FORCE_NOISE,
-    max_iterations: int = DEFAULT_ADAPTIVE_FD_MAX_ITER,
-    indices: list[int] | None = None,
-    verbose: int = 0,
-    n_workers: int | None = None,
-) -> tuple[float, float]:
-    """Estimate optimal delta for finite difference Hessian calculation."""
-    res = search_optimal_delta(
-        atoms,
-        calculator,
-        delta_range=delta_range,
-        method=method,
-        target_noise=target_noise,
-        max_iterations=max_iterations,
-        indices=indices,
-        n_workers=n_workers,
-        verbose=verbose,
-    )
-    return res.half_delta, res.noise
-
-
-def _compute_hessian_at_delta(
-    atoms: Atoms,
-    calculator: CalculatorProtocol,
-    delta: float,
-    method: str,
-    indices: list[int],
-    n_workers: int | None = None,
-    *,
-    allow_batch: bool = True,
-) -> NDArray[np.float64]:
-    hessian_calc = HessianCalculator(
-        atoms=atoms,
-        calculator=calculator,
-        delta=delta,
-        method=method,
-        indices=indices,
-        verbose=0,
-        n_workers=n_workers,
-        _skip_delta_check=True,
-        _finalize=False,
-    )
-    return hessian_calc.calculate_numerical_hessian(allow_batch=allow_batch)
-
-
 __all__ = [
     "AdaptiveDeltaResult",
     "estimate_force_noise",
-    "estimate_optimal_delta",
     "search_optimal_delta",
 ]

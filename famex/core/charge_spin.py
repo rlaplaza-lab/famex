@@ -22,7 +22,7 @@ _FIELD_SPECS: tuple[tuple[str, str, str, str, tuple[str, ...], int | None], ...]
 )
 
 
-def resolve_spin_aliases(
+def _resolve_spin_aliases(
     items: Iterable[tuple[str, Any]],
     *,
     context: str = "",
@@ -50,7 +50,7 @@ def resolve_spin_alias_kwargs(
     existing_mult: int | None = None,
 ) -> int | None:
     """Resolve mutually consistent ``mult``/``spin``/``multiplicity`` keyword aliases."""
-    return resolve_spin_aliases(
+    return _resolve_spin_aliases(
         (("mult", existing_mult), *((k, kwargs.get(k)) for k in ("mult", "spin", "multiplicity")))
     )
 
@@ -116,7 +116,7 @@ def _read_info_field(
     if alt_keys:
         keys = alt_keys if primary_is_stamped else (info_key, *alt_keys)
         if strict:
-            val = resolve_spin_aliases(((k, info.get(k)) for k in keys), context="atoms.info")
+            val = _resolve_spin_aliases(((k, info.get(k)) for k in keys), context="atoms.info")
         else:
             val = next((p for k in keys if (p := optional_int(info.get(k))) is not None), None)
         if val is not None:
@@ -366,27 +366,6 @@ def set_explicit_charge_spin(
         _write_field(atoms, spec, require_int(spec[0], raw), write_attr=True, write_info=False)
 
 
-def ensure_atoms_charge_spin(
-    atoms: Atoms,
-    charge: int = DEFAULT_CHARGE,
-    spin: int = DEFAULT_MULTIPLICITY,
-    *,
-    overwrite: bool = False,
-) -> None:
-    """Ensure integer charge/spin on ``atoms.info``; raise on invalid values."""
-    if getattr(atoms, "info", None) is None:
-        atoms.info = {}
-    info: dict[str, Any] = atoms.info
-    for spec, val in zip(_FIELD_SPECS, (charge, spin), strict=True):
-        existing = None if overwrite else _read_info_field(info, spec, strict=True)
-        if existing is None:
-            _write_field(atoms, spec, int(val), write_attr=overwrite, write_info=True)
-        else:
-            info[spec[0]] = existing
-            for alt in spec[4]:
-                info.pop(alt, None)
-
-
 def sync_atoms_charge_spin(
     atoms: Atoms,
     charge: int,
@@ -401,21 +380,22 @@ def sync_atoms_charge_spin(
     if getattr(atoms, "info", None) is None:
         atoms.info = {}
     info: dict[str, Any] = atoms.info
-    for spec, val, present, forced in zip(
+    for spec, raw_val, present, forced in zip(
         _FIELD_SPECS,
         (charge, spin),
         (charge_present, spin_present),
         (force_charge, force_spin),
         strict=True,
     ):
+        val = require_int(spec[0], raw_val)
         stamped_key = spec[3]
         explicit = forced or present
         if explicit or stamped_key in info:
-            _write_field(atoms, spec, int(val), write_attr=explicit, write_info=True)
+            _write_field(atoms, spec, val, write_attr=explicit, write_info=True)
         else:
             existing = _read_info_field(info, spec, strict=True)
             if existing is None:
-                _write_field(atoms, spec, int(val), write_attr=False, write_info=True)
+                _write_field(atoms, spec, val, write_attr=False, write_info=True)
             else:
                 info[spec[0]] = existing
                 for alt in spec[4]:
@@ -423,7 +403,7 @@ def sync_atoms_charge_spin(
         if explicit:
             info.pop(stamped_key, None)
         else:
-            info[stamped_key] = int(val)
+            info[stamped_key] = val
 
 
 def reconcile_electronic_states(

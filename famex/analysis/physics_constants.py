@@ -91,7 +91,6 @@ HZ_PER_THZ = 1e12
 LITERS_PER_M3 = 1000.0
 _PA_PER_KPA = 1000.0
 ATMOS_PA = 101325.0  # 1 atm in pascal (Gaussian / ORCA / GoodVibes / ASE default)
-BAR_PA = 100000.0  # 1 bar in pascal (IUPAC standard state)
 
 
 def isotope_mass_amu(symbol: str, mass_number: int) -> float:
@@ -179,7 +178,6 @@ __all__ = [
     "AMU_TO_KG",
     "ATMOS_PA",
     "AVOGADRO_CONSTANT",
-    "BAR_PA",
     "BOLTZMANN_CONSTANT",
     "DEFAULT_ADAPTIVE_FD_MAX_ITER",
     "DEFAULT_FD_HESSIAN_DELTA",

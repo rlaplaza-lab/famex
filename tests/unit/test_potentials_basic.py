@@ -199,7 +199,23 @@ class TestBasePotentialAndMock:
         assert pot_err.get_property("free_energy", a_fe) == pytest.approx(-2.0)
         assert pot_err.get_potential_energy(a_fe, force_consistent=True) == pytest.approx(-2.0)
         fail_backend.get_potential_energy.assert_called_once()
-        assert "forces" not in pot_err.results
+        assert "forces" in pot_err.results
+
+        # Real ASE Calculator without "free_energy" in implemented_properties must not raise PropertyNotImplementedError.
+        from ase.calculators.calculator import Calculator as ASECalc
+
+        class _NoFreeEnergyASECalc(ASECalc):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(self, atoms=None, properties=("energy",), system_changes=()):
+                super().calculate(atoms, properties, system_changes)
+                self.results = {"energy": -3.5, "forces": np.zeros((len(self.atoms), 3))}
+
+        pot_real = BasePotential(device="cpu", implemented_properties=["energy", "forces"])
+        pot_real._calc = _NoFreeEnergyASECalc()
+        assert pot_real.get_potential_energy(_h2(), force_consistent=True) == pytest.approx(-3.5)
+        assert pot_real.get_property("free_energy", _h2()) == pytest.approx(-3.5)
+
         fail_backend.get_forces.side_effect = RuntimeError("scf failed")
         with pytest.raises(RuntimeError, match="scf failed"):
             pot_err.get_forces(_h2(1.4))
@@ -425,7 +441,6 @@ class TestPETPotential:
 
         for name, mod in {
             "upet.ase": SimpleNamespace(UPETCalculator=_make_upet),
-            "upet.calculator": SimpleNamespace(UPETCalculator=_make_upet),
             "metatomic_ase": SimpleNamespace(MetatomicCalculator=lambda m, **kw: ("mc", m, kw)),
             "metatomic_torchsim": SimpleNamespace(MetatomicModel=lambda m, **kw: ("ts", m, kw)),
         }.items():
@@ -436,8 +451,6 @@ class TestPETPotential:
         pot_ver._load_calculator()
         assert created_calls[-1] == {"model": "pet-mad-s", "version": "1.5.0", "device": "cpu"}
 
-        # Fallback import via upet.calculator when upet.ase is None
-        monkeypatch.setitem(sys.modules, "upet.ase", None)
         pot_ckpt = PETPotential(model_path=str(ckpt), device="cpu")
         pot_ckpt._load_calculator()
         assert created_calls[-1] == {"checkpoint_path": str(ckpt.resolve()), "device": "cpu"}
@@ -640,7 +653,7 @@ class TestMACEOrbSO3LRTBLitePySCF:
                 orb.get_hessian(_h2())
             assert orb._compile_model is expect_compiled
             if expect_evict:
-                mock_evict.assert_called_once_with(orb, release_cuda=False)
+                mock_evict.assert_called_once_with(orb)
             else:
                 mock_evict.assert_not_called()
 
@@ -995,6 +1008,7 @@ class TestMACEOrbSO3LRTBLitePySCF:
             calc_fail.get_hessian(atoms)
         mock_fd.assert_not_called()
 
+    @pytest.mark.slow
     def test_pyscf_live_h2_plus_get_hessian_fd_fallback(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:

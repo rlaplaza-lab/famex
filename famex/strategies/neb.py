@@ -430,7 +430,7 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
         npoints = _require_neb_npoints(npoints, "CI-NEB")
         spring_constant = require_non_negative_float("spring_constant", spring_constant)
         band_fmax = (
-            DEFAULT_CINEB_BAND_FMAX
+            max(DEFAULT_CINEB_BAND_FMAX, float(fmax))
             if path_fmax is None
             else require_positive_float("path_fmax", path_fmax)
         )

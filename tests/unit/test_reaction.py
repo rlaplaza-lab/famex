@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from famex.cli import main
 from famex.cli.cli_helpers import load_path_structures
-from famex.core.charge_spin import ensure_atoms_charge_spin
+from famex.core.charge_spin import set_explicit_charge_spin
 from famex.io.geometry import Geometry
 from famex.io.reaction import (
     concatenate_fragments,
@@ -391,8 +391,8 @@ def test_complex_assembly_charges_spins_and_bare_string_guards() -> None:
     assert min_dist > 1.5
 
     a, b = _water(), _water()
-    ensure_atoms_charge_spin(a, 1, 2, overwrite=True)
-    ensure_atoms_charge_spin(b, -2, 2, overwrite=True)
+    set_explicit_charge_spin(a, charge=1, spin=2)
+    set_explicit_charge_spin(b, charge=-2, spin=2)
     with pytest.raises(ValueError, match="Cannot infer total spin multiplicity"):
         concatenate_fragments([a, b])
     explicit_spin = concatenate_fragments([a, b], spin=3)
@@ -401,8 +401,8 @@ def test_complex_assembly_charges_spins_and_bare_string_guards() -> None:
     assert (int(overridden.info["charge"]), int(overridden.info["spin"])) == (0, 1)
 
     s1, s2 = _water(), _water()
-    ensure_atoms_charge_spin(s1, 1, 1, overwrite=True)
-    ensure_atoms_charge_spin(s2, -1, 1, overwrite=True)
+    set_explicit_charge_spin(s1, charge=1, spin=1)
+    set_explicit_charge_spin(s2, charge=-1, spin=1)
     singlet_sum = concatenate_fragments([s1, s2])
     assert (int(singlet_sum.info["charge"]), int(singlet_sum.info["spin"])) == (0, 1)
 

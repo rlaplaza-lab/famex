@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, overload
 
 from ase import Atoms
+
+if TYPE_CHECKING:
+    from famex.analysis.frequency import FrequencyAnalysis
 
 from famex.analysis.physics_constants import (
     IMAGINARY_MODE_THRESHOLD_CM,
@@ -235,6 +238,12 @@ class TSRunSetup:
     run_extra: dict[str, Any]
 
 
+def resolve_verbose(explorer: Any, run_extra: Mapping[str, Any]) -> int:
+    """Resolve effective verbosity from ``run_extra['verbose']`` or ``explorer.verbose``."""
+    raw = run_extra.get("verbose")
+    return int(getattr(explorer, "verbose", 1) if raw is None else raw)
+
+
 def prepare_ts_run(
     strategy: Any,
     atoms_list: Sequence[Atoms],
@@ -248,9 +257,16 @@ def prepare_ts_run(
     ts_refinement_fmax: Any = None,
     default_refinement_fmax: float | None = None,
     validate_ts_setup: bool = True,
+    exact_count: int | None = None,
+    exact_count_label: str | None = None,
 ) -> TSRunSetup:
     """Validate inputs, kwargs, refinement parameters, and TS optimizer setup."""
     strategy.validate_inputs(atoms_list)
+    if exact_count is not None and len(atoms_list) != exact_count:
+        label = exact_count_label or context
+        raise ValueError(
+            f"{label} requires exactly {exact_count} structures, got {len(atoms_list)}"
+        )
     fmax_val = require_positive_float("fmax", fmax)
     steps_val = require_int_at_least("steps", steps, 0)
     run_extra = take_allowed_kwargs(kwargs, allowed_keys, context=context)
@@ -303,8 +319,7 @@ def run_ts_refinement(
     forwarded = pick_pass_through_kwargs(setup.run_extra, LOCAL_TS_FORWARD_KEYS)
     if cleanup_frequencies is not None:
         forwarded["cleanup_frequencies"] = cleanup_frequencies
-    raw_require_ts = require_ts if require_ts is not None else forwarded.get("require_ts")
-    resolved_require_ts = resolve_require_ts(strategy.explorer, raw_require_ts)
+    resolved_require_ts = resolve_require_ts(strategy.explorer, require_ts)
     temperature, effective_cleanup = resolve_frequency_options(
         strategy.explorer, forwarded, cleanup_frequencies
     )
@@ -352,8 +367,7 @@ def run_ts_refinement(
         if multi and is_valid_saddle and cand_converged:
             break
 
-    if best_ts_result is None:
-        raise RuntimeError("No TS candidate was evaluated")
+    best_ts_result = cast(dict[str, Any], best_ts_result)
     if multi and not best_is_valid_saddle:
         logger.warning(
             "TS refinement did not yield a first-order saddle; returning best-effort refined structure"
@@ -492,12 +506,25 @@ def compute_diagonalized_frequencies(
     return freq
 
 
+@overload
+def validate_ts_structure(
+    atoms: Atoms, explorer: Any, threshold: float = ..., *, return_hessian: Literal[False] = False
+) -> dict[str, Any]: ...
+
+
+@overload
+def validate_ts_structure(
+    atoms: Atoms, explorer: Any, threshold: float = ..., *, return_hessian: Literal[True]
+) -> tuple[dict[str, Any], FrequencyAnalysis]: ...
+
+
 def validate_ts_structure(
     atoms: Atoms,
     explorer: Any,
     threshold: float = IMAGINARY_MODE_THRESHOLD_CM,
+    *,
     return_hessian: bool = False,
-) -> dict[str, Any] | tuple[dict[str, Any], Any]:
+) -> dict[str, Any] | tuple[dict[str, Any], FrequencyAnalysis]:
     freq_analysis = compute_diagonalized_frequencies(
         atoms, explorer, require_hessian_matrix=return_hessian
     )
@@ -676,9 +703,7 @@ def finalize_ts_frequency_result(
                 }
             )
         elif atoms is not None:
-            validation = validate_ts_structure(atoms, explorer)
-            if isinstance(validation, dict):
-                result["ts_validation"] = validation
+            result["ts_validation"] = validate_ts_structure(atoms, explorer)
 
     if publish_frequency_fields or require_ts:
         attach_frequency_fields(result, freq_analysis, result_key="is_ts")

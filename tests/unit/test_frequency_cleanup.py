@@ -149,13 +149,24 @@ class TestFrequencyCleanupHelpers:
         assert _select_modes_to_follow(np.array(frequencies), target) == expected
 
     def test_ts_moderate_negative_prevents_clean_classification(self):
-        """TS with [-400, -30] is not clean and counts both negative modes (#5)."""
+        """TS with [-400, -30] is not clean, reports 1 true imaginary mode, and ranks above 0-imag."""
+        from famex.strategies.frequency_cleanup import _cleanup_candidate_rank
+
         ts_dirty = {
             "is_ts": True,
             "ts_analysis": {"n_imaginary_frequencies": 1, "n_moderate_negative_frequencies": 1},
         }
-        assert relevant_imaginary_count(ts_dirty, "ts") == 2
+        assert relevant_imaginary_count(ts_dirty, "ts") == 1
         assert stationary_point_is_clean(ts_dirty, "ts") is False
+        ts_no_true_imag = {
+            "is_ts": False,
+            "ts_analysis": {"n_imaginary_frequencies": 0, "n_moderate_negative_frequencies": 1},
+        }
+        assert _cleanup_candidate_rank(
+            ts_dirty, "ts", is_clean=False, converged=True, desired_count=1
+        ) > _cleanup_candidate_rank(
+            ts_no_true_imag, "ts", is_clean=False, converged=True, desired_count=1
+        )
         ts_clean = {
             "is_ts": True,
             "ts_analysis": {"n_imaginary_frequencies": 1, "n_moderate_negative_frequencies": 0},

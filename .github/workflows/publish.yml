@@ -8,27 +8,40 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
-      - name: Verify release tag matches package version
+      - name: Verify release tag, package version, and changelog
         if: github.event_name == 'release'
         run: |
           python - <<'PY'
-          import os, tomllib
-          with open("pyproject.toml", "rb") as f:
-              version = tomllib.load(f)["project"]["version"]
+          import os, re, tomllib
+          from pathlib import Path
+          import famex
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if famex.__version__ != version:
+              raise SystemExit(f"famex.__version__ ({famex.__version__!r}) != pyproject.toml ({version!r})")
           tag = os.environ["GITHUB_REF_NAME"]
           expected = f"v{version}"
           if tag != expected:
               raise SystemExit(f"Release tag {tag!r} does not match pyproject.toml version {expected!r}")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if not re.search(rf"^## \[{re.escape(version)}\]", changelog, re.MULTILINE):
+              raise SystemExit(f"CHANGELOG.md is missing a '## [{version}]' release entry")
           PY
 
       - name: Install dependencies
@@ -47,20 +60,33 @@ jobs:
       - name: Run tests
         run: pytest tests/ -m "not slow" -v
 
-      - name: Build and check package
+      - name: Build, check, and smoke-test wheel
         run: |
           python -m build
           twine check dist/*
+          python -m venv /tmp/famex-wheel-smoke
+          /tmp/famex-wheel-smoke/bin/pip install --no-cache-dir dist/*.whl
+          /tmp/famex-wheel-smoke/bin/famex --help
+          /tmp/famex-wheel-smoke/bin/python - <<'PY'
+          from pathlib import Path
+          import famex
+
+          pkg_dir = Path(famex.__file__).resolve().parent
+          assert (pkg_dir / "py.typed").is_file(), "py.typed missing from wheel"
+          assert (pkg_dir / "embed" / "uff_params.json").is_file(), "uff_params.json missing from wheel"
+          PY
 
       - name: Upload verified distributions
         uses: actions/upload-artifact@v4
         with:
           name: release-dists
           path: dist/
+          if-no-files-found: error
 
   publish:
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: verify
     environment: pypi
     steps:

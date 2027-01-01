@@ -280,7 +280,13 @@ def test_cli_example_scenarios(
         assert len(read(out, index=":")) > 1
     elif "--npoints" in args:
         expected_n = int(args[args.index("--npoints") + 1])
-        assert len(read(out, index=":")) == expected_n
+        frames = read(out, index=":")
+        if args[0] == "path":
+            assert len(frames) == expected_n
+        elif args[0] == "ts":
+            assert len(frames) == 1
+        else:
+            assert 1 <= len(frames) <= expected_n
     if "--constraints" in args:
         ref = read(REACTANT if args[3] == str(REACTANT) else TS)
         np.testing.assert_allclose(read(out).positions[0], ref.positions[0], atol=1e-6)

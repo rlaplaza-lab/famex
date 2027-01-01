@@ -28,6 +28,7 @@ from famex.strategies.helpers import (
     compute_diagonalized_frequencies,
     profiler_section,
     resolve_and_validate_minima_optimizer,
+    resolve_verbose,
     sum_step_counts,
     validate_ts_structure,
 )
@@ -93,11 +94,7 @@ class LocalIRCStrategy(BaseStrategy):
         local_optimizer_name = resolve_and_validate_minima_optimizer(
             run_extra.get("local_optimizer_name"), context="IRC endpoint optimization"
         )
-        verbose = int(
-            getattr(self.explorer, "verbose", 1)
-            if run_extra.get("verbose") is None
-            else run_extra["verbose"]
-        )
+        verbose = resolve_verbose(self.explorer, run_extra)
         imag_threshold = resolve_optional_param(
             run_extra.get("imag_threshold"),
             IMAGINARY_MODE_THRESHOLD_CM,
@@ -119,13 +116,9 @@ class LocalIRCStrategy(BaseStrategy):
         validation_result: dict[str, Any] | None = None
         if validate_ts:
             with profiler_section(self.profiler, "ts_validation"):
-                val_raw, freq_raw = validate_ts_structure(
+                validation_result, validated_freq = validate_ts_structure(
                     ts_atoms, self.explorer, threshold=imag_threshold, return_hessian=True
                 )
-                if isinstance(val_raw, dict):
-                    validation_result = val_raw
-                if isinstance(freq_raw, FrequencyAnalysis):
-                    validated_freq = freq_raw
 
         transition_mode, hessian_used, raw_indices = self._get_transition_vector(
             ts_atoms, freq_analysis=validated_freq, imag_threshold=imag_threshold

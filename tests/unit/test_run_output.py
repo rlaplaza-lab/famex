@@ -12,7 +12,6 @@ from famex.io.modes import modes_output_dir
 from famex.io.run_output import (
     _normalize_stem,
     default_output_name,
-    history_output_name,
     select_default_frames,
     write_run_outputs,
 )
@@ -32,21 +31,6 @@ def test_default_names_drop_local_and_keep_strategy() -> None:
 def test_mode_directory_sits_beside_the_geometry_file() -> None:
     assert modes_output_dir("water.minima.xyz") == Path("water.minima_modes")
     assert modes_output_dir("/tmp/custom/out.xyz") == Path("/tmp/custom/out_modes")
-
-
-def test_history_names_append_tag_to_last_token() -> None:
-    assert history_output_name("water", "minima", "local", "trajectory") == (
-        "water.minima_trajectory.xyz"
-    )
-    assert history_output_name("water", "ts", "growing_string", "path") == (
-        "water.ts.growing_string_path.xyz"
-    )
-    assert history_output_name("water", "ts", "cineb", "trajectory") == (
-        "water.ts.cineb_trajectory.xyz"
-    )
-    assert history_output_name("ts", "path", "irc", "forward") == "ts.path.irc_forward.xyz"
-    assert history_output_name("ts", "path", "irc", "reverse") == "ts.path.irc_reverse.xyz"
-    assert history_output_name("r", "path", "neb", "trajectory") == "r.path.neb_trajectory.xyz"
 
 
 def test_ts_default_is_the_single_saddle_not_the_band() -> None:
@@ -206,8 +190,6 @@ def test_write_run_outputs_with_custom_output_and_special_char_input_dir(tmp_pat
 def test_run_output_blocks_traversal_in_public_name_helpers() -> None:
     with pytest.raises(PathSecurityError, match="Unsafe output stem"):
         default_output_name("../../etc/passwd", "minima", "local")
-    with pytest.raises(PathSecurityError, match="Unsafe output stem"):
-        history_output_name("../../etc/passwd", "minima", "local", "opt")
     with pytest.raises(PathSecurityError, match="Unsafe output stem"):
         _normalize_stem("foo/.")
     from famex.io.run_output import results_json_path, validate_run_output_paths

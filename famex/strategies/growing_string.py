@@ -40,6 +40,7 @@ from famex.strategies.helpers import (
     profiler_section,
     resolve_frequency_options,
     resolve_require_ts,
+    resolve_verbose,
     run_single_point_frequencies_no_cleanup,
     run_ts_refinement,
     sum_step_counts,
@@ -615,12 +616,6 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Run growing string method TS search from reactant and product endpoints."""
-        if len(atoms_list) != 2:
-            self.validate_inputs(atoms_list)
-            raise ValueError(
-                f"Growing string method requires exactly 2 Atoms objects, got {len(atoms_list)}"
-            )
-
         do_refine = bool(refine_ts)
         setup = prepare_ts_run(
             self,
@@ -636,6 +631,8 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 require_positive_float("fmax", fmax), DEFAULT_GSM_TS_REFINEMENT_FMAX
             ),
             validate_ts_setup=do_refine,
+            exact_count=2,
+            exact_count_label="Growing string method",
         )
         fmax_val, steps_val, run_extra = setup.fmax, setup.steps, setup.run_extra
         self.max_nodes = require_int_at_least("npoints", npoints, 3)
@@ -670,11 +667,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 if any(has_nonlinear_holonomic_constraints(ep) for ep in (reactant, product))
                 else "lbfgs"
             )
-            ep_verbose = int(
-                getattr(self.explorer, "verbose", 1)
-                if run_extra.get("verbose") is None
-                else run_extra["verbose"]
-            )
+            ep_verbose = resolve_verbose(self.explorer, run_extra)
             opt_res = LocalMinimaStrategy(explorer=self.explorer, profiler=self.profiler).run(
                 [reactant, product],
                 fmax=fmax_val,

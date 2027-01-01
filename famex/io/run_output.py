@@ -39,14 +39,6 @@ def default_output_name(stem: str, target: str, strategy: str) -> str:
     return f"{clean_stem}.{clean_target}.{clean_strategy}.xyz"
 
 
-def history_output_name(stem: str, target: str, strategy: str, tag: str) -> str:
-    """Return an optional-file name with ``tag`` on the last token."""
-    base = default_output_name(stem, target, strategy)
-    clean_tag = validate_filename_token(tag, name="tag")
-    root, ext = os.path.splitext(base)
-    return f"{root}_{clean_tag}{ext or '.xyz'}"
-
-
 def as_atoms_list(value: Any, *, allow_single: bool = True) -> list[Atoms] | None:
     """Return a non-empty ``list[Atoms]`` from ``Atoms`` or a sequence of ``Atoms``, else ``None``."""
     if allow_single and isinstance(value, Atoms):
@@ -195,7 +187,6 @@ __all__ = [
     "RunOutputResult",
     "as_atoms_list",
     "default_output_name",
-    "history_output_name",
     "results_json_path",
     "select_default_frames",
     "validate_run_output_paths",

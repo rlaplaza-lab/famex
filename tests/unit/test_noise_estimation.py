@@ -14,7 +14,6 @@ from famex.analysis.hessian import HessianCalculator, richardson_error, rms_erro
 from famex.analysis.noise_estimation import (
     AdaptiveDeltaResult,
     estimate_force_noise,
-    estimate_optimal_delta,
     search_optimal_delta,
 )
 from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
@@ -189,8 +188,8 @@ class TestEstimateForceNoise:
         )
 
 
-class TestEstimateOptimalDelta:
-    """Tests for estimate_optimal_delta function."""
+class TestSearchOptimalDelta:
+    """Tests for search_optimal_delta function."""
 
     @pytest.mark.parametrize(
         ("kwargs", "match"),
@@ -210,7 +209,7 @@ class TestEstimateOptimalDelta:
         self, h2_equilibrium_molecule, kwargs, match
     ):
         with pytest.raises(ValueError, match=match):
-            estimate_optimal_delta(h2_equilibrium_molecule.copy(), MagicMock(), **kwargs)
+            search_optimal_delta(h2_equilibrium_molecule.copy(), MagicMock(), **kwargs)
 
     def test_search_optimal_delta_rejects_empty_and_periodic_upfront(self, h2_equilibrium_molecule):
         with pytest.raises(ValueError, match="at least one atom"):
@@ -221,37 +220,33 @@ class TestEstimateOptimalDelta:
         with pytest.raises(ValueError, match="non-periodic"):
             search_optimal_delta(periodic, MagicMock())
 
-    @patch("famex.analysis.noise_estimation._compute_hessian_at_delta")
-    def test_convergence_failures_indices_and_methods(
-        self, mock_compute_hessian, h2_equilibrium_molecule
-    ):
+    @patch("famex.analysis.hessian.HessianCalculator.calculate_richardson_pair")
+    def test_convergence_failures_indices_and_methods(self, mock_pair, h2_equilibrium_molecule):
         """Early exit on target_noise, transient/total failure handling, indices & method forwarding."""
         atoms = h2_equilibrium_molecule.copy()
         calc = MagicMock()
 
-        mock_compute_hessian.return_value = np.eye(6)
-        delta, noise = estimate_optimal_delta(
+        mock_pair.return_value = (np.eye(6), np.eye(6))
+        res = search_optimal_delta(
             atoms, calc, delta_range=(0.001, 0.05), target_noise=1e-4, max_iterations=3
         )
-        assert 0.001 <= delta <= 0.025
-        assert noise == 0.0
-        assert mock_compute_hessian.call_count == 2
+        assert 0.001 <= res.half_delta <= 0.025
+        assert res.noise == 0.0
+        assert mock_pair.call_count == 1
 
         for method in ("central", "5point", "7point"):
-            mock_compute_hessian.reset_mock()
-            d_m, _ = estimate_optimal_delta(atoms, calc, method=method, max_iterations=1)
-            assert d_m > 0
-            assert mock_compute_hessian.call_count == 2
-            assert all(call.args[3] == method for call in mock_compute_hessian.call_args_list)
+            mock_pair.reset_mock()
+            r_m = search_optimal_delta(atoms, calc, method=method, max_iterations=1)
+            assert r_m.half_delta > 0
+            assert mock_pair.call_count == 1
 
         water = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
-        mock_compute_hessian.reset_mock()
-        d_idx, _ = estimate_optimal_delta(
+        mock_pair.reset_mock()
+        r_idx = search_optimal_delta(
             water, calc, delta_range=(0.001, 0.05), indices=[0, 1], max_iterations=1
         )
-        assert d_idx > 0
-        assert mock_compute_hessian.call_count == 2
-        assert all(call.args[4] == [0, 1] for call in mock_compute_hessian.call_args_list)
+        assert r_idx.half_delta > 0
+        assert mock_pair.call_count == 1
 
         calls = {"n": 0}
 
@@ -259,18 +254,16 @@ class TestEstimateOptimalDelta:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("Calculation failed")
-            return np.eye(6)
+            return np.eye(6), np.eye(6)
 
-        mock_compute_hessian.side_effect = _flaky
-        d_rec, n_rec = estimate_optimal_delta(
-            atoms, calc, delta_range=(0.001, 0.05), max_iterations=2
-        )
-        assert 0.001 <= d_rec <= 0.05
-        assert n_rec == pytest.approx(0.0, abs=1e-15)
+        mock_pair.side_effect = _flaky
+        r_rec = search_optimal_delta(atoms, calc, delta_range=(0.001, 0.05), max_iterations=2)
+        assert 0.001 <= r_rec.half_delta <= 0.05
+        assert r_rec.noise == pytest.approx(0.0, abs=1e-15)
 
-        mock_compute_hessian.side_effect = RuntimeError("always fails")
+        mock_pair.side_effect = RuntimeError("always fails")
         with pytest.raises(RuntimeError, match="All adaptive delta iterations failed"):
-            estimate_optimal_delta(atoms, calc, delta_range=(0.02, 0.05), max_iterations=2)
+            search_optimal_delta(atoms, calc, delta_range=(0.02, 0.05), max_iterations=2)
 
     def test_adaptive_hessian_reuses_best_hessian_and_rejects_bad_delta2(
         self, h2_equilibrium_molecule
@@ -284,9 +277,9 @@ class TestEstimateOptimalDelta:
         raw_asym = np.eye(6)
         raw_asym[0, 1] = 1.5e-5
         with patch(
-            "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            return_value=raw_asym,
-        ) as mock_compute:
+            "famex.analysis.hessian.HessianCalculator.calculate_richardson_pair",
+            return_value=(raw_asym, raw_asym),
+        ) as mock_pair:
             hc = HessianCalculator(
                 atoms,
                 calc,
@@ -299,14 +292,12 @@ class TestEstimateOptimalDelta:
             hessian = hc.calculate_numerical_hessian()
             np.testing.assert_allclose(hessian, 0.5 * (raw_asym + raw_asym.T))
             assert hc.last_raw_asymmetry == pytest.approx(1.5e-5)
-            # Only 2 calls in iter 1 (early exit) + 0 extra recomputations!
-            assert mock_compute.call_count == 2
+            # Only 1 pair call in iter 1 (early exit) + 0 extra recomputations!
+            assert mock_pair.call_count == 1
 
     def test_richardson_noise_uses_actual_step_ratio_and_adaptive_returns_matching_hessian(
         self, h2_equilibrium_molecule
     ):
-        # Exact ratio scaling: for H(delta) = I + c * delta^2 * I with ratio r = 1.5,
-        # H(d) - H(d/r) = c * d^2 * (1 - 1/r^2), so dividing by (r^2 - 1) recovers c * (d/r)^2.
         d, r, c = 0.02, 1.5, 10.0
         h_d = np.eye(6) * (1.0 + c * d**2)
         h_small = np.eye(6) * (1.0 + c * (d / r) ** 2)
@@ -314,19 +305,21 @@ class TestEstimateOptimalDelta:
         expected_rms = np.sqrt(np.mean(((c * (d / r) ** 2) * np.eye(6)) ** 2))
         assert noise == pytest.approx(expected_rms, rel=1e-12)
 
-        # Adaptive mode (richardson=False) and estimate_optimal_delta must agree on (delta, noise)
-        # and return finalized H(reported_delta) with matching last_raw_asymmetry.
         atoms = h2_equilibrium_molecule.copy()
         calc = MockCalculator()
 
-        def _delta_tagged(_atoms, _calc, delta, *_args, **_kw):
-            h = np.eye(6) * float(delta)
-            h[0, 1] = float(delta) * 1e-3
-            return h
+        def _pair_tagged(self_hc, fine_d, **_kw):
+            def _h(val: float) -> np.ndarray:
+                h = np.eye(6) * float(val)
+                h[0, 1] = float(val) * 1e-3
+                return h
+
+            return _h(self_hc.delta), _h(fine_d)
 
         with patch(
-            "famex.analysis.noise_estimation._compute_hessian_at_delta",
-            side_effect=_delta_tagged,
+            "famex.analysis.hessian.HessianCalculator.calculate_richardson_pair",
+            autospec=True,
+            side_effect=_pair_tagged,
         ):
             res = search_optimal_delta(
                 atoms,
@@ -336,24 +329,9 @@ class TestEstimateOptimalDelta:
                 max_iterations=2,
             )
             assert isinstance(res, AdaptiveDeltaResult)
-            assert len(res) == 5
-            assert AdaptiveDeltaResult._fields == (
-                "delta",
-                "half_delta",
-                "noise",
-                "raw_hessian",
-                "raw_hessian_half",
-            )
             assert res.delta == pytest.approx(2.0 * res.half_delta)
             np.testing.assert_allclose(np.diag(res.raw_hessian), res.delta)
             np.testing.assert_allclose(np.diag(res.raw_hessian_half), res.half_delta)
-            opt_delta, opt_noise = estimate_optimal_delta(
-                atoms,
-                calc,
-                delta_range=(0.005, 0.05),
-                target_noise=10.0,
-                max_iterations=2,
-            )
             hc = HessianCalculator(
                 atoms,
                 calc,
@@ -366,9 +344,9 @@ class TestEstimateOptimalDelta:
                 verbose=0,
             )
             hessian = hc.calculate_numerical_hessian()
-            assert hc.delta == pytest.approx(opt_delta)
-            assert hc.last_estimated_noise == pytest.approx(opt_noise)
-            expected_raw = _delta_tagged(None, None, hc.delta)
+            assert hc.delta == pytest.approx(res.half_delta)
+            assert hc.last_estimated_noise == pytest.approx(res.noise)
+            expected_raw = res.raw_hessian_half
             np.testing.assert_allclose(hessian, 0.5 * (expected_raw + expected_raw.T))
             assert hc.last_raw_asymmetry == pytest.approx(hc.delta * 1e-3)
 
@@ -380,13 +358,17 @@ class TestEstimateOptimalDelta:
 
         def _search(scale_fn, delta_range=(0.001, 0.05)) -> float:
             with patch(
-                "famex.analysis.noise_estimation._compute_hessian_at_delta",
-                side_effect=lambda _a, _c, d, *_args, **_kw: np.eye(6) * scale_fn(d),
+                "famex.analysis.hessian.HessianCalculator.calculate_richardson_pair",
+                autospec=True,
+                side_effect=lambda self_hc, fine_d, **_kw: (
+                    np.eye(6) * scale_fn(self_hc.delta),
+                    np.eye(6) * scale_fn(fine_d),
+                ),
             ):
-                delta, _ = estimate_optimal_delta(
+                res = search_optimal_delta(
                     atoms, calculator, delta_range=delta_range, target_noise=0.0, max_iterations=8
                 )
-            return delta
+            return res.half_delta
 
         # 1. Truncation-dominated regime: H(delta) = I + c * delta^2 * I -> half_delta near min_delta
         assert 0.001 <= _search(lambda d: 1.0 + 100.0 * d**2) < 0.003

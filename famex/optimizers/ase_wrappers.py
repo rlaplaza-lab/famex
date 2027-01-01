@@ -405,13 +405,12 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
         atoms: Atoms | None = None,
         properties: Any = None,
         system_changes: Any = all_changes,
-    ) -> Any:
+    ) -> None:
         props, changes = self._normalize_calculate_args(properties, system_changes)
         self._proj_sig = None
         self._proj_cache.clear()
-        result = self.calculator.calculate(atoms, props, changes)
+        self.calculator.calculate(atoms, props, changes)
         self._sync_state(atoms, project_properties=props)
-        return dict(self.results) if isinstance(result, dict) else result
 
     def get_property(
         self, name: str, atoms: Atoms | None = None, allow_calculation: bool = True
@@ -490,25 +489,28 @@ def unwrap_profiler_calculator(calc: Any) -> Any:
     return strip_calculator_wrapper(calc, lambda c: isinstance(c, ProfilerCalculatorWrapper))
 
 
+def wrap_calc_with_profiler(calc: Any, profiler: Any) -> Any:
+    """Wrap ``calc`` in ``ProfilerCalculatorWrapper`` with consistent ``Symmetry(Profiler(base))`` order."""
+    if profiler is None or calc is None:
+        return calc
+    from famex.analysis.symmetry import iter_unwrapped_calculators
+
+    profilers = [
+        c for c in iter_unwrapped_calculators(calc) if isinstance(c, ProfilerCalculatorWrapper)
+    ]
+    if len(profilers) == 1 and profilers[0].profiler is profiler:
+        return calc
+    base = unwrap_profiler_calculator(calc) if profilers else calc
+    if isinstance(base, SymmetryCalculatorWrapper):
+        return base.rewrap(ProfilerCalculatorWrapper(base.calculator, profiler))
+    return ProfilerCalculatorWrapper(base, profiler)
+
+
 def wrap_calculator_with_profiler(atoms: Atoms, profiler: Any) -> None:
     """Wrap ``atoms.calc`` in ``ProfilerCalculatorWrapper`` when ``profiler`` is provided."""
     if profiler is None or atoms.calc is None:
         return
-    from famex.analysis.symmetry import iter_unwrapped_calculators
-
-    current = atoms.calc
-    profilers = [
-        c for c in iter_unwrapped_calculators(current) if isinstance(c, ProfilerCalculatorWrapper)
-    ]
-    if len(profilers) == 1 and profilers[0].profiler is profiler:
-        return
-    base = unwrap_profiler_calculator(current) if profilers else current
-    if isinstance(current, SymmetryCalculatorWrapper) and isinstance(
-        current.calculator, ProfilerCalculatorWrapper
-    ):
-        atoms.calc = current.rewrap(ProfilerCalculatorWrapper(base.calculator, profiler))
-    else:
-        atoms.calc = ProfilerCalculatorWrapper(base, profiler)
+    atoms.calc = wrap_calc_with_profiler(atoms.calc, profiler)
 
 
 class VerboseOptimizerWrapper:

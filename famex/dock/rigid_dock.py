@@ -411,11 +411,14 @@ class _DockPipeline:
         self.use_ref = reference_positions is not None and config.k_ref_tether > 0.0
 
         symbols = list(template.get_chemical_symbols())
-        if not self.use_rxn and reference_positions is None:
+        needs_all_atoms = any(
+            sum(1 for i in frag if symbols[int(i)] != "H") < 3 for frag in fragments
+        )
+        if needs_all_atoms:
+            self._pose_dist: Callable[[np.ndarray, np.ndarray], float] = kabsch_rmsd
+        elif not self.use_rxn and reference_positions is None:
             sym_heavy, automorphisms = compute_heavy_automorphisms(symbols, get_bonds(template))
-            self._pose_dist: Callable[[np.ndarray, np.ndarray], float] = lambda a, b: (
-                symmetry_aware_rmsd(a, b, sym_heavy, automorphisms)
-            )
+            self._pose_dist = lambda a, b: symmetry_aware_rmsd(a, b, sym_heavy, automorphisms)
         else:
             heavy_idx = np.asarray(
                 [i for i, sym in enumerate(symbols) if sym != "H"], dtype=np.intp
@@ -564,25 +567,34 @@ class _DockPipeline:
         pure_e, _f, pure_ok = self.evaluator.evaluate(
             atoms_batch_from_coords(self.template, poses), properties=("energy",)
         )
-        ranked = sorted(
-            [
-                (float(pure_e[i]), poses[i], bool(converged_flags[i]))
-                for i in range(len(poses))
-                if is_valid_trial(bool(pure_ok[i]), float(pure_e[i]), poses[i])
-            ],
-            key=itemgetter(0),
+        rank_biased = not (self.config.polish_unbiased and self.config.polish_steps > 0) and (
+            self.use_rxn or self.use_ref
         )
-        if not ranked:
+        scored_rows: list[tuple[float, float, np.ndarray, bool]] = []
+        for i in range(len(poses)):
+            if not is_valid_trial(bool(pure_ok[i]), float(pure_e[i]), poses[i]):
+                continue
+            p_e = float(pure_e[i])
+            if rank_biased:
+                b_e, _ = self.bias.energy_grad(
+                    poses[i], include_reactive=self.use_rxn, include_ref_tether=self.use_ref
+                )
+                score = p_e + b_e
+            else:
+                score = p_e
+            scored_rows.append((score, p_e, poses[i], bool(converged_flags[i])))
+        scored_rows.sort(key=itemgetter(0))
+        if not scored_rows:
             raise RuntimeError("MLIP rigid docking produced no finite final poses")
         deduped, _n_dups, _n_win = greedy_rmsd_dedup(
-            ranked, lambda a, b: self._pose_dist(a[1], b[1]), self.config.rmsd_tol
+            scored_rows, lambda a, b: self._pose_dist(a[2], b[2]), self.config.rmsd_tol
         )
         frag_e = (
             _evaluate_isolated_fragments(self.template, self.fragments, self.evaluator)
             if self.config.compute_interaction_energy
             else None
         )
-        energies = np.asarray([e for e, _p, _c in deduped], dtype=np.float64)
+        energies = np.asarray([e for _s, e, _p, _c in deduped], dtype=np.float64)
         inter_e = energies - float(sum(frag_e)) if frag_e is not None else None
         out_poses = [
             _stamp_dock_pose(
@@ -592,7 +604,7 @@ class _DockPipeline:
                 positions=pos,
                 interaction_energy=float(inter_e[rank]) if inter_e is not None else None,
             )
-            for rank, (energy, pos, _conv) in enumerate(deduped)
+            for rank, (_score, energy, pos, _conv) in enumerate(deduped)
         ]
         return DockResult(
             best_atoms=out_poses[0].copy(),
@@ -603,7 +615,7 @@ class _DockPipeline:
             n_screened=n_screened,
             n_refined=n_refined,
             n_opt_steps=n_opt_steps,
-            converged=bool(deduped[0][2]),
+            converged=bool(deduped[0][3]),
         )
 
     def run(self, initial_poses: Sequence[np.ndarray]) -> DockResult:
@@ -618,18 +630,18 @@ class _DockPipeline:
         surviving = [
             (p, bool(conv)) for p, ok, conv in zip(opt_poses, opt_ok, opt_conv, strict=True) if ok
         ]
-        fell_back = not surviving
-        if fell_back:
+        if not surviving:
             logger.warning(
                 "All SE(3) docking optimizations failed; falling back to top screened pose."
             )
-            surviving = [(refine_seeds[0], False)]
-        polished, pol_conv, pol_steps = self._polish(
-            [p for p, _c in surviving], [c for _p, c in surviving]
-        )
+            polished, pol_conv, pol_steps = [refine_seeds[0]], [False], 0
+        else:
+            polished, pol_conv, pol_steps = self._polish(
+                [p for p, _c in surviving], [c for _p, c in surviving]
+            )
         return self._finalize(
             polished,
-            [False] * len(polished) if fell_back else pol_conv,
+            pol_conv,
             n_screened=len(initial_poses),
             n_refined=len(refine_seeds),
             n_opt_steps=opt_steps + pol_steps,
@@ -741,7 +753,15 @@ def dock_reaction_mlip(
     seeded_pos = np.asarray(seeded.get_positions(), dtype=np.float64)
     ref_pos = np.asarray(reference.get_positions(), dtype=np.float64)
     f0 = np.asarray(fragments[0], dtype=np.intp)
-    ref_pos = align_rigid_with_roll(seeded_pos[f0], ref_pos[f0], ref_pos)
+    f0_set = set(f0.tolist())
+    non_anchor = np.asarray([i for i in range(len(seeded)) if i not in f0_set], dtype=np.intp)
+    ref_pos = align_rigid_with_roll(
+        seeded_pos[f0],
+        ref_pos[f0],
+        ref_pos,
+        ref_aux=seeded_pos[non_anchor] if non_anchor.size else None,
+        mov_aux=ref_pos[non_anchor] if non_anchor.size else None,
+    )
     return _DockPipeline(
         seeded,
         fragments,
@@ -802,8 +822,14 @@ def dock_reaction_endpoints_mlip(
     r_reactive = list(formed) if formed else all_reactive
     p_reactive = list(broken) if broken else all_reactive
 
-    r_out = _dock_side(reactant, product, r_reactive) if r_comps > 1 else reactant
-    p_out = _dock_side(product, r_out, p_reactive) if p_comps > 1 else product
+    r_out = (
+        _dock_side(reactant, product, r_reactive)
+        if r_comps > 1 and is_dockable(reactant)
+        else reactant
+    )
+    p_out = (
+        _dock_side(product, r_out, p_reactive) if p_comps > 1 and is_dockable(product) else product
+    )
     middle_out = [
         _dock_side(extra, r_out)
         if len(connected_components(len(extra), get_bonds(extra))) > 1 and is_dockable(extra)

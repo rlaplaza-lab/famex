@@ -10,7 +10,7 @@ from ase import Atoms
 
 from famex.backends.constants import BACKEND_ORB, DEFAULT_ORB_MODEL, format_install_command
 from famex.backends.dependencies import deps
-from famex.backends.model_names import ORB_CANONICAL_NAMES, canonicalize_orb_model_name
+from famex.backends.model_names import canonicalize_orb_model_name
 from famex.core.exceptions import DependencyError
 from famex.potentials.base_potential import BasePotential
 from famex.potentials.torchsim_batch import TorchSimBatchMixin
@@ -50,11 +50,12 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         compile_model: bool = False,
         **kwargs: Any,
     ) -> None:
-        canonical_model = (
-            ORB_CANONICAL_NAMES.get(model_name.strip().lower(), model_name)
-            if isinstance(model_name, str)
-            else model_name
-        )
+        canonical_model = model_name
+        if isinstance(model_name, str):
+            try:
+                canonical_model = canonicalize_orb_model_name(model_name)
+            except ValueError:
+                canonical_model = model_name
         self._compile_model = bool(compile_model) and not bool(needs_hessian)
         self.needs_hessian = bool(needs_hessian) or not self._compile_model
         super().__init__(model_name=canonical_model, **kwargs)
@@ -97,7 +98,12 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
         if cached_hessian is not None:
             return cached_hessian
         model_lower = (self.model_name or "").strip().lower()
-        pre_uncompile = self._calc is None and self._compile_model and "v2" not in model_lower
+        pre_uncompile = (
+            self._calc is None
+            and self._compile_model
+            and "v2" not in model_lower
+            and "direct" not in model_lower
+        )
         hessian_attrs = {"_compile_model": False, "needs_hessian": True}
         calc = (
             self._upgrade_for_hessian(attr_updates=hessian_attrs, needs_reload=False)

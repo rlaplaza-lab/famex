@@ -12,7 +12,7 @@ from ase.io import read as ase_read
 
 from famex.constraints import fixed_atom_indices
 from famex.io.modes import (
-    _displace,
+    _oscillate,
     _scaled_mode,
     prepare_vibrational_modes,
     write_vibrational_modes,
@@ -126,20 +126,38 @@ def test_fixed_and_mode_atom_indices() -> None:
         assert mode_atom_indices(3, bad_modes, {"indices": bad_indices}) is None
 
 
-def test_modes_displace_preserves_isotopes_arrays_and_info() -> None:
+def test_modes_oscillate_preserves_isotopes_arrays_info_and_normalizes_neg_zero(
+    tmp_path: Path,
+) -> None:
     atoms = water_c2v_atoms()
     atoms.set_masses([15.999, 2.014, 2.014])
     atoms.set_tags([10, 20, 30])
     atoms.info["charge"] = -1
     atoms.info["custom"] = "keep-me"
 
-    moved = _displace(atoms, np.array([[0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]))
+    frames = _oscillate(
+        atoms,
+        np.array([[0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        nframes=4,
+        mode_index=0,
+        frequency=500.0,
+    )
+    moved = frames[1]
     np.testing.assert_allclose(moved.get_masses(), [15.999, 2.014, 2.014])
     np.testing.assert_array_equal(moved.get_tags(), [10, 20, 30])
     assert moved.info["charge"] == -1
     assert moved.info["custom"] == "keep-me"
     assert moved.positions[0, 0] == pytest.approx(0.1)
     assert atoms.positions[0, 0] == pytest.approx(0.0)
+
+    # Near-zero negative mode must not produce '-0.0cm-1.xyz'.
+    written = write_vibrational_modes(
+        h2_atoms(axis="z"),
+        {"frequencies": [-0.02], "normal_modes": _modes([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])},
+        tmp_path / "neg_zero",
+        nframes=3,
+    )
+    assert Path(written[0]).name == "mode_000_0.0cm-1.xyz"
 
 
 @pytest.mark.parametrize("bad_prefix", ["../evil_", "sub/dir_", "sub\\dir_", "bad\x00_"])
@@ -256,10 +274,6 @@ def test_write_vibrational_modes_validation_errors(tmp_path: Path) -> None:
             write_vibrational_modes(h2_atoms(axis="z"), result, tmp_path, **kwargs)
 
 
-def test_scaled_mode_validation_and_all_fixed() -> None:
-    with pytest.raises(ValueError, match="non-empty"):
-        _scaled_mode(np.zeros(3), [], 2, 0.2, 0)
-    with pytest.raises(ValueError, match="duplicate"):
-        _scaled_mode(np.ones(6), [0, 0], 2, 0.2, 0)
+def test_scaled_mode_all_fixed() -> None:
     zero_disp = _scaled_mode(np.ones(6), [0, 1], 2, 0.2, 0, frozen_mask=np.ones((2, 3), dtype=bool))
     assert zero_disp is None

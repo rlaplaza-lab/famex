@@ -280,6 +280,33 @@ def test_https_redirects_enforce_shared_deadline_and_block_downgrade(
     assert redir_headers["Cookie"] is None
     assert session_redir.get.call_args_list[1].kwargs["auth"] is not None
 
+    # Real requests.Session cross-origin redirect must not leak origin-A cookies to origin B.
+    real_sess = create_session()
+    real_sess.cookies.set("secret_tok", "abc", domain="a.example.com")
+    seen_cookie_headers: list[str | None] = []
+    responses = [
+        _StubResponse(status_code=302, headers={"Location": "https://b.example.org/final"}),
+        _StubResponse(status_code=200, chunks=(b"ok",)),
+    ]
+
+    def _fake_send(prep: Any, **_kw: Any) -> Any:
+        seen_cookie_headers.append(prep.headers.get("Cookie"))
+        return responses.pop(0)
+
+    monkeypatch.setattr(real_sess, "send", _fake_send)
+    try:
+        out = get_with_retries(
+            "https://a.example.com/start",
+            allow_redirects=True,
+            max_bytes=1024,
+            session=real_sess,
+        )
+        assert out._content == b"ok"
+    finally:
+        real_sess.close()
+    assert seen_cookie_headers[0] is not None and "secret_tok=abc" in seen_cookie_headers[0]
+    assert seen_cookie_headers[1] is None
+
     # max_total_seconds enables stream=True even when allow_redirects=False and max_bytes=None.
     session_stream = MagicMock()
     session_stream.get.return_value = _StubResponse(status_code=200, chunks=(b"ok",))

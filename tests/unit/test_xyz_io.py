@@ -9,7 +9,6 @@ from ase.io import write as ase_write
 
 from famex.io.geometry import Geometry
 from famex.io.xyz_io import (
-    format_xyz_comment,
     parse_xyz_comment,
     read_xyz_with_metadata,
     validate_xyz_structure,
@@ -36,41 +35,15 @@ class TestParseXYZComment:
         result = parse_xyz_comment(comment)
         assert result == expected
 
-
-class TestFormatXYZComment:
-    def test_format_variations(self):
-        cases = [
-            ("atoms", {"charge": 0, "spin": 1}, None, None, None, "charge=0 spin=1"),
-            (
-                "atoms",
-                {"charge": 1, "spin": 2},
-                None,
-                None,
-                -123.45,
-                "charge=1 spin=2 energy=-123.450000",
-            ),
-            ("geometry", None, 0, 1, None, "charge=0 spin=1"),
-            ("atoms", {}, None, None, None, "FAMEX structure"),
-            ("atoms", {"charge": 0, "spin": 1}, 2, 3, None, "charge=2 spin=3"),
-        ]
-        for obj_type, info, charge_attr, mult_attr, energy, expected in cases:
-            if obj_type == "atoms":
-                obj: Atoms = Atoms("H2")
-                if info:
-                    obj.info = info
-                if charge_attr is not None:
-                    obj.charge = charge_attr  # type: ignore[attr-defined]
-                if mult_attr is not None:
-                    obj.mult = mult_attr  # type: ignore[attr-defined]
-            else:
-                obj = Geometry(
-                    ["H", "H"],
-                    positions=[[0, 0, 0], [0, 0, 0.74]],
-                    charge=charge_attr or 0,
-                    mult=mult_attr or 1,
-                )
-            kwargs = {"energy": energy} if energy is not None else {}
-            assert format_xyz_comment(obj, **kwargs) == expected
+    def test_strict_rejects_malformed_extxyz_comment_metadata(self, tmp_path: Path):
+        xyz_path = tmp_path / "bad_extxyz.xyz"
+        xyz_path.write_text(
+            '2\nProperties=species:S:1:pos:R:3 comment="charge=notanint spin=1"\n'
+            "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Invalid charge value"):
+            read_xyz_with_metadata(xyz_path, strict=True)
 
 
 class TestValidateXYZStructure:
@@ -491,10 +464,9 @@ def test_xyz_comment_roundtrip_strips_metadata_prefix_and_omits_synthetic_commen
     assert geom_ext.energy == pytest.approx(-4.25)
 
     # Plain XYZ round-trip preserves exact free-text comment without leaking metadata prefix.
-    plain_comment = format_xyz_comment(atoms, energy=-4.25)
     plain_path = tmp_path / "scan_plain.xyz"
     plain_path.write_text(
-        f"2\n{plain_comment}\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+        "2\nenergy=-4.25000000 charge=1 spin=2 scan point\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
         encoding="utf-8",
     )
     geom_plain = read_xyz_with_metadata(plain_path)
@@ -515,7 +487,7 @@ def test_xyz_comment_roundtrip_strips_metadata_prefix_and_omits_synthetic_commen
 
     plain_no_comment = tmp_path / "no_comment_plain.xyz"
     plain_no_comment.write_text(
-        f"2\n{format_xyz_comment(no_comment_meta, energy=-4.25)}\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+        "2\nenergy=-4.25000000 charge=1 spin=2\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
         encoding="utf-8",
     )
     geom_no_comment_plain = read_xyz_with_metadata(plain_no_comment)

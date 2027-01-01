@@ -622,3 +622,19 @@ def test_unwrap_and_profiler_from_calculator_table() -> None:
     # Wrapper without .rewrap falls back cleanly to unwrapped base
     ro = types.SimpleNamespace(calculator=p_wrap)
     assert unwrap_profiler_calculator(ro) is base
+
+    # Regression: BatchedMLIPEvaluator.for_images with distinct calculators keeps each image's calc & profiles.
+    from famex.optimizers.batched_opt import BatchedMLIPEvaluator
+
+    a1, a2 = h2_atoms(0.74), h2_atoms(0.90)
+    a1.calc = QuadraticCalculator(k=1.0)
+    a2.calc = QuadraticCalculator(k=2.0)
+    ev = BatchedMLIPEvaluator.for_images([a1, a2], profiler=prof)
+    e_arr, f_list, ok = ev.evaluate([a1, a2], properties=("energy", "forces"))
+    assert ok.tolist() == [True, True]
+    assert e_arr[0] == pytest.approx(a1.get_potential_energy())
+    assert e_arr[1] == pytest.approx(a2.get_potential_energy())
+    e_strict, _f_strict = ev.evaluate_strict([a1, a2], properties=("energy", "forces"))
+    np.testing.assert_allclose(e_strict, e_arr)
+    assert prof.get_summary()["calculator_calls"]["forces"] >= 2
+    assert len(f_list) == 2

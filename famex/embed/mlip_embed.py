@@ -35,13 +35,13 @@ from famex.optimizers.batched_opt import (
     relax_batch_unrestrained,
     run_batched_fire,
 )
-from famex.utils.kabsch import AXIS_NORM_TOL, fibonacci_sphere
+from famex.utils.kabsch import AXIS_NORM_TOL, fibonacci_sphere, greedy_rmsd_dedup
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import bond_key, require_int_at_least, validate_fields
 
 logger = get_famex_logger(__name__)
 
-InitMode = Literal["spectral", "random", "dg"]
+InitMode = Literal["spectral", "random"]
 
 _PRECOND_MAXITER = 50
 _PRECOND_MAXFUN = 100
@@ -49,6 +49,7 @@ _SPECTRAL_NOISE_SCALE = 0.35
 _RANDOM_RADIUS_SCALE = 1.15
 _MIN_EIG_TOL = 1e-8
 _TRIAL_SEED_STRIDE = 1009
+_MLIP_EMBED_DEDUP_RMSD = 0.25
 
 
 @dataclass(frozen=True)
@@ -70,10 +71,8 @@ class MLIPEmbedConfig:
     def __post_init__(self) -> None:
         if self.n_trials is not None:
             object.__setattr__(self, "n_trials", require_int_at_least("n_trials", self.n_trials, 1))
-        if self.init_mode not in {"spectral", "random", "dg"}:
-            raise ValueError(
-                f"Unknown init_mode {self.init_mode!r}. Choose from: spectral, random, dg"
-            )
+        if self.init_mode not in {"spectral", "random"}:
+            raise ValueError(f"Unknown init_mode {self.init_mode!r}. Choose from: spectral, random")
         validate_fields(
             self,
             positive_floats=(
@@ -206,7 +205,12 @@ def _spectral_seed_component(
         coords = np.zeros((m, 3), dtype=np.float64)
         nbs = [idx for idx in range(m) if idx != center]
         dirs = _coordination_shell_directions(
-            len(nbs), planar_cn4=(len(nbs) == 4 and trial_idx % 2 == 1)
+            len(nbs),
+            planar_cn4=(
+                len(nbs) == 4
+                and int(graph.numbers[center]) in METAL_ATOMIC_NUMBERS
+                and trial_idx % 2 == 1
+            ),
         ) @ _random_rotation(rng)
         for k, nb in enumerate(nbs):
             jitter = rng.normal(scale=0.12, size=3) if trial_idx > 0 else np.zeros(3)
@@ -221,7 +225,9 @@ def _spectral_seed_component(
     return np.asarray(coords - coords.mean(axis=0), dtype=np.float64)
 
 
-def _precondition_seed(coords: np.ndarray, restraint: GraphRestraintModel) -> np.ndarray:
+def _precondition_seed(
+    coords: np.ndarray, restraint: GraphRestraintModel, *, w_stereo: float = 1.0
+) -> np.ndarray:
     """Stage 0 micro soft-core clearance (~1-2 ms) so MLIP starts inside its valid domain."""
     if restraint.n_atoms <= 2:
         return np.asarray(coords, dtype=np.float64).copy()
@@ -229,7 +235,7 @@ def _precondition_seed(coords: np.ndarray, restraint: GraphRestraintModel) -> np
 
     def _obj(x_flat: np.ndarray) -> tuple[float, np.ndarray]:
         e, g = restraint.energy_grad(
-            x_flat.reshape(restraint.n_atoms, 3), w_topo=1.0, w_stereo=1.0, harmonic_bonds=True
+            x_flat.reshape(restraint.n_atoms, 3), w_topo=1.0, w_stereo=w_stereo, harmonic_bonds=True
         )
         return e, np.ascontiguousarray(g.reshape(-1))
 
@@ -296,28 +302,9 @@ def _stage0_seeds(
     n_trials: int,
     seed: int,
     init_mode: InitMode,
+    w_stereo: float = 1.0,
 ) -> list[np.ndarray]:
-    """Generate ``n_trials`` Stage-0 initial seeds via spectral/random or optional DG."""
-    if init_mode == "dg":
-        from famex.embed.dgeom import embed_coordinates, prepare_embed_context
-        from famex.embed.typing import assign_parameters
-
-        params = assign_parameters(sub_graph)
-        context = prepare_embed_context(sub_graph, params)
-        out: list[np.ndarray] = []
-        for trial in range(n_trials):
-            coords = embed_coordinates(
-                sub_graph,
-                params,
-                np.random.default_rng((seed, trial)),
-                deterministic=(trial == 0),
-                context=context,
-            )
-            if not np.all(np.isfinite(coords)):
-                raise RuntimeError(f"DG stage-0 seed trial {trial} produced non-finite coordinates")
-            out.append(coords)
-        return out
-
+    """Generate ``n_trials`` Stage-0 initial seeds via spectral or random initialization."""
     return [
         _precondition_seed(
             _spectral_seed_component(
@@ -327,6 +314,7 @@ def _stage0_seeds(
                 init_mode=init_mode,
             ),
             restraint,
+            w_stereo=w_stereo,
         )
         for trial in range(n_trials)
     ]
@@ -391,8 +379,14 @@ def _embed_component_mlip(
         return [(np.zeros((1, 3), dtype=float), e0, True, True) for _ in range(n_trials)]
 
     restraint = GraphRestraintModel.from_molgraph(sub_graph)
+    stereo_w = 1.0 if config.preserve_stereo else 0.0
     coords_cur = _stage0_seeds(
-        sub_graph, restraint, n_trials=n_trials, seed=seed, init_mode=config.init_mode
+        sub_graph,
+        restraint,
+        n_trials=n_trials,
+        seed=seed,
+        init_mode=config.init_mode,
+        w_stereo=stereo_w,
     )
 
     for stage_idx, (steps, fmax, w) in enumerate(
@@ -404,7 +398,9 @@ def _embed_component_mlip(
         if steps > 0:
             stage_res = run_batched_fire(
                 coords_cur,
-                make_restrained_eval_fn(template, evaluator, restraint, w_topo=w, w_stereo=w),
+                make_restrained_eval_fn(
+                    template, evaluator, restraint, w_topo=w, w_stereo=w * stereo_w
+                ),
                 fmax=fmax,
                 max_steps=steps,
                 max_step=config.max_step,
@@ -412,7 +408,7 @@ def _embed_component_mlip(
             coords_cur = [c for c, ok in zip(stage_res.coords, stage_res.valid, strict=True) if ok]
             if not coords_cur:
                 raise RuntimeError("MLIP embedding produced no finite geometries")
-        if stage_idx == 0 and (sub_graph.chiral or sub_graph.ez):
+        if stage_idx == 0 and config.preserve_stereo and (sub_graph.chiral or sub_graph.ez):
             for idx, pos in enumerate(coords_cur):
                 fixed = pos.copy()
                 enforce_ez(fixed, sub_graph)
@@ -537,24 +533,55 @@ def embed_with_mlip(
         )
         for ci, sub_g in enumerate(sub_graphs)
     ]
+    if n_conf > 1:
+        from famex.embed.conformers import compute_heavy_automorphisms, symmetry_aware_rmsd
+
+        deduped_comps: list[list[tuple[np.ndarray, float, bool, bool]]] = []
+        for sub_g, res_list in zip(sub_graphs, comp_results, strict=True):
+            heavy_idx, autos = compute_heavy_automorphisms(sub_g.elements, list(sub_g.bond_orders))
+
+            def _pose_rmsd(
+                a: tuple[np.ndarray, float, bool, bool],
+                b: tuple[np.ndarray, float, bool, bool],
+                hi: np.ndarray = heavy_idx,
+                au: Sequence[np.ndarray] = autos,
+            ) -> float:
+                return symmetry_aware_rmsd(a[0], b[0], hi, au)
+
+            kept, _dups, _win = greedy_rmsd_dedup(
+                res_list,
+                _pose_rmsd,
+                _MLIP_EMBED_DEDUP_RMSD,
+                max_keep=n_conf,
+            )
+            deduped_comps.append(kept)
+        comp_results = deduped_comps
+
     n_available = min(len(r) for r in comp_results)
-    if n_available < n_conf:
-        raise RuntimeError(
-            f"MLIP embedding produced {n_available} valid conformer(s) for {smiles!r}; "
-            f"requested {n_conf}"
+    if n_available == 0:
+        raise RuntimeError(f"MLIP embedding produced 0 valid conformers for {smiles!r}")
+    n_out = min(n_conf, n_available)
+    if n_out < n_conf:
+        logger.warning(
+            "MLIP embedding produced %d unique conformer(s) for %r (requested %d).",
+            n_out,
+            smiles,
+            n_conf,
         )
 
-    comp_coords = [[r[rank][0] for rank in range(n_conf)] for r in comp_results]
-    energies = [float(sum(r[rank][1] for r in comp_results)) for rank in range(n_conf)]
-    topo_flags = [all(r[rank][2] for r in comp_results) for rank in range(n_conf)]
-    stereo_flags = [all(r[rank][3] for r in comp_results) for rank in range(n_conf)]
+    comp_coords = [[r[rank][0] for rank in range(n_out)] for r in comp_results]
+    energies = (
+        [float(comp_results[0][rank][1]) for rank in range(n_out)] if len(components) == 1 else None
+    )
+    topo_flags = [all(r[rank][2] for r in comp_results) for rank in range(n_out)]
+    stereo_flags = [all(r[rank][3] for r in comp_results) for rank in range(n_out)]
     geometries = _assemble_mlip_geometries(
         graph,
         components,
         comp_coords,
         smiles,
         resolved_spin,
-        n_conf,
+        n_out,
         energies=energies,
         topo_flags=topo_flags,
         stereo_flags=stereo_flags,

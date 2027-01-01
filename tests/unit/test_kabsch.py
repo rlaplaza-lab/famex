@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-import famex.utils.kabsch as kabsch_mod
 from famex.utils.kabsch import (
     align_rigid_with_roll,
     fibonacci_sphere,
@@ -17,13 +16,6 @@ from famex.utils.kabsch import (
     rodrigues_rotation_matrix,
 )
 from tests.helpers import random_proper_rotation
-
-
-def test_kabsch_all_exports_resolve() -> None:
-    assert len(kabsch_mod.__all__) > 0
-    for name in kabsch_mod.__all__:
-        assert hasattr(kabsch_mod, name)
-        assert getattr(kabsch_mod, name) is not None
 
 
 def test_rodrigues_rotation_matrix_and_row_column_convention() -> None:

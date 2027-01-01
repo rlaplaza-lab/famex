@@ -411,13 +411,11 @@ class TestUMAPotentialReloadAndBehavior:
             pot_d3.get_hessian(atoms)
         assert "hessian" not in pot_d3.results
 
-        # Regression: batch sanitization must not convert omol default spin stamp into explicit spin on omat.
+        # Regression: omol default spin stamp must not convert into explicit spin on omat.
         h2_stamped = h2_atoms()
         UMAPotential(task_name="omol", device="cpu")._prepare_atoms_charge_spin(h2_stamped)
         omat = UMAPotential(task_name="omat", device="cpu")
-        sanitized = omat._sanitize_batch_atoms([h2_stamped])[0]
-        assert "spin" not in sanitized.info
-        assert omat._resolve_charge_mult(sanitized) == (0, 0)
+        assert omat._resolve_charge_mult(h2_stamped) == (0, 0)
 
     def test_cuda_wrap_torchsim_no_duplicate_and_negative_spin(self) -> None:
         pot_cuda = UMAPotential(dftd3_functional="pbe", device="cpu")
@@ -497,9 +495,3 @@ def test_zero_calc_d3_hessian_and_batch_sanitization(
     with pytest.raises(RuntimeError, match="DFT-D3 dispersion Hessian invalid"):
         uma.get_hessian(h2)
     assert "hessian" not in uma.results
-
-    # Regression: _sanitize_batch_atoms rejects invalid atoms.info consistently with serial path.
-    bad = h2.copy()
-    bad.info["charge"] = "invalid"
-    with pytest.raises(ValueError, match="Invalid charge"):
-        uma._sanitize_batch_atoms([bad])

@@ -77,6 +77,10 @@ def _build_ez_arrays(
     ez: Sequence[EZBond],
     v1_ez: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if not ez:
+        empty_i = np.empty(0, dtype=np.intp)
+        empty_f = np.empty(0, dtype=float)
+        return empty_i, empty_i, empty_i, empty_i, empty_f, empty_f, empty_f
     adj = adjacency_lists(n, canon_bonds)
     lookup = expand_ez_lookup(ez, [tuple(sorted(nbs)) for nbs in adj])
     quartets: list[tuple[int, int, int, int, float, float, float]] = []
@@ -112,13 +116,16 @@ class GraphRestraintModel:
         r0 = radii[self.bond_i] + radii[self.bond_j] if canon_bonds else np.empty(0, dtype=float)
         self.bond_r0 = np.asarray(r0, dtype=float)
         self.bond_r_lo = _BOND_FLAT_LO * self.bond_r0
-        is_metal_bond = np.asarray(
-            [
-                int(atomic_numbers[i]) in METAL_ATOMIC_NUMBERS
-                or int(atomic_numbers[j]) in METAL_ATOMIC_NUMBERS
-                for i, j in canon_bonds
-            ],
-            dtype=bool,
+        z_arr = np.asarray(atomic_numbers, dtype=np.intp)
+        is_metal_atom = (
+            (z_arr >= 0)
+            & (z_arr < _IS_METAL_Z.size)
+            & _IS_METAL_Z[np.clip(z_arr, 0, _IS_METAL_Z.size - 1)]
+        )
+        is_metal_bond = (
+            is_metal_atom[self.bond_i] | is_metal_atom[self.bond_j]
+            if canon_bonds
+            else np.empty(0, dtype=bool)
         )
         hi_scale = np.where(is_metal_bond, _METAL_BOND_FLAT_HI, _BOND_FLAT_HI)
         self.bond_r_hi = hi_scale * self.bond_r0
@@ -249,10 +256,9 @@ def check_topology_preserved(
         if not bool(np.all(ok)):
             return False
 
-    extra_scale = min(_BOND_FLAT_HI, COVALENT_SCALE)
     return all(
         pair in expected_set
-        for pair in perceive_bonds_from_arrays(positions, numbers, scale=extra_scale)
+        for pair in perceive_bonds_from_arrays(positions, numbers, scale=COVALENT_SCALE)
     )
 
 

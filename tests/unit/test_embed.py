@@ -538,7 +538,7 @@ def test_embed_parse_rejects_unsupported_stereo_instead_of_dropping() -> None:
     )
     with (
         patch.dict(sys.modules, {"pysmiles": fake_pysmiles}),
-        pytest.raises(ValueError, match="Unsupported or unparseable chiral stereochemistry"),
+        pytest.raises(ValueError, match="Unsupported non-tetrahedral chiral specification"),
     ):
         parse_smiles("C")
 
@@ -938,3 +938,26 @@ def test_parse_smiles_explicit_h_ring_closure_add_h_false() -> None:
     assert len(set(spec.neighbors)) == 4
     assert spec.neighbors == (0, 5, 1, 2)
     assert graph.implicit_h[spec.center] == 1
+
+    # Regression: _reflect_one_center fixes a single inverted center while preserving inner stereocenters.
+    from famex.embed.api import embed_smiles
+    from famex.embed.dgeom import _reflect_one_center, count_chiral_violations
+
+    multi_graph = parse_smiles("C[C@H](F)[C@@H](Cl)Br")
+    assert len(multi_graph.chiral) == 2
+    coords = embed_smiles("C[C@H](F)[C@@H](Cl)Br", n_conf=1, seed=0)[0].get_positions()
+    assert count_chiral_violations(coords, multi_graph) == 0
+    # Invert ONLY the first center's expected sign so 1 of 2 centers is violated, then repair it.
+    n0 = multi_graph.chiral[0].neighbors
+    flipped_graph = parse_smiles("C[C@@H](F)[C@@H](Cl)Br")
+    assert count_chiral_violations(coords, flipped_graph) == 1
+    assert _reflect_one_center(
+        coords,
+        flipped_graph.chiral[0].center,
+        flipped_graph.chiral[0].neighbors,
+        flipped_graph.neighbor_lists,
+        {c.center for c in flipped_graph.chiral},
+        flipped_graph,
+    )
+    assert count_chiral_violations(coords, flipped_graph) == 0
+    assert len(n0) == 4

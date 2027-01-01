@@ -177,7 +177,7 @@ class ConstraintManager:
         try:
             for atoms in atoms_list:
                 self.apply_constraints(atoms)
-        except Exception:
+        except BaseException:
             self._constraints_spec = prev_spec
             self._spec_generation = prev_gen
             self._cached_spec_token = None
@@ -294,7 +294,7 @@ class ConstraintManager:
                 else self.constraints_spec
             )
             managed_new = parse_constraints(spec_to_apply, atoms, verbose=0)
-        except Exception:
+        except BaseException:
             _restore_managed_tags(existing_tags)
             atoms.set_constraint(existing)
             raise

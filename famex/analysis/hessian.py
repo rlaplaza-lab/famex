@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 from typing import Any, cast
@@ -12,7 +12,7 @@ from typing import Any, cast
 import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
-from scipy.spatial.distance import pdist
+from scipy.spatial.distance import cdist
 
 from famex.analysis.physics_constants import (
     ADAPTIVE_FD_DELTA_RANGE,
@@ -174,15 +174,18 @@ class HessianCalculator:
         self._finalize = bool(_finalize)
 
         if not adaptive_delta and not _skip_delta_check:
-            if len(self.indices) > 1:
-                positions = atoms.positions[self.indices]
-                if len(positions) > _KDTREE_ATOM_THRESHOLD:
+            if len(self.indices) >= 1 and len(atoms) > 1:
+                all_pos = np.asarray(atoms.positions, dtype=np.float64)
+                sel_pos = all_pos[self.indices]
+                if len(all_pos) > _KDTREE_ATOM_THRESHOLD:
                     from scipy.spatial import KDTree
 
-                    dists, _ = KDTree(positions).query(positions, k=2)
+                    dists, _ = KDTree(all_pos).query(sel_pos, k=2)
                     min_distance = float(np.min(np.asarray(dists, dtype=float)[:, 1]))
                 else:
-                    min_distance = float(np.min(pdist(positions)))
+                    dmat = cdist(sel_pos, all_pos)
+                    dmat[np.arange(len(self.indices)), self.indices] = np.inf
+                    min_distance = float(np.min(dmat))
                 if delta > _LARGE_DELTA_DIST_RATIO * min_distance:
                     logger.warning(
                         "delta (%.4f Å) is large compared to minimum interatomic distance (%.4f Å). "
@@ -258,14 +261,30 @@ class HessianCalculator:
             return self._calculate_hessian_adaptive(allow_batch=allow_batch)
         return self._calculate_hessian_fixed()
 
-    def _batch_stencil_raw_hessian(self, delta: float, raw_calculator: Any) -> NDArray[np.float64]:
+    def _batch_stencil_raw_hessians(
+        self, deltas: Sequence[float], raw_calculator: Any
+    ) -> list[NDArray[np.float64]]:
+        """Evaluate raw FD Hessians at one or more ``deltas`` in one deduplicated batch pass."""
         nonzero_terms = [(mult, weight) for mult, weight in self._stencil_terms if mult != 0]
         zero_weight = sum(weight for mult, weight in self._stencil_terms if mult == 0)
+
+        offset_map = {
+            f"{float(mult * delta):.12g}": float(mult * delta)
+            for delta in deltas
+            for mult, _ in nonzero_terms
+        }
+        slot_of = {key: idx for idx, key in enumerate(offset_map)}
+        unique_offsets = list(offset_map.values())
+        delta_term_slots = [
+            [slot_of[f"{float(mult * delta):.12g}"] for mult, _ in nonzero_terms]
+            for delta in deltas
+        ]
+
         displaced = [
-            displaced_atoms(self.atoms, atom_idx, direction, mult * delta)
+            displaced_atoms(self.atoms, atom_idx, direction, disp)
             for atom_idx in self.indices
             for direction in range(3)
-            for mult, _ in nonzero_terms
+            for disp in unique_offsets
         ]
         batch_inputs = (
             [unconstrained_atoms_copy(self.atoms), *displaced] if zero_weight != 0.0 else displaced
@@ -280,26 +299,96 @@ class HessianCalculator:
             forces_ref: NDArray[np.float64] | None = forces_all[0][selected].ravel()
             disp_forces = forces_all[1:]
         else:
-            forces_ref = None
-            disp_forces = forces_all
+            forces_ref, disp_forces = None, forces_all
 
         n_coords = 3 * len(self.indices)
-        n_terms = len(nonzero_terms)
-        weights = np.asarray([weight for _, weight in nonzero_terms], dtype=np.float64)
+        weights = np.asarray([w for _, w in nonzero_terms], dtype=np.float64)
         stacked = np.stack([f[selected] for f in disp_forces], axis=0).reshape(
-            n_coords, n_terms, n_coords
+            n_coords, len(unique_offsets), n_coords
         )
-        acc = np.tensordot(stacked, weights, axes=([1], [0]))
-        if forces_ref is not None:
-            acc = acc + zero_weight * forces_ref[np.newaxis, :]
-        return np.asarray((-acc / (self._stencil_denom * delta)).T.copy(), dtype=np.float64)
+        return [
+            np.asarray(
+                (
+                    -(
+                        np.tensordot(stacked[:, slots, :], weights, axes=([1], [0]))
+                        + (
+                            zero_weight * forces_ref[np.newaxis, :]
+                            if forces_ref is not None
+                            else 0.0
+                        )
+                    )
+                    / (self._stencil_denom * delta)
+                ).T.copy(),
+                dtype=np.float64,
+            )
+            for delta, slots in zip(deltas, delta_term_slots, strict=True)
+        ]
+
+    def _symmetry_reduced_pair(
+        self, fine_delta: float, *, batch: bool, log_label: str | None = None
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+        disp_coarse = build_symmetry_displacement_set(
+            self.atoms, delta=self.delta, calculator=self.calculator, indices=list(self.indices)
+        )
+        if disp_coarse is None or (disp_fine := disp_coarse.at_step(fine_delta)) is None:
+            return None
+        pair = []
+        for disp in (disp_coarse, disp_fine):
+            if log_label:
+                logger.info("%s: %d unique ± displacements", log_label, int(disp.n))
+            pair.append(
+                evaluate_symmetry_reduced_hessian(
+                    self.atoms, disp, calculator=self.calculator, batch=batch, finalize=False
+                )
+            )
+        return pair[0], pair[1]
+
+    def calculate_richardson_pair(
+        self,
+        fine_delta: float,
+        *,
+        allow_batch: bool = True,
+        forces_ref: NDArray[np.float64] | None = None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Compute raw ``(coarse, fine)`` Hessians sharing overlapping FD displacements."""
+        raw_calculator = unwrap_symmetry_calculator(self.calculator)
+        use_batch = allow_batch and check_calculator_batch_support(raw_calculator)
+        if self.method == "central":
+            sym_pair = self._symmetry_reduced_pair(fine_delta, batch=use_batch)
+            if sym_pair is not None:
+                return sym_pair
+        if use_batch:
+            coarse_h, fine_h = self._batch_stencil_raw_hessians(
+                (self.delta, fine_delta), raw_calculator
+            )
+            return coarse_h, fine_h
+
+        if self.method == "forward":
+            self._reference_forces = forces_ref
+            ref = self._get_reference_forces()
+        else:
+            ref = None
+
+        n_coords = 3 * len(self.indices)
+        coarse_h = np.zeros((n_coords, n_coords), dtype=np.float64)
+        fine_h = np.zeros((n_coords, n_coords), dtype=np.float64)
+        for idx_pos, atom_idx in enumerate(self.indices):
+            for direction in range(3):
+                col = 3 * idx_pos + direction
+                col_cache: dict[tuple[int, int, str], np.ndarray] = {}
+                coarse_h[:, col] = self._compute_derivative_at_delta(
+                    atom_idx, direction, self.delta, ref, cache=col_cache
+                )
+                fine_h[:, col] = self._compute_derivative_at_delta(
+                    atom_idx, direction, fine_delta, ref, cache=col_cache
+                )
+        return coarse_h, fine_h
 
     def calculate_batch_hessian(self) -> np.ndarray:
         """Calculate a finite-difference Hessian using batch force evaluation."""
         raw_calculator = unwrap_symmetry_calculator(self.calculator)
         if not check_calculator_batch_support(raw_calculator):
             raise RuntimeError("Calculator does not support batch evaluation")
-        use_richardson = self.richardson and not self.adaptive_delta
         if self.adaptive_delta:
             logger.warning(
                 "calculate_batch_hessian() uses fixed-delta %s differences "
@@ -314,19 +403,17 @@ class HessianCalculator:
         if self.method == "central":
             sym_hessian = self._try_symmetry_reduced_hessian(
                 batch=True,
-                richardson=use_richardson,
+                richardson=self.richardson,
                 label="Symmetry-reduced batch FD Hessian",
             )
             if sym_hessian is not None:
                 return sym_hessian
 
-        coarse = self._batch_stencil_raw_hessian(self.delta, raw_calculator)
-        if use_richardson:
-            if self.delta2 is None:
-                raise RuntimeError("Richardson delta2 not set. Cannot perform extrapolation.")
-            d2 = float(self.delta2)
-            fine = self._batch_stencil_raw_hessian(d2, raw_calculator)
+        if self.richardson:
+            d2 = float(cast(float, self.delta2))
+            coarse, fine = self._batch_stencil_raw_hessians((self.delta, d2), raw_calculator)
             return self._finalize_raw_hessian(coarse, fine_h=fine, ratio=self.delta / d2)
+        (coarse,) = self._batch_stencil_raw_hessians((self.delta,), raw_calculator)
         return self._finalize_raw_hessian(coarse)
 
     def _compute_derivative_at_delta(
@@ -358,9 +445,7 @@ class HessianCalculator:
         direction: int,
     ) -> tuple[NDArray[np.float64], float]:
         """Compute a Richardson-extrapolated Hessian column and its squared error estimate."""
-        if not self.richardson or self.delta2 is None:
-            raise RuntimeError("Richardson order not set. Cannot perform extrapolation.")
-        d2 = float(self.delta2)
+        d2 = float(cast(float, self.delta2))
         col_cache: dict[tuple[int, int, str], np.ndarray] = {}
         coarse = self._compute_derivative_at_delta(
             atom_index, direction, self.delta, cache=col_cache
@@ -428,6 +513,14 @@ class HessianCalculator:
         richardson: bool = False,
         label: str = "Symmetry-reduced FD Hessian via libmolsymm",
     ) -> np.ndarray | None:
+        if richardson:
+            d2 = float(cast(float, self.delta2))
+            sym_pair = self._symmetry_reduced_pair(d2, batch=batch, log_label=label)
+            if sym_pair is None:
+                return None
+            return self._finalize_raw_hessian(
+                sym_pair[0], fine_h=sym_pair[1], ratio=self.delta / d2
+            )
         disp_coarse = build_symmetry_displacement_set(
             self.atoms, delta=self.delta, calculator=self.calculator, indices=list(self.indices)
         )
@@ -437,20 +530,7 @@ class HessianCalculator:
         h_coarse_raw = evaluate_symmetry_reduced_hessian(
             self.atoms, disp_coarse, calculator=self.calculator, batch=batch, finalize=False
         )
-        if not richardson:
-            return self._finalize_raw_hessian(h_coarse_raw)
-
-        if self.delta2 is None:
-            raise RuntimeError("Richardson delta2 not set. Cannot perform extrapolation.")
-        d2 = float(self.delta2)
-        disp_fine = disp_coarse.at_step(d2)
-        if disp_fine is None:
-            return None
-        logger.info("%s: %d unique ± displacements", label, int(disp_fine.n))
-        h_fine_raw = evaluate_symmetry_reduced_hessian(
-            self.atoms, disp_fine, calculator=self.calculator, batch=batch, finalize=False
-        )
-        return self._finalize_raw_hessian(h_coarse_raw, fine_h=h_fine_raw, ratio=self.delta / d2)
+        return self._finalize_raw_hessian(h_coarse_raw)
 
     def _resolved_raw_calculator(self) -> Any:
         return (

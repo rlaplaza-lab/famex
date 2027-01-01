@@ -677,7 +677,7 @@ def test_ensure_calculator_for_hessian_evicts_and_handles_wrappers() -> None:
     assert exp_prof.calculator_manager.is_managed_calculator(h2_prof.calc) is True
     with patch("famex.backends.cache.evict_cached_calculator") as mock_evict_prof:
         exp_prof._ensure_calculator_for_hessian(h2_prof, want_hessian_calc=True)
-    mock_evict_prof.assert_called_once_with(inner, release_cuda=False)
+    mock_evict_prof.assert_called_once_with(inner)
 
     # Ordering: BasePotential calls _release_for_reload() (evict + CUDA release) before attach.
     h2 = h2_atoms()
@@ -721,7 +721,7 @@ def test_ensure_calculator_for_hessian_evicts_and_handles_wrappers() -> None:
         exp._ensure_calculator_for_hessian(h2)
     mock_bp_release.assert_called_once()
 
-    # Non-BasePotential CUDA calculator (no _release_for_reload) passes release_cuda=True to evict.
+    # Non-BasePotential CUDA calculator evicts first, then releases CUDA cache after dropping refs.
     class _PlainCudaCalc:
         needs_hessian = False
         device = "cuda:0"
@@ -729,12 +729,22 @@ def test_ensure_calculator_for_hessian_evicts_and_handles_wrappers() -> None:
     plain_calc = _PlainCudaCalc()
     exp.calculator_manager._created_calculators.add(plain_calc)
     h2.calc = plain_calc  # type: ignore[assignment]
+    plain_events: list[str] = []
     with (
-        patch("famex.backends.cache.evict_cached_calculator", return_value=0) as mock_plain_evict,
+        patch(
+            "famex.backends.cache.evict_cached_calculator",
+            side_effect=lambda _c: plain_events.append("evict") or 0,
+        ) as mock_plain_evict,
+        patch(
+            "famex.utils.device.release_cuda_cache",
+            side_effect=lambda **_kw: plain_events.append("cuda_release"),
+        ) as mock_plain_release,
         patch.object(exp, "_create_and_attach_calculator", side_effect=_attach),
     ):
         exp._ensure_calculator_for_hessian(h2)
-    mock_plain_evict.assert_called_once_with(plain_calc, release_cuda=True)
+    mock_plain_evict.assert_called_once_with(plain_calc)
+    mock_plain_release.assert_called_once_with(run_gc=True)
+    assert plain_events == ["evict", "cuda_release"]
 
 
 def test_explorer_setters_preserve_or_recreate_profiler() -> None:

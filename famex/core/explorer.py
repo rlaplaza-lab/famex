@@ -203,8 +203,8 @@ class Explorer:
 
         self._requested_device: str | None = device
         self._backend = backend.strip()
-        self._verbose = verbose
-        setup_famex_logging(verbosity=verbose)
+        self._verbose = require_int_at_least("verbose", verbose, 0)
+        setup_famex_logging(verbosity=self._verbose)
 
         self.local_optimizer_name = (local_optimizer or "default").strip().lower()
         self.optimizer_kwargs = dict(optimizer_kwargs or {})
@@ -574,7 +574,7 @@ class Explorer:
         strategy_supports_freq = canonical_name not in FREQUENCY_UNSUPPORTED_STRATEGIES
         if (
             self.dock_mode == "mlip"
-            and strategy_name != "minima:dock"
+            and canonical_name != "minima:dock"
             and len(self.atoms_list) >= 2
         ):
             self._maybe_mlip_dock_endpoints(
@@ -805,28 +805,33 @@ class Explorer:
             return
         if not (want_hessian_calc and self.calculator_manager.is_managed_calculator(calc)):
             return
+        from collections import deque
+
         from famex.analysis.symmetry import iter_unwrapped_calculators
 
-        raw_calc = list(iter_unwrapped_calculators(calc))[-1]
+        raw_calc = deque(iter_unwrapped_calculators(calc), maxlen=1)[0]
         if getattr(raw_calc, "needs_hessian", True):
             return
         from famex.backends.cache import evict_cached_calculator
-        from famex.utils.device import is_cuda_device
+        from famex.utils.device import is_cuda_device, release_cuda_cache
 
         was_cuda = is_cuda_device(getattr(raw_calc, "device", None)) or is_cuda_device(self._device)
         for stored in self.atoms_list:
             if (
                 stored.calc is not None
-                and list(iter_unwrapped_calculators(stored.calc))[-1] is raw_calc
+                and deque(iter_unwrapped_calculators(stored.calc), maxlen=1)[0] is raw_calc
             ):
                 stored.calc = None
         atoms.calc = None
         release_for_reload = getattr(raw_calc, "_release_for_reload", None)
         if callable(release_for_reload):
             release_for_reload()
+            del calc, raw_calc
         else:
-            evict_cached_calculator(raw_calc, release_cuda=was_cuda)
-        del calc, raw_calc
+            evict_cached_calculator(raw_calc)
+            del calc, raw_calc
+            if was_cuda:
+                release_cuda_cache(run_gc=True)
         self._create_and_attach_calculator(
             atoms,
             needs_hessian=True,

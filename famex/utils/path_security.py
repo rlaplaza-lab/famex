@@ -57,10 +57,15 @@ def has_unsafe_components(path: Path | str, *, reject_parent_refs: bool = True) 
     path_str = os.fspath(path)
     if "\x00" in path_str:
         return True
-    if reject_parent_refs and ".." in (
-        set(path_obj.parts)
-        | set(PurePosixPath(path_str).parts)
-        | set(PureWindowsPath(path_str).parts)
+    if (
+        reject_parent_refs
+        and ".." in path_str
+        and ".."
+        in (
+            set(path_obj.parts)
+            | set(PurePosixPath(path_str).parts)
+            | set(PureWindowsPath(path_str).parts)
+        )
     ):
         return True
     lowered = path_str.lower()
@@ -384,9 +389,7 @@ def validate_optional_model_path(model_path: str | None, *, must_exist: bool) ->
     """Validate a user-supplied local model checkpoint path when non-None."""
     if model_path is None:
         return None
-    if not isinstance(model_path, str) or not model_path.strip():
-        raise PathSecurityError(f"Unsafe model path: {model_path!r}")
-    cleaned = model_path.strip()
+    cleaned = reject_empty_or_dot_path(model_path, label="model path")
     if has_unsafe_components(cleaned):
         raise PathSecurityError(f"Unsafe model path detected (path traversal attempt): {cleaned}")
     target = Path(cleaned)

@@ -8,19 +8,11 @@ from famex.utils.validation import lazy_module_getattr
 
 if TYPE_CHECKING:
     from famex.dock.rigid_dock import (
-        DockResult as DockResult,
-    )
-    from famex.dock.rigid_dock import (
-        RigidDockConfig as RigidDockConfig,
-    )
-    from famex.dock.rigid_dock import (
-        dock_complex_mlip as dock_complex_mlip,
-    )
-    from famex.dock.rigid_dock import (
-        dock_reaction_endpoints_mlip as dock_reaction_endpoints_mlip,
-    )
-    from famex.dock.rigid_dock import (
-        dock_reaction_mlip as dock_reaction_mlip,
+        DockResult,
+        RigidDockConfig,
+        dock_complex_mlip,
+        dock_reaction_endpoints_mlip,
+        dock_reaction_mlip,
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {

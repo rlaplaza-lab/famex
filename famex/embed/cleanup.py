@@ -336,7 +336,9 @@ def _build_torsion_rows(
         base_v2 = (
             (_PLANAR_V2_DOUBLE if order >= DOUBLE_ORDER_THRESHOLD else _PLANAR_V2_AROMATIC)
             / len(quartets)
-            if is_planar_pi_bond(order, params[j].theta, params[k].theta)
+            if is_planar_pi_bond(
+                order, params[j].theta, params[k].theta, cn_j=params[j].cn, cn_k=params[k].cn
+            )
             else 0.0
         )
         for a, b in quartets:
@@ -529,9 +531,16 @@ def relax_coordinates(
         return np.array(coords, dtype=float, copy=True)
     active_model = model if model is not None else UFFModel(graph, params)
     x0 = np.asarray(coords, dtype=float).reshape(-1)
-    e0, _ = active_model.energy_grad(x0)
+    e0_holder: list[float] = []
+
+    def _obj(x_flat: np.ndarray) -> tuple[float, np.ndarray]:
+        energy, grad = active_model.energy_grad(x_flat)
+        if not e0_holder:
+            e0_holder.append(energy)
+        return energy, grad
+
     result = minimize(
-        active_model.energy_grad,
+        _obj,
         x0,
         method="L-BFGS-B",
         jac=True,
@@ -542,6 +551,7 @@ def relax_coordinates(
             "gtol": _LBFGS_GTOL,
         },
     )
+    e0 = e0_holder[0] if e0_holder else float("inf")
     candidate = np.asarray(result.x, dtype=float).reshape(graph.n_atoms, 3)
     if (
         not np.isfinite(candidate).all()

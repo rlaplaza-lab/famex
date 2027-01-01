@@ -157,7 +157,7 @@ class DependencyManager:
             gen = self._cache_generation
         try:
             loaded: Any = importlib.import_module(name)
-        except (ImportError, AttributeError):
+        except ImportError:
             loaded = _MISSING
         with self._lock:
             if self._cache_generation == gen:
@@ -182,11 +182,11 @@ class DependencyManager:
         """Require a dependency, raising DependencyError if not available."""
         resolved = self._resolve_package_name(name)
         with self._lock:
+            self._invalidate_negative_if_env_changed()
             cached = self._cache.get(resolved)
-        available = (
-            cached is not None and cached is not _MISSING
-        ) or self._check_availability_lazy(resolved)
-        value = self.get(name) if available else None
+        if cached is not None and cached is not _MISSING:
+            return cached
+        value = self._load_dependency(resolved) if self._check_availability_lazy(resolved) else None
         if value is None:
             raise DependencyError(name, purpose, format_install_command(name))
         return value

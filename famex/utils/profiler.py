@@ -193,8 +193,6 @@ class PerformanceProfiler:
         if snapshots is None:
             with self._lock:
                 snapshots = list(self._memory_snapshots)
-        if not snapshots:
-            return {"snapshots": 0}
         ram_values = [snap.ram_mb for _, snap in snapshots]
         gpu_values = [snap.gpu_mb for _, snap in snapshots if snap.gpu_mb is not None]
         stats: dict[str, Any] = _series_stats(ram_values, self._initial_memory.ram_mb)

@@ -306,6 +306,10 @@ def condition_number_and_vibrational_eigenvalues(
         include_tr=(null_basis is None or null_basis.size == 0),
         expected_dim=matrix.shape[0],
     )
+    if basis.size > 0:
+        u, s, _ = np.linalg.svd(basis, full_matrices=False)
+        tol = ZERO_NORM_TOL * max(float(s[0]), 1.0) if s.size else ZERO_NORM_TOL
+        basis = u[:, s > tol]
     n_null = int(basis.shape[1])
     if n_null:
         matrix = project_hessian(matrix, basis)
@@ -387,6 +391,10 @@ def frequencies_from_hessian(
     """Project (optional) and diagonalize a Hessian into frequencies (cm⁻¹) and normal modes."""
     if indices is None:
         indices = list(range(len(atoms)))
+    else:
+        from famex.utils.validation import validate_unique_index_list
+
+        indices = validate_unique_index_list(indices, len(atoms), name="indices")
 
     working = np.asarray(hessian, dtype=np.float64)
     masses = np.asarray(

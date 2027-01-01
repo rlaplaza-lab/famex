@@ -105,7 +105,7 @@ def _extract_free_text_comment(comment: str) -> str:
     return "" if residual == "FAMEX structure" else residual
 
 
-def parse_xyz_comment(comment: str) -> dict[str, Any]:
+def parse_xyz_comment(comment: str, *, strict: bool = False) -> dict[str, Any]:
     """Parse XYZ comment line for numeric metadata (supports ``key=value`` pairs)."""
     metadata: dict[str, Any] = {}
     if not isinstance(comment, str) or not comment.strip():
@@ -120,9 +120,11 @@ def parse_xyz_comment(comment: str) -> dict[str, Any]:
             value = match.group("sq")
         if value is None:
             value = match.group("bare") or ""
-        if not _NUMERIC_TOKEN_RE.match(value):
-            continue
         key = key_raw.lower()
+        if not _NUMERIC_TOKEN_RE.match(value):
+            if strict and key in _STRUCTURED_COMMENT_KEYS:
+                raise ValueError(f"Invalid {key} value in XYZ comment: {value!r}")
+            continue
         metadata[key] = float(value) if ("." in value or "e" in value.lower()) else int(value)
 
     if "spin" not in metadata:
@@ -265,12 +267,6 @@ def _format_xyz_comment_parts(
             parts.append(free_text)
 
     return " ".join(parts) if parts else "FAMEX structure"
-
-
-def format_xyz_comment(atoms: Atoms, energy: float | None = None) -> str:
-    """Build the XYZ comment line for a structure."""
-    charge, spin, resolved_energy = _resolve_comment_charge_spin_energy(atoms, energy)
-    return _format_xyz_comment_parts(_atoms_info(atoms), charge, spin, resolved_energy)
 
 
 def validate_xyz_structure(atoms: Atoms, strict: bool = False) -> list[str]:
@@ -574,7 +570,7 @@ def _hydrate_geometry_from_frame(
         else (raw_line if raw_line is not None and not is_extxyz else "")
     )
 
-    metadata = parse_xyz_comment(comment_source)
+    metadata = parse_xyz_comment(comment_source, strict=strict)
     if isinstance(info_comment, str) or (not is_extxyz and raw_line is not None):
         free_text = _extract_free_text_comment(comment_source)
         if free_text:
@@ -796,9 +792,9 @@ def write_xyz_with_metadata(
             symlink_error_msg=f"Refusing to write XYZ file through symlink: {target_path}",
         ) as dest_path:
             ase_write(str(dest_path), payload_to_write, **write_kwargs)
-    except PathSecurityError:
-        raise
     except (OSError, ValueError, TypeError, KeyError) as e:
+        if isinstance(e, PathSecurityError):
+            raise
         detail = (
             "This may be due to file system permissions, insufficient disk space, "
             "or an invalid file path."
@@ -812,7 +808,6 @@ def write_xyz_with_metadata(
 __all__ = [
     "cached_atoms_energy",
     "copy_extra_arrays",
-    "format_xyz_comment",
     "parse_xyz_comment",
     "read_xyz_with_metadata",
     "replace_comment_keys",

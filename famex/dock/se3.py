@@ -63,23 +63,6 @@ def so3_left_jacobian(omega: np.ndarray) -> np.ndarray:
     return np.asarray(np.eye(3, dtype=np.float64) + c1 * k + c2 * k2, dtype=np.float64)
 
 
-def quaternion_to_rotation_matrix(q: np.ndarray) -> np.ndarray:
-    """Convert unit quaternion ``(x, y, z, w)`` to a 3x3 proper rotation matrix."""
-    arr = np.asarray(q, dtype=np.float64).reshape(4)
-    norm = float(np.linalg.norm(arr))
-    if norm < 1e-12:
-        return np.eye(3, dtype=np.float64)
-    x, y, z, w = arr / norm
-    return np.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-
-
 def super_fibonacci_rotations(n_points: int) -> np.ndarray:
     """Return ``(n_points, 3, 3)`` deterministic low-discrepancy SO(3) rotation matrices.
 
@@ -89,25 +72,27 @@ def super_fibonacci_rotations(n_points: int) -> np.ndarray:
         return np.empty((0, 3, 3), dtype=np.float64)
     if n_points == 1:
         return np.eye(3, dtype=np.float64)[None, :, :]
+    s = np.arange(n_points, dtype=np.float64) + 0.5
+    t = s / float(n_points)
+    d = 2.0 * math.pi * s
+    r = np.sqrt(t)
+    big_r = np.sqrt(np.maximum(0.0, 1.0 - t))
+    alpha = d / _SUPER_FIB_PHI
+    beta = d / _SUPER_FIB_PSI
+    x = r * np.sin(alpha)
+    y = r * np.cos(alpha)
+    z = big_r * np.sin(beta)
+    w = big_r * np.cos(beta)
     mats = np.empty((n_points, 3, 3), dtype=np.float64)
-    for i in range(n_points):
-        s = i + 0.5
-        t = s / n_points
-        d = 2.0 * math.pi * s
-        r = math.sqrt(t)
-        big_r = math.sqrt(max(0.0, 1.0 - t))
-        alpha = d / _SUPER_FIB_PHI
-        beta = d / _SUPER_FIB_PSI
-        q = np.array(
-            [
-                r * math.sin(alpha),
-                r * math.cos(alpha),
-                big_r * math.sin(beta),
-                big_r * math.cos(beta),
-            ],
-            dtype=np.float64,
-        )
-        mats[i] = quaternion_to_rotation_matrix(q)
+    mats[:, 0, 0] = 1.0 - 2.0 * (y * y + z * z)
+    mats[:, 0, 1] = 2.0 * (x * y - z * w)
+    mats[:, 0, 2] = 2.0 * (x * z + y * w)
+    mats[:, 1, 0] = 2.0 * (x * y + z * w)
+    mats[:, 1, 1] = 1.0 - 2.0 * (x * x + z * z)
+    mats[:, 1, 2] = 2.0 * (y * z - x * w)
+    mats[:, 2, 0] = 2.0 * (x * z - y * w)
+    mats[:, 2, 1] = 2.0 * (y * z + x * w)
+    mats[:, 2, 2] = 1.0 - 2.0 * (x * x + y * y)
     return mats
 
 
@@ -233,8 +218,6 @@ class RigidBodySystem:
         self,
         q: np.ndarray,
         velocity: np.ndarray | None = None,
-        *,
-        threshold: float = _RECENTER_ANGLE_RAD,
     ) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
         """Absorb large rotations into reference frames in-place to avoid SO(3) singularities.
 
@@ -247,7 +230,7 @@ class RigidBodySystem:
         snap: tuple[list[np.ndarray], list[np.ndarray]] | None = None
         for mob_i in range(self.n_mobile):
             omega = q_view[mob_i, 3:6] / float(self._gyration[mob_i])
-            if float(np.linalg.norm(omega)) <= threshold:
+            if float(np.linalg.norm(omega)) <= _RECENTER_ANGLE_RAD:
                 continue
             if snap is None:
                 snap = self.snapshot()
@@ -262,7 +245,6 @@ class RigidBodySystem:
 
 __all__ = [
     "RigidBodySystem",
-    "quaternion_to_rotation_matrix",
     "so3_exp",
     "so3_left_jacobian",
     "super_fibonacci_rotations",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import click
 from click.core import ParameterSource
@@ -60,16 +60,7 @@ _MISSING_FREQ_WARNING = (
     "  - The strategy does not support frequency analysis"
 )
 
-CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = {
-    "minima": ("local", "interpolate", "global", "dock"),
-    "ts": ("local", "interpolate", "cineb", "growing_string", "dhs"),
-    "path": ("interpolate", "neb", "cineb", "irc"),
-}
 CLI_INTERP_METHODS: tuple[str, ...] = ("linear", "idpp", "geodesic")
-_PRODUCT_REQUIRED_STRATEGIES: frozenset[str] = frozenset(
-    {"interpolate", "cineb", "growing_string", "dhs"}
-)
-_PATH_MULTI_STRUCTURE_STRATEGIES: frozenset[str] = frozenset({"interpolate", "neb", "cineb"})
 _EXPLORER_OPT_KEYS: tuple[str, ...] = (
     *CALCULATOR_OPTION_KEYS,
     "default_charge",
@@ -89,53 +80,84 @@ _STRATEGY_BASE_RUN_KEYS: tuple[str, ...] = (
     "record_history",
 )
 _MINIMA_TS_BASE: tuple[str, ...] = ("fmax", "steps", "temperature")
-_STRATEGY_RUN_KEYS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("minima", "local"): _MINIMA_TS_BASE,
-    ("minima", "interpolate"): ("npoints", "method", *_MINIMA_TS_BASE),
-    ("minima", "global"): (
-        *_MINIMA_TS_BASE,
-        "n_conf",
-        "energy_window",
-        "rmsd_tol",
-        "search_mode",
-        "seed_method",
-        "seed",
-        "embed_config",
+
+
+class _CLIStrategySpec(NamedTuple):
+    run_keys: tuple[str, ...]
+    requires_product: bool = False
+    min_structures: int = 1
+    supports_local_opt: bool = True
+    supports_dock_mode: bool = True
+    supports_force_fd: bool = True
+    supports_cleanup_freq: bool = True
+
+
+_S = _CLIStrategySpec
+_STRATEGY_SPECS: dict[tuple[str, str], _CLIStrategySpec] = {
+    ("minima", "local"): _S(_MINIMA_TS_BASE, supports_dock_mode=False),
+    ("minima", "interpolate"): _S(("npoints", "method", *_MINIMA_TS_BASE), requires_product=True),
+    ("minima", "global"): _S(
+        (
+            *_MINIMA_TS_BASE,
+            "n_conf",
+            "energy_window",
+            "rmsd_tol",
+            "search_mode",
+            "seed_method",
+            "seed",
+            "embed_config",
+        ),
+        supports_local_opt=False,
+        supports_dock_mode=False,
+        supports_cleanup_freq=False,
     ),
-    ("minima", "dock"): (
-        *_MINIMA_TS_BASE,
-        "n_poses",
-        "n_refine",
-        "reactive_pairs",
-        "polish_unbiased",
-        "relax_docked",
-        "rmsd_tol",
-        "seed",
+    ("minima", "dock"): _S(
+        (
+            *_MINIMA_TS_BASE,
+            "n_poses",
+            "n_refine",
+            "reactive_pairs",
+            "polish_unbiased",
+            "relax_docked",
+            "rmsd_tol",
+            "seed",
+        ),
+        supports_dock_mode=False,
+        supports_cleanup_freq=False,
     ),
-    ("ts", "local"): _MINIMA_TS_BASE,
-    ("ts", "interpolate"): ("npoints", "method", *_MINIMA_TS_BASE),
-    ("ts", "growing_string"): (
-        "npoints",
-        "distance_threshold",
-        "step_size",
-        *_MINIMA_TS_BASE,
+    ("ts", "local"): _S(_MINIMA_TS_BASE, supports_dock_mode=False),
+    ("ts", "interpolate"): _S(("npoints", "method", *_MINIMA_TS_BASE), requires_product=True),
+    ("ts", "cineb"): _S(
+        ("npoints", "method", *_MINIMA_TS_BASE, "spring_constant", "path_fmax"),
+        requires_product=True,
     ),
-    ("ts", "cineb"): ("npoints", "method", *_MINIMA_TS_BASE, "spring_constant", "path_fmax"),
-    ("ts", "dhs"): (*_MINIMA_TS_BASE, "dist_tol", "large_step", "small_step", "switch_thresh"),
-    ("path", "interpolate"): ("npoints", "method"),
-    ("path", "neb"): ("npoints", "method", "fmax", "steps", "spring_constant"),
-    ("path", "cineb"): ("npoints", "method", "fmax", "steps", "spring_constant"),
-    ("path", "irc"): ("fmax", "steps", "step_size", "direction"),
+    ("ts", "growing_string"): _S(
+        ("npoints", "distance_threshold", "step_size", *_MINIMA_TS_BASE), requires_product=True
+    ),
+    ("ts", "dhs"): _S(
+        (*_MINIMA_TS_BASE, "dist_tol", "large_step", "small_step", "switch_thresh"),
+        requires_product=True,
+    ),
+    ("path", "interpolate"): _S(
+        ("npoints", "method"), min_structures=2, supports_local_opt=False, supports_force_fd=False
+    ),
+    ("path", "neb"): _S(
+        ("npoints", "method", "fmax", "steps", "spring_constant"),
+        min_structures=2,
+        supports_local_opt=False,
+        supports_force_fd=False,
+    ),
+    ("path", "cineb"): _S(
+        ("npoints", "method", "fmax", "steps", "spring_constant"),
+        min_structures=2,
+        supports_local_opt=False,
+        supports_force_fd=False,
+    ),
+    ("path", "irc"): _S(("fmax", "steps", "step_size", "direction"), supports_dock_mode=False),
 }
-
-
-def __getattr__(name: str) -> Any:
-    if name == "Explorer":
-        from famex.core import Explorer as _Explorer
-
-        globals()["Explorer"] = _Explorer
-        return _Explorer
-    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = {
+    t: tuple(s for tgt, s in _STRATEGY_SPECS if tgt == t) for t in ("minima", "ts", "path")
+}
 
 
 def _cli_param_was_explicit(param_name: str) -> bool:
@@ -352,23 +374,21 @@ def _check_strategy_requirements(
     has_product: bool = False,
 ) -> None:
     """Validate strategy input requirements, raising ``BadParameter`` or echoing warnings."""
-    if structures_count < 1:
+    spec = _STRATEGY_SPECS.get((target, strategy))
+    min_required = spec.min_structures if spec is not None else 1
+    if structures_count < min_required:
         raise click.BadParameter(
-            f"{strategy} strategy requires at least 1 structure, got {structures_count}"
+            f"{strategy} strategy requires at least {min_required} "
+            f"structure{'s' if min_required > 1 else ''}, got {structures_count}"
         )
-    if target != "path" and strategy in _PRODUCT_REQUIRED_STRATEGIES and not has_product:
+    if spec is not None and spec.requires_product and not has_product:
         raise click.BadParameter(f"--product is required for {strategy} strategy")
-    if target == "path":
-        if strategy in _PATH_MULTI_STRUCTURE_STRATEGIES and structures_count < 2:
-            raise click.BadParameter(
-                f"{strategy} strategy requires at least 2 structures, got {structures_count}"
-            )
-        if strategy == "irc" and structures_count > 1:
-            click.echo(
-                f"Warning: IRC strategy uses only the first structure, "
-                f"ignoring {structures_count - 1} additional structure(s)",
-                err=True,
-            )
+    if target == "path" and strategy == "irc" and structures_count > 1:
+        click.echo(
+            f"Warning: IRC strategy uses only the first structure, "
+            f"ignoring {structures_count - 1} additional structure(s)",
+            err=True,
+        )
 
 
 def _parse_embed_config(opts: Mapping[str, Any]) -> Any:
@@ -511,27 +531,6 @@ _STRATEGY_FLAG_OVERRIDES: dict[str, str] = {
     "reactive_pairs": "--reactive-pair",
     "polish_unbiased": "--polish/--no-polish",
 }
-
-
-_NO_LOCAL_OPT_STRATEGIES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("path", "interpolate"),
-        ("path", "neb"),
-        ("path", "cineb"),
-        ("minima", "global"),
-    }
-)
-_NO_DOCK_MODE_STRATEGIES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("minima", "local"),
-        ("minima", "global"),
-        ("minima", "dock"),
-        ("ts", "local"),
-        ("path", "irc"),
-    }
-)
-
-
 _LOCAL_OPT_FLAGS: tuple[tuple[str, str], ...] = (
     ("local_optimizer", "--local-optimizer"),
     ("optimizer_kw", "--optimizer-kw"),
@@ -556,8 +555,8 @@ _STRATEGY_CHECK_PARAMS: tuple[str, ...] = tuple(
             "history",
             *(
                 k
-                for keys in _STRATEGY_RUN_KEYS.values()
-                for k in keys
+                for spec in _STRATEGY_SPECS.values()
+                for k in spec.run_keys
                 if k not in {"temperature", "seed", "embed_config"}
                 and k not in _ALIASED_STRATEGY_KEYS
             ),
@@ -574,7 +573,8 @@ def _allowed_cli_run_keys(target: str, strategy: str) -> set[str]:
     )
 
     canonical = f"{target}:{strategy}"
-    allowed = set(_STRATEGY_BASE_RUN_KEYS) | set(_STRATEGY_RUN_KEYS.get((target, strategy), ()))
+    spec = _STRATEGY_SPECS.get((target, strategy))
+    allowed = set(_STRATEGY_BASE_RUN_KEYS) | set(spec.run_keys if spec is not None else ())
     if canonical in FREQUENCY_UNSUPPORTED_STRATEGIES:
         allowed.discard("calculate_frequencies")
         allowed.discard("cleanup_frequencies")
@@ -602,6 +602,7 @@ def _warn_ignored_cli_options(
         if flags:
             click.echo(f"Warning: {', '.join(flags)} ignored {reason}.", err=True)
 
+    spec = _STRATEGY_SPECS.get((target, strategy))
     allowed = _allowed_cli_run_keys(target, strategy)
     history_supported = "record_history" in allowed or bool(expected_history_tags(target, strategy))
     strategy_ignored: list[tuple[str, str]] = [
@@ -613,14 +614,22 @@ def _warn_ignored_cli_options(
             else any(k in allowed for k in _STRATEGY_PARAM_ALIASES.get(p, (p,)))
         )
     ]
-    if (target, strategy) in _NO_LOCAL_OPT_STRATEGIES:
-        strategy_ignored.extend(_LOCAL_OPT_FLAGS)
-    if (target, strategy) in _NO_DOCK_MODE_STRATEGIES:
-        strategy_ignored.append(("dock_mode", "--dock-mode"))
+    if spec is not None:
+        if not spec.supports_local_opt:
+            strategy_ignored.extend(_LOCAL_OPT_FLAGS)
+        if not spec.supports_dock_mode:
+            strategy_ignored.append(("dock_mode", "--dock-mode"))
+        if not spec.supports_force_fd:
+            strategy_ignored.append(("force_finite_diff_hessian", "--force-finite-diff-hessian"))
+        if not spec.supports_cleanup_freq and (target, strategy) != ("minima", "dock"):
+            strategy_ignored.append(("cleanup_frequencies", "--cleanup-frequencies"))
     _warn_explicit(strategy_ignored, f"by {target} '{strategy}' strategy")
 
     if (target, strategy) == ("minima", "dock") and not (opts or {}).get("relax_docked"):
-        _warn_explicit(_LOCAL_OPT_FLAGS, "by minima 'dock' strategy without --relax-docked")
+        _warn_explicit(
+            (*_LOCAL_OPT_FLAGS, ("cleanup_frequencies", "--cleanup-frequencies")),
+            "by minima 'dock' strategy without --relax-docked",
+        )
 
     embedder = str((opts or {}).get("embedder", DEFAULT_EMBEDDER)).strip().lower()
     if embedder != "mlip" and (target, strategy) != ("minima", "global"):
@@ -692,6 +701,7 @@ def _execute_target(
     opts: Mapping[str, Any],
     require_ts: bool = False,
     ts_kw: tuple[str, ...] = (),
+    logging_configured: bool = False,
 ) -> None:
     """Build Explorer, run preflight/dry-run or optimization, and save outputs."""
     from famex.cli.cli_helpers import input_stem, parse_kv_pairs
@@ -717,7 +727,7 @@ def _execute_target(
     if require_ts:
         ts_kwargs["require_ts"] = True
 
-    verbose = _configure_cli_logging(opts)
+    verbose = int(opts.get("verbose", 0)) if logging_configured else _configure_cli_logging(opts)
     _warn_ignored_cli_options(
         target,
         strategy,
@@ -738,7 +748,13 @@ def _execute_target(
             output=output,
             history=history,
             write_modes=write_modes,
-            write_json=bool(calculate_frequencies or cleanup_frequencies or require_ts),
+            write_json=bool(
+                calculate_frequencies
+                or cleanup_frequencies
+                or require_ts
+                or ts_kwargs.get("validate_ts")
+                or ts_kwargs.get("require_ts")
+            ),
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -762,10 +778,9 @@ def _execute_target(
 
     try:
         with loading_ctx:
-            explorer_cls = cast(
-                "type[Explorer]", globals().get("Explorer") or __getattr__("Explorer")
-            )
-            explorer = explorer_cls(
+            from famex.core.explorer import Explorer
+
+            explorer = Explorer(
                 atoms=atoms_list[0] if len(atoms_list) == 1 else atoms_list,
                 target=target,
                 strategy=strategy,
@@ -870,6 +885,7 @@ def _run_two_ended_target(
         opts=opts,
         require_ts=require_ts,
         ts_kw=ts_kw,
+        logging_configured=True,
     )
 
 
@@ -1253,13 +1269,15 @@ def main() -> None:
 @_int_opt(
     "--n-conf",
     min_val=1,
-    default=10,
+    default=None,
+    show_default="10",
     help="Max conformers to return (global strategy only)",
 )
 @_float_opt(
     "--energy-window",
-    default=0.25,
+    default=None,
     non_negative=True,
+    show_default="0.25",
     help="Conformer energy window above global minimum in eV (global strategy only)",
 )
 @_float_opt(
@@ -1272,7 +1290,8 @@ def main() -> None:
 @_choice_opt(
     "--search-mode",
     choices=("funnel", "basin_hopping"),
-    default="funnel",
+    default=None,
+    show_default="funnel",
     help="Global conformer search mode (global strategy only)",
 )
 @_choice_opt(
@@ -1292,7 +1311,8 @@ def main() -> None:
 @_int_opt(
     "--n-refine",
     min_val=1,
-    default=8,
+    default=None,
+    show_default="8",
     help="Top poses to optimize in SE(3) (dock strategy only)",
 )
 @click.option(
@@ -1305,8 +1325,8 @@ def main() -> None:
 @click.option(
     "--polish/--no-polish",
     "polish_unbiased",
-    default=True,
-    show_default=True,
+    default=None,
+    show_default="True",
     help="Run short unbiased rigid polish after biased SE(3) docking (dock strategy only)",
 )
 @_flag(
@@ -1514,6 +1534,7 @@ def path(
         input_path=inputs[0],
         completed_message="Path optimization completed.",
         opts=opts,
+        logging_configured=True,
     )
 
 

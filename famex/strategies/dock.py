@@ -19,6 +19,7 @@ from famex.dock.rigid_dock import (
 )
 from famex.io.reaction import get_bonds
 from famex.io.reaction_mapping import connected_components
+from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_OPT_STEPS,
@@ -28,6 +29,7 @@ from famex.strategies.helpers import (
     attach_frequency_fields,
     profiler_section,
     resolve_frequency_options,
+    resolve_verbose,
     run_single_point_frequencies_no_cleanup,
     sum_step_counts,
     warn_if_constraints_ignored,
@@ -35,7 +37,7 @@ from famex.strategies.helpers import (
 from famex.strategies.kwargs_policy import DOCK_MINIMA_RUN_KEYS, take_allowed_kwargs
 from famex.strategies.local import LocalMinimaStrategy
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import require_int_at_least, require_positive_float
+from famex.utils.validation import require_int, require_int_at_least, require_positive_float
 
 logger = get_famex_logger(__name__)
 
@@ -48,12 +50,21 @@ _DOCK_MINIMA_ALLOWED_KEYS: frozenset[str] = DOCK_MINIMA_RUN_KEYS | frozenset(_DO
 def _normalize_reactive_pairs(raw: Any) -> list[tuple[int, int]]:
     if raw is None:
         return []
+    items = [raw] if isinstance(raw, str) else raw
     pairs: list[tuple[int, int]] = []
-    for item in raw:
-        parts = [p.strip() for p in item.split(",")] if isinstance(item, str) else list(item)
-        if len(parts) != 2:
-            raise ValueError(f"Invalid reactive_pair {item!r}; expected 2 atom indices")
-        pairs.append((int(parts[0]), int(parts[1])))
+    for item in items:
+        if isinstance(item, str):
+            parts = [p.strip() for p in item.split(",")]
+            if len(parts) != 2:
+                raise ValueError(f"Invalid reactive_pair {item!r}; expected 2 atom indices")
+            pairs.append((int(parts[0]), int(parts[1])))
+        else:
+            seq = list(item)
+            if len(seq) != 2:
+                raise ValueError(f"Invalid reactive_pair {item!r}; expected 2 atom indices")
+            pairs.append(
+                (require_int("reactive_pair[0]", seq[0]), require_int("reactive_pair[1]", seq[1]))
+            )
     return pairs
 
 
@@ -162,7 +173,6 @@ class DockMinimaStrategy(BaseStrategy):
 
         relax_docked = bool(run_extra.get("relax_docked", False))
         record_history = bool(run_extra.get("record_history", False))
-        run_freq = bool(calculate_frequencies or effective_cleanup)
         if not relax_docked:
             raw_opt = run_extra.get("local_optimizer_name")
             if raw_opt is not None and canonicalize_optimizer_name(
@@ -176,11 +186,16 @@ class DockMinimaStrategy(BaseStrategy):
                 self.explorer, atoms_seq, "minima:dock rigid docking when relax_docked=False"
             )
 
+        if self.profiler is not None:
+            self.profiler.snapshot_memory()
+
         primary = atoms_seq[0].copy()
         with profiler_section(self.profiler, "calculator_setup"):
-            calc = self.explorer._create_and_attach_calculator(
-                primary, needs_hessian=run_freq, use_manager_symmetry=False
+            self.explorer._create_and_attach_calculator(
+                primary, needs_hessian=False, use_manager_symmetry=False
             )
+            wrap_calculator_with_profiler(primary, self.profiler)
+            calc = primary.calc
 
         with profiler_section(self.profiler, "rigid_docking"):
             best, poses, dock_res, docked_endpoints, mobile_idx, dock_stats = _dispatch_docking(
@@ -208,7 +223,6 @@ class DockMinimaStrategy(BaseStrategy):
         )
 
         if relax_docked:
-            raw_v = run_extra.get("verbose")
             best, docked_endpoints, relax_steps, converged = self._relax_docked_result(
                 best,
                 docked_endpoints,
@@ -224,7 +238,7 @@ class DockMinimaStrategy(BaseStrategy):
                 temperature=temperature,
                 record_history=record_history,
                 local_optimizer_name=run_extra.get("local_optimizer_name", "default"),
-                verbose=int(getattr(self.explorer, "verbose", 1) if raw_v is None else raw_v),
+                verbose=resolve_verbose(self.explorer, run_extra),
             )
         else:
             if record_history and len(poses) >= 2:

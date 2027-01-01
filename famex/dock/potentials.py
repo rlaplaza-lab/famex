@@ -64,32 +64,22 @@ class DockingBiasPotential:
 
     def _resolve_confinement_radii(
         self,
-        confinement_radii: Sequence[float] | None,
         positions: np.ndarray | None,
         confinement_padding: float,
     ) -> np.ndarray | None:
-        if confinement_radii is not None:
-            radii = np.asarray(confinement_radii, dtype=float)
-        elif positions is not None:
-            pos = self._check_coords(positions, "positions")
-            frag_radii = [
-                float(np.max(np.linalg.norm((pts := pos[f]) - pts.mean(axis=0), axis=1)))
-                if len(f) > 1
-                else 1.5
-                for f in self.fragments
-            ]
-            r0 = frag_radii[0] if frag_radii else 1.5
-            radii = np.asarray(
-                [r0 + rf + float(confinement_padding) for rf in frag_radii[1:]], dtype=float
-            )
-        else:
+        if positions is None:
             return None
-        expected_mob = max(len(self.fragments) - 1, 0)
-        if radii.shape != (expected_mob,):
-            raise ValueError(
-                f"confinement_radii length {radii.size} does not match {expected_mob} mobile fragments"
-            )
-        return radii
+        pos = self._check_coords(positions, "positions")
+        frag_radii = [
+            float(np.max(np.linalg.norm((pts := pos[f]) - pts.mean(axis=0), axis=1)))
+            if len(f) > 1
+            else 1.5
+            for f in self.fragments
+        ]
+        r0 = frag_radii[0] if frag_radii else 1.5
+        return np.asarray(
+            [r0 + rf + float(confinement_padding) for rf in frag_radii[1:]], dtype=float
+        )
 
     def __init__(
         self,
@@ -101,7 +91,6 @@ class DockingBiasPotential:
         k_reactive: float = DEFAULT_K_REACTIVE,
         clash_scale: float = DEFAULT_CLASH_SCALE,
         k_clash: float = DEFAULT_K_CLASH,
-        confinement_radii: Sequence[float] | None = None,
         positions: np.ndarray | None = None,
         confinement_padding: float = DEFAULT_CONFINE_PADDING,
         k_confine: float = DEFAULT_K_CONFINE,
@@ -131,9 +120,7 @@ class DockingBiasPotential:
         self.k_reactive = float(k_reactive)
 
         self.k_confine = float(k_confine)
-        self.confinement_radii = self._resolve_confinement_radii(
-            confinement_radii, positions, confinement_padding
-        )
+        self.confinement_radii = self._resolve_confinement_radii(positions, confinement_padding)
         self.k_ref_tether = float(k_ref_tether)
         if self.k_ref_tether > 0.0 and reference_positions is None:
             raise ValueError("k_ref_tether > 0 requires reference_positions")

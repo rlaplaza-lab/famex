@@ -107,10 +107,6 @@ def fetch_pubchem(
         cid = _resolve_cid(session, kind, value)
         props = _properties(session, cid)
         sdf = _conformer_sdf(session, cid)
-    except DownloadError:
-        raise
-    except requests.RequestException as exc:
-        raise DownloadError(f"PubChem request failed for {query!r}: {exc}") from exc
     finally:
         session.close()
 
@@ -130,6 +126,8 @@ def fetch_pubchem(
         embedder,
     )
     extra = dict(embed_kwargs or {})
+    extra.pop("n_conf", None)
+    extra.pop("embedder", None)
     extra.setdefault("seed", 0)
     geom = cast(
         Geometry,

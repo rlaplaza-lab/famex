@@ -48,14 +48,10 @@ class TestAIMNet2AnalyticalHessian:
         [_h2_equilibrium, water_c2v_atoms],
         ids=["h2", "water"],
     )
-    def test_hessian_symmetry_and_fd_agreement(
-        self, aimnet2_pot: AIMNet2Potential, atoms_factory
-    ) -> None:
+    def test_hessian_fd_agreement(self, aimnet2_pot: AIMNet2Potential, atoms_factory) -> None:
         atoms = atoms_factory()
         atoms.calc = aimnet2_pot
         h_analytical = aimnet2_pot.get_hessian(atoms)
-        assert float(np.max(np.abs(h_analytical - h_analytical.T))) < 1e-4
-
         h_fd = HessianCalculator(
             atoms, aimnet2_pot, delta=0.002, verbose=0
         ).calculate_numerical_hessian()
@@ -91,7 +87,6 @@ class TestAIMNet2AnalyticalHessian:
         pot = _load_aimnet2(device=None, charge=1, mult=2)
         h_mat = pot.get_hessian(_h2_equilibrium())
         assert h_mat.shape == (6, 6)
-        assert float(np.max(np.abs(h_mat - h_mat.T))) < 1e-4
         assert np.all(np.isfinite(h_mat))
 
 

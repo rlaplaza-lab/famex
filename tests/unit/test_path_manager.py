@@ -31,7 +31,7 @@ class TestPathManager:
         )
         for structure in path:
             assert len(structure) == 3
-            StandardTestAssertions.assert_reasonable_geometry(structure, "mock")
+            StandardTestAssertions.assert_reasonable_geometry(structure)
 
     def test_reactant_product_energies(self, mock_backend, h2o_pair):
         reactant, product = h2o_pair

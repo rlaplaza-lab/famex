@@ -20,7 +20,6 @@ repos:
           - requests>=2.25.0
           - scipy-stubs>=1.14.0; python_version>='3.12'
           - types-requests
-          - types-psutil
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.6.0

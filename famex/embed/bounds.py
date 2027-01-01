@@ -38,8 +38,12 @@ def _pair_distance(r_12: float, r_23: float, angle_deg: float) -> float:
     return math.sqrt(max(r_12 * r_12 + r_23 * r_23 - 2.0 * r_12 * r_23 * math.cos(theta), 1e-8))
 
 
-def is_planar_pi_bond(order: float, theta_j: float, theta_k: float) -> bool:
+def is_planar_pi_bond(
+    order: float, theta_j: float, theta_k: float, *, cn_j: int = 3, cn_k: int = 3
+) -> bool:
     """Return True if a bond between atoms ``j`` and ``k`` is a planar sp2/aromatic pi bond."""
+    if cn_j > 3 or cn_k > 3:
+        return False
     min_theta = (
         _AROMATIC_MIN_THETA_DEG
         if _PLANAR_PI_MIN_ORDER <= order <= _AROMATIC_ORDER_HI
@@ -240,7 +244,9 @@ def distance_bounds(
         if j not in g2l or k not in g2l:
             continue
         r_jk = ideal[bond_key(j, k)]
-        is_planar_pi = is_planar_pi_bond(order, params[j].theta, params[k].theta)
+        is_planar_pi = is_planar_pi_bond(
+            order, params[j].theta, params[k].theta, cn_j=params[j].cn, cn_k=params[k].cn
+        )
         cn_b, cn_c = (0, 0) if is_planar_pi else (params[j].cn, params[k].cn)
         for atom_a, atom_b in torsion_quartets(neigh, j, k, allowed=g2l):
             lo, hi = _torsion_window(

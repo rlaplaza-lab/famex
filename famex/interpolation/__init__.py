@@ -23,14 +23,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "get_interpolation_strategy": ("famex.interpolation.strategies", "get_interpolation_strategy"),
 }
 
-__all__ = [
-    "INTERPOLATION_REGISTRY",
-    "GeodesicInterpolation",
-    "IDPPInterpolation",
-    "InterpolationStrategy",
-    "LinearInterpolation",
-    "get_interpolation_strategy",
-]
+__all__ = sorted(_LAZY_EXPORTS)  # noqa: PLE0605
 
 
 def __getattr__(name: str) -> Any:

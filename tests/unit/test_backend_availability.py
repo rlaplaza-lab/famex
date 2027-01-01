@@ -11,10 +11,8 @@ from famex.backends import availability as availability_mod
 from famex.backends.availability import (
     BackendAvailabilityChecker,
     clear_availability_cache,
-    filter_available_backends,
     get_availability_reason,
     get_available_backends,
-    get_available_ml_backends,
     is_backend_available,
 )
 from famex.backends.constants import (
@@ -22,8 +20,6 @@ from famex.backends.constants import (
     BACKEND_PET,
     BACKEND_PYSCF,
     BACKEND_REQUIREMENTS,
-    BACKEND_TBLITE,
-    ML_BACKENDS,
 )
 from famex.backends.dependencies import DependencyManager
 
@@ -126,22 +122,6 @@ class TestConvenienceFunctions:
             if not was_custom:
                 calculator_registry._custom_backends.discard("aimnet2")
             clear_availability_cache()
-
-    def test_ml_backend_filtering(self) -> None:
-        with patch("famex.backends.availability.is_backend_available", return_value=True):
-            ml = get_available_ml_backends(verbose=False)
-            assert set(ml) == set(ML_BACKENDS)
-            assert BACKEND_MOCK not in ml
-            assert BACKEND_TBLITE not in ml
-            assert BACKEND_PYSCF not in ml
-
-        with patch(
-            "famex.backends.availability.is_backend_available",
-            side_effect=lambda b: b == BACKEND_MOCK,
-        ):
-            assert filter_available_backends([BACKEND_MOCK, "uma"], verbose=True) == [BACKEND_MOCK]
-            assert filter_available_backends(["uma"], verbose=True) == []
-            assert get_available_ml_backends(verbose=True) == []
 
 
 def test_sys_path_change_invalidates_dependency_and_availability_caches(

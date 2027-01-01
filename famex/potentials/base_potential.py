@@ -173,7 +173,7 @@ class BasePotential(Calculator):
         """Evict from calculator cache, clear loaded handles, and release CUDA memory."""
         from famex.backends.cache import evict_cached_calculator
 
-        evict_cached_calculator(self, release_cuda=False)
+        evict_cached_calculator(self)
         self._calc = None
         for attr in (*self._extra_calc_attrs, *self._reload_clear_attrs):
             setattr(self, attr, None)
@@ -192,7 +192,7 @@ class BasePotential(Calculator):
                 self._release_for_reload()
             calc = self._require_calc()
             if not needs_reload and changed:
-                evict_cached_calculator(self, release_cuda=False)
+                evict_cached_calculator(self)
             return calc
         except BaseException:
             if self._calc is None:
@@ -319,6 +319,15 @@ class BasePotential(Calculator):
         self.atoms = target
         return self.ensure_loaded()
 
+    @staticmethod
+    def _coerce_forces(raw: Any, n_atoms: int) -> np.ndarray:
+        arr = tensor_to_numpy(raw, dtype=np.float64)
+        if arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.shape != (n_atoms, 3):
+            raise ValueError(f"Expected forces with shape ({n_atoms}, 3), got {arr.shape}")
+        return arr.copy()
+
     def _record_requested_results(
         self,
         target: Atoms,
@@ -336,13 +345,11 @@ class BasePotential(Calculator):
             if k in {"energy", "free_energy"}:
                 recorded[k] = _as_scalar_float(v)
             elif hasattr(v, "detach") or hasattr(v, "__array__"):
-                arr = tensor_to_numpy(v, dtype=np.float64)
-                if k == "forces":
-                    if arr.ndim == 3 and arr.shape[0] == 1:
-                        arr = arr[0]
-                    if arr.shape != (len(target), 3):
-                        continue
-                recorded[k] = arr.copy()
+                recorded[k] = (
+                    self._coerce_forces(v, len(target))
+                    if k == "forces"
+                    else tensor_to_numpy(v, dtype=np.float64).copy()
+                )
             else:
                 recorded[k] = v
         if recorded:
@@ -371,13 +378,9 @@ class BasePotential(Calculator):
         changes = all_changes if system_changes is None else system_changes
         cm = self._begin_calculate(atoms)
 
-        hessian_fn: Callable[[Atoms], Any] | None = None
-        if "hessian" in props:
-            if not callable(raw_getter := getattr(self, "get_hessian", None)):
-                raise PropertyNotImplementedError(
-                    f"Property 'hessian' not supported by {self.__class__.__name__}"
-                )
-            hessian_fn = raw_getter
+        hessian_fn: Callable[[Atoms], Any] | None = (
+            getattr(self, "get_hessian", None) if "hessian" in props else None
+        )
 
         target = self._require_atoms()
         ef_props = [p for p in props if p != "hessian"]
@@ -443,27 +446,47 @@ class BasePotential(Calculator):
     ) -> Any:
         """Shared cache-check -> prepare -> backend-call -> record -> copy pipeline."""
         target = atoms if atoms is not None else self._require_atoms()
-        if not self._results_are_stale(target) and (cached := self.results.get(prop)) is not None:
-            self.atoms = target
-            return float(cached) if as_scalar else np.asarray(cached, dtype=np.float64).copy()
+        if not self._results_are_stale(target):
+            cached = self.results.get(prop)
+            if (
+                cached is None
+                and prop == "free_energy"
+                and "free_energy" not in self.implemented_properties
+            ):
+                cached = self.results.get("energy")
+            if cached is not None:
+                self.atoms = target
+                return float(cached) if as_scalar else np.asarray(cached, dtype=np.float64).copy()
 
         cm = self._begin_calculate(target)
         backend = self._backend_for_property(target)
         used_fallback = False
+        alias_fe_to_energy = False
 
         if backend is not None and callable(getter := getattr(backend, backend_method, None)):
             eval_atoms = self._prepare_evaluation_atoms(target, charge_mult=cm)
-            raw = self._invoke_backend_call(lambda: getter(eval_atoms, *extra_args))
+            call_args = extra_args
+            if prop == "free_energy":
+                backend_impl = getattr(backend, "implemented_properties", None)
+                backend_has_fe = (
+                    "free_energy" in backend_impl
+                    if isinstance(backend_impl, (list, tuple, set, frozenset))
+                    else ("free_energy" in self.implemented_properties)
+                )
+                if not backend_has_fe:
+                    alias_fe_to_energy = True
+                    call_args = ()
+            raw = self._invoke_backend_call(lambda: getter(eval_atoms, *call_args))
             if (
-                prop in {"energy", "forces"}
+                prop in {"energy", "free_energy", "forces"}
                 and isinstance(getattr(backend, "results", None), dict)
                 and callable(getattr(backend, "calculation_required", None))
                 and (
                     co_computed := [
                         k
-                        for k in ("energy", "forces")
+                        for k in ("energy", "free_energy", "forces")
                         if k != prop
-                        and k in self.implemented_properties
+                        and (k in self.implemented_properties or k == "free_energy")
                         and backend.results.get(k) is not None
                         and not backend.calculation_required(eval_atoms, [k])
                     ]
@@ -481,15 +504,19 @@ class BasePotential(Calculator):
             raise RuntimeError(
                 f"{self.backend or self.__class__.__name__} calculator did not return {prop}"
             )
-        value: Any = (
-            _as_scalar_float(raw) if as_scalar else tensor_to_numpy(raw, dtype=np.float64).copy()
-        )
+        if as_scalar:
+            value: Any = _as_scalar_float(raw)
+        elif prop == "forces":
+            value = self._coerce_forces(raw, len(target))
+        else:
+            value = tensor_to_numpy(raw, dtype=np.float64).copy()
         if not used_fallback or self._results_atoms_copy is None or prop not in self.results:
-            self._record_results(
-                target,
-                charge_mult=cm,
-                **{prop: value.copy() if isinstance(value, np.ndarray) else value},
-            )
+            to_store: dict[str, Any] = {
+                prop: value.copy() if isinstance(value, np.ndarray) else value
+            }
+            if alias_fe_to_energy and "energy" not in self.results:
+                to_store["energy"] = value
+            self._record_results(target, charge_mult=cm, **to_store)
         return value
 
     def get_potential_energy(

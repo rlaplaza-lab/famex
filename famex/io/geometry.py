@@ -124,7 +124,6 @@ class Geometry(Atoms):
     def __init__(
         self,
         atoms: str | list[str] | None = None,
-        coords: np.ndarray | None = None,
         positions: np.ndarray | None = None,
         charge: int | None = None,
         mult: int | None = None,
@@ -171,13 +170,9 @@ class Geometry(Atoms):
                 elif src_mult < 0:
                     self._validate_mult(src_mult)
         elif atoms is not None:
-            if coords is not None:
-                coords_arr = np.array(coords)
-                positions = coords_arr.reshape(-1, 3) if coords_arr.ndim == 1 else coords_arr
-            elif positions is not None:
-                positions = np.array(positions)
-            else:
-                raise ValueError("Must provide either 'coords' or 'positions'")
+            if positions is None:
+                raise ValueError("Must provide 'positions' when constructing Geometry from atoms")
+            positions = np.array(positions)
             norm_symbols, isotope_mass_numbers = _normalize_hydrogen_isotope_symbols(atoms)
             super().__init__(symbols=norm_symbols, positions=positions, **kwargs)
             if isotope_mass_numbers is not None and "masses" not in kwargs:
@@ -252,15 +247,6 @@ class Geometry(Atoms):
         self._mult = parsed
         self._mult_explicit = True
         self._sync_mult_info(parsed)
-
-    @property
-    def coords3d(self) -> np.ndarray:
-        """Atomic positions in Å as an (N, 3) array; can be set."""
-        return np.asarray(self.get_positions())
-
-    @coords3d.setter
-    def coords3d(self, positions: np.ndarray) -> None:
-        self.set_positions(positions)
 
     @property
     def energy(self) -> float | None:
@@ -496,10 +482,11 @@ def read_geometry(filename: str | Path, **kwargs: Any) -> Geometry | list[Geomet
 
     if lower_str.endswith((".gjf", ".com")):
         idx = kwargs.get("index")
-        if not kwargs or (set(kwargs) == {"index"} and idx in (0, -1, None, ":")):
+        is_all = idx == ":" or idx == slice(None)
+        if not kwargs or (set(kwargs) == {"index"} and (idx in (0, -1, None) or is_all)):
             geom, _job_type = _parse_gaussian_input(path, require_opt_route=False)
             validated = _validate_finite_positions(geom, path)
-            return [validated] if idx == ":" else validated
+            return [validated] if is_all else validated
 
     atoms = read(str(path), **kwargs)
     if isinstance(atoms, list):

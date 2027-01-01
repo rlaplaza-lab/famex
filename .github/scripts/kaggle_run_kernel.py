@@ -34,6 +34,8 @@ _STALE_COMPLETE_SECONDS = 300
 _MAX_CONSECUTIVE_POLL_FAILURES = 10
 _DEFAULT_FETCH_SECONDS = 15
 _DEFAULT_WAIT_TIMEOUT_SECONDS = 10800
+_DEFAULT_PUSH_RETRIES = 25
+_DEFAULT_PUSH_RETRY_SECONDS = 120
 
 
 def redact_text(text: str) -> str:
@@ -135,8 +137,8 @@ def write_kernel_metadata(
     dataset_sources: list[str],
     timeout_seconds: int,
     machine_shape: str,
-    push_retries: int = 25,
-    push_retry_seconds: int = 120,
+    push_retries: int = _DEFAULT_PUSH_RETRIES,
+    push_retry_seconds: int = _DEFAULT_PUSH_RETRY_SECONDS,
 ) -> tuple[str, str]:
     run_cmd(["kaggle", "kernels", "init", "-p", str(staging_dir)])
     metadata_path = staging_dir / "kernel-metadata.json"
@@ -175,7 +177,6 @@ def write_kernel_metadata(
 
     attempts = max(int(push_retries), 1)
     retry_wait = max(int(push_retry_seconds), 1)
-    last: subprocess.CompletedProcess[str] | None = None
     for attempt in range(1, attempts + 1):
         last = run_cmd(push_cmd, check=False)
         combined = f"{last.stdout or ''}\n{last.stderr or ''}"
@@ -197,14 +198,7 @@ def write_kernel_metadata(
             output=redact_text(last.stdout or ""),
             stderr=redact_text(last.stderr or ""),
         )
-    if last is None:
-        raise RuntimeError("Kaggle kernel push loop exited without executing any attempt")
-    raise subprocess.CalledProcessError(
-        last.returncode or 1,
-        push_cmd,
-        output=redact_text(last.stdout or ""),
-        stderr=redact_text(last.stderr or ""),
-    )
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _extract_status_text(status: str) -> str:
@@ -401,8 +395,8 @@ def main() -> int:
     parser.add_argument("--dataset", action="append", required=True)
     parser.add_argument("--fetch-seconds", type=int, default=_DEFAULT_FETCH_SECONDS)
     parser.add_argument("--timeout-seconds", type=int, default=_DEFAULT_WAIT_TIMEOUT_SECONDS)
-    parser.add_argument("--push-retries", type=int, default=25)
-    parser.add_argument("--push-retry-seconds", type=int, default=120)
+    parser.add_argument("--push-retries", type=int, default=_DEFAULT_PUSH_RETRIES)
+    parser.add_argument("--push-retry-seconds", type=int, default=_DEFAULT_PUSH_RETRY_SECONDS)
     parser.add_argument("--expected-stamp", default="")
     parser.add_argument("--stamp-prefix", default="KAGGLE_CI")
     parser.add_argument("--log-dir", default="/tmp/kaggle-kernel-log")

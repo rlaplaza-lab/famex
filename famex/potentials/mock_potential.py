@@ -19,20 +19,19 @@ from ase.units import Ang, eV
 
 from famex.backends.constants import BACKEND_MOCK, DEFAULT_MOCK_MODEL
 from famex.potentials.base_potential import BasePotential
-from famex.utils.validation import require_non_periodic
 
-BOND_TOLERANCE_FACTOR = 1.25  # Multiplier for covalent radius cutoff
-MIN_BOND_CUTOFF = 2.0 * Ang  # Minimum bond cutoff distance
-BOND_SWITCH_ON_RATIO = 0.90  # Quintic bond->LJ taper start fraction of cutoff
-BOND_SWITCH_OFF_RATIO = 1.40  # Quintic bond->LJ taper end fraction of cutoff
-LJ_SOFTCORE_RATIO = 0.80  # Soft-core radius fraction of sigma to avoid short-range LJ blow-up
-LJ_TAPER_ON_RATIO = 0.85  # Quintic taper start fraction of lj_cutoff
-DEFAULT_FORCE_CONSTANT = 1.0 * eV / Ang**2  # Default harmonic force constant
-DEFAULT_ANGLE_FORCE_RATIO = 0.5  # Angle force constant as fraction of bond force constant
+_BOND_TOLERANCE_FACTOR = 1.25  # Multiplier for covalent radius cutoff
+_MIN_BOND_CUTOFF = 2.0 * Ang  # Minimum bond cutoff distance
+_BOND_SWITCH_ON_RATIO = 0.90  # Quintic bond->LJ taper start fraction of cutoff
+_BOND_SWITCH_OFF_RATIO = 1.40  # Quintic bond->LJ taper end fraction of cutoff
+_LJ_SOFTCORE_RATIO = 0.80  # Soft-core radius fraction of sigma to avoid short-range LJ blow-up
+_LJ_TAPER_ON_RATIO = 0.85  # Quintic taper start fraction of lj_cutoff
+_DEFAULT_FORCE_CONSTANT = 1.0 * eV / Ang**2  # Default harmonic force constant
+_DEFAULT_ANGLE_FORCE_RATIO = 0.5  # Angle force constant as fraction of bond force constant
 
-DEFAULT_EPSILON = 0.1 * eV  # LJ well depth
-DEFAULT_SIGMA = 3.4 * Ang  # LJ size parameter
-LJ_CUTOFF = 10.0 * Ang  # Cutoff for non-bonded interactions
+_DEFAULT_EPSILON = 0.1 * eV  # LJ well depth
+_DEFAULT_SIGMA = 3.4 * Ang  # LJ size parameter
+_LJ_CUTOFF = 10.0 * Ang  # Cutoff for non-bonded interactions
 _DEFAULT_FALLBACK_REQ = 1.0 * Ang
 _ZERO_DIST_JITTER_SCALE = 1e-6 * Ang
 _MIN_ANGLE_BOND_LENGTH = 1e-8 * Ang
@@ -77,14 +76,16 @@ class MockCalculator(BasePotential):
     def __init__(
         self,
         backend: str = BACKEND_MOCK,
-        force_constant: float = DEFAULT_FORCE_CONSTANT,
+        force_constant: float = _DEFAULT_FORCE_CONSTANT,
         **kwargs: Any,
     ) -> None:
         self.force_constant = float(force_constant)
-        self.k_angle = float(kwargs.pop("k_angle", DEFAULT_ANGLE_FORCE_RATIO * self.force_constant))
-        self.epsilon = float(kwargs.pop("epsilon", DEFAULT_EPSILON))
-        self.sigma = float(kwargs.pop("sigma", DEFAULT_SIGMA))
-        self.lj_cutoff = float(kwargs.pop("lj_cutoff", LJ_CUTOFF))
+        self.k_angle = float(
+            kwargs.pop("k_angle", _DEFAULT_ANGLE_FORCE_RATIO * self.force_constant)
+        )
+        self.epsilon = float(kwargs.pop("epsilon", _DEFAULT_EPSILON))
+        self.sigma = float(kwargs.pop("sigma", _DEFAULT_SIGMA))
+        self.lj_cutoff = float(kwargs.pop("lj_cutoff", _LJ_CUTOFF))
         self.use_nonbonded = bool(kwargs.pop("use_nonbonded", True))
         super().__init__(backend=backend, **kwargs)
         self._calc = object()
@@ -104,13 +105,13 @@ class MockCalculator(BasePotential):
         if dist >= self.lj_cutoff or epsilon == 0.0 or sigma <= 0.0:
             return 0.0, 0.0
         s6 = sigma**6
-        rc6 = (LJ_SOFTCORE_RATIO * sigma) ** 6
+        rc6 = (_LJ_SOFTCORE_RATIO * sigma) ** 6
         r5 = dist**5
         denom = r5 * dist + rc6
         u = s6 / denom
         raw_e = 4.0 * epsilon * u * (u - 1.0)
         draw_dr = -24.0 * epsilon * u * (2.0 * u - 1.0) * (r5 / denom)
-        w_lj, dw_lj = _quintic_switch(dist, LJ_TAPER_ON_RATIO * self.lj_cutoff, self.lj_cutoff)
+        w_lj, dw_lj = _quintic_switch(dist, _LJ_TAPER_ON_RATIO * self.lj_cutoff, self.lj_cutoff)
         return w_lj * raw_e, -(w_lj * draw_dr + dw_lj * raw_e)
 
     def calculate(
@@ -124,9 +125,7 @@ class MockCalculator(BasePotential):
         target = atoms if atoms is not None else self.atoms
         if target is None:
             raise ValueError("atoms cannot be None")
-        require_non_periodic(target, "MockCalculator")
-        cm = self._resolve_charge_mult(target)
-        self._begin_calculate(target, charge_mult=cm)
+        cm = self._begin_calculate(target)
 
         positions = target.get_positions()
         numbers = target.get_atomic_numbers()
@@ -141,7 +140,7 @@ class MockCalculator(BasePotential):
 
         for i, j in combinations(range(natoms), 2):
             r0 = float(covalent_radii[numbers[i]] + covalent_radii[numbers[j]])
-            cutoff = max(r0 * BOND_TOLERANCE_FACTOR, MIN_BOND_CUTOFF)
+            cutoff = max(r0 * _BOND_TOLERANCE_FACTOR, _MIN_BOND_CUTOFF)
             r_eq = r0 if r0 > 0 else _DEFAULT_FALLBACK_REQ
 
             rij = positions[i] - positions[j]
@@ -152,7 +151,7 @@ class MockCalculator(BasePotential):
             uij = rij / dist
 
             w_bond, dw_bond = _quintic_switch(
-                dist, BOND_SWITCH_ON_RATIO * cutoff, BOND_SWITCH_OFF_RATIO * cutoff
+                dist, _BOND_SWITCH_ON_RATIO * cutoff, _BOND_SWITCH_OFF_RATIO * cutoff
             )
             if w_bond > 0.0:
                 if dist >= _MIN_ANGLE_BOND_LENGTH:

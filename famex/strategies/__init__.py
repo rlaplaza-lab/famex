@@ -7,6 +7,6 @@ import famex.strategies.interpolate
 import famex.strategies.irc
 import famex.strategies.local
 import famex.strategies.neb
-import famex.strategies.ts_dhs  # noqa: F401
+import famex.strategies.ts_dhs
 
 __all__: list[str] = []

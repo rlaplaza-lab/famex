@@ -31,7 +31,7 @@ from famex.utils.logging import VERBOSE_DEBUG_LEVEL
 from famex.utils.path_security import safe_is_file, validate_optional_model_path
 from famex.utils.validation import clean_optional_str, optional_int
 
-MACE_MP_SIZES: frozenset[str] = frozenset(
+_MACE_MP_SIZES: frozenset[str] = frozenset(
     {
         "small",
         "medium",
@@ -48,12 +48,12 @@ MACE_MP_SIZES: frozenset[str] = frozenset(
         "mh-1",
     }
 )
-MACE_OFF_SIZES: frozenset[str] = frozenset({"small", "medium", "large"})
+_MACE_OFF_SIZES: frozenset[str] = frozenset({"small", "medium", "large"})
 _MACE_PREFIX_SPECS: tuple[tuple[str, str, frozenset[str]], ...] = (
-    ("mace-mp-0-", "mp", MACE_MP_SIZES),
-    ("mace-mp-", "mp", MACE_MP_SIZES),
-    ("mace-off23-", "off", MACE_OFF_SIZES),
-    ("mace-off-", "off", MACE_OFF_SIZES),
+    ("mace-mp-0-", "mp", _MACE_MP_SIZES),
+    ("mace-mp-", "mp", _MACE_MP_SIZES),
+    ("mace-off23-", "off", _MACE_OFF_SIZES),
+    ("mace-off-", "off", _MACE_OFF_SIZES),
 )
 
 
@@ -105,7 +105,7 @@ def canonicalize_orb_model_name(model_name: str | None) -> str:
 
 
 # --- AIMNet2 ---
-AIMNET_MODEL_ALIASES: dict[str, str] = {
+_AIMNET_MODEL_ALIASES: dict[str, str] = {
     "aimnet2": "aimnet2",
     "aimnet2_wb97m": "aimnet2",
     "aimnet2_b973c": "aimnet2_b973c",
@@ -124,7 +124,7 @@ AIMNET_MODEL_ALIASES: dict[str, str] = {
 def canonicalize_aimnet_model_name(model_name: str | None) -> str:
     """Resolve an AIMNet2 model alias for the official ``aimnet`` package."""
     stripped = (model_name or "").strip() or DEFAULT_AIMNET2_MODEL
-    return AIMNET_MODEL_ALIASES.get(stripped.lower(), stripped)
+    return _AIMNET_MODEL_ALIASES.get(stripped.lower(), stripped)
 
 
 # --- PET ---
@@ -355,8 +355,11 @@ def backend_model_supports_charge_spin(
         name = (clean_optional_str(model_name) or DEFAULT_ORB_MODEL).lower()
         return "omol" in name or "orbmol" in name
     if backend_key == BACKEND_PET:
+        clean_path = clean_optional_str(model_path)
         target = (
-            clean_optional_str(model_path) or clean_optional_str(model_name) or DEFAULT_PET_MODEL
+            Path(clean_path).name
+            if clean_path is not None
+            else (clean_optional_str(model_name) or DEFAULT_PET_MODEL)
         ).lower()
         return "omol" in target
     return True
@@ -385,11 +388,8 @@ def format_unsupported_charge_spin_warning(
 
 
 __all__ = [
-    "AIMNET_MODEL_ALIASES",
     "DEFAULT_PYSCF_BASIS",
     "DEFAULT_PYSCF_XC",
-    "MACE_MP_SIZES",
-    "MACE_OFF_SIZES",
     "ORB_CANONICAL_NAMES",
     "TBLITE_EXTRA_KWARGS",
     "UMA_DFTD3_FUNCTIONALS",

@@ -37,7 +37,7 @@ from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_non_periodic
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
 logger = get_famex_logger(__name__)
 __all__ = ["UMAPotential"]
@@ -128,12 +128,6 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
     def _batch_device_context(self) -> contextlib.AbstractContextManager[Any]:
         return torch_cuda_device_context(str(self.device))
 
-    def _sanitize_batch_atoms(self, atoms_list: Sequence[Atoms]) -> list[Atoms]:
-        return [
-            _atoms_for_fairchem(a, charge_override=self.charge, spin_override=self.mult)
-            for a in atoms_list
-        ]
-
     def _effective_default_spin(self) -> int:
         return effective_uma_default_spin(self.task_name, self.default_spin)
 
@@ -156,17 +150,27 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
             atoms, charge, mult, charge_present=c_pres, spin_present=s_pres
         )
 
-    def _inference_settings_for_load(self, *, hessian_capable: bool) -> Any:
-        purpose = "UMA analytical Hessians" if hessian_capable else "UMA potentials"
+    @staticmethod
+    def _import_fairchem(module_path: str, names: tuple[str, ...], *, purpose: str) -> Any:
+        import importlib
+
         deps.require(BACKEND_UMA, purpose=purpose)
         try:
-            from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
+            mod = importlib.import_module(module_path)
+            vals = tuple(getattr(mod, n) for n in names)
         except (ImportError, AttributeError) as exc:
             raise DependencyError(
                 BACKEND_UMA, purpose, format_install_command(BACKEND_UMA)
             ) from exc
+        return vals[0] if len(vals) == 1 else vals
+
+    def _inference_settings_for_load(self, *, hessian_capable: bool) -> Any:
+        purpose = "UMA analytical Hessians" if hessian_capable else "UMA potentials"
+        inference_settings = self._import_fairchem(
+            "fairchem.core.units.mlip_unit.api.inference", ("InferenceSettings",), purpose=purpose
+        )
         if not hessian_capable:
-            return InferenceSettings(
+            return inference_settings(
                 tf32=False,
                 activation_checkpointing=True,
                 merge_mole=False,
@@ -174,7 +178,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                 external_graph_gen=False,
                 internal_graph_gen_version=2,
             )
-        return InferenceSettings(
+        return inference_settings(
             compile=False,
             merge_mole=False,
             execution_mode="general",
@@ -187,18 +191,12 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
     def _wrap_dftd3(self, fairchem_calc: Any) -> Any:
         if self.dftd3_functional is None:
             return fairchem_calc
-        deps.require(BACKEND_UMA, purpose="UMA DFT-D3 dispersion")
-        try:
-            from fairchem.core import DFTD3Calculator
-        except (ImportError, AttributeError) as exc:
-            raise DependencyError(
-                BACKEND_UMA, "UMA DFT-D3 dispersion", format_install_command(BACKEND_UMA)
-            ) from exc
+        dftd3_cls = self._import_fairchem(
+            "fairchem.core", ("DFTD3Calculator",), purpose="UMA DFT-D3 dispersion"
+        )
         device_param = "cuda" if is_cuda_device(self.device) else "cpu"
         with self._batch_device_context():
-            return DFTD3Calculator(
-                fairchem_calc, functional=self.dftd3_functional, device=device_param
-            )
+            return dftd3_cls(fairchem_calc, functional=self.dftd3_functional, device=device_param)
 
     def _d3_dispersion_hessian(self, target: Atoms) -> np.ndarray | None:
         if self.dftd3_functional is None:
@@ -230,13 +228,11 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
         if self._calc is not None:
             return
         with self._load_context():
-            deps.require(BACKEND_UMA, purpose="UMA potentials")
-            try:
-                from fairchem.core import FAIRChemCalculator, pretrained_mlip
-            except (ImportError, AttributeError) as exc:
-                raise DependencyError(
-                    BACKEND_UMA, "UMA potentials", format_install_command(BACKEND_UMA)
-                ) from exc
+            fairchem_calc_cls, pretrained_mlip = self._import_fairchem(
+                "fairchem.core",
+                ("FAIRChemCalculator", "pretrained_mlip"),
+                purpose="UMA potentials",
+            )
 
             model_name = self.model_name or DEFAULT_UMA_MODEL
             device_param = "cuda" if is_cuda_device(self.device) else "cpu"
@@ -250,7 +246,7 @@ class UMAPotential(TorchSimBatchMixin, BasePotential):
                     if model is not None and hasattr(model, "float"):
                         model.float()
                         self._torchsim_model = None
-                    self._fairchem_calc = FAIRChemCalculator(
+                    self._fairchem_calc = fairchem_calc_cls(
                         self.predictor, task_name=self.task_name
                     )
                     self._calc = self._wrap_dftd3(self._fairchem_calc)

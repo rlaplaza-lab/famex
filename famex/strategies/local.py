@@ -42,6 +42,7 @@ from famex.strategies.helpers import (
     resolve_and_validate_ts_setup,
     resolve_frequency_options,
     resolve_require_ts,
+    resolve_verbose,
     run_frequency_analysis_for_atoms,
     validate_ts_structure,
 )
@@ -77,7 +78,7 @@ def build_optimizer_kwargs(
     for key in _CLEANUP_FREQUENCY_CONFIG_KEYS:
         opt_kwargs.pop(key, None)
 
-    canon = canonicalize_optimizer_name(optimizer_name)
+    canon = canonicalize_optimizer_name(optimizer_name, target=target)
     if is_sella_optimizer(canon):
         opt_kwargs.setdefault("order", 1 if is_ts else 0)
         opt_kwargs.pop("hessian_method", None)
@@ -519,8 +520,7 @@ def run_local_optimization_common(
         for idx, atoms_i in enumerate(results):
             if validate_direct:
                 with profiler_section(strategy.profiler, "validation"):
-                    val = validate_ts_structure(atoms_i, strategy.explorer)
-                validation_results[idx] = val if isinstance(val, dict) else None
+                    validation_results[idx] = validate_ts_structure(atoms_i, strategy.explorer)
                 continue
             item_result: dict[str, Any] = {}
             if frequency_results[idx] is not None:
@@ -580,11 +580,7 @@ def _run_local_strategy(
             run_extra.get("local_optimizer_name"), context="minima optimization"
         )
     )
-    resolved_verbose = int(
-        getattr(strategy.explorer, "verbose", 1)
-        if run_extra.get("verbose") is None
-        else run_extra["verbose"]
-    )
+    resolved_verbose = resolve_verbose(strategy.explorer, run_extra)
     temperature, resolved_cleanup = resolve_frequency_options(
         strategy.explorer, run_extra, cleanup_frequencies
     )

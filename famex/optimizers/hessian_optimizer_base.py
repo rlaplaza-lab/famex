@@ -698,6 +698,7 @@ class HessianOptimizerBase(Optimizer):
             self._scipy_maxiter_reached = True
         if self._last_callback_x is not None and np.array_equal(x, self._last_callback_x):
             self._pending_trial_hessian = None
+            self.atoms.set_positions(x.reshape(-1, 3))
             return
         self._last_callback_x = x.copy()
         self.atoms.set_positions(x.reshape(-1, 3))
@@ -877,25 +878,22 @@ class HessianOptimizerBase(Optimizer):
                 self.freq_analysis = self._build_freq_analysis()
 
         try:
+            forces = self._constrained_forces()
             if self.nsteps == 0:
-                forces = self._constrained_forces()
                 self._previous_fmax = max_atomic_force(forces)
                 self._prev_step_fmax = self._previous_fmax
                 self.log(forces)
                 self.call_observers()
-                if self.converged(forces.ravel()):
-                    logger.info(
-                        "%s",
-                        "Transition-state optimization converged!"
-                        if (self.ts_search and self.method != "rfo")
-                        else "Optimization converged!",
-                    )
-                    return True
-                if steps <= 0:
-                    return False
-
+            if self.converged(forces.ravel()):
+                logger.info(
+                    "%s",
+                    "Transition-state optimization converged!"
+                    if (self.ts_search and self.method != "rfo")
+                    else "Optimization converged!",
+                )
+                return True
             if steps <= 0:
-                return bool(self.converged(self._constrained_forces().ravel()))
+                return False
 
             if self.ts_search:
                 return self._run_ts_search()

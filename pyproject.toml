@@ -14,6 +14,14 @@ license-files = ["LICENSE"]
 authors = [
     {name = "rlaplaza-lab"},
 ]
+keywords = [
+    "chemistry",
+    "computational-chemistry",
+    "machine-learning-potentials",
+    "geometry-optimization",
+    "transition-state",
+    "ase",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
@@ -55,7 +63,6 @@ dev = [
     "mypy>=1.0.0",
     "scipy-stubs>=1.14.0; python_version>='3.12'",
     "types-requests>=2.25.0",
-    "types-psutil>=5.9.0",
 ]
 
 [project.scripts]
@@ -65,6 +72,7 @@ famex = "famex.cli:main"
 Homepage = "https://github.com/rlaplaza-lab/famex"
 Repository = "https://github.com/rlaplaza-lab/famex"
 Documentation = "https://famex.readthedocs.io/"
+Changelog = "https://github.com/rlaplaza-lab/famex/blob/main/CHANGELOG.md"
 Issues = "https://github.com/rlaplaza-lab/famex/issues"
 
 [tool.setuptools.packages.find]
@@ -201,6 +209,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+"famex/**/__init__.py" = ["F401"]
 "tests/*" = ["S101"]
 "examples/*" = ["S101"]
 
@@ -238,7 +247,6 @@ exclude = [
 [[tool.mypy.overrides]]
 module = [
     "orb_models.*",
-    "fairchem.*",
     "mace.*",
     "aimnet.*",
     "sella.*",
@@ -254,7 +262,6 @@ module = [
     "metatomic_torchsim",
     "torch.*",
     "scipy.*",
-    "psutil.*",
 ]
 ignore_missing_imports = true
 

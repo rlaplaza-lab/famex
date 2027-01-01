@@ -192,9 +192,10 @@ class FrequencyAnalysis:
         active = [i for i in range(len(atoms)) if i not in fixed_set]
         return validate_indices(atoms, active) if active else []
 
-    def _resolve_auto_method(self) -> str:
+    def _resolve_auto_method(self, *, allow_direct_frequencies: bool = True) -> str:
         if (
-            not self._include_soft_constraints
+            allow_direct_frequencies
+            and not self._include_soft_constraints
             and len(self.indices) == len(self.atoms)
             and has_calculator_property(self.calculator, "frequencies")
         ):
@@ -255,7 +256,7 @@ class FrequencyAnalysis:
 
     def require_hessian(self, method: str = "auto") -> np.ndarray:
         """Like ``calculate_hessian``, but raise if no matrix is produced."""
-        hessian = self.calculate_hessian(method=method)
+        hessian = self._calculate_hessian_impl(method=method, allow_direct_frequencies=False)
         if hessian is None:
             raise RuntimeError(
                 "No Hessian matrix available (method resolved to direct_frequencies). "
@@ -265,6 +266,11 @@ class FrequencyAnalysis:
 
     def calculate_hessian(self, method: str = "auto") -> np.ndarray | None:
         """Calculate the Cartesian Hessian using ``auto``, ``autoselect``, ``direct``, ``direct_frequencies``, ``batch``, or ``finite_differences``."""
+        return self._calculate_hessian_impl(method=method, allow_direct_frequencies=True)
+
+    def _calculate_hessian_impl(
+        self, *, method: str, allow_direct_frequencies: bool
+    ) -> np.ndarray | None:
         if method not in _VALID_HESSIAN_METHODS:
             raise ValueError(f"Unknown Hessian method: {method}")
 
@@ -284,7 +290,9 @@ class FrequencyAnalysis:
             hessian = self._calculate_hessian_autoselect()
         else:
             if method == "auto":
-                method = self._resolve_auto_method()
+                method = self._resolve_auto_method(
+                    allow_direct_frequencies=allow_direct_frequencies
+                )
             self._last_method_used = method
             if method == "direct_frequencies":
                 self._hessian = None
@@ -778,7 +786,7 @@ class FrequencyAnalysis:
         report = {k: v for k, v in complete.items() if k != "zpe"}
         report.update(
             {
-                "zero_point_energy": thermo_props.calculate_zero_point_energy(),
+                "zero_point_energy": complete["zpe"],
                 "heat_capacity_vib": thermo_props.heat_capacity_vibrational(),
                 "n_vibrational_modes": len(thermo_props.frequencies),
                 "frequencies_cm_1": thermo_props.frequencies.tolist(),

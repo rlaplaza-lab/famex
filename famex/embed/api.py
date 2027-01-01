@@ -335,19 +335,27 @@ def smiles_pair_to_atoms(
     else:
         forbid_multi_arg_reaction_smiles((reactant, product))
 
+    seed = require_int_at_least("seed", seed, 0)
+    resolved_spin = require_int_at_least("spin", spin, 1) if spin is not None else None
+    chosen = normalize_embedder(embedder)
+    if dry_run and chosen != "mlip":
+        logger.warning(
+            "dry_run=True only applies to embedder='mlip'; ignoring for embedder=%r.",
+            chosen,
+        )
     resolved_calc = (
         _resolve_mlip_calculator(**calc_kwargs)
-        if normalize_embedder(embedder) == "mlip" and not dry_run
+        if chosen == "mlip" and not dry_run
         else calc_kwargs.get("calculator")
     )
     embed_kwargs: _EmbedKwargs = {
         "seed": seed,
         "add_h": add_h,
-        "embedder": embedder,
-        "spin": spin,
+        "embedder": chosen,
+        "spin": resolved_spin,
         "calculator": resolved_calc,
         "embed_config": embed_config,
-        "dry_run": dry_run,
+        "dry_run": dry_run if chosen == "mlip" else False,
     }
     reactant_geom = embed_smiles(reactant.strip(), n_conf=1, **embed_kwargs)[0]
     product_geom = embed_smiles(product.strip(), n_conf=1, **embed_kwargs)[0]

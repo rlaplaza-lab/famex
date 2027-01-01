@@ -127,7 +127,7 @@ def _write_safely(
         require_non_periodic(frame, context=pbc_context)
     prepared = prepare_output_file(output_file)
 
-    path_lower = str(output_file).lower()
+    path_lower = str(prepared).lower()
     is_xyz = not path_lower.endswith(_COMPRESSED_SUFFIXES) and (
         path_lower.endswith((".xyz", ".extxyz"))
         if format is None
@@ -173,9 +173,13 @@ def _write_safely(
     except _ASE_WRITE_ERRORS as first_exc:
         has_sanitizable = any(
             bool(frame.constraints)
+            or frame.calc is not None
             or (
                 isinstance(getattr(frame, "info", None), dict)
-                and any(k not in {"charge", "spin"} for k in frame.info)
+                and any(
+                    k not in {"charge", "spin"} or optional_int(v) is None
+                    for k, v in frame.info.items()
+                )
             )
             for frame in frames
         )

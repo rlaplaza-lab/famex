@@ -32,7 +32,6 @@ from famex.utils.validation import (
 logger = get_famex_logger(__name__)
 
 __all__ = [
-    "MIN_MODE_FRAMES",
     "PreparedVibrationalModes",
     "modes_output_dir",
     "prepare_vibrational_modes",
@@ -150,8 +149,9 @@ def write_vibrational_modes(
             destination.mkdir(parents=True, exist_ok=True)
             dir_created = True
         frames = _oscillate(atoms, direction, resolved.nframes, column, frequency)
+        display_freq = 0.0 if abs(frequency) < 0.05 else frequency
         filename = (
-            destination / f"{resolved.filename_prefix}mode_{column:03d}_{frequency:.1f}cm-1.xyz"
+            destination / f"{resolved.filename_prefix}mode_{column:03d}_{display_freq:.1f}cm-1.xyz"
         )
         write_xyz_with_metadata(frames, filename)
         written.append(str(filename))
@@ -221,7 +221,6 @@ def _scaled_mode(
     frozen_mask: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Return an ``(n_atoms, 3)`` displacement scaled to ``amplitude``, or ``None`` if frozen-only."""
-    atom_indices = validate_unique_index_list(atom_indices, n_atoms, name="atom_indices")
     local = np.asarray(mode_column, dtype=float).reshape(len(atom_indices), 3)
     if not np.all(np.isfinite(local)):
         msg = f"Mode {mode_index} contains non-finite displacements"
@@ -245,21 +244,20 @@ def _scaled_mode(
     return displacement * (amplitude / max_length)
 
 
-def _displace(atoms: Atoms, displacement: np.ndarray) -> Atoms:
-    """Copy ``atoms`` and apply a Cartesian displacement preserving masses, arrays, and info."""
+def _prepare_mode_template(atoms: Atoms, mode_index: int, frequency: float) -> Atoms:
+    """Build one sanitized template frame for mode oscillation."""
     frame = atoms.copy()
     frame.calc = None
     if frame.constraints:
-        xyz_constraints = [c for c in frame.constraints if isinstance(c, (FixAtoms, FixCartesian))]
-        frame.set_constraint(xyz_constraints)
-    frame.set_positions(
-        frame.positions + np.asarray(displacement, dtype=float),
-        apply_constraint=False,
-    )
+        frame.set_constraint(
+            [c for c in frame.constraints if isinstance(c, (FixAtoms, FixCartesian))]
+        )
     frame.arrays.pop("forces", None)
     if isinstance(frame.info, dict):
         frame.info.pop("energy", None)
         frame.info.pop("potential_energy", None)
+        frame.info["mode"] = mode_index
+        frame.info["frequency"] = frequency
     if hasattr(frame, "_energy"):
         frame._energy = None
     if hasattr(frame, "_forces"):
@@ -277,10 +275,11 @@ def _oscillate(
     raw_phases = np.sin(2.0 * np.pi * np.arange(nframes, dtype=float) / nframes)
     peak = float(np.max(np.abs(raw_phases)))
     phases = raw_phases / peak if peak > 0.0 else raw_phases
+    template = _prepare_mode_template(atoms, mode_index, frequency)
+    base_positions = np.asarray(template.positions, dtype=float)
     frames: list[Atoms] = []
     for phase in phases:
-        frame = _displace(atoms, float(phase) * direction)
-        frame.info["mode"] = mode_index
-        frame.info["frequency"] = frequency
-        frames.append(frame)
+        frame = template.copy()
+        frame.set_positions(base_positions + float(phase) * direction, apply_constraint=False)
+        frames.append(cast(Atoms, frame))
     return frames

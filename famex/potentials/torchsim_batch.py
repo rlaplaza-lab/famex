@@ -30,8 +30,8 @@ from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
     copy_atoms_preserving_charge_spin,
-    ensure_atoms_charge_spin,
     resolve_charge_and_spin,
+    set_explicit_charge_spin,
 )
 from famex.core.exceptions import CALCULATION_ERRORS, DependencyError
 from famex.optimizers.constants import max_atomic_force
@@ -299,7 +299,9 @@ def atoms_to_sim_state(
         atoms_copy = atoms.copy()
         atoms_copy.set_cell(_ZERO_CELL, scale_atoms=False)
         if charge_spin.forward_charge_spin:
-            ensure_atoms_charge_spin(atoms_copy, charge, spin, overwrite=True)
+            set_explicit_charge_spin(atoms_copy, charge=charge, spin=spin)
+            atoms_copy.info["charge"] = charge
+            atoms_copy.info["spin"] = spin
         prepared_atoms.append(atoms_copy)
 
     convert_kwargs: dict[str, Any] = {"device": device, "dtype": dtype}
@@ -397,8 +399,6 @@ def _max_atomic_force_convergence_fn(force_tol: float) -> Any:
 
 def _extract_step_counts(final_state: Any, n_systems: int, fallback: list[int]) -> list[int]:
     step_attr = getattr(final_state, "n_iter", None)
-    if step_attr is None:
-        step_attr = getattr(final_state, "step", None)
     if step_attr is not None:
         arr = tensor_to_numpy(step_attr, dtype=np.int64)
         steps = [int(arr.item())] * n_systems if arr.ndim == 0 else [int(x) for x in arr.ravel()]
@@ -416,6 +416,7 @@ def optimize_independent_lbfgs(
     max_steps: int,
     max_step: float | None = None,
     charge_spin: _BatchChargeSpinConfig = _DEFAULT_BATCH_CHARGE_SPIN,
+    out_results: list[dict[str, Any]] | None = None,
 ) -> tuple[list[Atoms], list[bool], list[int]]:
     """Batched LBFGS over uncoupled structures via ``ts.optimize``."""
     ts = deps.get("torch_sim")
@@ -427,14 +428,17 @@ def optimize_independent_lbfgs(
         return [], [], []
     fits = packed_forward_fits(model, atoms_list, charge_spin=charge_spin)
     if max_steps <= 0:
+        props = ["energy", "forces"] if out_results is not None else ["forces"]
         chunks = [atoms_list] if fits else [[a] for a in atoms_list]
         evaluated = [
             entry
             for chunk in chunks
             for entry in forward_energies_forces(
-                model, chunk, properties=["forces"], charge_spin=charge_spin
+                model, chunk, properties=props, charge_spin=charge_spin
             )
         ]
+        if out_results is not None:
+            out_results.extend(evaluated)
         copied = [copy_atoms_preserving_charge_spin(a, copy_calc=True) for a in atoms_list]
         flags = [
             max_atomic_force(np.asarray(r["forces"], dtype=np.float64)) < fmax for r in evaluated
@@ -475,22 +479,27 @@ def optimize_independent_lbfgs(
         for orig_a, opt_a in zip(atoms_list, optimized, strict=True)
     ]
 
-    try:
-        converged = [bool(x) for x in conv_fn(final_state, None).detach().cpu().tolist()]
-    except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
-        logger.debug("TorchSim convergence check fell back to NumPy forces: %s", exc)
-        forces_raw = getattr(final_state, "forces", None)
-        converged = (
-            [
-                max_atomic_force(f_i) < fmax
-                for f_i in _split_by_system(forces_raw, system_idx, len(atoms_list))
-            ]
-            if forces_raw is not None
-            else []
-        )
-    if len(converged) != len(atoms_list):
-        converged = [False] * len(atoms_list)
+    forces_raw = getattr(final_state, "forces", None)
+    split_forces = (
+        _split_by_system(forces_raw, system_idx, len(atoms_list))
+        if forces_raw is not None
+        else None
+    )
+    if out_results is not None and split_forces is not None:
+        energy_raw = getattr(final_state, "energy", None)
+        if energy_raw is not None:
+            energies_np = tensor_to_numpy(energy_raw, dtype=np.float64).ravel()
+            if energies_np.size == len(atoms_list):
+                out_results.extend(
+                    {"energy": float(e_i), "forces": f_i}
+                    for e_i, f_i in zip(energies_np, split_forces, strict=True)
+                )
 
+    converged = (
+        [max_atomic_force(f_i) < fmax for f_i in split_forces]
+        if split_forces is not None
+        else [False] * len(atoms_list)
+    )
     fallback_steps = [
         (1 if moved else 0) if flag else max_steps
         for flag, moved in zip(converged, moved_flags, strict=True)
@@ -500,8 +509,8 @@ def optimize_independent_lbfgs(
 
 def _resolve_torchsim_context(
     calculator: Any,
-) -> tuple[Any | None, _BatchChargeSpinConfig, Callable[..., Any] | None, Callable[[], Any] | None]:
-    """Resolve TorchSim model, charge/spin defaults, and hooks in one unwrap pass."""
+) -> tuple[Any | None, _BatchChargeSpinConfig, Callable[[], Any] | None]:
+    """Resolve TorchSim model, charge/spin defaults, and device context in one unwrap pass."""
     model: Any | None = None
     found: dict[str, Any] = {}
     attr_names = (
@@ -513,19 +522,16 @@ def _resolve_torchsim_context(
         "mult",
         "supports_charge_spin",
         "_warn_if_charge_spin_unsupported",
-        "_sanitize_batch_atoms",
         "_batch_device_context",
     )
     for current in iter_unwrapped_calculators(calculator):
-        if model is None:
-            getter = getattr(current, "get_torchsim_model", None)
-            model = getter() if callable(getter) else getattr(current, "_torchsim_model", None)
+        if model is None and callable(getter := getattr(current, "get_torchsim_model", None)):
+            model = getter()
         for attr in attr_names:
             if attr not in found and hasattr(current, attr):
                 found[attr] = getattr(current, attr)
 
     eff_spin = found.get("_effective_default_spin")
-    allow_zero = found.get("_allow_zero_spin", False)
     warn_fn = found.get("_warn_if_charge_spin_unsupported")
     raw_charge, raw_mult = found.get("charge"), found.get("mult")
     charge_spin = _BatchChargeSpinConfig(
@@ -537,18 +543,12 @@ def _resolve_torchsim_context(
         ),
         explicit_charge=int(raw_charge) if raw_charge is not None else None,
         explicit_spin=int(raw_mult) if raw_mult is not None else None,
-        allow_zero_spin=bool(allow_zero()) if callable(allow_zero) else bool(allow_zero),
+        allow_zero_spin=bool(found.get("_allow_zero_spin", False)),
         forward_charge_spin=bool(found.get("supports_charge_spin", True)),
         warn_fn=warn_fn if callable(warn_fn) else None,
     )
-    sanitize_fn = found.get("_sanitize_batch_atoms")
     ctx_fn = found.get("_batch_device_context")
-    return (
-        model,
-        charge_spin,
-        sanitize_fn if callable(sanitize_fn) else None,
-        ctx_fn if callable(ctx_fn) else None,
-    )
+    return model, charge_spin, ctx_fn if callable(ctx_fn) else None
 
 
 def calculate_batch_via_torchsim(
@@ -564,7 +564,7 @@ def calculate_batch_via_torchsim(
     if props_seq is not None and not props_seq:
         return [{} for _ in atoms]
 
-    model, charge_spin, sanitize_fn, _ = _resolve_torchsim_context(potential)
+    model, charge_spin, _ = _resolve_torchsim_context(potential)
     if model is None:
         logger.debug(
             "TorchSim model unavailable for %s; falling back to serial evaluation.",
@@ -572,13 +572,12 @@ def calculate_batch_via_torchsim(
         )
         return serial_calculate_batch(potential, atoms, props_seq)
 
-    batch_atoms = sanitize_fn(atoms) if sanitize_fn is not None else atoms
-    if not packed_forward_fits(model, batch_atoms, charge_spin=charge_spin):
+    if not packed_forward_fits(model, atoms, charge_spin=charge_spin):
         return serial_calculate_batch(potential, atoms, props_seq)
 
     results, oom_fallback, _ = run_with_oom_release(
         lambda: forward_energies_forces(
-            model, batch_atoms, properties=props_seq, charge_spin=charge_spin
+            model, atoms, properties=props_seq, charge_spin=charge_spin
         ),
         caught=(RuntimeError,),
         reraise_non_oom=True,
@@ -600,6 +599,7 @@ def try_optimize_independent_lbfgs(
     fmax: float,
     max_steps: int,
     max_step: float | None = None,
+    out_results: list[dict[str, Any]] | None = None,
 ) -> tuple[list[Atoms], list[bool], list[int]] | None:
     """Run batched LBFGS when a TorchSim model is available; else return ``None``."""
     atoms_seq = atoms_list if isinstance(atoms_list, list) else list(atoms_list)
@@ -612,28 +612,23 @@ def try_optimize_independent_lbfgs(
     sym = molecular_symmetry_from_calculator(calculator)
     if sym is not None and bool(sym.should_project):
         return None
-    model, charge_spin, sanitize_fn, ctx_fn = _resolve_torchsim_context(calculator)
+    model, charge_spin, ctx_fn = _resolve_torchsim_context(calculator)
     if model is None:
         return None
 
     def _run_lbfgs() -> tuple[list[Atoms], list[bool], list[int]]:
-        sanitized_seq = sanitize_fn(atoms_seq) if sanitize_fn is not None else atoms_seq
         with ctx_fn() if ctx_fn is not None else contextlib.nullcontext():
             optimized, converged, steps = optimize_independent_lbfgs(
                 model,
-                sanitized_seq,
+                atoms_seq,
                 fmax=fmax,
                 max_steps=max_steps,
                 max_step=max_step,
                 charge_spin=charge_spin,
+                out_results=out_results,
             )
         clear_calculator_state(calculator)
-        if sanitized_seq is atoms_seq:
-            return optimized, converged, steps
-        restored = _apply_positions_and_reset_calcs(
-            atoms_seq, [opt_a.positions for opt_a in optimized]
-        )
-        return restored, converged, steps
+        return optimized, converged, steps
 
     res, _, exc = run_with_oom_release(
         _run_lbfgs, caught=_TORCHSIM_PROBE_ERRORS, catch_dependency_error=True

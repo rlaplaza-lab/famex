@@ -118,7 +118,7 @@ class TestGrowingStringMethod:
             Explorer(reactant, backend="mock", target="ts", strategy="growing_string").run()
 
         mid = h2_atoms(1.0)
-        with pytest.raises(ValueError, match="exactly 2 Atoms objects"):
+        with pytest.raises(ValueError, match="exactly 2 structures"):
             Explorer(
                 [reactant, mid, product], backend="mock", target="ts", strategy="growing_string"
             ).run()

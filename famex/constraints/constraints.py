@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -110,7 +111,10 @@ def _perpendicular_unit_vector(u: np.ndarray) -> np.ndarray:
     return np.asarray(perp / float(np.linalg.norm(perp)), dtype=np.float64)
 
 
-def copy_managed_constraint_attrs(source: Any, target: Any) -> Any:
+_FIX_INTERNALS_DEFAULT_EPSILON = 1e-7
+
+
+def _copy_managed_constraint_attrs(source: Any, target: Any) -> Any:
     """Copy Explorer managed-constraint marker attributes from ``source`` to ``target``."""
     for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
         if hasattr(source, attr):
@@ -124,10 +128,15 @@ def clone_constraint(constraint: Any, *, preserve_managed_tags: bool = True) -> 
     cloned = copy_fn() if callable(copy_fn) else None
     if cloned is None or cloned is constraint:
         cloned = copy.deepcopy(constraint)
-    return copy_managed_constraint_attrs(constraint, cloned) if preserve_managed_tags else cloned
+    if preserve_managed_tags:
+        return _copy_managed_constraint_attrs(constraint, cloned)
+    for attr in (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR):
+        with contextlib.suppress(AttributeError, TypeError):
+            delattr(cloned, attr)
+    return cloned
 
 
-def remap_index_attr(obj: Any, attr: str, index_fn: Callable[[int], int]) -> None:
+def _remap_index_attr(obj: Any, attr: str, index_fn: Callable[[int], int]) -> None:
     """Remap an integer or sequence atom-index attribute ``attr`` on ``obj`` via ``index_fn``."""
     raw = getattr(obj, attr)
     if isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_)):
@@ -137,11 +146,11 @@ def remap_index_attr(obj: Any, attr: str, index_fn: Callable[[int], int]) -> Non
     setattr(obj, attr, np.asarray(remapped, dtype=int) if isinstance(raw, np.ndarray) else remapped)
 
 
-def remap_fix_internals(constraint: FixInternals, index_fn: Callable[[int], int]) -> FixInternals:
+def _remap_fix_internals(constraint: FixInternals, index_fn: Callable[[int], int]) -> FixInternals:
     """Clone a ``FixInternals`` constraint with every atom index mapped through ``index_fn``."""
     raw_kwargs = constraint.todict().get("kwargs", {})
     fi_kwargs: dict[str, Any] = {
-        "epsilon": raw_kwargs.get("epsilon", 1e-7),
+        "epsilon": raw_kwargs.get("epsilon", _FIX_INTERNALS_DEFAULT_EPSILON),
         "mic": bool(raw_kwargs.get("mic", False)),
     }
     for key in ("bonds", "angles_deg", "dihedrals_deg"):
@@ -154,7 +163,7 @@ def remap_fix_internals(constraint: FixInternals, index_fn: Callable[[int], int]
         for val, terms in (raw_kwargs.get("bondcombos") or [])
     ]:
         fi_kwargs["bondcombos"] = bondcombos
-    return cast(FixInternals, copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
+    return cast(FixInternals, _copy_managed_constraint_attrs(constraint, FixInternals(**fi_kwargs)))
 
 
 def _try_remap_index_attrs(obj: Any, index_fn: Callable[[int], int]) -> bool:
@@ -165,7 +174,7 @@ def _try_remap_index_attrs(obj: Any, index_fn: Callable[[int], int]) -> bool:
         if (isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_))) or (
             isinstance(raw, (Sequence, np.ndarray)) and not isinstance(raw, (str, bytes))
         ):
-            remap_index_attr(obj, attr, index_fn)
+            _remap_index_attr(obj, attr, index_fn)
             return True
     return False
 
@@ -197,7 +206,7 @@ def remap_constraints(
     for constraint in constraints:
         cname = type(constraint).__name__
         if isinstance(constraint, FixInternals):
-            remapped.append(remap_fix_internals(constraint, index_fn))
+            remapped.append(_remap_fix_internals(constraint, index_fn))
             continue
         if isinstance(constraint, FixCom):
             if allow_fix_com:
@@ -289,7 +298,7 @@ class _HarmonicASEConstraintBase(FixConstraint):
         cls: Any = type(self)
         return cast(
             Self,
-            copy_managed_constraint_attrs(
+            _copy_managed_constraint_attrs(
                 self, cls(list(self.indices), getattr(self, self._target_attr), self.k)
             ),
         )
@@ -408,7 +417,7 @@ def order_constraints_soft_first(constraints: Sequence[Any]) -> list[Any]:
         constraints,
         key=lambda c: (
             0
-            if is_additive_restraint(c)
+            if _is_additive_restraint(c)
             else (2 if isinstance(c, CARTESIAN_FREEZE_CONSTRAINT_TYPES) else 1)
         ),
     )
@@ -742,7 +751,7 @@ def linear_frozen_mask(
     return mask
 
 
-def is_additive_restraint(constraint: Any) -> bool:
+def _is_additive_restraint(constraint: Any) -> bool:
     """Return True for additive potential restraints whose forces add ``-dE/dr``."""
     return callable(getattr(constraint, "adjust_potential_energy", None))
 
@@ -759,7 +768,7 @@ def apply_ase_force_constraints(atoms: Atoms, forces: np.ndarray) -> np.ndarray:
 def is_nonlinear_holonomic_constraint(constraint: Any) -> bool:
     """Return True for non-additive, non-Cartesian-freeze holonomic constraints."""
     return (
-        not is_additive_restraint(constraint)
+        not _is_additive_restraint(constraint)
         and not isinstance(constraint, CARTESIAN_FREEZE_CONSTRAINT_TYPES)
         and callable(getattr(constraint, "adjust_forces", None))
     )
@@ -811,9 +820,7 @@ def _orthogonal_constraint_normals(atoms: Atoms, constraint: Any) -> list[np.nda
         unit = direction / norm
         if isinstance(constraint, FixedPlane):
             return _per_atom_direction_normals(n_atoms, constraint.index, (unit,))
-        ref = np.array([1.0, 0.0, 0.0]) if abs(unit[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-        u1 = np.cross(unit, ref)
-        u1 /= float(np.linalg.norm(u1))
+        u1 = _perpendicular_unit_vector(unit)
         return _per_atom_direction_normals(n_atoms, constraint.index, (u1, np.cross(unit, u1)))
 
     if isinstance(constraint, FixedMode):
@@ -903,7 +910,8 @@ def _try_exact_bondlengths_projection(
 
     positions = np.asarray(atoms.positions, dtype=np.float64)
     masses = np.asarray(atoms.get_masses(), dtype=np.float64)
-    inv_masses_dof = np.repeat(1.0 / masses, 3)[free_dof]
+    safe_masses = np.where((masses > 0.0) & np.isfinite(masses), masses, np.inf)
+    inv_masses_dof = np.repeat(1.0 / safe_masses, 3)[free_dof]
     n_atoms = len(atoms)
     jac_rows: list[np.ndarray] = []
     for bc in bond_constraints:
@@ -939,7 +947,7 @@ def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
     holonomic = [
         constraint
         for constraint in atoms.constraints
-        if not is_additive_restraint(constraint)
+        if not _is_additive_restraint(constraint)
         and callable(getattr(constraint, "adjust_forces", None))
     ]
     if not holonomic or forces.size == 0:

@@ -161,17 +161,11 @@ class TestAtomicWrites:
         assert not target.exists()
         assert list(tmp_path.glob("*.tmp")) == []
 
-    def test_atomic_write_respects_umask_and_preserves_existing_mode(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
+    def test_atomic_write_respects_umask_and_preserves_existing_mode(self, tmp_path: Path):
         umask_val = _current_process_umask()
         assert isinstance(umask_val, int)
         assert 0 <= umask_val <= 0o777
 
-        monkeypatch.setattr("builtins.open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError()))
-        assert _current_process_umask() == umask_val
-
-        monkeypatch.undo()
         new_file = tmp_path / "new_mode.txt"
         atomic_write_text(new_file, "hello")
         assert stat.S_IMODE(os.stat(new_file).st_mode) == (0o666 & ~umask_val)

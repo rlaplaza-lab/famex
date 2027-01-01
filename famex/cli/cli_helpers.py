@@ -23,7 +23,7 @@ from famex.backends.constants import DEFAULT_EMBEDDER
 from famex.core.exceptions import DownloadError
 from famex.core.file_io import atomic_write_json, to_json_safe
 from famex.utils.logging import MARK_FAIL, MARK_OK
-from famex.utils.path_security import PathSecurityError, safe_is_file, validate_output_path
+from famex.utils.path_security import safe_is_file, validate_output_path
 from famex.utils.validation import is_finite_number
 
 if TYPE_CHECKING:
@@ -69,6 +69,9 @@ _SKIP_JSON_KEYS = frozenset(
         "backward_path",
         "forward_string",
         "backward_string",
+        "conformers",
+        "poses",
+        "docked_endpoints",
     }
 )
 
@@ -491,8 +494,6 @@ def save_results_json(
     try:
         written = atomic_write_json(json_path, serializable_results, already_safe=True)
         click.echo(f"Results saved to: {written}")
-    except PathSecurityError:
-        raise
     except OSError as exc:
         raise OSError(f"Failed to write JSON file to {json_path}: {exc}") from exc
 

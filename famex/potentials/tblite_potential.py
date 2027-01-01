@@ -29,12 +29,12 @@ _TBLITE_SUPPRESS_DEPTH = 0
 
 
 @contextlib.contextmanager
-def suppress_tblite_output() -> Iterator[None]:
+def _suppress_tblite_output() -> Iterator[None]:
     """Suppress TBLite stdout/stderr at the OS file-descriptor level."""
     global _TBLITE_SUPPRESS_DEPTH
     with _TBLITE_OUTPUT_LOCK:
-        _TBLITE_SUPPRESS_DEPTH += 1
-        if _TBLITE_SUPPRESS_DEPTH > 1:
+        if _TBLITE_SUPPRESS_DEPTH > 0:
+            _TBLITE_SUPPRESS_DEPTH += 1
             try:
                 yield
             finally:
@@ -42,6 +42,7 @@ def suppress_tblite_output() -> Iterator[None]:
             return
         saved: list[tuple[int, int]] = []
         devnull = os.open(os.devnull, os.O_WRONLY)
+        _TBLITE_SUPPRESS_DEPTH = 1
         try:
             for s in (sys.stdout, sys.stderr):
                 with contextlib.suppress(AttributeError, OSError, ValueError):
@@ -96,7 +97,7 @@ class TBLitePotential(BasePotential):
         super()._reset_backend_calculators()
 
     def _output_context(self) -> contextlib.AbstractContextManager[None]:
-        return contextlib.nullcontext() if self.verbosity > 0 else suppress_tblite_output()
+        return contextlib.nullcontext() if self.verbosity > 0 else _suppress_tblite_output()
 
     def _load_calculator(self) -> None:
         if self._calc is not None:

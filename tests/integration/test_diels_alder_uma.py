@@ -118,8 +118,10 @@ def test_diels_alder_from_xyz_fixtures():
         verbose=0,
         symmetry=False,
     )
-    result = explorer.run(fmax=0.1, steps=80)
+    result = explorer.run(fmax=0.1, steps=80, calculate_frequencies=True)
     assert result["converged"] is True
+    ts_analysis = result["frequency_analysis"]["ts_analysis"]
+    assert ts_analysis["n_imaginary_frequencies"] == 1
     ts = result["optimized_atoms"]
     assert len(ts) == 16
 

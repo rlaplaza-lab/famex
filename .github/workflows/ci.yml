@@ -17,6 +17,7 @@ concurrency:
 jobs:
   lint-and-typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,13 +41,25 @@ jobs:
       - name: Type check with mypy
         run: mypy famex/
 
-      - name: Build and check distribution metadata
+      - name: Build, check, and smoke-test wheel
         run: |
           python -m build --outdir /tmp/famex-dist
           twine check /tmp/famex-dist/*
+          python -m venv /tmp/famex-wheel-smoke
+          /tmp/famex-wheel-smoke/bin/pip install --no-cache-dir /tmp/famex-dist/*.whl
+          /tmp/famex-wheel-smoke/bin/famex --help
+          /tmp/famex-wheel-smoke/bin/python - <<'PY'
+          from pathlib import Path
+          import famex
+
+          pkg_dir = Path(famex.__file__).resolve().parent
+          assert (pkg_dir / "py.typed").is_file(), "py.typed missing from wheel"
+          assert (pkg_dir / "embed" / "uff_params.json").is_file(), "uff_params.json missing from wheel"
+          PY
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint-and-typecheck
     strategy:
       matrix:
@@ -94,6 +107,7 @@ jobs:
   test-cpu-torch-tblite:
     name: CPU Torch, AIMNet2 & TBLite (3.12)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint-and-typecheck
     steps:
       - name: Checkout repository
@@ -139,6 +153,7 @@ jobs:
   coverage:
     name: Merged coverage gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [test, test-cpu-torch-tblite]
     steps:
       - name: Checkout repository

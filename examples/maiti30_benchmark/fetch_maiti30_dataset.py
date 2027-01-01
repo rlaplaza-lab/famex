@@ -10,24 +10,30 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from html import unescape
 from pathlib import Path
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; famex-dataset-fetch/1.0)"}
 ORIGIN = "https://iochem-bd.bsc.es"
+ALLOWED_HOST = "iochem-bd.bsc.es"
 BROWSE = f"{ORIGIN}/browse"
 OUT = Path(__file__).resolve().parent / "maiti30_dataset"
 
 
 def fetch(url: str, retries: int = 4) -> bytes:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() != ALLOWED_HOST:
+        raise ValueError(f"Refusing unexpected URL outside {ORIGIN}: {url!r}")
     last: Exception | None = None
     for i in range(retries):
         try:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=90) as resp:
                 return resp.read()
-        except Exception as e:
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = e
             time.sleep(1.5 * (i + 1))
     raise RuntimeError(f"Failed {url}: {last}")

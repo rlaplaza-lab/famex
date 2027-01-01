@@ -295,6 +295,17 @@ class TestOptimizerKwargsAndFinalization:
         assert merged["free_energy_correction"] == 0.25
         assert merged["is_ts"] is True
 
+        # Regression: build_optimizer_kwargs("default", target="ts") resolves TS defaults (rfo).
+        from types import SimpleNamespace
+
+        from famex.strategies.local import build_optimizer_kwargs
+
+        ts_default_kw = build_optimizer_kwargs(
+            "default", SimpleNamespace(ts_kwargs={"trust_radius": 0.15}), target="ts"
+        )
+        assert ts_default_kw["trust_radius"] == pytest.approx(0.15)
+        assert ts_default_kw["hessian_method"] == "auto"
+
     def test_common_optimization_runs_cleanup_and_handles_none_steps(self):
         atoms = h2_atoms(0.8, axis="z")
         explorer = Explorer(atoms, backend="mock")

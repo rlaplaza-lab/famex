@@ -11,6 +11,7 @@ from ase import Atoms
 from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.registry import REGISTRY
 from famex.embed.conformers import ConformerConfig, generate_conformers
+from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import DEFAULT_FMAX
 from famex.strategies.helpers import (
     profiler_section,
@@ -74,13 +75,18 @@ class GlobalMinimaStrategy(BaseStrategy):
         )
         warn_if_constraints_ignored(self.explorer, atoms_seq, "minima:global conformer search")
 
+        if self.profiler is not None:
+            self.profiler.snapshot_memory()
+
         source = atoms_seq[0].copy()
         with profiler_section(self.profiler, "calculator_setup"):
-            calc = self.explorer._create_and_attach_calculator(
+            self.explorer._create_and_attach_calculator(
                 source,
-                needs_hessian=bool(calculate_frequencies or effective_cleanup),
+                needs_hessian=False,
                 use_manager_symmetry=False,
             )
+            wrap_calculator_with_profiler(source, self.profiler)
+            calc = source.calc
 
         config = ConformerConfig(
             temperature=temperature,

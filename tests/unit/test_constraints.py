@@ -6,7 +6,14 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.constraints import FixAtoms, FixCartesian, FixInternals, Hookean, dict2constraint
+from ase.constraints import (
+    FixAtoms,
+    FixBondLengths,
+    FixCartesian,
+    FixInternals,
+    Hookean,
+    dict2constraint,
+)
 
 from famex.constraints import (
     HarmonicAngleASEConstraint,
@@ -526,9 +533,8 @@ def test_harmonic_canonical_dedup_conflict_rollback_and_public_exports() -> None
         MANAGED_CONSTRAINT_TOKEN_ATTR,
         SOFT_CONSTRAINT_TYPES,
         apply_holonomic_force_constraints,
-        copy_managed_constraint_attrs,
+        clone_constraint,
         has_external_lab_tether,
-        is_additive_restraint,
         is_nonlinear_holonomic_constraint,
         order_constraints_soft_first,
     )
@@ -578,8 +584,6 @@ def test_harmonic_canonical_dedup_conflict_rollback_and_public_exports() -> None
     hk = Hookean(a1=0, a2=(0.0, 0.0, 0.0), k=5.0, rt=0.0)
     fa = FixAtoms(indices=[0])
     fi = FixInternals(bonds=[[1.0, [0, 1]]])
-    assert is_additive_restraint(hb) is True
-    assert is_additive_restraint(fa) is False
     assert is_nonlinear_holonomic_constraint(fi) is True
     assert is_nonlinear_holonomic_constraint(fa) is False
     assert has_external_lab_tether([hk]) is True
@@ -587,10 +591,20 @@ def test_harmonic_canonical_dedup_conflict_rollback_and_public_exports() -> None
     assert order_constraints_soft_first([fa, hb]) == [hb, fa]
     setattr(hb, MANAGED_CONSTRAINT_ATTR, True)
     setattr(hb, MANAGED_CONSTRAINT_TOKEN_ATTR, ("tok",))
-    hb2 = HarmonicBondASEConstraint([0, 1], r0=1.0, k=5.0)
-    copy_managed_constraint_attrs(hb, hb2)
-    assert getattr(hb2, MANAGED_CONSTRAINT_ATTR) is True
-    assert getattr(hb2, MANAGED_CONSTRAINT_TOKEN_ATTR) == ("tok",)
+    cloned_kept = clone_constraint(hb, preserve_managed_tags=True)
+    assert getattr(cloned_kept, MANAGED_CONSTRAINT_ATTR) is True
+    assert getattr(cloned_kept, MANAGED_CONSTRAINT_TOKEN_ATTR) == ("tok",)
+    cloned_stripped = clone_constraint(hb, preserve_managed_tags=False)
+    assert not hasattr(cloned_stripped, MANAGED_CONSTRAINT_ATTR)
+    assert not hasattr(cloned_stripped, MANAGED_CONSTRAINT_TOKEN_ATTR)
+
+    # Zero-mass dummy atom with FixBondLengths must not divide by zero during force projection.
+    dummy_pair = Atoms("XH", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    dummy_pair.set_constraint(FixBondLengths([[0, 1]]))
+    f_dummy = np.array([[1.0, 2.0, 0.0], [3.0, 4.0, 0.0]])
+    apply_holonomic_force_constraints(dummy_pair, f_dummy)
+    assert np.all(np.isfinite(f_dummy))
+
     w_hol = water_simple_atoms()
     w_hol.set_constraint([fa, hb])
     f_hol = np.ones((3, 3))

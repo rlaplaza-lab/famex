@@ -44,9 +44,9 @@ _SHARED_FROZEN_DOF_TOL: float = 1e-5
 
 def _linear_frozen_mask_for_segment(start: Atoms, end: Atoms) -> np.ndarray | None:
     """Return boolean ``(N, 3)`` mask of linear frozen DOFs shared by ``start`` and ``end``."""
-    if not start.constraints:
+    if not start.constraints and not end.constraints:
         return None
-    orig_mask = linear_frozen_mask(start)
+    orig_mask = linear_frozen_mask(start) | linear_frozen_mask(end)
     if not bool(np.any(orig_mask)):
         return None
     agrees = (
@@ -150,11 +150,14 @@ class PathManager:
         npoints: int,
         method: str,
     ) -> tuple[list[Geometry], bool | None]:
-        start_coords = start.coords3d
+        start_coords = np.asarray(start.get_positions(), dtype=float)
         frozen_mask = _linear_frozen_mask_for_segment(start, end)
         strategy = get_interpolation_strategy(method)
         path_coords = strategy.interpolate(
-            start_coords, end.coords3d, npoints, frozen_mask=frozen_mask
+            start_coords,
+            np.asarray(end.get_positions(), dtype=float),
+            npoints,
+            frozen_mask=frozen_mask,
         )
         segment_converged: bool | None = getattr(strategy, "last_converged", None)
 

@@ -12,34 +12,13 @@ from typing import TYPE_CHECKING, Any
 from famex.utils.validation import lazy_module_getattr
 
 if TYPE_CHECKING:
-    from famex.io.geometry import (
-        Geometry as Geometry,
-    )
-    from famex.io.geometry import (
-        read_gaussian_input as read_gaussian_input,
-    )
-    from famex.io.geometry import (
-        read_geometry as read_geometry,
-    )
-    from famex.io.geometry import (
-        write_geometry as write_geometry,
-    )
-    from famex.io.modes import write_vibrational_modes as write_vibrational_modes
-    from famex.io.path_manager import PathManager as PathManager
-    from famex.io.pubchem import fetch_pubchem as fetch_pubchem
-    from famex.io.reaction import (
-        load_complex as load_complex,
-    )
-    from famex.io.reaction import (
-        load_reaction_endpoints as load_reaction_endpoints,
-    )
-    from famex.io.reaction_align import align_endpoints as align_endpoints
-    from famex.io.xyz_io import (
-        read_xyz_with_metadata as read_xyz_with_metadata,
-    )
-    from famex.io.xyz_io import (
-        write_xyz_with_metadata as write_xyz_with_metadata,
-    )
+    from famex.io.geometry import Geometry, read_gaussian_input, read_geometry, write_geometry
+    from famex.io.modes import write_vibrational_modes
+    from famex.io.path_manager import PathManager
+    from famex.io.pubchem import fetch_pubchem
+    from famex.io.reaction import load_complex, load_reaction_endpoints
+    from famex.io.reaction_align import align_endpoints
+    from famex.io.xyz_io import read_xyz_with_metadata, write_xyz_with_metadata
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Geometry": ("famex.io.geometry", "Geometry"),

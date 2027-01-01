@@ -211,6 +211,14 @@ def test_hessian_optimizer_base_syncs_raw_hessian_on_scipy_path() -> None:
     assert opt._raw_hessian is not None
     np.testing.assert_allclose(opt._raw_hessian, hess, atol=1e-12)
 
+    # Regression: run() checks convergence on step 0 even when nsteps > 0 on a restarted optimizer.
+    zero_f = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    zero_f.calc = QuadraticCalculator(k=1.0)
+    opt_re = _opt(zero_f, "rfo", verbose=0)
+    opt_re.nsteps = 3
+    assert opt_re.run(fmax=0.05, steps=5) is True
+    assert opt_re.nsteps == 3
+
 
 def test_partial_fixatoms_ts_basis_and_constrained_forces() -> None:
     """Project residual rigid rotations on invariant PES, keep lab DOFs on external fields."""

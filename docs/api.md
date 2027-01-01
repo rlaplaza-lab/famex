@@ -145,7 +145,7 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
 
 ```{eval-rst}
 .. automodule:: famex.embed.api
-   :members: DEFAULT_EMBEDDER, EMBEDDERS, normalize_embedder, smiles_to_atoms, smiles_pair_to_atoms, embed_smiles
+   :members: smiles_to_atoms, smiles_pair_to_atoms, embed_smiles
 
 .. automodule:: famex.embed.mlip_embed
    :members: MLIPEmbedConfig, embed_with_mlip
@@ -224,7 +224,7 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
 
 ```{eval-rst}
 .. automodule:: famex.backends.availability
-   :members: is_backend_available, get_available_backends, get_available_ml_backends, filter_available_backends, get_availability_reason, clear_availability_cache
+   :members: is_backend_available, get_available_backends, get_availability_reason, clear_availability_cache
 
 .. automodule:: famex.backends.dependencies
    :members: DependencyManager, deps
@@ -259,7 +259,7 @@ constraint list; unsupported types (such as `dict`) raise `TypeError`.
    :members: HessianCalculator, EnergyBasedHessianCalculator
 
 .. automodule:: famex.analysis.noise_estimation
-   :members: RICHARDSON_ORDERS, AdaptiveDeltaResult, estimate_force_noise, estimate_optimal_delta, search_optimal_delta
+   :members: RICHARDSON_ORDERS, AdaptiveDeltaResult, estimate_force_noise, search_optimal_delta
 
 .. automodule:: famex.analysis.utils
    :members: validate_hessian, validate_adaptive_delta_params

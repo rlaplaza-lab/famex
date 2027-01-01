@@ -279,16 +279,34 @@ def _quantum_axial_rotor_terms(theta_a: float, temperature: float) -> tuple[floa
     while True:
         k2 = k * k
         exponent = x * k2
-        if exponent > 700.0:
+        if exponent > QUASIHARMONIC_LOG_CLIP:
             break
         term = 2.0 * math.exp(-exponent)
         q += term
         weighted += k2 * term
-        if term < 1e-16 * q:
+        if term < 1e-15 * q:
             break
         k += 1
     e_over_rt = x * weighted / q
     return e_over_rt, math.log(q) + e_over_rt
+
+
+def _validate_nonlinear_rotational_temps(positive: np.ndarray, *, label: str) -> None:
+    if positive.size == 3:
+        return
+    extra = ""
+    if positive.size == 2:
+        extra = (
+            " (only 2 axes exceeded the "
+            f"{LINEARITY_MOMENT_THRESHOLD_AMU_ANG2:g} amu·Å² / "
+            f"{RELATIVE_INERTIA_TOL:g}·I_max inertia "
+            "linearity tolerance; pass linear=True, or linear=None to "
+            "ThermodynamicProperties, for linear/near-linear geometries)"
+        )
+    raise ValueError(
+        f"Non-linear rotational {label} expects 3 positive rotational temperatures "
+        f"(> {ROTATIONAL_TEMPERATURE_FLOOR:g} K), got {positive.size}{extra}"
+    )
 
 
 def calculate_rotational_energy(
@@ -301,17 +319,21 @@ def calculate_rotational_energy(
     require_positive_float("temperature", temperature)
     if is_atom:
         return 0.0
+    positive = (
+        _positive_rotational_temperatures(rotational_temperatures)
+        if rotational_temperatures is not None
+        else None
+    )
+    if positive is not None and positive.size == 0:
+        return 0.0
     if linear:
         return GAS_CONSTANT * temperature
-    if rotational_temperatures is not None:
-        positive = _positive_rotational_temperatures(rotational_temperatures)
-        if positive.size == 0:
-            return 0.0
-        if positive.size == 3:
-            theta_a = float(np.max(positive))
-            if theta_a / float(temperature) > _AXIAL_QUANTUM_ROTOR_THRESHOLD:
-                e_a_over_rt, _ = _quantum_axial_rotor_terms(theta_a, temperature)
-                return (1.0 + e_a_over_rt) * GAS_CONSTANT * temperature
+    if positive is not None:
+        _validate_nonlinear_rotational_temps(positive, label="energy")
+        theta_a = float(np.max(positive))
+        if theta_a / float(temperature) > _AXIAL_QUANTUM_ROTOR_THRESHOLD:
+            e_a_over_rt, _ = _quantum_axial_rotor_terms(theta_a, temperature)
+            return (1.0 + e_a_over_rt) * GAS_CONSTANT * temperature
     return 1.5 * GAS_CONSTANT * temperature
 
 
@@ -350,20 +372,7 @@ def calculate_rotational_entropy(
         q_rot = float(temperature) / theta
         return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.0)
 
-    if positive.size != 3:
-        extra = ""
-        if positive.size == 2:
-            extra = (
-                " (only 2 axes exceeded the "
-                f"{LINEARITY_MOMENT_THRESHOLD_AMU_ANG2:g} amu·Å² / "
-                f"{RELATIVE_INERTIA_TOL:g}·I_max inertia "
-                "linearity tolerance; pass linear=True, or linear=None to "
-                "ThermodynamicProperties, for linear/near-linear geometries)"
-            )
-        raise ValueError(
-            "Non-linear rotational entropy expects 3 positive rotational temperatures "
-            f"(> {ROTATIONAL_TEMPERATURE_FLOOR:g} K), got {positive.size}{extra}"
-        )
+    _validate_nonlinear_rotational_temps(positive, label="entropy")
     sorted_vals = np.sort(positive)
     theta_a = float(sorted_vals[2])
     if theta_a / float(temperature) > _AXIAL_QUANTUM_ROTOR_THRESHOLD:
@@ -529,6 +538,21 @@ def calculate_qRRHO_entropy(  # noqa: N802
     )
 
 
+def _prepare_qh_inputs(
+    frequencies: np.ndarray,
+    temperature: float,
+    method: str,
+    freq_cutoff: float,
+    freq_scale_factor: float,
+    alpha: float,
+) -> tuple[float, float, float, np.ndarray]:
+    _validate_qh_method(method)
+    temp = require_positive_float("temperature", temperature)
+    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
+    alpha_val = require_positive_float("alpha", alpha)
+    return temp, cutoff, alpha_val, _positive_scaled_frequencies(frequencies, freq_scale_factor)
+
+
 def vibrational_entropy(
     frequencies: np.ndarray,
     temperature: float,
@@ -540,12 +564,10 @@ def vibrational_entropy(
     average_moment_of_inertia: float = GRIMME_AVERAGE_MOMENT_OF_INERTIA,
 ) -> tuple[float, np.ndarray]:
     """Return ``(total_entropy, per_mode_entropies)`` in J/(mol·K)."""
-    _validate_qh_method(method)
-    temp = require_positive_float("temperature", temperature)
-    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
-    alpha_val = require_positive_float("alpha", alpha)
+    temp, cutoff, alpha_val, real_freqs = _prepare_qh_inputs(
+        frequencies, temperature, method, freq_cutoff, freq_scale_factor, alpha
+    )
     avg_moi = require_positive_float("average_moment_of_inertia", average_moment_of_inertia)
-    real_freqs = _positive_scaled_frequencies(frequencies, freq_scale_factor)
 
     if method == "truhlar":
         per_mode = calculate_qRRHO_entropy(real_freqs, temp, cutoff)
@@ -570,11 +592,9 @@ def vibrational_energy(
     alpha: float = GRIMME_DAMPING_ALPHA,
 ) -> tuple[float, np.ndarray]:
     """Return ``(total_energy, per_mode_energies)`` in J/mol."""
-    _validate_qh_method(method)
-    temp = require_positive_float("temperature", temperature)
-    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
-    alpha_val = require_positive_float("alpha", alpha)
-    real_freqs = _positive_scaled_frequencies(frequencies, freq_scale_factor)
+    temp, cutoff, alpha_val, real_freqs = _prepare_qh_inputs(
+        frequencies, temperature, method, freq_cutoff, freq_scale_factor, alpha
+    )
     per_mode = _rrho_energy_from_x(_thermal_factor_from_real(real_freqs, temp), temp)
     if method == "grimme":
         damp = calculate_damping_function(real_freqs, cutoff, alpha_val)
@@ -592,11 +612,9 @@ def vibrational_heat_capacity(
     alpha: float = GRIMME_DAMPING_ALPHA,
 ) -> tuple[float, np.ndarray]:
     """Return ``(total_cv, per_mode_cv)`` in J/(mol·K), matching ``dU_vib/dT``."""
-    _validate_qh_method(method)
-    temp = require_positive_float("temperature", temperature)
-    cutoff = require_non_negative_float("freq_cutoff", freq_cutoff)
-    alpha_val = require_positive_float("alpha", alpha)
-    real_freqs = _positive_scaled_frequencies(frequencies, freq_scale_factor)
+    temp, cutoff, alpha_val, real_freqs = _prepare_qh_inputs(
+        frequencies, temperature, method, freq_cutoff, freq_scale_factor, alpha
+    )
     per_mode = GAS_CONSTANT * harmonic_heat_capacity_factor(
         _thermal_factor_from_real(real_freqs, temp)
     )

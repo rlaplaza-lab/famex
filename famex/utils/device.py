@@ -329,7 +329,7 @@ def get_device_info(device: str, *, backend: str | None = None) -> dict[str, Any
                     gpu_memory=cuda.get_device_properties(idx).total_memory,
                 )
                 return info
-    if backend_key == BACKEND_SO3LR or backend is None:
+    if backend_key == BACKEND_SO3LR or not backend_key:
         gpus = _get_jax_devices()
         idx = 0 if device_index is None else device_index
         if gpus and idx < len(gpus):

@@ -141,20 +141,16 @@ def _extract_dataset_archive(archive: Path) -> None:
         _safe_extractall(tar, WORKDIR)
 
 
-def _resolve_dataset_dir() -> Path | None:
-    """Locate the mounted CI source dataset regardless of Kaggle's mount layout.
-
-    Kaggle exposes dataset inputs at either ``/kaggle/input/<slug>`` or the
-    newer ``/kaggle/input/datasets/<owner>/<slug>``; probe both, then fall back
-    to a recursive search so a path-layout change can't silently break source
-    discovery (the dataset is published and polled to 'complete' by the
-    kaggle-gpu.yml workflow before the kernel launches).
-    """
-    candidates = [
+def _dataset_candidates() -> tuple[Path, ...]:
+    return (
         DATASET_INPUT,
         Path("/kaggle/input/datasets") / DATASET_OWNER / DATASET_SLUG,
-    ]
-    for cand in candidates:
+    )
+
+
+def _resolve_dataset_dir() -> Path | None:
+    """Locate the bundled source tree across Kaggle dataset mount layouts."""
+    for cand in _dataset_candidates():
         if cand.is_dir() and (cand / "pyproject.toml").is_file():
             return cand
     root = Path("/kaggle/input")
@@ -167,11 +163,7 @@ def _resolve_dataset_dir() -> Path | None:
 
 def _find_dataset_archive() -> Path | None:
     """Locate ``famex-src.tar.gz`` across Kaggle dataset mount layouts."""
-    candidates = [
-        DATASET_INPUT,
-        Path("/kaggle/input/datasets") / DATASET_OWNER / DATASET_SLUG,
-    ]
-    for cand in candidates:
+    for cand in _dataset_candidates():
         direct = cand / SOURCE_ARCHIVE
         if direct.is_file():
             return direct
@@ -251,15 +243,14 @@ def _numpy_requirement() -> str:
     raise RuntimeError("numpy requirement missing from pyproject.toml")
 
 
-def _install_numpy(py: list[str], pip: list[str]) -> None:
+def _install_numpy(pip: list[str]) -> None:
     """Install project NumPy before torch/torchvision (Kaggle base image ships 2.0.x)."""
     spec = _numpy_requirement()
     run([*pip, "install", "--no-cache-dir", spec])
 
 
-def _install_torch_stack(py: list[str], pip: list[str]) -> None:
+def _install_torch_stack(pip: list[str]) -> None:
     """Install CUDA torch from PyPI (2.13.x satisfies fairchem-core>=2.27 and all suites)."""
-    del py
     run([*pip, "install", "--no-cache-dir", "torch>=2.13.0,<2.14", "torchvision"])
 
 
@@ -618,8 +609,8 @@ def main() -> int:
         py = _resolve_python()
         pip = [*py, "-m", "pip"]
         run([*pip, "install", "--upgrade", "pip"])
-        _install_numpy(py, pip)
-        _install_torch_stack(py, pip)
+        _install_numpy(pip)
+        _install_torch_stack(pip)
         log(f"Installing famex suite={MLIP_EXTRA} for GPU CI")
         _install_famex_suite(py, pip, mlip_extra=MLIP_EXTRA)
         _shadow_broken_system_pkg_resources(py, pip)

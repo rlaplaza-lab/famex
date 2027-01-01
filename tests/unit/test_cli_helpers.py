@@ -138,7 +138,7 @@ def _freq_analysis(*, frequencies, zpe=0.5, thermo=None, **meta):
 
 
 class TestPrintFrequencySummary:
-    def test_print_summary_rrho_and_ts_variants(self, capsys):
+    def test_print_summary_variants(self, capsys):
         min_ok = {"is_minimum": True, "minima_analysis": {"n_significant_imaginary_frequencies": 0}}
         ts_ok = {"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 1}}
         cases = [
@@ -163,32 +163,20 @@ class TestPrintFrequencySummary:
                 ["Valid transition state", "Imaginary frequencies: -100.0"],
                 [],
             ),
-        ]
-        for payload, target, expected, absent in cases:
-            print_frequency_summary(
-                payload, target=target, validate=("zero_point_energy" in payload)
-            )
-            out = capsys.readouterr().out
-            for needle in expected:
-                assert needle in out
-            for forbidden in absent:
-                assert forbidden not in out
-
-    def test_print_summary_quasiharmonic_methods(self, capsys):
-        min_ok = {"is_minimum": True, "minima_analysis": {"n_significant_imaginary_frequencies": 0}}
-        cases = [
             (
                 _freq_analysis(
                     frequencies=[100.0, 200.0, 300.0],
                     thermo=_full_thermo_props(method="grimme", enthalpy_vib=0.53),
                     **min_ok,
                 ),
+                "minima",
                 [
                     "Grimme qRRHO (cutoff=100 cm⁻¹)",
                     "G − E uses Grimme qRRHO",
                     "folded into the vibrational enthalpy",
                     "H_vib (incl. ZPE, Grimme qRRHO)",
                 ],
+                [],
             ),
             (
                 _freq_analysis(
@@ -196,19 +184,10 @@ class TestPrintFrequencySummary:
                     thermo=_full_thermo_props(method="truhlar", freq_cutoff=50.0),
                     **min_ok,
                 ),
+                "minima",
                 ["Truhlar qRRHO (cutoff=50 cm⁻¹)", "vibrational entropy uses Truhlar qRRHO"],
+                [],
             ),
-        ]
-        for payload, expected in cases:
-            print_frequency_summary(payload, target="minima", validate=True)
-            out = capsys.readouterr().out
-            for needle in expected:
-                assert needle in out
-
-    def test_print_summary_partial_thermo_and_complex_frequencies(self, capsys):
-        min_ok = {"is_minimum": True, "minima_analysis": {"n_significant_imaginary_frequencies": 0}}
-        ts_ok = {"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 1}}
-        cases = [
             (
                 _freq_analysis(
                     frequencies=np.array([50.0, 100.0, 150.0]),
@@ -627,14 +606,14 @@ class TestCLIRegressions:
         h2_atoms().write(str(xyz_path))
 
         seen_quiet_during_init: list[bool] = []
-        original_explorer = __import__("famex.cli.cli", fromlist=["Explorer"]).Explorer
+        from famex.core.explorer import Explorer as OriginalExplorer
 
-        class SpyExplorer(original_explorer):
+        class SpyExplorer(OriginalExplorer):
             def __init__(self, *args, **kwargs):
                 seen_quiet_during_init.append(is_in_quiet_context())
                 super().__init__(*args, **kwargs)
 
-        monkeypatch.setattr("famex.cli.cli.Explorer", SpyExplorer)
+        monkeypatch.setattr("famex.core.explorer.Explorer", SpyExplorer)
         result = CliRunner().invoke(
             main, ["minima", str(xyz_path), "--backend", "mock", "--dry-run"]
         )
@@ -645,8 +624,7 @@ class TestCLIRegressions:
 def test_cli_static_strategy_and_interp_choices_match_registries() -> None:
     import famex.strategies  # noqa: F401
     from famex.cli.cli import (
-        _PATH_MULTI_STRUCTURE_STRATEGIES,
-        _PRODUCT_REQUIRED_STRATEGIES,
+        _STRATEGY_SPECS,
         CLI_INTERP_METHODS,
         CLI_TARGET_STRATEGIES,
     )
@@ -661,12 +639,12 @@ def test_cli_static_strategy_and_interp_choices_match_registries() -> None:
         m.strategy
         for m in REGISTRY.list_strategies().values()
         if m.target != "path" and m.requires_multiple_structures
-    } == _PRODUCT_REQUIRED_STRATEGIES
+    } == {s for (t, s), spec in _STRATEGY_SPECS.items() if t != "path" and spec.requires_product}
     assert {
         m.strategy
         for m in REGISTRY.list_strategies(target="path").values()
         if m.requires_multiple_structures
-    } == _PATH_MULTI_STRUCTURE_STRATEGIES
+    } == {s for (t, s), spec in _STRATEGY_SPECS.items() if t == "path" and spec.min_structures > 1}
 
 
 @pytest.mark.parametrize(

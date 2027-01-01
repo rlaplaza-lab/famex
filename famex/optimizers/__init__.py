@@ -31,17 +31,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "run_batched_fire": ("famex.optimizers.batched_opt", "run_batched_fire"),
 }
 
-__all__ = [
-    "BatchedMLIPEvaluator",
-    "HessianOptimizerBase",
-    "LoggingFile",
-    "ProfilerCalculatorWrapper",
-    "SymmetryCalculatorWrapper",
-    "VerboseOptimizerWrapper",
-    "create_ase_optimizer",
-    "relax_batch_unrestrained",
-    "run_batched_fire",
-]
+__all__ = sorted(_LAZY_EXPORTS)  # noqa: PLE0605
 
 
 def __getattr__(name: str) -> Any:

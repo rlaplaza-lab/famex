@@ -129,9 +129,10 @@ class TestSE3KinematicsAndGradients:
         bias = DockingBiasPotential(
             [6, 6, 6, 6],
             [[0, 1], [2, 3]],
+            positions=pos,
             reactive_pairs=[(0, 3), (1, 2)],
-            confinement_radii=[2.5],
             k_confine=1.2,
+            confinement_padding=1.0,
             reference_positions=ref,
             k_ref_tether=0.3,
         )
@@ -145,9 +146,10 @@ class TestSE3KinematicsAndGradients:
         bias_no_tether = DockingBiasPotential(
             [1, 1, 1, 1],
             [[0, 1], [2, 3]],
+            positions=inactive_pos,
             reactive_pairs=[(1, 2)],
             reactive_window_scale=(2.0, 5.0),
-            confinement_radii=[10.0],
+            confinement_padding=8.0,
             k_confine=1.0,
         )
         e_inact, g_inact = bias_no_tether.energy_grad(inactive_pos)
@@ -188,7 +190,6 @@ class TestSE3KinematicsAndGradients:
             ([[0, 0], [1, 2]], {}, "duplicate"),
             ([[0, 1], [2]], {"reactive_pairs": [(0, 5)]}, "out of range"),
             ([[0], [2]], {"reactive_pairs": [(0, 1)]}, "unassigned atom"),
-            ([[0, 1], [2]], {"confinement_radii": [1.0, 2.0]}, "confinement_radii"),
             ([[0, 1], [2]], {"k_ref_tether": 1.0, "reference_positions": None}, "k_ref_tether"),
             (
                 [[0, 1], [2]],
@@ -661,8 +662,8 @@ class TestMLIPRigidDocking:
             exp_bad.run()
         mock_dock.assert_not_called()
 
-    def test_validate_fragments_partition_quaternion_bias_knobs_and_symmetry_dedup(self) -> None:
-        from famex.dock.se3 import quaternion_to_rotation_matrix, validate_fragments
+    def test_validate_fragments_partition_bias_knobs_and_symmetry_dedup(self) -> None:
+        from famex.dock.se3 import validate_fragments
         from famex.embed.conformers import compute_heavy_automorphisms, symmetry_aware_rmsd
         from famex.utils.kabsch import greedy_rmsd_dedup
 
@@ -675,15 +676,6 @@ class TestMLIPRigidDocking:
         with pytest.raises(ValueError, match="partition all 3 atoms"):
             DockingBiasPotential([1, 1, 1], [])
         assert validate_fragments([], n_atoms=0, min_fragments=0) == ()
-
-        np.testing.assert_allclose(
-            quaternion_to_rotation_matrix(np.array([0.0, 0.0, 0.0, 1.0])), np.eye(3), atol=1e-12
-        )
-        r_z90 = quaternion_to_rotation_matrix(
-            np.array([0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4)])
-        )
-        np.testing.assert_allclose(r_z90 @ r_z90.T, np.eye(3), atol=1e-12)
-        np.testing.assert_allclose(r_z90 @ np.array([1.0, 0.0, 0.0]), [0.0, 1.0, 0.0], atol=1e-12)
 
         cfg = RigidDockConfig(
             clash_scale=0.6,
@@ -711,4 +703,31 @@ class TestMLIPRigidDocking:
             lambda a, b: symmetry_aware_rmsd(a[1], b[1], h_idx, auts),
             0.1,
         )
+        assert len(kept) == 1 and n_dup == 1 and n_win == 0
+
+        # Regression: H2 docking must not collapse rotated poses to 0 RMSD (uses all-atom RMSD).
+        from ase import Atoms
+
+        from famex.dock.rigid_dock import _DockPipeline
+
+        h2_pair = Atoms("H4", positions=[[0, 0, 0], [0.74, 0, 0], [3.0, 0, 0], [3.74, 0, 0]])
+        h2_rot = Atoms("H4", positions=[[0, 0, 0], [0.74, 0, 0], [3.0, 0, 0], [3.0, 0.74, 0]])
+        pipe = _DockPipeline(
+            h2_pair,
+            [[0, 1], [2, 3]],
+            calculator=MockCalculator(),
+            reactive_pairs=(),
+            reference_positions=None,
+            config=RigidDockConfig(),
+        )
+        assert pipe._pose_dist(h2_pair.positions, h2_rot.positions) > 0.2
+
+        # Regression: polish_unbiased=False still ranks surviving poses by unbiased MLIP energy.
+        res_unpol = dock_complex_mlip(
+            pair.copy(),
+            calculator=MockCalculator(),
+            config=RigidDockConfig(n_poses=2, n_refine=2, max_steps=3, polish_unbiased=False),
+        )
+        assert len(res_unpol.poses) >= 1
+        assert list(res_unpol.energies) == sorted(res_unpol.energies)
         assert (len(kept), n_dup, n_win) == (1, 1, 0)

@@ -22,7 +22,6 @@ class TestGeometryInitialization:
             ({"atoms": "HH", "positions": h2_pos}, ["H", "H"], h2_pos, (0, 1)),
             ({"atoms": "He", "positions": [[0, 0, 0]]}, ["He"], [[0, 0, 0]], (0, 1)),
             ({"atoms": "H2O", "positions": h2o_pos}, ["H", "H", "O"], h2o_pos, (0, 1)),
-            ({"atoms": ["H", "H"], "coords": [0, 0, 0, 0.74, 0, 0]}, ["H", "H"], h2_pos, (0, 1)),
             (
                 {"atoms": ["H", "H"], "positions": h2_pos, "charge": 1, "mult": 2},
                 ["H", "H"],
@@ -61,7 +60,7 @@ class TestGeometryInitialization:
         with pytest.raises(ValueError, match="Conflicting spin"):
             Geometry(ase_atoms=conflict_spin)
 
-        with pytest.raises(ValueError, match="Must provide either"):
+        with pytest.raises(ValueError, match="Must provide 'positions'"):
             Geometry(atoms=["H", "H"])
 
     def test_geometry_hydrogen_isotopes_dysprosium_and_explicit_masses(self):
@@ -106,16 +105,12 @@ class TestGeometryInitialization:
 
 
 class TestGeometryProperties:
-    def test_coords_energy_and_forces_properties(self):
+    def test_energy_and_forces_properties(self):
         from unittest.mock import MagicMock
 
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
-        assert geom.coords3d.shape == (2, 3)
-        assert np.allclose(geom.coords3d, [[0, 0, 0], [1, 0, 0]])
         assert not hasattr(geom, "coords")
-
-        geom.coords3d = np.array([[2, 0, 0], [3, 0, 0]])
-        assert np.allclose(geom.get_positions(), [[2, 0, 0], [3, 0, 0]])
+        assert not hasattr(geom, "coords3d")
 
         assert geom.energy is None
         assert geom.get_forces() is None

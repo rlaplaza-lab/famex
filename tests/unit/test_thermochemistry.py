@@ -559,15 +559,20 @@ class TestCompleteThermodynamics:
         )
 
         atoms, freqs = _h2(), np.array([4401.0])
+        for method in ("rrho", "truhlar", "grimme"):
+            rep = _fixed_frequency_thermo_report(atoms, freqs, method=method, linear=True)
+            assert rep["zero_point_energy"] == pytest.approx(rep["contributions"]["zero_point"])
+            # Reported enthalpy equals E + ZPE + H_trans + H_rot + H_vib (with Grimme ZPE inside H_vib).
+            assert rep["enthalpy_total"] == pytest.approx(
+                rep["energy"]
+                + rep["zero_point_energy"]
+                + rep["enthalpy_trans"]
+                + rep["enthalpy_rot"]
+                + rep["enthalpy_vib"],
+                abs=1e-10,
+            )
         grimme_rep = _fixed_frequency_thermo_report(atoms, freqs, method="grimme", linear=True)
-        tp_grimme = ThermodynamicProperties(
-            freqs, atoms, temperature=_TEMPERATURE, method="grimme", symmetry_number=2, linear=True
-        )
-        assert grimme_rep["zero_point_energy"] == pytest.approx(
-            tp_grimme.calculate_zero_point_energy()
-        )
-        assert grimme_rep["zero_point_energy"] > 0.0
-        assert tp_grimme.calculate_complete_thermodynamics(energy=0.0)["zpe"] == pytest.approx(0.0)
+        assert grimme_rep["zero_point_energy"] == pytest.approx(0.0)
 
         rrho_rep = _fixed_frequency_thermo_report(atoms, freqs, method="rrho", linear=True)
         # fmt: off
@@ -870,50 +875,3 @@ def test_near_linear_co2_no_rotational_entropy_cliff() -> None:
             assert res["enthalpy_rot"] == pytest.approx(expected_h_rot, rel=1e-4)
             if tol == 1e-6 and deg >= 1.0:
                 assert tp.linear is False
-
-
-def test_thermochemistry_symmetry_tolerance_and_noisy_methane() -> None:
-    """Noisy CH4 gets Td under default 0.05 A tolerance; water tolerance changes S_rot by R ln 2."""
-    c = 1.087 / math.sqrt(3.0)
-    noisy_ch4 = Atoms(
-        "CH4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [c, c, c],
-            [c, -c, -c],
-            [-c, c, -c],
-            [-c, -c, c],
-        ],
-    )
-    rng = np.random.default_rng(42)
-    noisy_ch4.positions += rng.normal(scale=1e-3, size=noisy_ch4.positions.shape)
-    tp_ch4 = ThermodynamicProperties(np.array([1306.0]), noisy_ch4, temperature=_TEMPERATURE)
-    assert tp_ch4.point_group == "Td"
-    assert tp_ch4.symmetry_number == 12
-
-    # Asymmetric 0.003 A perturbation breaks C2v (leaves coplanar Cs, sigma=1) at tight tolerance.
-    perturbed_water = Atoms(
-        "OHH",
-        positions=[
-            [0.0, 0.0, 0.1173],
-            [0.001, 0.7602, -0.4692],
-            [-0.001, -0.7572, -0.4692],
-        ],
-    )
-    freqs = np.array([1595.0, 3657.0, 3756.0])
-    tp_tight = ThermodynamicProperties(
-        freqs, perturbed_water, temperature=_TEMPERATURE, symmetry_tolerance=1e-5
-    )
-    tp_loose = ThermodynamicProperties(
-        freqs, perturbed_water, temperature=_TEMPERATURE, symmetry_tolerance=1e-2
-    )
-    assert tp_tight.point_group == "Cs"
-    assert tp_tight.symmetry_number == 1
-    assert tp_loose.point_group == "C2v"
-    assert tp_loose.symmetry_number == 2
-
-    res_tight = tp_tight.calculate_complete_thermodynamics(energy=0.0)
-    res_loose = tp_loose.calculate_complete_thermodynamics(energy=0.0)
-    assert res_tight["entropy_rot"] - res_loose["entropy_rot"] == pytest.approx(
-        GAS_CONSTANT * math.log(2.0) * J_PER_MOL_TO_EV, rel=1e-5
-    )

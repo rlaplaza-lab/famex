@@ -200,7 +200,7 @@ class TestFrequencyAnalysis:
         assert hessian is not None
         assert hessian.shape == (9, 9)
         assert fa.last_method_used == "batch"
-        assert calc.batch_calls == 2
+        assert calc.batch_calls == 1
 
     def test_batch_hessian_requests_forces_only(self, h2o_molecule):
         calc = BatchEMTCalculator()
@@ -816,3 +816,15 @@ def test_linear_molecules_default_thermodynamic_properties(atoms: Atoms) -> None
         SI_GAS_CONSTANT * (math.log((temperature / theta_rot) / 2.0) + 1.0) * SI_J_PER_MOL_TO_EV
     )
     assert thermo["entropy_rot"] == pytest.approx(expected_s_rot, rel=1e-6)
+
+    # Regression: require_hessian(method="auto") on direct_frequencies calc builds an actual Hessian.
+    direct_freq_calc = SimpleNamespace(
+        implemented_properties=["energy", "forces", "frequencies"],
+        get_frequencies=lambda _a: (np.array([4400.0]), np.eye(6)[:, :1]),
+        get_forces=lambda a: -a.get_positions(),
+        get_potential_energy=lambda a: 0.5 * float(np.sum(a.get_positions() ** 2)),
+    )
+    fa_df = FrequencyAnalysis(h2_atoms(0.74), calculator=direct_freq_calc, verbose=0)
+    h_req = fa_df.require_hessian(method="auto")
+    assert h_req.shape == (6, 6)
+    np.testing.assert_allclose(h_req, np.eye(6), atol=1e-5)

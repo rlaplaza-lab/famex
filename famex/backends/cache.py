@@ -166,17 +166,13 @@ class CalculatorCache:
             _release_cuda_memory_if_needed(evicted)
         return created
 
-    def evict_instance(self, calculator: Any, *, release_cuda: bool = False) -> int:
-        """Remove all cache entries holding ``calculator``; optionally flush CUDA cache."""
+    def evict_instance(self, calculator: Any) -> int:
+        """Remove all cache entries holding ``calculator`` and return the count removed."""
         with self._lock:
-            evicted = [
+            keys = [k for k, v in self._entries.items() if v is calculator]
+            for k in keys:
                 self._entries.pop(k)
-                for k in [k for k, v in self._entries.items() if v is calculator]
-            ]
-        count = len(evicted)
-        if evicted and release_cuda:
-            _release_cuda_memory_if_needed(evicted)
-        return count
+        return len(keys)
 
     def clear(self) -> None:
         """Clear the in-memory calculator cache."""

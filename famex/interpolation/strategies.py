@@ -389,15 +389,6 @@ class IDPPInterpolation(_DistanceInterpolation):
             true_forces: list[np.ndarray] = [zero_forces]
             for idx in range(1, npoints - 1):
                 diffs, dists = _pairwise_diffs_and_dists(path[idx])
-                separated = _separate_overlapping_atoms(
-                    path[idx],
-                    seed=_IDPP_RELAX_SEED_OFFSET + step_counter[0] * npoints + (idx - 1),
-                    frozen_mask=frozen_mask,
-                    dists=dists,
-                )
-                if separated is not path[idx]:
-                    path[idx] = separated
-                    diffs, dists = _pairwise_diffs_and_dists(separated)
                 energy, forces = idpp_energy_and_forces(
                     path[idx], targets[idx], diffs_and_dists=(diffs, dists)
                 )
@@ -419,7 +410,14 @@ class IDPPInterpolation(_DistanceInterpolation):
 
         def _apply_interior(positions: list[np.ndarray]) -> None:
             step_counter[0] += 1
-            path[1:-1] = positions
+            path[1:-1] = [
+                _separate_overlapping_atoms(
+                    pos,
+                    seed=_IDPP_RELAX_SEED_OFFSET + step_counter[0] * npoints + offset,
+                    frozen_mask=frozen_mask,
+                )
+                for offset, pos in enumerate(positions)
+            ]
 
         converged = run_interior_fire_relaxation(
             fmax=self.fmax,

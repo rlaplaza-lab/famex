@@ -158,12 +158,10 @@ class StandardTestAssertions:
     @staticmethod
     def assert_reasonable_geometry(
         atoms: Atoms | list[Atoms],
-        backend: str = "mock",
         *,
         min_distance: float = 0.6,
     ) -> None:
         """Assert that molecular geometry is physically reasonable across all frames."""
-        _ = backend
         frames = atoms if isinstance(atoms, list) else [atoms]
         for atoms_frame in frames:
             dist = min_geometry_distance(atoms_frame)

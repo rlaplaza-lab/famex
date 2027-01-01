@@ -593,7 +593,7 @@ class TestTorchSimMemoryCapacityAndErrors:
                 forces=torch.zeros((4, 3), dtype=torch.float64),
                 n_systems=2,
                 device=torch.device("cpu"),
-                step=step_value,
+                n_iter=step_value,
             )
             _patch_torchsim(monkeypatch, _make_fake_torchsim(optimize_state=fake_state))
             monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
@@ -632,8 +632,8 @@ class TestTorchSimMemoryCapacityAndErrors:
         for state, expected in (
             (SimpleNamespace(), [5, 6]),
             (SimpleNamespace(n_iter=np.array(4)), [4, 4]),
-            (SimpleNamespace(step=[2, 3]), [2, 3]),
-            (SimpleNamespace(step=[2]), [5, 6]),
+            (SimpleNamespace(n_iter=[2, 3]), [2, 3]),
+            (SimpleNamespace(n_iter=[2]), [5, 6]),
             (SimpleNamespace(n_iter=7), [7, 7]),
         ):
             assert tsb._extract_step_counts(state, 2, [5, 6]) == expected
@@ -724,7 +724,7 @@ class TestRelaxBatchUnrestrained:
             forces=np.zeros((4, 3), dtype=np.float64),
             n_systems=2,
             device="cpu",
-            step=1,
+            n_iter=1,
         )
 
         def _fake_ts_optimize(*_args: Any, **kwargs: Any) -> Any:
@@ -742,7 +742,7 @@ class TestRelaxBatchUnrestrained:
         _patch_torchsim(monkeypatch, fake_ts)
         monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
         monkeypatch.setattr(
-            tsb, "_max_atomic_force_convergence_fn", lambda _tol: lambda _state, _last=None: None
+            tsb, "_max_atomic_force_convergence_fn", lambda _tol: lambda _state: None
         )
 
         steps_out: list[int] = []
