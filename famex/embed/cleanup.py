@@ -145,7 +145,7 @@ def topo_distance_matrix(
     cols = [int(b[1]) for b in bonds] + [int(b[0]) for b in bonds]
     adj = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n))
     dists = shortest_path(adj, directed=False, unweighted=True)
-    return np.where(np.isfinite(dists), dists, -1).astype(int)
+    return np.asarray(np.where(np.isfinite(dists), dists, -1), dtype=int)
 
 
 def _nonbonded_energy(

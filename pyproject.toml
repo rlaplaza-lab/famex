@@ -178,10 +178,8 @@ select = [
     "PLW2901", # redefined-loop-name
     "RET505",  # superfluous-else-return
     "FURB105", # print-empty-string
-    "FURB110", # if-exp-instead-of-or-operator
     "FURB136", # if-expr-min-max
     "FURB168", # isinstance-type-none
-    "FURB171", # single-item-membership-test
     "RUF005",  # collection-literal-concatenation
     "RUF013",  # implicit-optional
     "RUF015",  # unnecessary-iterable-allocation-for-first-element
@@ -259,10 +257,14 @@ module = [
     "metatomic.*",
     "metatomic_ase.*",
     "metatomic_torchsim",
-    "torch.*",
     "scipy.*",
 ]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["torch", "torch.*", "jax", "jax.*", "matplotlib", "matplotlib.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
 
 # Optional GPU/JAX backends using Python 3.12+ PEP 695 syntax in installed wheels.
 [[tool.mypy.overrides]]

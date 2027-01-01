@@ -38,6 +38,13 @@ jobs:
           ruff check famex/ tests/ examples/ .github/scripts/
           ruff format --check famex/ tests/ examples/ .github/scripts/
 
+      - name: Cache mypy
+        uses: actions/cache@v4
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-3.12-${{ hashFiles('pyproject.toml') }}
+          restore-keys: mypy-${{ runner.os }}-3.12-
+
       - name: Type check with mypy
         run: mypy famex/
 
