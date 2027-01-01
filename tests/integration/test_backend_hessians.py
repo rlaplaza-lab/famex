@@ -22,11 +22,15 @@ from famex.analysis.utils import has_calculator_property
 from famex.backends.availability import is_backend_available
 from famex.backends.constants import DEFAULT_UMA_MODEL
 from famex.backends.registry import create_calculator
+from famex.utils.device import is_cuda_available, is_cuda_device, release_cuda_cache
 from tests.constants import (
     DEFAULT_DELTA,
     HESSIAN_SYMMETRY_TOL,
 )
 from tests.helpers import h2_atoms, requires_backend, water_c2v_atoms
+
+_ALL_MLIP_BACKENDS = ("aimnet2", "mace", "orb", "pet", "uma")
+_TORCHSIM_BACKENDS = ("mace", "orb", "pet", "uma")
 
 TIGHT_DELTA = 0.001
 LOOSE_DELTA = 0.02
@@ -70,21 +74,94 @@ def uma_water_with_hessian(water_molecule):
 
 @pytest.mark.integration
 class TestBackendEnergyForceSmoke:
-    """Lightweight non-slow single-point smoke tests on auto device for GPU smoke CI."""
+    """Lightweight non-slow smoke tests on auto device (CUDA on Kaggle GPU) for all MLIPs."""
 
-    @pytest.mark.parametrize("backend", ["aimnet2", "mace", "orb", "pet", "uma"])
+    @pytest.mark.parametrize("backend", _ALL_MLIP_BACKENDS)
     def test_single_point_energy_and_forces_smoke(self, water_c2v: Atoms, backend: str) -> None:
         if not is_backend_available(backend):
             pytest.skip(f"{backend} backend not available")
 
-        atoms = water_c2v.copy()
-        atoms.calc = create_calculator(backend, device=None)
+        try:
+            atoms = water_c2v.copy()
+            calc = create_calculator(backend, device=None)
+            atoms.calc = calc
+            energy = float(atoms.get_potential_energy())
+            forces = np.asarray(atoms.get_forces(), dtype=float)
+            assert np.isfinite(energy)
+            assert forces.shape == (3, 3)
+            assert np.all(np.isfinite(forces))
+            if is_cuda_available():
+                assert is_cuda_device(calc.device), f"{backend} fell back to {calc.device!r}"
+        finally:
+            release_cuda_cache()
 
-        energy = float(atoms.get_potential_energy())
-        forces = np.asarray(atoms.get_forces(), dtype=float)
-        assert np.isfinite(energy)
-        assert forces.shape == (3, 3)
-        assert np.all(np.isfinite(forces))
+    @pytest.mark.parametrize("backend", ("aimnet2", "mace", "orb", "uma"))
+    def test_charge_and_spin_response_smoke(self, water_c2v: Atoms, backend: str) -> None:
+        """Verify charge/spin-aware MLIPs actively consume charge and multiplicity channels."""
+        if not is_backend_available(backend):
+            pytest.skip(f"{backend} backend not available")
+
+        try:
+            calc = create_calculator(backend, device=None)
+            assert calc.supports_charge_spin is True
+            if backend == "aimnet2":
+                # Default aimnet2 is closed-shell: compare planar CH3+ (8e) vs CH3- (10e).
+                base = Atoms(
+                    "CH3",
+                    positions=[
+                        [0.0, 0.0, 0.0],
+                        [1.08, 0.0, 0.0],
+                        [-0.54, 0.9353, 0.0],
+                        [-0.54, -0.9353, 0.0],
+                    ],
+                )
+                states, min_delta_ev = ((1, 1), (-1, 1)), 1.0
+            else:
+                # Open-shell-capable omol defaults: H2O (0, 1) vs H2O+ (+1, 2), IP ~ 12.6 eV.
+                base = water_c2v
+                states, min_delta_ev = ((0, 1), (1, 2)), 5.0
+
+            energies: list[float] = []
+            for charge, spin in states:
+                work = base.copy()
+                work.info = {"charge": charge, "spin": spin}
+                work.calc = calc
+                energy = float(work.get_potential_energy())
+                forces = np.asarray(work.get_forces(), dtype=float)
+                assert np.isfinite(energy)
+                assert forces.shape == (len(work), 3)
+                assert np.all(np.isfinite(forces))
+                energies.append(energy)
+            assert abs(energies[1] - energies[0]) > min_delta_ev
+        finally:
+            release_cuda_cache()
+
+    @pytest.mark.parametrize("backend", _ALL_MLIP_BACKENDS)
+    def test_symmetry_projected_fd_hessian_and_thermo_smoke(
+        self, water_c2v: Atoms, backend: str
+    ) -> None:
+        """Exercise live MLIP + libmolsymm symmetry-reduced FD Hessian and thermochemistry."""
+        if not is_backend_available(backend):
+            pytest.skip(f"{backend} backend not available")
+
+        try:
+            exp = famex.Explorer(
+                water_c2v.copy(), backend=backend, device=None, symmetry=True, verbose=0
+            )
+            assert exp.molecular_symmetry is not None
+            assert exp.molecular_symmetry.active is True
+            assert exp.molecular_symmetry.resolved_point_group == "C2v"
+
+            res = exp.calculate_frequencies(method="finite_differences")
+            freqs = np.asarray(res["frequencies"], dtype=float)
+            assert len(freqs) == 3
+            assert np.all(np.isfinite(freqs))
+            assert float(np.min(freqs)) > 1000.0
+            thermo = res["thermodynamic_properties"]
+            assert thermo["point_group"] == "C2v"
+            assert thermo["symmetry_number"] == 2
+        finally:
+            release_cuda_cache()
 
 
 @pytest.mark.integration
@@ -255,38 +332,48 @@ class TestUMAHessianMethodsAndReload:
 
 
 @pytest.mark.integration
-@pytest.mark.slow
 @pytest.mark.parametrize(
-    ("backend", "calc_kwargs"),
-    [("pet", {}), ("orb", {"needs_hessian": True})],
-    ids=["pet", "orb"],
+    ("backend", "calc_kwargs", "delta", "tol"),
+    [
+        ("aimnet2", {}, 0.002, (1e-2, 5e-2)),
+        ("mace", {}, TIGHT_DELTA, UMA_MACE_HESSIAN_TOL),
+        ("uma", {"needs_hessian": True}, TIGHT_DELTA, UMA_MACE_HESSIAN_TOL),
+        ("pet", {}, TIGHT_DELTA, PET_ORB_HESSIAN_TOL),
+        ("orb", {"needs_hessian": True}, TIGHT_DELTA, PET_ORB_HESSIAN_TOL),
+    ],
+    ids=["aimnet2", "mace", "uma", "pet", "orb"],
 )
-def test_pet_and_orb_water_analytical_hessian(
-    water_molecule: Atoms,
+def test_water_analytical_hessian_matches_fd_smoke(
+    water_c2v: Atoms,
     caplog: pytest.LogCaptureFixture,
     backend: str,
     calc_kwargs: dict[str, object],
+    delta: float,
+    tol: tuple[float, float],
 ) -> None:
+    """Verify analytical-vs-FD water Hessian parity with no silent FD fallback across all MLIPs."""
     if not is_backend_available(backend):
         pytest.skip(f"{backend} backend not available")
 
-    atoms = water_molecule.copy()
-    calc = create_calculator(backend, device=None, **calc_kwargs)
-    atoms.calc = calc
+    try:
+        atoms = water_c2v.copy()
+        calc = create_calculator(backend, device=None, **calc_kwargs)
+        atoms.calc = calc
 
-    with caplog.at_level(logging.WARNING, logger="famex.potentials"):
-        hessian = calc.get_hessian(atoms)
-    assert not any(
-        "falling back to finite differences" in rec.message.lower() for rec in caplog.records
-    )
-    assert hessian.shape == (3 * len(atoms), 3 * len(atoms))
-    assert np.all(np.isfinite(hessian))
-    hessian_fd = HessianCalculator(
-        atoms, calc, delta=TIGHT_DELTA, verbose=0
-    ).calculate_numerical_hessian()
-    np.testing.assert_allclose(
-        hessian, hessian_fd, rtol=PET_ORB_HESSIAN_TOL[0], atol=PET_ORB_HESSIAN_TOL[1]
-    )
+        with caplog.at_level(logging.WARNING, logger="famex.potentials"):
+            hessian = calc.get_hessian(atoms)
+        assert not any(
+            "falling back to finite differences" in rec.message.lower() for rec in caplog.records
+        )
+        assert hessian.shape == (9, 9)
+        assert np.all(np.isfinite(hessian))
+        assert float(np.max(np.abs(hessian - hessian.T))) < 1e-3
+        hessian_fd = HessianCalculator(
+            atoms, calc, delta=delta, verbose=0
+        ).calculate_numerical_hessian()
+        np.testing.assert_allclose(hessian, hessian_fd, rtol=tol[0], atol=tol[1])
+    finally:
+        release_cuda_cache()
 
 
 @pytest.mark.integration
@@ -309,36 +396,60 @@ class TestTBLiteIntegration:
 
 
 @pytest.mark.integration
-@pytest.mark.slow
-def test_mace_packed_and_capacity_serial_paths_match(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Real MACE: packed TorchSim forward matches serial within float32 tolerance."""
+@pytest.mark.parametrize("backend", _TORCHSIM_BACKENDS)
+def test_torchsim_packed_forward_and_batched_lbfgs_smoke(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Verify TorchSim packed forward parity and batched L-BFGS on active device across MLIPs."""
+    if not is_backend_available(backend):
+        pytest.skip(f"{backend} backend not available")
     pytest.importorskip("torch")
-    pytest.importorskip("torch_sim.models.mace")
-    pytest.importorskip("mace")
+    pytest.importorskip("torch_sim")
+    if backend == "pet":
+        pytest.importorskip("metatomic_torchsim")
+
     from famex.potentials import torchsim_batch as tsb
-    from famex.potentials.mace_potential import MACEPotential
 
     atoms_a = water_c2v_atoms()
     atoms_b = atoms_a.copy()
-    atoms_b.positions[1, 0] += 0.02
+    atoms_b.positions[1, 0] += 0.05
     for atoms in (atoms_a, atoms_b):
         atoms.info = {"charge": 0, "spin": 1}
 
-    pot = MACEPotential(model_name="mace-off-small", device="cpu")
-    pot.ensure_loaded()
-    model = pot.get_torchsim_model()
-    assert model is not None
+    try:
+        pot = create_calculator(backend, device=None)
+        pot.ensure_loaded()
+        if is_cuda_available():
+            assert is_cuda_device(pot.device), f"{backend} fell back to {pot.device!r}"
+        assert pot.get_torchsim_model() is not None, f"{backend} TorchSim wrapper returned None"
 
-    monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
-    packed = tsb.calculate_batch_via_torchsim(pot, [atoms_a.copy(), atoms_b.copy()])
+        monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
+        packed = tsb.calculate_batch_via_torchsim(pot, [atoms_a.copy(), atoms_b.copy()])
 
-    monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: False)
-    serial = tsb.calculate_batch_via_torchsim(pot, [atoms_a.copy(), atoms_b.copy()])
+        monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: False)
+        serial = tsb.calculate_batch_via_torchsim(pot, [atoms_a.copy(), atoms_b.copy()])
 
-    atol = float(np.finfo(np.float32).eps) * 64
-    for left, right in zip(packed, serial, strict=True):
-        assert left["energy"] == pytest.approx(right["energy"], abs=atol, rel=0.0)
-        np.testing.assert_allclose(left["forces"], right["forces"], atol=atol, rtol=0.0)
+        for left, right in zip(packed, serial, strict=True):
+            assert left["energy"] == pytest.approx(right["energy"], abs=1e-3, rel=1e-3)
+            np.testing.assert_allclose(left["forces"], right["forces"], atol=1e-3, rtol=1e-3)
+
+        monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
+        max_step = 0.05
+        max_steps = 2
+        batched = tsb.try_optimize_independent_lbfgs(
+            pot, [atoms_a.copy(), atoms_b.copy()], fmax=0.1, max_steps=max_steps, max_step=max_step
+        )
+        assert batched is not None, f"{backend} batched L-BFGS fell back unexpectedly"
+        opt_atoms, _conv_flags, steps = batched
+        assert len(opt_atoms) == 2
+        assert len(steps) == 2
+        for init_a, opt_a in zip((atoms_a, atoms_b), opt_atoms, strict=True):
+            pos = opt_a.get_positions()
+            assert np.all(np.isfinite(pos))
+            max_disp = float(np.max(np.linalg.norm(pos - init_a.get_positions(), axis=1)))
+            assert max_disp <= max_steps * max_step + 1e-3
+    finally:
+        release_cuda_cache()
 
 
 @pytest.mark.integration
