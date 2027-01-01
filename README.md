@@ -22,7 +22,7 @@ Install a machine learning backend separately. When `--model-name` is omitted, e
 | Backend | Installation | Default checkpoint | Notes |
 |---------|--------------|--------------------|-------|
 | `aimnet2` | `pip install famex[aimnet]` | `aimnet2` | Official `aimnet[ase]` package; no `e3nn` conflict; analytical Hessian |
-| `uma` | `pip install "fairchem-core>=2.27.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian (plus D3 dispersion Hessian when `--dftd3-functional` is set); see [UMA tasks](https://famex.readthedocs.io/en/latest/USER_GUIDE.html#uma-task-heads-and-fine-tunes) |
+| `uma` | `pip install "fairchem-core>=2.27.0"` or `pip install famex[uma]` | `uma-s-1p2` | Default CLI/`Explorer` backend (task `omol`); analytical Hessian (plus D3 dispersion Hessian when `--dftd3-functional` is set); see [UMA tasks](https://famex.readthedocs.io/en/latest/backends.html#uma-task-heads-and-fine-tunes) |
 | `mace` | `pip install mace-torch` or `pip install famex[mace]` | `mace-omol-0` | Conflicts with UMA; analytical Hessian |
 | `orb` | `pip install "orb-models>=0.7.0"` or `pip install famex[orb]` | `orb-v3-conservative-omol` | Also `orbmol-v2`; Python 3.12+; analytical Hessian for conservative models; finite-difference otherwise |
 | `so3lr` | `git clone https://github.com/general-molecular-simulations/so3lr.git && cd so3lr && pip install .` | `so3lr-small` (`so3lr.So3lrCalculator`) | Not on PyPI. Analytical Hessian via JAX. Built-in pretrained model (`--model-path` not supported) |

@@ -1,4 +1,4 @@
-/* Tables in USER_GUIDE.md: size to content instead of stretching to 100%.
+/* Tables in docs: size to content instead of stretching to 100%.
    ".nowrap-col2" additionally keeps the 2nd column (e.g. Default) on one line;
    the 1st column always stays on one line. */
 .fit-table {
@@ -36,7 +36,7 @@
     white-space: nowrap;
 }
 
-/* CLI option tables in USER_GUIDE.md (Global Options, Minima, TS, Path):
+/* CLI option tables in cli.md (Global Options, Minima, TS, Path):
    identical column widths in every table on wide screens. The Option column
    fits the longest option (--force-finite-diff-hessian) on one line; Default is
    narrow and Description takes the remaining width. On narrow screens the

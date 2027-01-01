@@ -38,7 +38,7 @@ The parallel runners (`examples/zimmermann93_benchmark/run_zimmermann93_parallel
 ## Usage
 
 Run commands from the `examples/` directory (or pass absolute paths). Prefer the
-`famex-uma` conda environment when using UMA on GPU (see [Dependency Conflicts](../docs/USER_GUIDE.md#dependency-conflicts) for environment setup).
+`famex-uma` conda environment when using UMA on GPU (see [Dependency Conflicts](../docs/backends.md#dependency-conflicts) for environment setup).
 
 **Workflows:**
 

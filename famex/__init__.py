@@ -14,7 +14,7 @@ Key features:
 - Geometry I/O via ASE (non-periodic molecular formats: XYZ, PDB, Gaussian, and others); SMILES (pysmiles, RDKit, or MLIP homotopy) and PubChem inputs
 - Mock calculator for tests without ML dependencies
 
-See the :doc:`/USER_GUIDE` and the :doc:`/TUTORIALS` for usage examples; the
+See :doc:`/getting-started` and :doc:`/tutorials` for usage examples; the
 main entry point is :class:`~famex.core.explorer.Explorer`.
 """
 
