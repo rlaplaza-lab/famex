@@ -18,7 +18,6 @@ repos:
           - numpy>=2.0.0
           - click>=8.0.0
           - requests>=2.25.0
-          - scipy-stubs>=1.14.0; python_version>='3.12'
           - types-requests
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
