@@ -292,7 +292,8 @@ def test_build_symmetry_displacement_set_at_step_and_subgroup_failure(
     ds = build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym)
     assert ds is not None
     ds_half = ds.at_step(0.0025)
-    assert ds_half is not None and ds_half.n == ds.n
+    assert ds_half is not None
+    assert ds_half.n == ds.n
 
     sym.resolved_point_group = "NonExistentGroup"
     assert build_symmetry_displacement_set(water_c2v, delta=0.005, molecular_symmetry=sym) is None
@@ -386,7 +387,8 @@ def test_subset_indices_skip_symmetry_projection_without_crash(
             verbose=0,
         ).calculate_numerical_hessian()
 
-    assert h_sym is not None and h_sym.shape == (6, 6)
+    assert h_sym is not None
+    assert h_sym.shape == (6, 6)
     np.testing.assert_allclose(h_sym, h_ref, atol=tol, rtol=tol)
 
 
@@ -503,7 +505,8 @@ def test_symmetry_rolls_back_constrained_failure_and_midrun_deactivation(water_c
     np.testing.assert_allclose(water.positions, orig_pos)
 
     auto_sym = MolecularSymmetry(MolecularSymmetryPolicy(primary=1e-4), atoms_list=[water_c2v])
-    assert auto_sym.active is True and auto_sym.resolved_point_group == "C2v"
+    assert auto_sym.active is True
+    assert auto_sym.resolved_point_group == "C2v"
     broken = water_c2v.copy()
     broken.positions[1] += [0.4, 0.3, -0.2]
     forces = np.ones((3, 3), dtype=np.float64)
@@ -513,3 +516,125 @@ def test_symmetry_rolls_back_constrained_failure_and_midrun_deactivation(water_c
         "C1",
         1,
     )
+
+
+def test_point_group_symmetry_numbers_and_resolver(
+    caplog: pytest.LogCaptureFixture, water_c2v: Atoms
+) -> None:
+    import logging
+
+    from famex.analysis.symmetry import logger as symmetry_logger
+
+    # fmt: off
+    expected = {
+        "C1": 1, "Cs": 1, "Ci": 1, "C2v": 2, "C3": 3, "C3v": 3, "C6v": 6,
+        "C2h": 2, "C4h": 4, "D2": 4, "D3": 6, "D2h": 4, "D3h": 6, "D6h": 12,
+        "D3d": 6, "D6d": 12, "S4": 2, "S6": 3, "S8": 4, "T": 12, "Th": 12,
+        "Td": 12, "O": 24, "Oh": 24, "I": 60, "Ih": 60, "Cinfv": 1, "Dinfh": 2,
+    }
+    # fmt: on
+    for pg, sigma in expected.items():
+        assert get_point_group_symmetry_number(pg) == sigma
+    with pytest.raises(ValueError, match="Unknown point group"):
+        get_point_group_symmetry_number("unknown")
+
+    with caplog.at_level(logging.WARNING, logger=symmetry_logger.name):
+        assert resolve_symmetry() == (1, "C1")
+    assert "C1 symmetry" in caplog.text
+    assert resolve_symmetry(symmetry_number=12)[0] == 12
+    assert resolve_symmetry(point_group="C2v") == (2, "C2v")
+    assert resolve_symmetry(point_group="c2v") == (2, "C2v")
+    assert resolve_symmetry(point_group="Dinfh") == (2, "Dinfh")
+    assert resolve_symmetry(point_group="d∞h") == (2, "Dinfh")
+    assert detect_symmetry_from_atoms(water_c2v) == (2, "C2v")
+    assert resolve_symmetry(atoms=water_c2v) == (2, "C2v")
+
+
+def test_noisy_methane_and_tolerance_dependent_water_symmetry(
+    near_c2v_water: Atoms,
+) -> None:
+    """Default 0.05 A thermo tolerance detects Td on noisy CH4; tolerance toggles near-C2v H2O."""
+    import math
+
+    c = 1.087 / math.sqrt(3.0)
+    noisy_ch4 = Atoms(
+        "CH4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [c, c, c],
+            [c, -c, -c],
+            [-c, c, -c],
+            [-c, -c, c],
+        ],
+    )
+    rng = np.random.default_rng(42)
+    noisy_ch4.positions += rng.normal(scale=1e-3, size=noisy_ch4.positions.shape)
+    assert resolve_symmetry(atoms=noisy_ch4) == (12, "Td")
+
+    perturbed = near_c2v_water.copy()
+    perturbed.positions[1, 1] += 0.003
+    assert resolve_symmetry(atoms=perturbed, symmetry_tolerance=1e-5) == (1, "Cs")
+    assert resolve_symmetry(atoms=perturbed, symmetry_tolerance=1e-2) == (2, "C2v")
+
+
+def test_order_mismatch_fallback_emits_warning_and_returns_c1(
+    water_c2v: Atoms,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inconsistent molsymm group order triggers _analyze_validated None and C1 warning fallback."""
+    import logging
+    from types import SimpleNamespace
+
+    import molsymm
+
+    from famex.analysis.symmetry import _analyze_validated
+    from famex.analysis.symmetry import logger as symmetry_logger
+
+    bad_analysis = SimpleNamespace(point_group="C2v", order=2, symmetry_number=2)
+    monkeypatch.setattr(molsymm, "analyze", lambda *_a, **_kw: bad_analysis)
+
+    assert _analyze_validated(water_c2v) is None
+    with caplog.at_level(logging.WARNING, logger=symmetry_logger.name):
+        sigma, pg = detect_symmetry_from_atoms(water_c2v)
+    assert sigma == 1
+    assert pg == "C1"
+    assert any(
+        rec.levelname == "WARNING" and "inconsistent point-group order" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_thermo_symmetry_tolerance_noise_and_asymmetry_boundaries() -> None:
+    """Pin realistic noise recovery and asymmetry-rejection regimes of 0.05 Å thermo default."""
+    from ase.build import molecule
+
+    from famex.analysis.physics_constants import DEFAULT_THERMO_SYMMETRY_TOLERANCE
+
+    assert np.isclose(DEFAULT_THERMO_SYMMETRY_TOLERANCE, 0.05)
+
+    # Realistic optimization noise (1e-3 to 5e-3 Å) recovers exact point groups under default 0.05 Å.
+    for name, expected in (
+        ("CH4", (12, "Td")),
+        ("C6H6", (12, "D6h")),
+        ("NH3", (3, "C3v")),
+        ("H2O", (2, "C2v")),
+    ):
+        for noise in (1e-3, 5e-3):
+            atoms = molecule(name)
+            atoms.positions = atoms.positions + np.random.default_rng(42).normal(
+                0.0, noise, atoms.positions.shape
+            )
+            assert resolve_symmetry(atoms=atoms) == expected
+
+    # Genuine asymmetry larger than 0.05 Å is rejected (returns Cs, sigma=1).
+    asym_large = Atoms(
+        "OH2", positions=[[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.817, 0.586, 0.0]]
+    )
+    assert resolve_symmetry(atoms=asym_large) == (1, "Cs")
+
+    # Weak asymmetry inside the 0.05 Å window (0.04 Å) merges to C2v at default 0.05 Å
+    # and is cleanly distinguished as Cs when tightening symmetry_tolerance=0.01 Å.
+    asym_weak = Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.797, 0.586, 0.0]])
+    assert resolve_symmetry(atoms=asym_weak) == (2, "C2v")
+    assert resolve_symmetry(atoms=asym_weak, symmetry_tolerance=0.01) == (1, "Cs")

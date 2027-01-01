@@ -131,7 +131,7 @@ def validate_fragments(
             raise ValueError("Fragments must be disjoint without duplicate atom indices")
         seen_atoms.update(frag_list)
         validated.append(np.asarray(frag_list, dtype=np.intp))
-    if (validated or min_fragments > 0) and len(seen_atoms) != n_atoms_int:
+    if len(seen_atoms) != n_atoms_int:
         unassigned = sorted(set(range(n_atoms_int)) - seen_atoms)
         raise ValueError(
             f"Fragments must partition all {n_atoms_int} atoms; unassigned atom indices: {unassigned}"

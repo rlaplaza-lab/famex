@@ -7,7 +7,19 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import numpy as np
-from ase.constraints import FixAtoms, FixCartesian, FixCom, FixConstraint, FixInternals, Hookean
+from ase.constraints import (
+    FixAtoms,
+    FixBondLengths,
+    FixCartesian,
+    FixCom,
+    FixConstraint,
+    FixedLine,
+    FixedMode,
+    FixedPlane,
+    FixInternals,
+    FixSubsetCom,
+    Hookean,
+)
 
 from famex.optimizers.constants import CONSTRAINT_TANGENT_NORM_FLOOR
 from famex.utils.logging import get_famex_logger
@@ -36,8 +48,9 @@ CONSTRAINT_ANGLE_EQ_TOL = 1e-6  # rad
 CONSTRAINT_DIHEDRAL_EQ_TOL_DEG = 1e-6  # deg
 CONSTRAINT_TARGET_EQ_TOL = 1e-9  # Å or deg
 CONSTRAINT_SMALL_ANGLE_WARN_DEG = 5.0  # warn users who likely passed radians instead of degrees
-CONSTRAINT_HOLONOMIC_MAX_SWEEPS = 48  # Dykstra/alternating projection iteration cap
+CONSTRAINT_HOLONOMIC_MAX_SWEEPS = 500  # alternating projection fallback cap
 CONSTRAINT_HOLONOMIC_CONVERGE_TOL = 1e-13
+_HOLONOMIC_SUBSPACE_SVD_RTOL = 1e-10
 
 MANAGED_CONSTRAINT_ATTR = "_famex_managed"
 MANAGED_CONSTRAINT_TOKEN_ATTR = "_famex_manager_token"
@@ -614,17 +627,30 @@ def _apply_constraint_string(constraint_str: str, atoms: Atoms, *, verbose: int 
             new_constraints.append(FixAtoms(indices=dedup_fix))
 
     if any(fi_buckets.values()):
-        frozen_indices = set(new_fix_indices)
-        if existing:
-            frozen_indices.update(
-                int(i) for i in np.flatnonzero(np.any(linear_frozen_mask(atoms), axis=1))
-            )
+        frozen_mask = (
+            linear_frozen_mask(atoms) if existing else np.zeros((len(atoms), 3), dtype=bool)
+        )
+        if new_fix_indices:
+            frozen_mask[list(new_fix_indices), :] = True
+        frozen_indices = set(np.flatnonzero(np.any(frozen_mask, axis=1)).tolist())
+        frozen_dofs = int(np.sum(frozen_mask))
         fi_atoms = {i for entries in fi_buckets.values() for _, idxs in entries for i in idxs}
         if overlap := sorted(fi_atoms & frozen_indices):
             logger.warning(
                 "FixInternals shares atom indices %s with FixAtoms/FixCartesian; "
                 "Cartesian freezes take precedence over internal projection.",
                 overlap,
+            )
+        n_internals = sum(len(entries) for entries in fi_buckets.values())
+        n_total_dofs = 3 * len(atoms)
+        if n_total_dofs > 0 and frozen_dofs + 6 + n_internals >= n_total_dofs:
+            logger.warning(
+                "Combined Cartesian freezes (%d DOFs) and FixInternals (%d internal(s) + 6 "
+                "global TR modes) may exhaust all %d degrees of freedom, leaving zero free "
+                "degrees of freedom during optimization.",
+                frozen_dofs,
+                n_internals,
+                n_total_dofs,
             )
         new_constraints.append(FixInternals(**{k: v for k, v in fi_buckets.items() if v}))
 
@@ -687,17 +713,23 @@ def has_external_lab_tether(constraints: Sequence[Any]) -> bool:
     return any(is_external_lab_tether(c) for c in constraints)
 
 
-def linear_frozen_mask(atoms: Atoms) -> np.ndarray:
+def linear_frozen_mask(
+    atoms: Atoms,
+    constraints: Sequence[Any] | None = None,
+) -> np.ndarray:
     """Return boolean ``(N, 3)`` mask of linear Cartesian frozen DOFs on ``atoms``."""
     n_atoms = len(atoms)
     mask = np.zeros((n_atoms, 3), dtype=bool)
-    if not atoms.constraints:
+    active = atoms.constraints if constraints is None else constraints
+    if not active:
         return mask
-    if (fixed_idx := fixed_atom_indices(atoms)).size:
-        mask[fixed_idx, :] = True
     probe: np.ndarray | None = None
-    for constraint in atoms.constraints:
-        if isinstance(constraint, FixCartesian):
+    for constraint in active:
+        if isinstance(constraint, FixAtoms):
+            idx = np.asarray(constraint.index, dtype=int).ravel()
+            if idx.size:
+                mask[idx, :] = True
+        elif isinstance(constraint, FixCartesian):
             if probe is None:
                 probe = np.ones((n_atoms, 3), dtype=float)
             else:
@@ -738,6 +770,170 @@ def has_nonlinear_holonomic_constraints(atoms: Atoms) -> bool:
     return any(is_nonlinear_holonomic_constraint(c) for c in atoms.constraints)
 
 
+def _per_atom_direction_normals(
+    n_atoms: int, indices: Any, dirs: Sequence[np.ndarray]
+) -> list[np.ndarray]:
+    cols: list[np.ndarray] = []
+    for atom_idx in np.atleast_1d(indices):
+        for vec in dirs:
+            col = np.zeros((n_atoms, 3), dtype=np.float64)
+            col[int(atom_idx)] = vec
+            cols.append(col.ravel())
+    return cols
+
+
+def _orthogonal_constraint_normals(atoms: Atoms, constraint: Any) -> list[np.ndarray] | None:
+    """Return 3N normal vectors spanning the projected-out subspace, or ``None`` if unsupported."""
+    n_atoms = len(atoms)
+    n_dof = 3 * n_atoms
+    if isinstance(constraint, (FixAtoms, FixCartesian)):
+        frozen = linear_frozen_mask(atoms, [constraint])
+        return [np.eye(1, n_dof, int(idx), dtype=np.float64)[0] for idx in np.flatnonzero(frozen)]
+
+    if isinstance(constraint, (FixCom, FixSubsetCom)):
+        masses = np.asarray(atoms.get_masses(), dtype=np.float64)
+        idx = np.arange(n_atoms) if isinstance(constraint, FixCom) else np.asarray(constraint.index)
+        sub_masses = masses[idx]
+        if sub_masses.size == 0 or float(np.sum(sub_masses**2)) <= ZERO_NORM_TOL**2:
+            return []
+        cols: list[np.ndarray] = []
+        for axis in range(3):
+            v = np.zeros((n_atoms, 3), dtype=np.float64)
+            v[idx, axis] = sub_masses
+            cols.append(v.ravel())
+        return cols
+
+    if isinstance(constraint, (FixedPlane, FixedLine)):
+        direction = np.asarray(constraint.dir, dtype=np.float64).ravel()
+        norm = float(np.linalg.norm(direction))
+        if norm <= ZERO_NORM_TOL:
+            return []
+        unit = direction / norm
+        if isinstance(constraint, FixedPlane):
+            return _per_atom_direction_normals(n_atoms, constraint.index, (unit,))
+        ref = np.array([1.0, 0.0, 0.0]) if abs(unit[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u1 = np.cross(unit, ref)
+        u1 /= float(np.linalg.norm(u1))
+        return _per_atom_direction_normals(n_atoms, constraint.index, (u1, np.cross(unit, u1)))
+
+    if isinstance(constraint, FixedMode):
+        mode = np.asarray(constraint.mode, dtype=np.float64).ravel()
+        return [mode] if mode.size == n_dof else None
+
+    if isinstance(constraint, FixInternals):
+        constraint.initialize(atoms)
+        positions = np.asarray(atoms.positions, dtype=np.float64)
+        # Match ASE FixInternals.adjust_forces: 6 uniform-mass TR modes + internal Jacobians.
+        rel = positions - positions.mean(axis=0)
+        axes = np.eye(3, dtype=np.float64)
+        raw_vecs = [
+            *(np.broadcast_to(axes[a], (n_atoms, 3)).ravel() for a in range(3)),
+            *(np.cross(axes[a], rel).ravel() for a in range(3)),
+        ]
+        for sub in constraint.constraints:
+            if not callable(getattr(sub, "setup_jacobian", None)):
+                return None
+            sub_adjust = getattr(type(sub), "adjust_forces", None)
+            if sub_adjust is not None and sub_adjust is not getattr(
+                FixInternals.FixInternalsBase, "adjust_forces", None
+            ):
+                return None
+            sub.setup_jacobian(positions)
+            jac = np.asarray(sub.jacobian, dtype=np.float64).ravel()
+            if jac.size != n_dof:
+                return None
+            raw_vecs.append(jac)
+        return [
+            vec / nrm for vec in raw_vecs if (nrm := float(np.linalg.norm(vec))) > ZERO_NORM_TOL
+        ]
+
+    return None
+
+
+def _try_exact_orthogonal_projection(
+    atoms: Atoms, holonomic: list[Any], forces: np.ndarray
+) -> bool:
+    """Project ``forces`` in one pass via SVD when all constraints are Euclidean projectors."""
+    all_cols: list[np.ndarray] = []
+    for constraint in holonomic:
+        cols = _orthogonal_constraint_normals(atoms, constraint)
+        if cols is None:
+            return False
+        all_cols.extend(cols)
+    if not all_cols:
+        return True
+    mat = np.column_stack(all_cols)
+    u, s, _vt = np.linalg.svd(mat, full_matrices=False)
+    if s.size == 0 or float(s[0]) <= ZERO_NORM_TOL:
+        return True
+    rank = int(np.sum(s > _HOLONOMIC_SUBSPACE_SVD_RTOL * float(s[0])))
+    if rank == 0:
+        return True
+    flat = forces.ravel()
+    if rank >= flat.size and flat.size > 0 and float(np.max(np.abs(flat))) > ZERO_NORM_TOL:
+        logger.warning(
+            "Combined holonomic constraints span all %d degrees of freedom (rank=%d/%d), "
+            "leaving zero free degrees of freedom; all projected forces are annihilated.",
+            flat.size,
+            rank,
+            flat.size,
+        )
+    basis = u[:, :rank]
+    flat -= basis @ (basis.T @ flat)
+    forces[:, :] = flat.reshape(forces.shape)
+    return True
+
+
+def _try_exact_bondlengths_projection(
+    atoms: Atoms, holonomic: list[Any], forces: np.ndarray
+) -> bool:
+    """Solve coupled ``FixBondLengths`` + Cartesian freezes exactly in mass-weighted metric."""
+    bond_constraints = [c for c in holonomic if isinstance(c, FixBondLengths)]
+    if not bond_constraints:
+        return False
+    other = [c for c in holonomic if not isinstance(c, FixBondLengths)]
+    if not all(isinstance(c, CARTESIAN_FREEZE_CONSTRAINT_TYPES) for c in other):
+        return False
+
+    frozen = linear_frozen_mask(atoms, other) if other else np.zeros(forces.shape, dtype=bool)
+    forces[frozen] = 0.0
+    free_dof = ~frozen.ravel()
+    if not np.any(free_dof):
+        return True
+
+    positions = np.asarray(atoms.positions, dtype=np.float64)
+    masses = np.asarray(atoms.get_masses(), dtype=np.float64)
+    inv_masses_dof = np.repeat(1.0 / masses, 3)[free_dof]
+    n_atoms = len(atoms)
+    jac_rows: list[np.ndarray] = []
+    for bc in bond_constraints:
+        if bc.bondlengths is None:
+            bc.bondlengths = bc.initialize_bond_lengths(atoms)
+        for pair in bc.pairs:
+            a, b = int(pair[0]), int(pair[1])
+            d = positions[a] - positions[b]
+            row = np.zeros((n_atoms, 3), dtype=np.float64)
+            row[a] = d
+            row[b] = -d
+            row_free = row.ravel()[free_dof]
+            if float(np.linalg.norm(row_free)) > ZERO_NORM_TOL:
+                jac_rows.append(row_free)
+    if not jac_rows:
+        return True
+    j_free = np.vstack(jac_rows)
+    f_free = forces.ravel()[free_dof]
+    # Solve (J M^-1 J^T) lambda = J M^-1 f, then f_free <- f_free - J^T lambda.
+    j_minv = j_free * inv_masses_dof[None, :]
+    gram = j_minv @ j_free.T
+    rhs = j_minv @ f_free
+    lam, *_ = np.linalg.lstsq(gram, rhs, rcond=_HOLONOMIC_SUBSPACE_SVD_RTOL)
+    f_free = f_free - j_free.T @ lam
+    flat = forces.ravel()
+    flat[free_dof] = f_free
+    forces[:, :] = flat.reshape(forces.shape)
+    return True
+
+
 def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
     """Apply non-additive (holonomic) ``adjust_forces`` constraints in place."""
     holonomic = [
@@ -753,20 +949,32 @@ def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
         for constraint in holonomic:
             constraint.adjust_forces(atoms, forces)
         return
-    # Von Neumann alternating projection when nonlinear holonomic constraints are present.
+    # Exact 1-pass subspace / mass-weighted solves for all standard ASE holonomic constraints.
+    if _try_exact_orthogonal_projection(atoms, holonomic, forces):
+        return
+    if _try_exact_bondlengths_projection(atoms, holonomic, forces):
+        return
+    # Alternating projection fallback for custom / non-Euclidean holonomic constraints.
     ordered = sorted(holonomic, key=lambda c: isinstance(c, CARTESIAN_FREEZE_CONSTRAINT_TYPES))
+    scale = max(1.0, float(np.max(np.abs(forces))))
+    tol = CONSTRAINT_HOLONOMIC_CONVERGE_TOL * scale
     prev = np.empty_like(forces)
+    max_diff = float("inf")
     for _ in range(CONSTRAINT_HOLONOMIC_MAX_SWEEPS):
         np.copyto(prev, forces)
         for constraint in ordered:
             constraint.adjust_forces(atoms, forces)
         np.subtract(forces, prev, out=prev)
         np.abs(prev, out=prev)
-        if float(np.max(prev)) <= CONSTRAINT_HOLONOMIC_CONVERGE_TOL:
+        max_diff = float(np.max(prev))
+        if max_diff <= tol:
             return
-    logger.debug(
-        "Holonomic alternating force projection did not converge within %d sweeps",
+    logger.warning(
+        "Holonomic alternating force projection did not converge within %d sweeps "
+        "(max residual %.3e > %.3e)",
         CONSTRAINT_HOLONOMIC_MAX_SWEEPS,
+        max_diff,
+        tol,
     )
 
 

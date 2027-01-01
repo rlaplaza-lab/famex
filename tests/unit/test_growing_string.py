@@ -49,7 +49,8 @@ class TestGrowingStringMethod:
         assert result["strategy"] == "ts:growing_string"
         assert isinstance(result["optimized_atoms"], Atoms)
         assert len(result["trajectory"]) == 8
-        assert len(result["forward_string"]) >= 1 and len(result["backward_string"]) >= 1
+        assert len(result["forward_string"]) >= 1
+        assert len(result["backward_string"]) >= 1
         assert result["strings_met"] is True
         assert result["converged"] is True
 
@@ -245,9 +246,11 @@ class TestGrowingStringGeometry:
                 cleanup_frequencies=True,
             )
 
-        assert result["converged"] is True and captured
+        assert result["converged"] is True
+        assert captured
         assert captured[0]["local_optimizer_name"] == "sella"
-        assert captured[0]["verbose"] == 0 and captured[0]["cleanup_frequencies"] is True
+        assert captured[0]["verbose"] == 0
+        assert captured[0]["cleanup_frequencies"] is True
         np.testing.assert_array_equal(captured[0]["initial_hessian"], init_hess)
 
     def test_right_frontier_checks_pre_insertion_force_index(self):
@@ -266,7 +269,8 @@ class TestGrowingStringGeometry:
             np.array([[0.0, 0.0, 0.0]]),
         ]
         gsm.reparametrize(perp_thresh=0.05, reparam_every=10, reparam_every_full=10)
-        assert len(gsm.left_string) == 3 and len(gsm.right_string) == 2
+        assert len(gsm.left_string) == 3
+        assert len(gsm.right_string) == 2
 
     def test_perpendicular_deactivates_node_when_step_shrinks_below_min(self):
         class _AlwaysIncreasingEnergyCalc(Calculator):
@@ -336,7 +340,9 @@ class TestGrowingStringGeometry:
                 refine_ts=False,
             )
 
-        assert any(perp_full) and any(reparam_full) and result["steps_taken"] >= 1
+        assert any(perp_full)
+        assert any(reparam_full)
+        assert result["steps_taken"] >= 1
 
     def test_validate_ts_and_calculate_frequencies_avoids_double_hessian(self):
         reactant, product = _h2_pair()
@@ -380,9 +386,8 @@ class TestGrowingStringGeometry:
         assert len(gs.images) >= gs.max_nodes
 
         t2 = gs.get_tangent(2)
-        assert (
-            np.linalg.norm(t2) == pytest.approx(1.0) and abs(float(t2.reshape(-1, 3)[1, 0])) > 0.99
-        )
+        assert np.linalg.norm(t2) == pytest.approx(1.0)
+        assert abs(float(t2.reshape(-1, 3)[1, 0])) > 0.99
 
         gs.reparam_cart(np.linspace(0.0, 1.0, len(gs.images)))
         spacings = [
@@ -464,7 +469,8 @@ class TestGrowingStringGeometry:
         res_gsm = gsm.run(
             [r, p], npoints=4, steps=1, perp_max_steps=3, optimize_endpoints=False, refine_ts=False
         )
-        assert seen_steps == [3] and "frequency_analysis" in res_gsm
+        assert seen_steps == [3]
+        assert "frequency_analysis" in res_gsm
         assert len(res_gsm["frequency_analysis"]["frequencies"]) == 1
 
         # Regression: non-LBFGS explorer.optimizer_kwargs must not crash GSM endpoint LBFGS.
@@ -498,3 +504,42 @@ class TestGrowingStringGeometry:
             [r, p], npoints=4, steps=2, optimize_endpoints=False, refine_ts=False, require_ts=False
         )
         assert res_nan["converged"] is False
+
+    def test_all_nan_interior_energies_raises_runtime_error(self) -> None:
+        """All-NaN interior energies raise RuntimeError even when endpoint energies are finite."""
+
+        class _FiniteEndpointsNaNInteriorCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                dist = float(atoms.get_distance(0, 1))
+                if dist <= 0.75 or dist >= 1.45:
+                    self.results = {"energy": -1.0, "forces": np.zeros((2, 3), dtype=float)}
+                else:
+                    self.results = {
+                        "energy": float("nan"),
+                        "forces": np.full((2, 3), np.nan, dtype=float),
+                    }
+
+        reactant, product = _h2_pair(0.7, 1.5)
+        explorer = Explorer(
+            [reactant, product],
+            backend="mock",
+            target="ts",
+            strategy="growing_string",
+            symmetry=False,
+        )
+        calc = _FiniteEndpointsNaNInteriorCalc()
+        explorer._create_and_attach_calculator = lambda a, **_kw: setattr(a, "calc", calc) or calc  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError, match="no finite interior TS candidate energies"):
+            MultiStructureGrowingStringStrategy(explorer).run(
+                [reactant, product],
+                npoints=4,
+                steps=2,
+                optimize_endpoints=False,
+                refine_ts=False,
+                require_ts=False,
+            )

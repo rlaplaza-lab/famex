@@ -73,7 +73,8 @@ class TestUMATaskNameDefaults:
         )
         assert pot.task_name == expected_task
         assert pot.dftd3_functional is None
-        assert pot.needs_hessian is False and pot._hessian_capable is False
+        assert pot.needs_hessian is False
+        assert pot._hessian_capable is False
         assert pot._effective_default_spin() == expected_spin
 
     def test_invalid_dftd3_functional_and_batch_disable(self) -> None:
@@ -241,9 +242,11 @@ class TestUMAPotentialReloadAndBehavior:
             pot._calc = MagicMock()
             pot.predictor = MagicMock()
             h_sym = pot.get_hessian()
-            assert load_count["n"] == 1 and pot._hessian_capable is True
+            assert load_count["n"] == 1
+            assert pot._hessian_capable is True
             assert mock_h.call_count == 1
-            assert h_sym[0, 1] == pytest.approx(1e-4) and h_sym[1, 0] == pytest.approx(1e-4)
+            assert h_sym[0, 1] == pytest.approx(1e-4)
+            assert h_sym[1, 0] == pytest.approx(1e-4)
 
             # Second call hits cache directly.
             np.testing.assert_allclose(pot.get_hessian(), h_sym)
@@ -252,7 +255,8 @@ class TestUMAPotentialReloadAndBehavior:
             # Displacing geometry recomputes without reloading again.
             pot.atoms.positions[0, 0] += 0.05
             pot.get_hessian()
-            assert load_count["n"] == 1 and mock_h.call_count == 2
+            assert load_count["n"] == 1
+            assert mock_h.call_count == 2
 
     def test_calculate_defaults_and_non_omol_spin_warning(
         self, caplog: pytest.LogCaptureFixture
@@ -264,8 +268,10 @@ class TestUMAPotentialReloadAndBehavior:
         mock_calc.results = {"energy": -1.5, "forces": np.zeros((2, 3))}
         pot._calc = mock_calc
         pot.calculate(atoms=None, properties=None)
-        assert pot.results["energy"] == -1.5 and "forces" in pot.results
-        assert atoms.info["charge"] == -1 and atoms.info["spin"] == 2
+        assert pot.results["energy"] == -1.5
+        assert "forces" in pot.results
+        assert atoms.info["charge"] == -1
+        assert atoms.info["spin"] == 2
 
         pot_omat = UMAPotential(device="cpu", task_name="omat", default_spin=1)
         h2 = h2_atoms()
@@ -279,7 +285,8 @@ class TestUMAPotentialReloadAndBehavior:
         h2_mult = h2_atoms()
         h2_mult.info["mult"] = 3
         pot_omol._prepare_atoms_charge_spin(h2_mult)
-        assert h2_mult.info["spin"] == 3 and h2_mult.info["charge"] == 0
+        assert h2_mult.info["spin"] == 3
+        assert h2_mult.info["charge"] == 0
 
     def test_dftd3_hessian_preserves_d3_ef_and_asymmetry_warning(
         self, caplog: pytest.LogCaptureFixture
@@ -302,7 +309,8 @@ class TestUMAPotentialReloadAndBehavior:
         raw[0, 1] = 5e-5
         with caplog.at_level(logging.WARNING, logger="famex.potentials.uma_potential"):
             sym = pot_sym._finalize_hessian(raw.reshape(2, 3, 2, 3))
-        assert sym[0, 1] == pytest.approx(2.5e-5) and sym[1, 0] == pytest.approx(2.5e-5)
+        assert sym[0, 1] == pytest.approx(2.5e-5)
+        assert sym[1, 0] == pytest.approx(2.5e-5)
         assert "asymmetry" in caplog.text.lower()
 
         caplog.clear()
@@ -331,7 +339,8 @@ class TestUMAPotentialReloadAndBehavior:
 
             def calculate(self, atoms=None, properties=("energy",), system_changes=()):
                 super().calculate(atoms, list(properties), list(system_changes))
-                assert atoms is not None and set(atoms.info).issubset({"charge", "spin"})
+                assert atoms is not None
+                assert set(atoms.info).issubset({"charge", "spin"})
                 self.results = {
                     "energy": -1.25,
                     "forces": np.zeros((len(atoms), 3), dtype=np.float64),
@@ -369,7 +378,8 @@ class TestUMAPotentialReloadAndBehavior:
             ),
         ):
             pot._ensure_hessian_capable()
-        assert pot._torchsim_model is None and pot._hessian_capable is True
+        assert pot._torchsim_model is None
+        assert pot._hessian_capable is True
         assert len(cache_mod._calculator_cache) == 0
         replacement = MagicMock(name="replacement_uma")
         assert (
@@ -406,7 +416,8 @@ class TestUMAPotentialReloadAndBehavior:
         UMAPotential(task_name="omol", device="cpu")._prepare_atoms_charge_spin(h2_stamped)
         omat = UMAPotential(task_name="omat", device="cpu")
         sanitized = omat._sanitize_batch_atoms([h2_stamped])[0]
-        assert "spin" not in sanitized.info and omat._resolve_charge_mult(sanitized) == (0, 0)
+        assert "spin" not in sanitized.info
+        assert omat._resolve_charge_mult(sanitized) == (0, 0)
 
     def test_cuda_wrap_torchsim_no_duplicate_and_negative_spin(self) -> None:
         pot_cuda = UMAPotential(dftd3_functional="pbe", device="cpu")

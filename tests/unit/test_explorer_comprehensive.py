@@ -32,7 +32,8 @@ from tests.helpers import (
 class TestExplorerInitialization:
     def test_init_atoms_targets_defaults_and_profile(self, water_molecule):
         single = Explorer(water_molecule, backend="mock")
-        assert len(single.atoms_list) == 1 and single.atoms_list[0] == water_molecule
+        assert len(single.atoms_list) == 1
+        assert single.atoms_list[0] == water_molecule
         assert (
             len(Explorer([water_molecule, water_molecule.copy()], backend="mock").atoms_list) == 2
         )
@@ -54,7 +55,8 @@ class TestExplorerInitialization:
 
         for profile in (False, True):
             exp = Explorer(water_molecule, backend="  mock  ", profile=profile)
-            assert exp.backend == "mock" and exp.calculator_manager.backend == "mock"
+            assert exp.backend == "mock"
+            assert exp.calculator_manager.backend == "mock"
             assert (exp.target, exp.strategy) == ("minima", "local")
             assert (exp.default_charge, exp.default_spin, exp.verbose) == (0, 1, 1)
             assert (exp.profiler is not None) is profile
@@ -126,7 +128,8 @@ class TestExplorerExplainRun:
             local_optimizer="trust-krylov",
             constraints=["fixinternals_bond 0,1"],
         ).explain_run()
-        assert holo_info["valid"] is False and "fixinternals" in str(holo_info["notes"]).lower()
+        assert holo_info["valid"] is False
+        assert "fixinternals" in str(holo_info["notes"]).lower()
 
         bad_str_info = Explorer(
             water_molecule.copy(),
@@ -145,18 +148,17 @@ class TestExplorerExplainRun:
             strategy="dock",
             dock_mode="mlip",
         ).explain_run()
-        assert dock_info["valid"] is True and "MLIP-dock" not in str(dock_info["notes"])
+        assert dock_info["valid"] is True
+        assert "MLIP-dock" not in str(dock_info["notes"])
 
         # explain_run() must not mutate ConstraintManager or strip user FixAtoms afterwards.
         user_atoms = water_molecule.copy()
         user_fix = FixAtoms(indices=[0])
         user_atoms.set_constraint([user_fix])
         exp_user = Explorer(user_atoms, backend="mock", constraints="fix 0", symmetry=False)
-        before_sigs = dict(exp_user.constraint_manager._signatures_by_token)
-        before_counts = dict(exp_user.constraint_manager._count_by_token)
+        before_applied = dict(exp_user.constraint_manager._applied_by_atoms)
         assert exp_user.explain_run()["valid"] is True
-        assert exp_user.constraint_manager._signatures_by_token == before_sigs
-        assert exp_user.constraint_manager._count_by_token == before_counts
+        assert exp_user.constraint_manager._applied_by_atoms == before_applied
         exp_user.constraints = None
         assert user_atoms.constraints == [user_fix]
 
@@ -242,7 +244,8 @@ class TestExplorerRun:
         StandardTestAssertions.assert_frequencies_valid(
             freq_analysis["frequencies"], expected_count=1, expected_imaginary=0
         )
-        assert result["is_minimum"] is True and freq_analysis["is_minimum"] is True
+        assert result["is_minimum"] is True
+        assert freq_analysis["is_minimum"] is True
         assert result["free_energy_correction"] == pytest.approx(
             freq_analysis["thermodynamic_properties"]["free_energy_correction"]
         )
@@ -272,7 +275,8 @@ def test_from_file_and_load_structure(water_molecule, h2_molecule, tmp_path):
     water_molecule.copy().write(str(temp_path))
 
     basic = Explorer.from_file(temp_path, backend="mock")
-    assert len(basic.atoms_list) == 1 and len(basic.atoms_list[0]) == 3
+    assert len(basic.atoms_list) == 1
+    assert len(basic.atoms_list[0]) == 3
 
     configured = Explorer.from_file(
         temp_path,
@@ -298,20 +302,25 @@ def test_from_file_and_load_structure(water_molecule, h2_molecule, tmp_path):
         Explorer.from_file("nonexistent_file.xyz", backend="mock")
 
     loaded_file = basic.load_structure(temp_path)
-    assert len(loaded_file) == 3 and basic.atoms_list == [loaded_file]
+    assert len(loaded_file) == 3
+    assert basic.atoms_list == [loaded_file]
     loaded_atoms = basic.load_structure(h2_molecule.copy())
-    assert loaded_atoms == h2_molecule and basic.atoms_list == [loaded_atoms]
+    assert loaded_atoms == h2_molecule
+    assert basic.atoms_list == [loaded_atoms]
 
 
 class TestExplorerCalculateFrequencies:
     def test_calculate_frequencies_basic_and_options(self, h2_molecule, water_molecule):
         explorer = Explorer(h2_molecule.copy(), backend="mock")
         results = explorer.calculate_frequencies(temperature=500.0)
-        assert len(results["frequencies"]) == 1 and "all_frequencies" in results
+        assert len(results["frequencies"]) == 1
+        assert "all_frequencies" in results
         assert np.asarray(results["normal_modes"]).shape == (6, 1)
-        assert results["zero_point_energy"] > 0.0 and results["temperature"] == 500.0
+        assert results["zero_point_energy"] > 0.0
+        assert results["temperature"] == 500.0
         assert results["thermodynamic_properties"]["temperature"] == 500.0
-        assert "is_ts" in results and "is_minimum" in results
+        assert "is_ts" in results
+        assert "is_minimum" in results
         assert "hessian" not in explorer.calculate_frequencies(save_hessian=False)
         assert explorer.calculate_frequencies(atoms=water_molecule.copy())["n_atoms"] == len(
             water_molecule
@@ -324,7 +333,8 @@ class TestExplorerCalculateFrequencies:
         partial = Explorer(water_molecule.copy(), backend="mock").calculate_frequencies(
             indices=[0, 1]
         )
-        assert len(partial["frequencies"]) == 6 and partial["indices"] == [0, 1]
+        assert len(partial["frequencies"]) == 6
+        assert partial["indices"] == [0, 1]
 
         # Open-shell spin multiplicity flows into electronic entropy without mutating caller atoms.
         open_h2 = h2_molecule.copy()
@@ -339,7 +349,8 @@ class TestExplorerCalculateFrequencies:
         def_res = Explorer(
             default_water, backend="mock", default_charge=2, default_spin=3
         ).calculate_frequencies()
-        assert "charge" not in default_water.info and "spin" not in default_water.info
+        assert "charge" not in default_water.info
+        assert "spin" not in default_water.info
         assert default_water.calc is None
         assert def_res["thermodynamic_properties"]["entropy_elec"] == pytest.approx(
             expected_elec_s, rel=1e-5
@@ -348,10 +359,13 @@ class TestExplorerCalculateFrequencies:
         # Applies Explorer constraints on an internal clone without mutating caller-owned Atoms.
         c_water0, c_water1 = water_molecule.copy(), water_molecule.copy()
         c_exp = Explorer([c_water0, c_water1], backend="mock", constraints="fix 0", symmetry=False)
-        assert not c_water0.constraints and not c_water1.constraints
+        assert not c_water0.constraints
+        assert not c_water1.constraints
         res0, res1 = c_exp.calculate_frequencies(c_water0), c_exp.calculate_frequencies(c_water1)
-        assert not c_water0.constraints and not c_water1.constraints
-        assert res0["indices"] == [1, 2] and res1["indices"] == [1, 2]
+        assert not c_water0.constraints
+        assert not c_water1.constraints
+        assert res0["indices"] == [1, 2]
+        assert res1["indices"] == [1, 2]
         assert np.asarray(res0["hessian"]).shape == (6, 6)
         assert np.asarray(res1["hessian"]).shape == (6, 6)
 
@@ -571,9 +585,8 @@ class TestExplorerStrategySelectionAndLoadingRegressions:
             explanation = Explorer(
                 structures, backend=backend, target=exp_t, strategy=exp_s
             ).explain_run()
-            assert (
-                explanation["valid"] is True and explanation["strategy_key"] == f"{exp_t}:{exp_s}"
-            )
+            assert explanation["valid"] is True
+            assert explanation["strategy_key"] == f"{exp_t}:{exp_s}"
             if exp_t == "ts":
                 assert (
                     Explorer(
@@ -643,10 +656,8 @@ def test_calculate_frequencies_uses_local_symmetry_not_explorer_symmetry() -> No
         exp.calculate_frequencies(h2_other)
 
     mock_ms.assert_called_once()
-    assert (
-        len(seen_calcs) == 1
-        and getattr(seen_calcs[0], "molecular_symmetry", None) is fake_local_sym
-    )
+    assert len(seen_calcs) == 1
+    assert getattr(seen_calcs[0], "molecular_symmetry", None) is fake_local_sym
     assert h2_other.calc is None
 
 
@@ -736,7 +747,8 @@ def test_explorer_setters_preserve_or_recreate_profiler() -> None:
 
     with patch("famex.core.explorer.resolve_backend_device", return_value="cuda:0"):
         exp.device = "cuda:0"
-    assert exp.profiler is not None and exp.profiler is not orig_profiler
+    assert exp.profiler is not None
+    assert exp.profiler is not orig_profiler
     assert exp.profiler._device_index == 0
 
 
@@ -755,7 +767,8 @@ def test_calculator_manager_reuse_and_explorer_default_charge_spin_updates(
     cation.info.update({"charge": 1, "spin": 2})
 
     calc_neutral = mgr.create_and_attach_calculator(neutral)
-    assert calc_neutral.charge is None and calc_neutral.mult is None
+    assert calc_neutral.charge is None
+    assert calc_neutral.mult is None
     e_neutral = neutral.get_potential_energy()
     assert mgr.create_and_attach_calculator(cation) is calc_neutral
     assert cation.get_potential_energy() - e_neutral == pytest.approx(0.25)
@@ -804,7 +817,8 @@ def test_explorer_validation_setters_and_batch_frequencies() -> None:
     ):
         exp._create_and_attach_calculator(managed)
         setattr(exp, attr, value)
-        assert getattr(exp, attr) == value and managed.calc is None
+        assert getattr(exp, attr) == value
+        assert managed.calc is None
     exp.model_path = None
     assert exp.model_path is None
     with pytest.raises(ValueError, match="verbose"):
@@ -826,3 +840,32 @@ def test_explorer_validation_setters_and_batch_frequencies() -> None:
     ):
         assert "frequencies" in exp_batch.calculate_frequencies(atoms_b, method="batch")
     mock_evict.assert_not_called()
+
+
+def test_empty_atoms_rejected_at_construction_load_validate_and_explain() -> None:
+    from famex.strategies.local import LocalMinimaStrategy
+
+    with pytest.raises(ValueError, match="at least one atom"):
+        Explorer(Atoms(), backend="mock")
+
+    with pytest.raises(ValueError, match="at least one atom"):
+        Explorer([Atoms()], backend="mock")
+
+    explorer = Explorer(h2_atoms(), backend="mock", symmetry=False)
+    with pytest.raises(ValueError, match="has no atoms|at least one atom"):
+        explorer.load_structure(Atoms())
+
+    strategy = LocalMinimaStrategy(explorer)
+    with pytest.raises(ValueError, match="at least one atom"):
+        strategy.validate_inputs([Atoms()])
+
+    explorer.atoms_list = [Atoms()]
+    explanation = explorer.explain_run()
+    assert explanation["valid"] is False
+    assert "Structure contains no atoms" in str(explanation["notes"])
+
+    empty_list_explorer = Explorer([], backend="mock")
+    assert empty_list_explorer.atoms_list == []
+    empty_explanation = empty_list_explorer.explain_run()
+    assert empty_explanation["valid"] is False
+    assert "No structures loaded" in str(empty_explanation["notes"])

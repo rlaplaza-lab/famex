@@ -44,7 +44,8 @@ class TestCalculatorRegistry:
         assert not registry.is_registered("custom_x")
         assert "custom_x" not in registry
         registry.register("Custom_X", lambda **_kw: MagicMock())
-        assert registry.is_registered("custom_x") and "CUSTOM_X" in registry
+        assert registry.is_registered("custom_x")
+        assert "CUSTOM_X" in registry
         assert registry.create_calculator("CUSTOM_X") is not None
 
     def test_lazy_loading_errors_and_case_normalization(
@@ -160,7 +161,8 @@ class TestCreateCalculatorFunction:
         ):
             c1 = create_calculator(BACKEND_MOCK, device=None, use_cache=True)
             c2 = create_calculator(BACKEND_MOCK, device=resolved, use_cache=True)
-        assert calls["n"] == 1 and c1 is c2
+        assert calls["n"] == 1
+        assert c1 is c2
         clear_all_caches()
 
     def test_backend_error_model_path_guard_and_case_insensitive_dispatch(
@@ -219,7 +221,8 @@ class TestCreateCalculatorFunction:
             c0 = create_calculator(BACKEND_PYSCF, device="cpu", verbose=0, use_cache=True)
             c1 = create_calculator(BACKEND_PYSCF, device="cpu", verbose=1, use_cache=True)
             c3 = create_calculator(BACKEND_PYSCF, device="cpu", verbose=3, use_cache=True)
-            assert c0 is c1 and c0 is not c3
+            assert c0 is c1
+            assert c0 is not c3
 
             # TBLite normalizes default initial_guess and strips None extra kwargs
             t1 = create_calculator(BACKEND_TBLITE, device="cpu", use_cache=True)
@@ -264,14 +267,12 @@ def test_canonicalize_model_name_and_cache_kwargs() -> None:
     assert backend_model_supports_charge_spin("orb", model_name="   ") is True
 
 
-def test_backend_specs_invariants_and_cache_key_safety() -> None:
-    """Validate BackendSpec invariants against pyproject.toml (#60, #71) and cache keys (#93)."""
+def test_backend_specs_match_pyproject_extras_and_validation() -> None:
+    """Validate BackendSpec invariants against pyproject.toml."""
     import tomllib
     from pathlib import Path
 
-    from famex.backends.cache import CalculatorCache
     from famex.backends.constants import (
-        BACKEND_MOCK,
         BACKEND_SPECS,
         BackendSpec,
         format_install_command,
@@ -293,12 +294,24 @@ def test_backend_specs_invariants_and_cache_key_safety() -> None:
     with pytest.raises(ValueError, match="equal length"):
         BackendSpec("bad", "mod", "Cls", "m", requirements=("a",), packages=(), install_cmd="a")
 
+
+def test_calculator_cache_generate_key_type_tag_safety() -> None:
+    """Cache key generation produces deterministic 64-hex SHA-256 keys distinguishing key types."""
+    from famex.backends.cache import CalculatorCache
+
     cache = CalculatorCache(max_size=2)
     k_mixed = cache._generate_key("mock", "m", "cpu", extra={1: "a", "b": 2})
+    k_mixed_repeat = cache._generate_key("mock", "m", "cpu", extra={"b": 2, 1: "a"})
     k_int = cache._generate_key("mock", "m", "cpu", extra={1: "a"})
     k_str = cache._generate_key("mock", "m", "cpu", extra={"1": "a"})
-    assert k_mixed and k_int != k_str
 
+    assert len(k_mixed) == 64
+    assert k_mixed == k_mixed_repeat
+    assert k_int != k_str
+
+
+def test_normalize_backend_cache_kwargs_tblite_defaults() -> None:
+    """TBLite cache-key normalization sets default initial_guess and strips None extra kwargs."""
     name, path, kw = normalize_backend_cache_kwargs(
         BACKEND_TBLITE,
         None,
@@ -307,22 +320,29 @@ def test_backend_specs_invariants_and_cache_key_safety() -> None:
         verbose=1,
         factory_kwargs={"accuracy": None, "solvation": "alpb"},
     )
-    assert name == "GFN2-xTB" and path is None
-    assert "accuracy" not in kw and kw["solvation"] == "alpb" and kw["initial_guess"] == "sad"
+    assert name == "GFN2-xTB"
+    assert path is None
+    assert "accuracy" not in kw
+    assert kw["solvation"] == "alpb"
+    assert kw["initial_guess"] == "sad"
 
-    # Reject non-integer charge (bool / float) even when an integer-keyed entry is already cached.
+
+def test_non_integer_charge_rejected_even_with_warm_cache() -> None:
+    """Reject non-integer charge (bool / float) even when an integer-keyed entry is cached."""
     clear_all_caches()
-    create_calculator(BACKEND_MOCK, charge=1, use_cache=True)
-    for bad_charge in (True, 1.5):
-        with pytest.raises(ValueError, match="Invalid charge"):
-            normalize_backend_cache_kwargs(
-                BACKEND_MOCK,
-                None,
-                model_path=None,
-                default_spin=1,
-                verbose=0,
-                factory_kwargs={"charge": bad_charge},
-            )
-        with pytest.raises(ValueError, match="Invalid charge"):
-            create_calculator(BACKEND_MOCK, charge=bad_charge, use_cache=True)  # type: ignore[arg-type]
-    clear_all_caches()
+    try:
+        create_calculator(BACKEND_MOCK, charge=1, use_cache=True)
+        for bad_charge in (True, 1.5):
+            with pytest.raises(ValueError, match="Invalid charge"):
+                normalize_backend_cache_kwargs(
+                    BACKEND_MOCK,
+                    None,
+                    model_path=None,
+                    default_spin=1,
+                    verbose=0,
+                    factory_kwargs={"charge": bad_charge},
+                )
+            with pytest.raises(ValueError, match="Invalid charge"):
+                create_calculator(BACKEND_MOCK, charge=bad_charge, use_cache=True)  # type: ignore[arg-type]
+    finally:
+        clear_all_caches()

@@ -91,7 +91,8 @@ class TestMultiStructureStrategies:
         _assert_opt(result, expect_converged=is_path_interp, min_steps=0 if is_path_interp else 1)
         assert result["strategy"] == expected_name
         opt_atoms = result["optimized_atoms"]
-        assert isinstance(opt_atoms, list) and len(opt_atoms) == 5
+        assert isinstance(opt_atoms, list)
+        assert len(opt_atoms) == 5
         assert all(np.all(np.isfinite(img.get_positions())) for img in opt_atoms)
         if strategy_class is not MultiStructureMinimaInterpolateStrategy:
             np.testing.assert_allclose(opt_atoms[0].positions, reactant.positions, atol=1e-6)
@@ -135,7 +136,8 @@ class TestMultiStructureStrategies:
                 energy_threshold=0.01,
             )
         optimized = result["optimized_atoms"]
-        assert isinstance(optimized, list) and len(optimized) < len(dup_path)
+        assert isinstance(optimized, list)
+        assert len(optimized) < len(dup_path)
         assert np.allclose(optimized[0].positions, dup_path[0].positions)
         assert np.allclose(optimized[-1].positions, dup_path[-1].positions)
         spy_filter.assert_called_once()
@@ -187,7 +189,8 @@ class TestLocalMinimaAndTSStrategies:
         res_multi = LocalMinimaStrategy(Explorer(pair, backend="mock")).run(
             pair, steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX
         )
-        assert len(res_multi["optimized_atoms"]) == 2 and len(res_multi["converged"]) == 2
+        assert len(res_multi["optimized_atoms"]) == 2
+        assert len(res_multi["converged"]) == 2
 
         atoms_c = water_molecule.copy()
         pos0, pos1 = atoms_c.positions[0].copy(), atoms_c.positions[1].copy()
@@ -200,7 +203,8 @@ class TestLocalMinimaAndTSStrategies:
         res_unconv = LocalMinimaStrategy(Explorer(water_molecule, backend="mock")).run(
             [water_molecule], steps=QUICK_STEPS, fmax=TIGHT_FMAX
         )
-        assert res_unconv["converged"] is False and res_unconv["steps_taken"] == QUICK_STEPS
+        assert res_unconv["converged"] is False
+        assert res_unconv["steps_taken"] == QUICK_STEPS
 
     def test_local_minima_initial_hessian_cleanup_override_and_kwarg_rejection(
         self, water_molecule, monkeypatch
@@ -283,7 +287,8 @@ class TestMultiStructureInterpolateAndNEBOptions:
             calculate_frequencies=True,
         )
         assert len(res["optimized_atoms"]) == 3
-        assert len(res["is_minimum"]) == 3 and len(res["free_energy_correction"]) == 3
+        assert len(res["is_minimum"]) == 3
+        assert len(res["free_energy_correction"]) == 3
 
     @pytest.mark.parametrize(
         ("opt_name", "record_history", "cleanup", "init_h", "add_constraint", "expected"),
@@ -339,7 +344,8 @@ class TestMultiStructureInterpolateAndNEBOptions:
         imgs[1].calc = shared_calc
         imgs[2].calc = ProfilerCalculatorWrapper(shared_calc, prof)
         ev = BatchedMLIPEvaluator.for_images(imgs, profiler=prof)
-        assert ev.supports_batch is True and isinstance(ev.calculator, ProfilerCalculatorWrapper)
+        assert ev.supports_batch is True
+        assert isinstance(ev.calculator, ProfilerCalculatorWrapper)
 
     def test_neb_and_cineb_options(self, reactant_product_pair, water_molecule):
         reactant, product = reactant_product_pair
@@ -352,7 +358,8 @@ class TestMultiStructureInterpolateAndNEBOptions:
             [reactant, product], npoints=5, climb=False, steps=QUICK_STEPS_EXTENDED, fmax=LOOSE_FMAX
         )
         _assert_opt(res_no_climb, expect_converged=False, min_steps=1)
-        assert res_no_climb["climb"] is False and len(res_no_climb["optimized_atoms"]) == 5
+        assert res_no_climb["climb"] is False
+        assert len(res_no_climb["optimized_atoms"]) == 5
 
         for cls, npts in ((MultiStructureNEBStrategy, 3), (MultiStructureCINEBStrategy, 5)):
             prof = PerformanceProfiler(device="cpu")
@@ -367,7 +374,9 @@ class TestMultiStructureInterpolateAndNEBOptions:
             _assert_opt(res, expect_converged=False, min_steps=1)
             assert len(res["optimized_atoms"]) == npts
             calls = prof.get_summary()["calculator_calls"]
-            assert calls["energy"] > 0 and calls["forces"] > 0 and calls["optimizer_steps"] >= 1
+            assert calls["energy"] > 0
+            assert calls["forces"] > 0
+            assert calls["optimizer_steps"] >= 1
 
 
 class TestLocalIRCStrategy:
@@ -383,7 +392,8 @@ class TestLocalIRCStrategy:
             direction=direction,
             validate_ts=False,
         )
-        assert result["strategy"] == "path:irc" and result["hessian_computed"] is True
+        assert result["strategy"] == "path:irc"
+        assert result["hessian_computed"] is True
         assert result["hessian"].shape == (3 * len(atoms), 3 * len(atoms))
         assert len(result["trajectory"]) > 0
         if direction in ("forward", "both"):
@@ -424,7 +434,9 @@ class TestLocalIRCStrategy:
         result = strategy.run(
             [atoms], steps=2, step_size=0.01, fmax=1e-12, direction="both", validate_ts=False
         )
-        assert result["converged"] is False and attach_calls and attach_calls[0] is True
+        assert result["converged"] is False
+        assert attach_calls
+        assert attach_calls[0] is True
         assert all(len(frame.constraints) == 1 for frame in result["trajectory"])
 
     def test_irc_honors_force_fd_and_passes_imag_threshold_to_modes(
@@ -460,7 +472,8 @@ class TestLocalIRCStrategy:
 
         explorer._create_and_attach_calculator(atoms, needs_hessian=True)
         vec, _hess, _indices = strategy._get_transition_vector(atoms, imag_threshold=35.0)
-        assert methods_seen == ["finite_differences"] and mode_thresholds == [35.0]
+        assert methods_seen == ["finite_differences"]
+        assert mode_thresholds == [35.0]
         assert np.isclose(np.linalg.norm(vec), 1.0)
 
 
@@ -501,10 +514,13 @@ def test_irc_non_finite_point_preserves_valid_frames_and_opposite_branch() -> No
             [ts], direction="both", step_size=0.15, steps=4, fmax=0.01, validate_ts=False
         )
 
-    assert result["converged"] is False and len(result["trajectory"]) >= 3
-    assert len(result["forward_path"]) >= 2 and len(result["backward_path"]) >= 2
+    assert result["converged"] is False
+    assert len(result["trajectory"]) >= 3
+    assert len(result["forward_path"]) >= 2
+    assert len(result["backward_path"]) >= 2
     for frame in result["trajectory"]:
-        assert np.all(np.isfinite(frame.positions)) and np.isfinite(frame.info["energy"])
+        assert np.all(np.isfinite(frame.positions))
+        assert np.isfinite(frame.info["energy"])
 
 
 def test_irc_mass_weighting_overshoot_constraints_and_rfo_rejection(
@@ -551,7 +567,8 @@ def test_irc_mass_weighting_overshoot_constraints_and_rfo_rejection(
     assert max(calc.evaluated_energies) > 0.2
     for branch_key in ("forward_path", "backward_path"):
         energies = [0.0, *[float(frame.info["energy"]) for frame in result[branch_key]]]
-        assert np.all(np.diff(energies) <= 1e-6) and energies[-1] == pytest.approx(-0.25, abs=1e-4)
+        assert np.all(np.diff(energies) <= 1e-6)
+        assert energies[-1] == pytest.approx(-0.25, abs=1e-4)
     dists = sorted(
         float(result[k][-1].get_distance(0, 1)) for k in ("forward_path", "backward_path")
     )
@@ -643,3 +660,100 @@ def test_global_minima_forwards_tight_knobs_seed_method_and_embed_config(
         "mlip",
     )
     assert captured["embed_config"] is embed_cfg
+
+
+def test_interpolate_and_preflight_returns_images_and_converged_flag(
+    reactant_product_pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from famex.strategies.helpers import interpolate_and_preflight
+
+    reactant, product = reactant_product_pair
+    explorer = Explorer([reactant, product], backend="mock", symmetry=False)
+
+    images_lin, conv_lin = interpolate_and_preflight(
+        [reactant, product],
+        explorer,
+        npoints=5,
+        method="linear",
+        method_name="test-linear",
+        attach_calculators=False,
+    )
+    assert len(images_lin) == 5
+    assert conv_lin is True
+
+    orig_interpolate = PathManager.interpolate
+
+    def _capped_interpolate(self, npoints=10, method="geodesic", **kw):
+        path = orig_interpolate(self, npoints=npoints, method="linear")
+        self.last_converged = False
+        return path
+
+    monkeypatch.setattr(PathManager, "interpolate", _capped_interpolate)
+    images_unconv, conv_unconv = interpolate_and_preflight(
+        [reactant, product],
+        explorer,
+        npoints=5,
+        method="geodesic",
+        method_name="test-geodesic",
+        attach_calculators=True,
+    )
+    assert len(images_unconv) == 5
+    assert conv_unconv is False
+    assert all(img.calc is not None for img in images_unconv)
+
+
+@pytest.mark.parametrize("interp_converged", [True, False], ids=["converged", "unconverged"])
+@pytest.mark.parametrize(
+    "strategy_name",
+    ["minima:interpolate", "ts:interpolate", "path:neb", "path:cineb", "ts:cineb"],
+)
+def test_interpolation_converged_propagated_across_strategies(
+    reactant_product_pair,
+    monkeypatch: pytest.MonkeyPatch,
+    strategy_name: str,
+    interp_converged: bool,
+) -> None:
+    from famex.strategies.interpolate import MultiStructureTSGuessStrategy
+    from famex.strategies.local import LocalTSStrategy
+    from famex.strategies.neb import MultiStructureTSCINEBStrategy
+
+    reactant, product = reactant_product_pair
+    orig_interpolate = PathManager.interpolate
+
+    def _stub_interpolate(self, npoints=10, method="geodesic", **kw):
+        path = orig_interpolate(self, npoints=npoints, method="linear")
+        self.last_converged = interp_converged
+        return path
+
+    monkeypatch.setattr(PathManager, "interpolate", _stub_interpolate)
+    monkeypatch.setattr(
+        "famex.strategies.helpers.validate_ts_optimization_setup", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        LocalTSStrategy,
+        "run",
+        lambda _self, atoms_list, **_kw: {
+            "optimized_atoms": atoms_list[0].copy(),
+            "converged": True,
+            "steps_taken": 1,
+        },
+    )
+
+    strategy_map = {
+        "minima:interpolate": MultiStructureMinimaInterpolateStrategy,
+        "ts:interpolate": MultiStructureTSGuessStrategy,
+        "path:neb": MultiStructureNEBStrategy,
+        "path:cineb": MultiStructureCINEBStrategy,
+        "ts:cineb": MultiStructureTSCINEBStrategy,
+    }
+    explorer = Explorer([reactant, product], backend="mock", symmetry=False)
+    strategy = strategy_map[strategy_name](explorer)
+    result = strategy.run(
+        [reactant, product],
+        npoints=5,
+        method="geodesic",
+        steps=QUICK_STEPS,
+        fmax=LOOSE_FMAX,
+    )
+    assert result["strategy"] == strategy_name
+    assert result["interpolation_converged"] is interp_converged

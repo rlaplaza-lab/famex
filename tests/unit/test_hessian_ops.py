@@ -133,7 +133,8 @@ def test_translation_rotation_basis_linear_orientations_and_zero_masses():
     zero_m = build_translation_rotation_basis(
         np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]), np.zeros(3)
     )
-    assert zero_m.shape == (9, 6) and np.all(np.isfinite(zero_m))
+    assert zero_m.shape == (9, 6)
+    assert np.all(np.isfinite(zero_m))
 
 
 def test_project_gradient_and_hessian():
@@ -157,25 +158,31 @@ def test_condition_number_and_vibrational_eigenvalues():
     cond, vibrational, n_null = condition_number_and_vibrational_eigenvalues(
         hessian, positions=positions, masses=masses
     )
-    assert n_null == 6 and len(vibrational) == 3 and cond == pytest.approx(1.0, abs=1e-10)
+    assert n_null == 6
+    assert len(vibrational) == 3
+    assert cond == pytest.approx(1.0, abs=1e-10)
 
     # Zero Hessian and rank-1 vibrational Hessian yield inf / huge condition number.
     cond_zero, _vib, n_null_z = condition_number_and_vibrational_eigenvalues(
         np.zeros((9, 9)), positions=positions, masses=masses
     )
-    assert n_null_z == 6 and cond_zero == float("inf")
+    assert n_null_z == 6
+    assert cond_zero == float("inf")
 
     _, vecs = np.linalg.eigh(np.eye(9) - basis @ basis.T)
     cond_sing, _vib2, n_null_s = condition_number_and_vibrational_eigenvalues(
         np.outer(vecs[:, -1], vecs[:, -1]), positions=positions, masses=masses
     )
-    assert n_null_s == 6 and cond_sing > 1e14
+    assert n_null_s == 6
+    assert cond_sing > 1e14
 
     # Single atom (eigenvalues <= n_null).
     cond_one, vib_one, n_null_one = condition_number_and_vibrational_eigenvalues(
         np.zeros((3, 3)), positions=np.array([[0.0, 0.0, 0.0]]), masses=np.array([1.0])
     )
-    assert cond_one == 0.0 and vib_one.size == 0 and n_null_one == 3
+    assert cond_one == 0.0
+    assert vib_one.size == 0
+    assert n_null_one == 3
 
 
 def test_frequencies_from_hessian():
@@ -184,7 +191,8 @@ def test_frequencies_from_hessian():
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
     hessian = np.eye(6) * 10.0
     freqs, modes = frequencies_from_hessian(hessian, atoms, project_tr=True)
-    assert freqs.ndim == 1 and modes.shape == (6, 6)
+    assert freqs.ndim == 1
+    assert modes.shape == (6, 6)
     assert int(np.sum(np.abs(freqs) < 1e-3)) == 5
     m_h = float(atoms.get_masses()[0])
     k_si = 10.0 * SI_ELEMENTARY_CHARGE / (1e-10**2)
@@ -297,7 +305,8 @@ class TestMolecularGeometryProperties:
         assert is_linear_molecule(atoms, [0, 1, 2]) is True
         thetas = rotational_temperatures_from_atoms(atoms, linear=True)
         entropy = calculate_rotational_entropy(thetas, 1, 298.15, linear=True)
-        assert np.isfinite(entropy) and entropy > 0.0
+        assert np.isfinite(entropy)
+        assert entropy > 0.0
 
     def test_empty_indices(self, water_molecule):
         assert determine_degrees_of_freedom(water_molecule, []) == 0
@@ -337,7 +346,8 @@ def test_linear_tr_basis_and_noisy_co2_frequencies() -> None:
     sorted_all = np.sort(all_freqs)
     assert np.all(np.abs(sorted_all[:5]) < 1e-3)
     vib_from_spring = sorted_all[5:]
-    assert len(vib_from_spring) == 4 and np.all(vib_from_spring > 400.0)
+    assert len(vib_from_spring) == 4
+    assert np.all(vib_from_spring > 400.0)
     assert vib_from_spring[0] == pytest.approx(vib_from_spring[1], abs=1e-4)
 
     direct_calc = SimpleNamespace(
@@ -350,7 +360,8 @@ def test_linear_tr_basis_and_noisy_co2_frequencies() -> None:
     fa = FrequencyAnalysis(co2_noisy, direct_calc, verbose=0)
     assert fa.nfree == 5
     fa_freqs = np.sort(fa.get_frequencies())
-    assert len(fa_freqs) == 4 and np.all(fa_freqs > 400.0)
+    assert len(fa_freqs) == 4
+    assert np.all(fa_freqs > 400.0)
     assert fa_freqs[0] == pytest.approx(fa_freqs[1], abs=1e-4)
 
 
@@ -359,7 +370,8 @@ def test_partial_indices_skip_global_tr_projection() -> None:
     water = water_c2v_atoms()
     sub_hessian = 5.0 * np.eye(3, dtype=np.float64)
     freqs, modes = frequencies_from_hessian(sub_hessian, water, indices=[0])
-    assert freqs.shape == (3,) and modes.shape == (3, 3)
+    assert freqs.shape == (3,)
+    assert modes.shape == (3, 3)
     assert np.all(freqs > 200.0)
     np.testing.assert_allclose(freqs, freqs[0], rtol=1e-12, atol=1e-12)
 
@@ -368,3 +380,70 @@ def test_partial_indices_skip_global_tr_projection() -> None:
     for bad in (np.ones(6), np.ones((1, 6)), np.eye(3)):
         with pytest.raises(ValueError, match="Hessian shape|Expected square 2D"):
             frequencies_from_hessian(bad, h2)
+
+
+def test_hessian_ops_all_exports_linearity_helpers() -> None:
+    import famex.utils.hessian_ops as hessian_ops
+
+    assert "linearity_moment_tol" in hessian_ops.__all__
+    assert "RELATIVE_INERTIA_TOL" in hessian_ops.__all__
+    assert callable(hessian_ops.linearity_moment_tol)
+    assert hessian_ops.RELATIVE_INERTIA_TOL > 0.0
+
+
+def test_autograd_hessian_rows_from_forces() -> None:
+    torch = pytest.importorskip("torch")
+    from famex.utils.hessian_ops import autograd_hessian_rows_from_forces
+
+    # General coupled non-diagonal quadratic E = 0.5 x^T A x -> F = -A x -> H = A.
+    rng = np.random.default_rng(123)
+    raw_mat = rng.normal(size=(6, 6))
+    a_np = 0.5 * (raw_mat + raw_mat.T)
+    a_t = torch.tensor(a_np, dtype=torch.float64)
+    pos = torch.tensor(
+        [[0.2, -0.5, 1.1], [-0.8, 0.4, 0.3]], dtype=torch.float64, requires_grad=True
+    )
+    flat = pos.reshape(-1)
+    energy = 0.5 * (flat @ (a_t @ flat))
+    forces = -torch.autograd.grad(energy, pos, create_graph=True)[0]
+
+    rows = autograd_hessian_rows_from_forces(forces, pos)
+    assert len(rows) == 6
+    hess_np = torch.stack(rows).detach().numpy()
+    np.testing.assert_allclose(hess_np, a_np, atol=1e-12)
+
+    # requires_grad=False produces independent non-aliased zero rows.
+    pos_nograd = torch.zeros((2, 3), dtype=torch.float64, requires_grad=False)
+    forces_nograd = torch.ones((2, 3), dtype=torch.float64, requires_grad=False)
+    zero_rows = autograd_hessian_rows_from_forces(forces_nograd, pos_nograd)
+    assert len(zero_rows) == 6
+    for row in zero_rows:
+        np.testing.assert_array_equal(row.numpy(), np.zeros(6))
+    zero_rows[0][0] = 99.0
+    assert float(zero_rows[1][0]) == 0.0
+
+    # Unused coordinates (requires_grad=True on component, grad w.r.t. positions is None).
+    pos_u = torch.tensor(
+        [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float64, requires_grad=True
+    )
+    external = torch.tensor(7.0, dtype=torch.float64, requires_grad=True)
+    forces_u = torch.stack(
+        [
+            -2.0 * pos_u[0, 0] - 0.5 * pos_u[1, 2],
+            3.0 * external,
+            -4.0 * pos_u[0, 2],
+            -1.0 * external,
+            -0.5 * pos_u[0, 0] - 5.0 * pos_u[1, 1],
+            -0.5 * pos_u[0, 0] - 6.0 * pos_u[1, 2],
+        ]
+    ).reshape(2, 3)
+    rows_u = autograd_hessian_rows_from_forces(forces_u, pos_u)
+    assert len(rows_u) == 6
+    np.testing.assert_allclose(rows_u[0].numpy(), [2.0, 0.0, 0.0, 0.0, 0.0, 0.5], atol=1e-12)
+    np.testing.assert_array_equal(rows_u[1].numpy(), np.zeros(6))
+    np.testing.assert_allclose(rows_u[2].numpy(), [0.0, 0.0, 4.0, 0.0, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_array_equal(rows_u[3].numpy(), np.zeros(6))
+    np.testing.assert_allclose(rows_u[4].numpy(), [0.5, 0.0, 0.0, 0.0, 5.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(rows_u[5].numpy(), [0.5, 0.0, 0.0, 0.0, 0.0, 6.0], atol=1e-12)
+    rows_u[1][0] = 123.0
+    assert float(rows_u[3][0]) == 0.0

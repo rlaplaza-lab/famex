@@ -427,6 +427,9 @@ def align_endpoints(
                 p_out = dock_fragments(product, r_out)
         middle_out = [dock_fragments(e, r_out) if is_dockable(e) else e for e in middle_out]
     endpoints = [r_out, *middle_out, p_out]
+    # endpoint_bond_lists is indexed from structures[1:], so prepending product_bonds
+    # gives r_out and p_out overall (0 -> N-1) changes and each middle structure k its
+    # own (0 -> k) bond changes relative to reactant.
     for atoms, (formed_lists, broken_lists) in zip(
         endpoints, [product_bonds, *endpoint_bond_lists], strict=True
     ):

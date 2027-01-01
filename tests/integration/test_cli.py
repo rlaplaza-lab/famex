@@ -91,7 +91,8 @@ class TestCLIMockBackend:
         xyz_path = _write_xyz(tmp_path, water_molecule)
         result = _invoke_minima_mock(xyz_path, "--dry-run")
         assert result.exit_code == 0
-        assert "Dry-run analysis" in result.output and "Target: minima" in result.output
+        assert "Dry-run analysis" in result.output
+        assert "Target: minima" in result.output
 
     def test_minima_with_frequencies(self, tmp_path, water_molecule):
         xyz_path = _write_xyz(tmp_path, water_molecule)
@@ -102,7 +103,8 @@ class TestCLIMockBackend:
         out_path = xyz_path.with_suffix(".minima.json")
         assert out_path.exists()
         freq = json.loads(out_path.read_text(encoding="utf-8"))["frequency_analysis"]
-        assert len(freq["frequencies"]) == 3 and all(np.isfinite(freq["frequencies"]))
+        assert len(freq["frequencies"]) == 3
+        assert all(np.isfinite(freq["frequencies"]))
         assert freq["zero_point_energy"] > 0.0
         assert freq["thermodynamic_properties"]["temperature"] == pytest.approx(300.0)
 
@@ -119,7 +121,8 @@ class TestCLIMockBackend:
         assert "error: 1" not in result.output.lower()
         assert xyz_path.with_suffix(".minima.xyz").exists()
         history_path = tmp_path / "test.minima_trajectory.xyz"
-        assert history_path.exists() and len(read(history_path, index=":")) > 1
+        assert history_path.exists()
+        assert len(read(history_path, index=":")) > 1
         assert "step=" in history_path.read_text().splitlines()[1]
 
         # --allow-unconverged opts into exit code 0 when non-converged.
@@ -139,7 +142,8 @@ class TestCLIMockBackend:
 
         result = _invoke(*args)
         assert result.exit_code != 0
-        assert "mock" in result.output.lower() and "not supported" in result.output.lower()
+        assert "mock" in result.output.lower()
+        assert "not supported" in result.output.lower()
 
     @pytest.mark.parametrize(
         ("strategy", "extra_args"),
@@ -209,7 +213,8 @@ class TestCLIMockBackend:
     def test_verbose_help_text(self):
         help_result = _invoke("minima", "--help")
         assert help_result.exit_code == 0
-        assert "default quiet" in help_result.output and "-v=quiet" not in help_result.output
+        assert "default quiet" in help_result.output
+        assert "-v=quiet" not in help_result.output
 
     def test_constraints_and_optimizer_kwargs(self, tmp_path, water_molecule):
         xyz_path = _write_xyz(tmp_path, water_molecule)
@@ -227,7 +232,8 @@ class TestCLIMockBackend:
         assert result_kw.exit_code == 0, result_kw.output
         out_kw = read(str(xyz_path.with_suffix(".minima.xyz")))
         disp = np.linalg.norm(out_kw.get_positions() - water_molecule.get_positions(), axis=1)
-        assert len(out_kw) == len(water_molecule) and float(np.max(disp)) <= 0.005 + 1e-6
+        assert len(out_kw) == len(water_molecule)
+        assert float(np.max(disp)) <= 0.005 + 1e-6
 
     @pytest.mark.parametrize(
         ("strategy", "expected_fragments"),

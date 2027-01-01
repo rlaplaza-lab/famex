@@ -114,6 +114,7 @@ AIMNET_MODEL_ALIASES: dict[str, str] = {
     "aimnet2_2025": "aimnet2-2025",
     "aimnet2-nse": "aimnet2-nse",
     "aimnet2nse": "aimnet2-nse",
+    "aimnet2_nse": "aimnet2-nse",
     "aimnet2-rxn": "aimnet2-rxn",
     "aimnet2rxn": "aimnet2-rxn",
     "aimnet2_rxn": "aimnet2-rxn",
@@ -361,6 +362,28 @@ def backend_model_supports_charge_spin(
     return True
 
 
+def format_unsupported_charge_spin_warning(
+    backend: str,
+    *,
+    model_name: str | None = None,
+    model_path: str | None = None,
+    charge: int,
+    mult: int,
+) -> tuple[str, str]:
+    """Return ``(model_label, message)`` for backends/models that ignore net charge or spin."""
+    backend_key = normalize_backend_name(backend)
+    model_label = (
+        clean_optional_str(model_name)
+        or clean_optional_str(model_path)
+        or DEFAULT_MODELS.get(backend_key, backend)
+    )
+    msg = (
+        f"{backend} model '{model_label}' does not model net charge or spin multiplicity "
+        f"(got charge={int(charge)}, mult={int(mult)}); evaluating neutral closed-shell potential."
+    )
+    return model_label, msg
+
+
 __all__ = [
     "AIMNET_MODEL_ALIASES",
     "DEFAULT_PYSCF_BASIS",
@@ -374,6 +397,7 @@ __all__ = [
     "canonicalize_aimnet_model_name",
     "canonicalize_model_name",
     "canonicalize_orb_model_name",
+    "format_unsupported_charge_spin_warning",
     "is_pet_checkpoint_spec",
     "normalize_backend_cache_kwargs",
     "normalize_uma_dftd3_functional",

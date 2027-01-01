@@ -13,6 +13,7 @@ from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.data import chemical_symbols
 from ase.io import read
+from ase.symbols import string2symbols
 
 from famex.analysis.physics_constants import isotope_mass_amu
 from famex.backends.constants import DEFAULT_EMBEDDER
@@ -45,6 +46,37 @@ _GAUSSIAN_OPT_RE = re.compile(
     r"\bopt\b(?:\s*=\s*\(([^)]*)\)|\s*\(([^)]*)\)|\s*=\s*([^\s,()]+))?",
     re.IGNORECASE,
 )
+
+
+_HYDROGEN_ISOTOPE_MASS_NUMBERS: dict[str, int] = {"D": 2, "T": 3}
+_REORDER_HANDLED_INFO_KEYS: frozenset[str] = frozenset({"atom_map", *BOND_METADATA_KEYS})
+
+
+def _normalize_hydrogen_isotope_symbols(
+    atoms: str | Sequence[Any],
+) -> tuple[str | Sequence[Any], list[int] | None]:
+    """Normalize ``D``/``T`` symbols in formula strings or symbol sequences to ``H`` + mass numbers."""
+    if isinstance(atoms, str):
+        try:
+            tokens = string2symbols(atoms)
+        except ValueError:
+            return atoms, None
+    elif isinstance(atoms, Sequence) and all(isinstance(sym, str) for sym in atoms):
+        tokens = list(atoms)
+    else:
+        return atoms, None
+    if not any(sym in _HYDROGEN_ISOTOPE_MASS_NUMBERS for sym in tokens):
+        return atoms, None
+    normalized: list[str] = []
+    mass_numbers: list[int] = []
+    for sym in tokens:
+        if (iso := _HYDROGEN_ISOTOPE_MASS_NUMBERS.get(sym)) is not None:
+            normalized.append("H")
+            mass_numbers.append(iso)
+        else:
+            normalized.append(sym)
+            mass_numbers.append(0)
+    return normalized, mass_numbers
 
 
 def serialize_bonds(bonds: Iterable[Sequence[int]]) -> list[list[int]]:
@@ -146,7 +178,10 @@ class Geometry(Atoms):
                 positions = np.array(positions)
             else:
                 raise ValueError("Must provide either 'coords' or 'positions'")
-            super().__init__(symbols=atoms, positions=positions, **kwargs)
+            norm_symbols, isotope_mass_numbers = _normalize_hydrogen_isotope_symbols(atoms)
+            super().__init__(symbols=norm_symbols, positions=positions, **kwargs)
+            if isotope_mass_numbers is not None and "masses" not in kwargs:
+                apply_isotope_masses(self, mass_numbers=isotope_mass_numbers)
         else:
             super().__init__(**kwargs)
         require_non_periodic(self, context="Geometry")
@@ -298,7 +333,13 @@ class Geometry(Atoms):
         return geom
 
     def reorder_atoms(self, order: Sequence[int]) -> Geometry:
-        """Return a copy with atoms reordered; ``order[new] = old``."""
+        """Return a copy with atoms reordered; ``order[new] = old``.
+
+        Per-atom arrays in ``atoms.arrays`` are permuted automatically. In ``atoms.info``,
+        ``atom_map`` and ``BOND_METADATA_KEYS`` are remapped and ``endpoint_map`` is dropped;
+        other ``info`` values are deep-copied verbatim (a warning is emitted if a non-trivial
+        reorder encounters unhandled sequence/ndarray entries of length ``len(self)``).
+        """
         require_non_periodic(self, context="Geometry")
         order_list = [int(i) for i in order]
         n_atoms = len(self)
@@ -342,6 +383,10 @@ class Geometry(Atoms):
 
         atom_map = geom.info.get("atom_map")
         if atom_map is not None:
+            if not isinstance(atom_map, (list, tuple, np.ndarray)) or len(atom_map) != n_atoms:
+                raise ValueError(
+                    f"atom_map must be a sequence of length {n_atoms}, got {atom_map!r}"
+                )
             geom.info["atom_map"] = [atom_map[old] for old in order_list]
         for bond_key_name in BOND_METADATA_KEYS:
             bonds = geom.info.get(bond_key_name)
@@ -351,6 +396,22 @@ class Geometry(Atoms):
                 normalized = normalize_bonds(bonds, n_atoms=n_atoms)
                 geom.info[bond_key_name] = serialize_bonds(
                     [(inverse[i], inverse[j]) for i, j in normalized]
+                )
+        if n_atoms > 0 and order_list != list(range(n_atoms)):
+            unhandled = [
+                key
+                for key, val in geom.info.items()
+                if key not in _REORDER_HANDLED_INFO_KEYS
+                and isinstance(val, (list, tuple, np.ndarray))
+                and len(val) == n_atoms
+            ]
+            if unhandled:
+                logger.warning(
+                    "Geometry.reorder_atoms copied unhandled length-%d info key(s) %s "
+                    "without reordering; store per-atom data in atoms.arrays to permute "
+                    "automatically.",
+                    n_atoms,
+                    ", ".join(sorted(unhandled)),
                 )
         return geom
 

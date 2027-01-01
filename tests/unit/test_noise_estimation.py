@@ -28,7 +28,8 @@ class TestRichardsonError:
     def test_identical_zero_perturbation_scaling_and_order_extrapolation(self):
         for h in (np.eye(6), np.zeros((6, 6))):
             noise = rms_error(richardson_error(h, h, 2.0, 2))
-            assert isinstance(noise, float) and noise == 0.0
+            assert isinstance(noise, float)
+            assert noise == 0.0
 
         rng = np.random.default_rng(42)
         h_eye = np.eye(6)
@@ -38,7 +39,9 @@ class TestRichardsonError:
         large = rms_error(
             richardson_error(h_eye, h_eye + 1.0 * rng.standard_normal((6, 6)), 2.0, 2)
         )
-        assert 1e-5 < small < 1e-2 and large > 0.1 and small < large
+        assert 1e-5 < small < 1e-2
+        assert large > 0.1
+        assert small < large
 
         h1, h2 = np.eye(2), np.eye(2) * 1.1
         for order, denom in ((2, 3.0), (4, 15.0), (6, 63.0)):
@@ -78,7 +81,8 @@ class TestEstimateForceNoise:
             perturbation_size=1e-5,
             rng=np.random.default_rng(0),
         )
-        assert isinstance(smooth, float) and smooth < 1e-6
+        assert isinstance(smooth, float)
+        assert smooth < 1e-6
 
         # indices restricts both perturbations and noise evaluation.
         water = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
@@ -229,12 +233,15 @@ class TestEstimateOptimalDelta:
         delta, noise = estimate_optimal_delta(
             atoms, calc, delta_range=(0.001, 0.05), target_noise=1e-4, max_iterations=3
         )
-        assert 0.001 <= delta <= 0.025 and noise == 0.0 and mock_compute_hessian.call_count == 2
+        assert 0.001 <= delta <= 0.025
+        assert noise == 0.0
+        assert mock_compute_hessian.call_count == 2
 
         for method in ("central", "5point", "7point"):
             mock_compute_hessian.reset_mock()
             d_m, _ = estimate_optimal_delta(atoms, calc, method=method, max_iterations=1)
-            assert d_m > 0 and mock_compute_hessian.call_count == 2
+            assert d_m > 0
+            assert mock_compute_hessian.call_count == 2
             assert all(call.args[3] == method for call in mock_compute_hessian.call_args_list)
 
         water = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
@@ -242,7 +249,8 @@ class TestEstimateOptimalDelta:
         d_idx, _ = estimate_optimal_delta(
             water, calc, delta_range=(0.001, 0.05), indices=[0, 1], max_iterations=1
         )
-        assert d_idx > 0 and mock_compute_hessian.call_count == 2
+        assert d_idx > 0
+        assert mock_compute_hessian.call_count == 2
         assert all(call.args[4] == [0, 1] for call in mock_compute_hessian.call_args_list)
 
         calls = {"n": 0}
@@ -257,7 +265,8 @@ class TestEstimateOptimalDelta:
         d_rec, n_rec = estimate_optimal_delta(
             atoms, calc, delta_range=(0.001, 0.05), max_iterations=2
         )
-        assert 0.001 <= d_rec <= 0.05 and n_rec == pytest.approx(0.0, abs=1e-15)
+        assert 0.001 <= d_rec <= 0.05
+        assert n_rec == pytest.approx(0.0, abs=1e-15)
 
         mock_compute_hessian.side_effect = RuntimeError("always fails")
         with pytest.raises(RuntimeError, match="All adaptive delta iterations failed"):
@@ -326,7 +335,8 @@ class TestEstimateOptimalDelta:
                 target_noise=10.0,
                 max_iterations=2,
             )
-            assert isinstance(res, AdaptiveDeltaResult) and len(res) == 5
+            assert isinstance(res, AdaptiveDeltaResult)
+            assert len(res) == 5
             assert AdaptiveDeltaResult._fields == (
                 "delta",
                 "half_delta",

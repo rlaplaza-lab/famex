@@ -387,7 +387,8 @@ def test_pyscf_h2o_absolute_frequencies_against_nist() -> None:
     fa.calculate_hessian(method="direct")
     fa.diagonalize_hessian()
     freqs = np.sort(fa.get_frequencies())
-    assert len(freqs) == 3 and np.all(freqs > 1000.0)
+    assert len(freqs) == 3
+    assert np.all(freqs > 1000.0)
 
     nist_fundamentals_cm1 = np.array([1594.7, 3657.1, 3755.9])
     # B3LYP/def2-SVP harmonic scale factor (~0.961) accounts for anharmonicity + basis set.

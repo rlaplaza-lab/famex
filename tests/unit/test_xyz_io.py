@@ -148,12 +148,15 @@ class TestReadXYZWithMetadata:
         temp_file.write_text(xyz_content, encoding="utf-8")
 
         geom = read_xyz_with_metadata(temp_file, frame="first")
-        assert isinstance(geom, Geometry) and geom.charge == 0
+        assert isinstance(geom, Geometry)
+        assert geom.charge == 0
         assert read_xyz_with_metadata(temp_file, frame="last").charge == 2
         assert read_xyz_with_metadata(temp_file).charge == 2
 
         geoms = read_xyz_with_metadata(temp_file, frame="all")
-        assert isinstance(geoms, list) and len(geoms) == 3 and geoms[1].charge == 1
+        assert isinstance(geoms, list)
+        assert len(geoms) == 3
+        assert geoms[1].charge == 1
         assert read_xyz_with_metadata(temp_file, frame=1).charge == 1
 
     def test_read_errors_and_invalid_frames(self, tmp_path: Path):
@@ -210,7 +213,8 @@ class TestWriteXYZWithMetadata:
         write_xyz_with_metadata(obj, temp_file, **kwargs)
 
         lines = temp_file.read_text(encoding="utf-8").strip().split("\n")
-        assert lines[0] == "2" and expected_comment in lines[1]
+        assert lines[0] == "2"
+        assert expected_comment in lines[1]
         if obj_type == "atoms":
             assert "H" in lines[2]
 
@@ -222,8 +226,10 @@ class TestWriteXYZWithMetadata:
         traj = tmp_path / "traj.xyz"
         write_xyz_with_metadata([a, b], traj)
         lines = traj.read_text(encoding="utf-8").strip().split("\n")
-        assert lines[0] == "2" and "charge=0 spin=1" in lines[1]
-        assert lines[4] == "2" and "charge=1 spin=2" in lines[5]
+        assert lines[0] == "2"
+        assert "charge=0 spin=1" in lines[1]
+        assert lines[4] == "2"
+        assert "charge=1 spin=2" in lines[5]
 
         out = tmp_path / "multi_energy.xyz"
         with pytest.raises(ValueError, match="per-frame energy sequence"):
@@ -234,7 +240,8 @@ class TestWriteXYZWithMetadata:
         for energies in ([-1.0, -2.0], np.array([-1.5, -2.5])):
             write_xyz_with_metadata([a, b], out, energy=energies)
             frames = read_xyz_with_metadata(out, frame="all")
-            assert isinstance(frames, list) and len(frames) == 2
+            assert isinstance(frames, list)
+            assert len(frames) == 2
             assert [f.energy for f in frames] == pytest.approx(list(energies))
 
 
@@ -245,14 +252,16 @@ class TestXYZRoundTrip:
         rt = tmp_path / "rt.xyz"
         write_xyz_with_metadata(atoms, rt, energy=-123.45)
         geom = read_xyz_with_metadata(rt)
-        assert isinstance(geom, Geometry) and (geom.charge, geom.mult, len(geom)) == (1, 2, 2)
+        assert isinstance(geom, Geometry)
+        assert (geom.charge, geom.mult, len(geom)) == (1, 2, 2)
         assert geom.energy == pytest.approx(-123.45)
 
         geom1 = Geometry(["H", "H"], positions=[[0, 0, 0], [0, 0, 0.74]], charge=0, mult=1)
         rt_geom = tmp_path / "rt_geom.xyz"
         write_xyz_with_metadata(geom1, rt_geom)
         geom2 = read_xyz_with_metadata(rt_geom)
-        assert isinstance(geom2, Geometry) and (geom2.charge, geom2.mult, len(geom2)) == (0, 1, 2)
+        assert isinstance(geom2, Geometry)
+        assert (geom2.charge, geom2.mult, len(geom2)) == (0, 1, 2)
         np.testing.assert_array_almost_equal(geom1.get_positions(), geom2.get_positions())
 
         stale = Geometry(["H", "H"], positions=[[0, 0, 0], [0, 0, 0.74]], charge=2, mult=3)
@@ -260,11 +269,11 @@ class TestXYZRoundTrip:
         synced = tmp_path / "synced.xyz"
         write_xyz_with_metadata(stale, synced, energy=-1.25)
         loaded = read_xyz_with_metadata(synced)
-        assert isinstance(loaded, Geometry) and (loaded.charge, loaded.mult) == (2, 3)
+        assert isinstance(loaded, Geometry)
+        assert (loaded.charge, loaded.mult) == (2, 3)
         assert (loaded.info["charge"], loaded.info["spin"]) == (2, 3)
-        assert loaded.energy == pytest.approx(-1.25) and loaded.info["energy"] == pytest.approx(
-            -1.25
-        )
+        assert loaded.energy == pytest.approx(-1.25)
+        assert loaded.info["energy"] == pytest.approx(-1.25)
 
         ase_file = tmp_path / "ase.xyz"
         ase_write(str(ase_file), h2_atoms(axis="z"))
@@ -310,7 +319,8 @@ class TestXYZRoundTrip:
             out_f = tmp_path / name
             write_xyz_with_metadata(obj, out_f)
             reloaded = read_xyz_with_metadata(out_f)
-            assert isinstance(reloaded, Geometry) and reloaded._forces is not None
+            assert isinstance(reloaded, Geometry)
+            assert reloaded._forces is not None
             np.testing.assert_allclose(reloaded._forces, fresh, atol=1e-8)
 
 
@@ -348,7 +358,8 @@ def test_xyz_io_contract_np_int64_freetext_strict_and_unknown_type(tmp_path: Pat
     loaded = read_xyz_with_metadata(str(out), index=np.int64(0))
     assert isinstance(loaded, Atoms)
     assert "my free text note" in str(loaded.info.get("comment", ""))
-    assert loaded.info["charge"] == 1 and loaded.info["spin"] == 2
+    assert loaded.info["charge"] == 1
+    assert loaded.info["spin"] == 2
 
     bad_xyz = tmp_path / "bad_meta.xyz"
     bad_xyz.write_text("1\ncharge=notanint spin=1\nH 0.0 0.0 0.0\n", encoding="utf-8")
@@ -375,11 +386,13 @@ def test_xyz_io_no_internal_stamp_leak(tmp_path: Path) -> None:
     out = tmp_path / "clean.xyz"
     write_xyz_with_metadata(geom, str(out))
     text = out.read_text(encoding="utf-8")
-    assert DEFAULT_STAMPED_CHARGE_KEY not in text and DEFAULT_STAMPED_SPIN_KEY not in text
+    assert DEFAULT_STAMPED_CHARGE_KEY not in text
+    assert DEFAULT_STAMPED_SPIN_KEY not in text
     assert "charge=1 spin=2" in text
     loaded = read_xyz_with_metadata(str(out))
     assert isinstance(loaded, Atoms)
-    assert loaded.info["charge"] == 1 and loaded.info["spin"] == 2
+    assert loaded.info["charge"] == 1
+    assert loaded.info["spin"] == 2
 
 
 def test_xyz_quoted_attrs_append_and_strips_cell(tmp_path: Path) -> None:
@@ -389,7 +402,8 @@ def test_xyz_quoted_attrs_append_and_strips_cell(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     geom = read_xyz_with_metadata(extxyz)
-    assert isinstance(geom, Geometry) and (geom.charge, geom.mult) == (0, 1)
+    assert isinstance(geom, Geometry)
+    assert (geom.charge, geom.mult) == (0, 1)
 
     traj = tmp_path / "appended.xyz"
     a1 = Atoms("H", positions=[[0, 0, 0]], cell=[10, 10, 10], pbc=False)
@@ -397,7 +411,8 @@ def test_xyz_quoted_attrs_append_and_strips_cell(tmp_path: Path) -> None:
     write_xyz_with_metadata(Atoms("H", positions=[[1, 0, 0]]), traj, append=True)
     assert "Lattice=" not in traj.read_text(encoding="utf-8")
     frames = read_xyz_with_metadata(traj, index=":")
-    assert isinstance(frames, list) and len(frames) == 2
+    assert isinstance(frames, list)
+    assert len(frames) == 2
 
     # Regression: quoted key=value tokens must not leak into parse_xyz_comment or mutate on charge sync.
     assert parse_xyz_comment('note="charge=99" spin=1') == {"spin": 1}
@@ -413,23 +428,105 @@ def test_xyz_quoted_attrs_append_and_strips_cell(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     sliced = read_xyz_with_metadata(multi, index="-4:5:2")
-    assert isinstance(sliced, list) and len(sliced) == 2
-    assert sliced[0].energy == pytest.approx(-2.5) and sliced[1].energy == pytest.approx(-4.5)
+    assert isinstance(sliced, list)
+    assert len(sliced) == 2
+    assert sliced[0].energy == pytest.approx(-2.5)
+    assert sliced[1].energy == pytest.approx(-4.5)
 
-    # Tier 1 #1 regression: blank-line-separated frames must raise rather than silently mix geometry & metadata.
+    # Trailing blank lines at EOF are harmless and must succeed.
+    trailing_blanks = tmp_path / "trailing.xyz"
+    trailing_blanks.write_text("2\nenergy=-1.5\nH 0 0 0\nH 0 0 0.74\n\n\n", encoding="utf-8")
+    g_trailing = read_xyz_with_metadata(trailing_blanks, frame="last")
+    assert isinstance(g_trailing, Geometry)
+    assert g_trailing.energy == pytest.approx(-1.5)
+
+
+@pytest.mark.parametrize(
+    "selector_kwargs",
+    [
+        {"frame": "first"},
+        {"frame": "last"},
+        {"frame": "all"},
+        {"frame": 0},
+        {"index": -1},
+        {"index": "0:1"},
+        {"index": ":"},
+    ],
+    ids=[
+        "frame_first",
+        "frame_last",
+        "frame_all",
+        "frame_0",
+        "index_neg1",
+        "index_0_1",
+        "index_colon",
+    ],
+)
+def test_read_xyz_rejects_blank_line_separated_frames_across_selectors(
+    tmp_path: Path, selector_kwargs: dict[str, object]
+) -> None:
     blank_sep = tmp_path / "blank_sep.xyz"
     blank_sep.write_text(
         "2\nenergy=-1.0\nH 0 0 0\nH 0 0 0.74\n\n2\nenergy=-2.0\nH 0 0 0\nH 0 0 0.90\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="Blank line separates XYZ frames"):
-        read_xyz_with_metadata(blank_sep, frame="last")
+        read_xyz_with_metadata(blank_sep, **selector_kwargs)  # type: ignore[arg-type]
 
-    # Trailing blank lines at EOF are harmless and must succeed.
-    trailing_blanks = tmp_path / "trailing.xyz"
-    trailing_blanks.write_text("2\nenergy=-1.5\nH 0 0 0\nH 0 0 0.74\n\n\n", encoding="utf-8")
-    g_trailing = read_xyz_with_metadata(trailing_blanks, frame="last")
-    assert isinstance(g_trailing, Geometry) and g_trailing.energy == pytest.approx(-1.5)
+
+def test_xyz_comment_roundtrip_strips_metadata_prefix_and_omits_synthetic_comment(
+    tmp_path: Path,
+) -> None:
+    atoms = h2_atoms(axis="z")
+    atoms.info.update({"charge": 1, "spin": 2, "comment": "scan point"})
+
+    # ExtXYZ round-trip preserves exact free-text comment without leaking metadata prefix.
+    ext_path = tmp_path / "scan_ext.xyz"
+    write_xyz_with_metadata(atoms, ext_path, energy=-4.25)
+    geom_ext = read_xyz_with_metadata(ext_path)
+    assert isinstance(geom_ext, Geometry)
+    assert geom_ext.info.get("comment") == "scan point"
+    assert geom_ext.charge == 1
+    assert geom_ext.mult == 2
+    assert geom_ext.energy == pytest.approx(-4.25)
+
+    # Plain XYZ round-trip preserves exact free-text comment without leaking metadata prefix.
+    plain_comment = format_xyz_comment(atoms, energy=-4.25)
+    plain_path = tmp_path / "scan_plain.xyz"
+    plain_path.write_text(
+        f"2\n{plain_comment}\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+        encoding="utf-8",
+    )
+    geom_plain = read_xyz_with_metadata(plain_path)
+    assert isinstance(geom_plain, Geometry)
+    assert geom_plain.info.get("comment") == "scan point"
+    assert geom_plain.charge == 1
+    assert geom_plain.mult == 2
+    assert geom_plain.energy == pytest.approx(-4.25)
+
+    # Writing a structure with no free-text comment does not inject a synthetic info["comment"].
+    no_comment_meta = h2_atoms(axis="z")
+    no_comment_meta.info.update({"charge": 1, "spin": 2})
+    ext_no_comment = tmp_path / "no_comment_ext.xyz"
+    write_xyz_with_metadata(no_comment_meta, ext_no_comment, energy=-4.25)
+    geom_no_comment_ext = read_xyz_with_metadata(ext_no_comment)
+    assert isinstance(geom_no_comment_ext, Geometry)
+    assert "comment" not in geom_no_comment_ext.info
+
+    plain_no_comment = tmp_path / "no_comment_plain.xyz"
+    plain_no_comment.write_text(
+        f"2\n{format_xyz_comment(no_comment_meta, energy=-4.25)}\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n",
+        encoding="utf-8",
+    )
+    geom_no_comment_plain = read_xyz_with_metadata(plain_no_comment)
+    assert isinstance(geom_no_comment_plain, Geometry)
+    assert "comment" not in geom_no_comment_plain.info
+
+    bare_path = tmp_path / "bare.xyz"
+    write_xyz_with_metadata(h2_atoms(axis="z"), bare_path)
+    geom_bare = read_xyz_with_metadata(bare_path)
+    assert isinstance(geom_bare, Geometry)
+    assert "comment" not in geom_bare.info
 
 
 @pytest.mark.parametrize(

@@ -230,21 +230,14 @@ class HessianOptimizerBase(Optimizer):
         self.hessian_update_freq = normalized_freq
         self.hessian_method = hessian_method
         self.trust_radius = resolved_trust
+        self._initial_trust_radius = resolved_trust
         self.max_trust_radius = resolved_max_trust
         self.min_trust_radius = float(min_trust_radius)
         self.use_bfgs_update = False if resolved_ts else use_bfgs_update
         self.adaptive_hessian = False if resolved_ts else adaptive_hessian
         self.force_threshold_ratio = force_threshold_ratio
 
-        self.freq_analysis = FrequencyAnalysis(
-            atoms=atoms,
-            calculator=atoms.calc,
-            delta=hessian_delta,
-            indices=list(range(len(atoms))),
-            verbose=verbose,
-            include_soft_constraints=False,
-            validate_conditioning=False,
-        )
+        self.freq_analysis = self._build_freq_analysis()
 
         self.hessian: np.ndarray | None = validated_initial_hessian
         self._raw_hessian: np.ndarray | None = (
@@ -261,6 +254,10 @@ class HessianOptimizerBase(Optimizer):
         self._cached_cart_grad: np.ndarray | None = None
         self._last_callback_x: np.ndarray | None = None
         self._last_run_x: np.ndarray | None = None
+        self._last_run_calc: Any = self.atoms.calc
+        self._last_run_numbers: np.ndarray = np.asarray(
+            self.atoms.get_atomic_numbers(), dtype=int
+        ).copy()
         self._previous_fmax: float | None = None
         self._prev_step_fmax: float | None = None
         self._pending_trial_hessian: _SciPyHessianState | None = None
@@ -823,9 +820,23 @@ class HessianOptimizerBase(Optimizer):
         logger.warning("Final max force: %.6f eV/Å", max_atomic_force(cast(np.ndarray, forces)))
         return False
 
+    def _build_freq_analysis(self) -> FrequencyAnalysis:
+        return FrequencyAnalysis(
+            atoms=self.atoms,
+            calculator=self.atoms.calc,
+            delta=self.hessian_delta,
+            indices=list(range(len(self.atoms))),
+            verbose=self.verbose,
+            include_soft_constraints=False,
+            validate_conditioning=False,
+        )
+
     def _reset_geometry_state(self) -> None:
         self.hessian = None
         self._raw_hessian = None
+        self.hessian_calls = 0
+        self.bfgs_updates = 0
+        self.trust_radius = self._initial_trust_radius
         self._last_full_hessian_step = -1
         self._last_positions = None
         self._last_gradient = None
@@ -838,6 +849,11 @@ class HessianOptimizerBase(Optimizer):
     def run(self, fmax: float = DEFAULT_FMAX, steps: int = DEFAULT_HESSIAN_OPT_STEPS) -> bool:  # type: ignore[override]
         fmax = require_positive_float("fmax", fmax)
         steps = require_int_at_least("steps", steps, 0)
+        if self.atoms.calc is None:
+            raise ValueError(f"{type(self).__name__} requires a calculator attached to atoms")
+        calc_changed = self.atoms.calc is not self._last_run_calc
+        if calc_changed and self.profiler is not None:
+            wrap_calculator_with_profiler(self.atoms, self.profiler)
         cast(Any, self).fmax = fmax
         self.max_steps = int(steps + self.nsteps)
         self._last_callback_x = None
@@ -848,8 +864,17 @@ class HessianOptimizerBase(Optimizer):
         self._scipy_callbacks = 0
         self._scipy_maxiter = int(steps)
         x0 = cast(np.ndarray, self.atoms.get_positions().ravel())
-        if self._last_run_x is not None and not np.allclose(x0, self._last_run_x):
+        numbers = np.asarray(self.atoms.get_atomic_numbers(), dtype=int)
+        positions_changed = self._last_run_x is not None and (
+            x0.shape != self._last_run_x.shape or not np.allclose(x0, self._last_run_x)
+        )
+        numbers_changed = numbers.shape != self._last_run_numbers.shape or not np.array_equal(
+            numbers, self._last_run_numbers
+        )
+        if calc_changed or positions_changed or numbers_changed:
             self._reset_geometry_state()
+            if calc_changed or numbers_changed:
+                self.freq_analysis = self._build_freq_analysis()
 
         try:
             if self.nsteps == 0:
@@ -947,5 +972,7 @@ class HessianOptimizerBase(Optimizer):
             return False
         finally:
             self._last_run_x = cast(np.ndarray, self.atoms.get_positions().ravel()).copy()
+            self._last_run_calc = self.atoms.calc
+            self._last_run_numbers = np.asarray(self.atoms.get_atomic_numbers(), dtype=int).copy()
             if self._logging_file is not None:
                 self._logging_file.flush()

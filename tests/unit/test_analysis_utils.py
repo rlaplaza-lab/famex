@@ -154,7 +154,8 @@ class TestValidateHessian:
             False,
             False,
         )
-        assert res["shape"] == (9, 9) and res["condition_number"] == pytest.approx(1.0, abs=1e-12)
+        assert res["shape"] == (9, 9)
+        assert res["condition_number"] == pytest.approx(1.0, abs=1e-12)
 
         within_tol = hessian.copy()
         within_tol[0, 1] = 5e-6
@@ -163,7 +164,8 @@ class TestValidateHessian:
         slightly_asym = hessian.copy()
         slightly_asym[0, 1] = 5e-5
         asym_res = validate_hessian(slightly_asym, warn_on_issues=False)
-        assert asym_res["is_symmetric"] is False and asym_res["is_valid"] is False
+        assert asym_res["is_symmetric"] is False
+        assert asym_res["is_valid"] is False
 
         # check_conditioning=False skips eigendecomposition but still catches asymmetry
         no_cond = validate_hessian(slightly_asym, warn_on_issues=False, check_conditioning=False)
@@ -267,7 +269,8 @@ class TestValidateHessian:
             mock_logger.warning.assert_not_called()
         assert res_proj["condition_number"] == pytest.approx(1.0, abs=1e-10)
         assert bool(res_proj["is_valid"]) is True
-        assert res_atom["condition_number"] == 0.0 and bool(res_atom["is_valid"]) is True
+        assert res_atom["condition_number"] == 0.0
+        assert bool(res_atom["is_valid"]) is True
 
 
 def test_embed_sub_hessian_and_compute_soft_constraint_hessian() -> None:
@@ -287,15 +290,18 @@ def test_embed_sub_hessian_and_compute_soft_constraint_hessian() -> None:
         ]
     )
     h_full = compute_soft_constraint_hessian(water)
-    assert h_full is not None and h_full.shape == (9, 9)
+    assert h_full is not None
+    assert h_full.shape == (9, 9)
     np.testing.assert_allclose(h_full, h_full.T, atol=1e-10)
     assert h_full[0, 0] > 6.0
 
     h_partial = compute_soft_constraint_hessian(water, indices=[0, 1])
-    assert h_partial is not None and h_partial.shape == (6, 6)
+    assert h_partial is not None
+    assert h_partial.shape == (6, 6)
     np.testing.assert_allclose(h_partial, h_full[:6, :6], atol=1e-10)
     h_empty = compute_soft_constraint_hessian(water, indices=[])
-    assert h_empty is not None and h_empty.shape == (0, 0)
+    assert h_empty is not None
+    assert h_empty.shape == (0, 0)
 
 
 def test_analysis_utils_public_helpers_and_exports() -> None:
@@ -341,7 +347,8 @@ def test_analysis_utils_public_helpers_and_exports() -> None:
         {"forces": np.ones((len(a), 3))} for a in imgs
     ]
     forces = BatchedMLIPEvaluator(batch_calc, chunk_size=1).evaluate_forces([free, water])
-    assert len(forces) == 2 and batch_calc.calculate_batch.call_count == 2
+    assert len(forces) == 2
+    assert batch_calc.calculate_batch.call_count == 2
     np.testing.assert_allclose(forces[0], np.ones((3, 3)))
     np.testing.assert_allclose(
         forces[1], np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]])

@@ -123,7 +123,9 @@ class TestAIMNet2PackageSmoke:
         for atoms, entry in zip((atoms_a, atoms_b), batch_out, strict=True):
             atoms.calc = aimnet2_2025_pot
             energy, forces = float(atoms.get_potential_energy()), atoms.get_forces()
-            assert math.isfinite(energy) and forces.shape == (3, 3) and np.all(np.isfinite(forces))
+            assert math.isfinite(energy)
+            assert forces.shape == (3, 3)
+            assert np.all(np.isfinite(forces))
             assert entry["energy"] == pytest.approx(energy, abs=1e-4)
             np.testing.assert_allclose(entry["forces"], forces, atol=1e-4, rtol=1e-4)
 

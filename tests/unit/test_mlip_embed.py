@@ -283,7 +283,8 @@ class TestMLIPDGFreeEmbedding:
         fire_res = run_batched_fire(
             [np.array([[0.5, 0.0, 0.0]])], _transient_nan_eval, fmax=1e-2, max_steps=60
         )
-        assert bool(fire_res.valid[0]) is True and bool(fire_res.converged[0]) is True
+        assert bool(fire_res.valid[0]) is True
+        assert bool(fire_res.converged[0]) is True
 
     def test_monoatomic_failure_nonfinite_topology_and_fire_regressions(self) -> None:
         cfg = MLIPEmbedConfig(
@@ -332,7 +333,8 @@ class TestMLIPDGFreeEmbedding:
             polish_steps=6,
         )
         geoms = embed_with_mlip("CCO", calculator=calc, n_conf=1, seed=0, config=cfg)
-        assert len(geoms) == 1 and np.all(np.isfinite(geoms[0].get_positions()))
+        assert len(geoms) == 1
+        assert np.all(np.isfinite(geoms[0].get_positions()))
 
         # DG embedding failure propagates directly without silent spectral fallback.
         monkeypatch.setattr(
@@ -344,7 +346,8 @@ class TestMLIPDGFreeEmbedding:
 
         g_co = parse_smiles("CO")
         ideal = resolve_ideal_bonds(g_co, assign_parameters(g_co))
-        assert (0, 1) in ideal and 1.1 < ideal[(0, 1)] < 1.8
+        assert (0, 1) in ideal
+        assert 1.1 < ideal[(0, 1)] < 1.8
 
         h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
         model = GraphRestraintModel([1, 1], [(0, 1)])
@@ -352,4 +355,6 @@ class TestMLIPDGFreeEmbedding:
             h2, BatchedMLIPEvaluator(calc), model, w_topo=1.0, w_stereo=0.0
         )
         e, f, ok = eval_fn(np.array([0]), h2.get_positions().reshape(1, -1))
-        assert e.shape == (1,) and f.shape == (1, 6) and bool(ok[0]) is True
+        assert e.shape == (1,)
+        assert f.shape == (1, 6)
+        assert bool(ok[0]) is True

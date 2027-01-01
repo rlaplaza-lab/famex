@@ -169,9 +169,105 @@ def _chiral_neighbors(value: Any) -> tuple[int, int, int, int] | None:
 
 
 _BRACKET_ATOM_RE = re.compile(r"\[[^\]]+\]")
+_BRACKET_CHIRAL_RE = re.compile(r"^\[(?:\d+)?(?:[A-Z][a-z]?|[a-z]{1,2})(@@?)(?:H(\d*))?")
+_BRACKET_EXPLICIT_H_RE = re.compile(r"^\[(?:\d+)?H(?![a-z])")
 _UNSUPPORTED_STEREO_RE = re.compile(r"@(?:AL|SP|TB|OH)\d*|@TH(?![12](?!\d))\d*")
 _TH1_RE = re.compile(r"@TH1(?!\d)")
 _TH2_RE = re.compile(r"@TH2(?!\d)")
+_ORGANIC_TWO_CHAR = frozenset({"Cl", "Br"})
+_ORGANIC_ONE_CHAR = frozenset("BCNOPSFIbcnops")
+_BOND_CHARS = frozenset("-=#$:/\\")
+
+
+def _scan_opensmiles_chiral_order(
+    smiles: str,
+) -> tuple[dict[int, tuple[str, list[int]]], set[int]]:
+    """Walk OpenSMILES text and return exact tetrahedral neighbor order per chiral atom.
+
+    Returns ``(chiral_specs, explicit_h_nodes)`` where ``chiral_specs[raw_idx]`` is
+    ``(tag, neighbor_slots)`` in OpenSMILES §3.9 order (preceding bonded atom, bracket H
+    placeholder ``raw_idx``, ring-closure partners in exact textual digit order, then
+    branch and chain children) and ``explicit_h_nodes`` records raw indices of explicit
+    ``[H]`` bracket atoms.
+    """
+    n = len(smiles)
+    pos = 0
+    next_atom = 0
+    current: int | None = None
+    branch_stack: list[int | None] = []
+    open_rings: dict[int, tuple[int, int]] = {}
+    slots: list[list[int]] = []
+    chiral_tags: dict[int, str] = {}
+    explicit_h_nodes: set[int] = set()
+
+    def _add_atom() -> int:
+        nonlocal next_atom, current
+        atom_idx = next_atom
+        next_atom += 1
+        atom_slots: list[int] = []
+        if current is not None:
+            atom_slots.append(current)
+            slots[current].append(atom_idx)
+        slots.append(atom_slots)
+        current = atom_idx
+        return atom_idx
+
+    def _handle_ring(ring_id: int) -> None:
+        if current is None:
+            return
+        if ring_id in open_rings:
+            opener, slot_idx = open_rings.pop(ring_id)
+            slots[opener][slot_idx] = current
+            slots[current].append(opener)
+        else:
+            open_rings[ring_id] = (current, len(slots[current]))
+            slots[current].append(-1)
+
+    while pos < n:
+        ch = smiles[pos]
+        if ch == "(":
+            branch_stack.append(current)
+            pos += 1
+        elif ch == ")":
+            current = branch_stack.pop() if branch_stack else None
+            pos += 1
+        elif ch == ".":
+            current = None
+            pos += 1
+        elif ch in _BOND_CHARS:
+            pos += 1
+        elif ch == "%" and pos + 2 < n and smiles[pos + 1 : pos + 3].isdigit():
+            _handle_ring(int(smiles[pos + 1 : pos + 3]))
+            pos += 3
+        elif ch.isdigit():
+            _handle_ring(int(ch))
+            pos += 1
+        elif ch == "[":
+            end = smiles.find("]", pos + 1)
+            if end < 0:
+                break
+            token = smiles[pos : end + 1]
+            pos = end + 1
+            atom_idx = _add_atom()
+            if _BRACKET_EXPLICIT_H_RE.match(token):
+                explicit_h_nodes.add(atom_idx)
+            if (match := _BRACKET_CHIRAL_RE.match(token)) is not None:
+                tag, h_digits = match.group(1), match.group(2)
+                has_bracket_h = token[match.end(1) : match.end(1) + 1] == "H"
+                h_count = (1 if not h_digits else int(h_digits)) if has_bracket_h else 0
+                if h_count > 0:
+                    slots[atom_idx].extend([atom_idx] * h_count)
+                chiral_tags[atom_idx] = tag
+        elif smiles[pos : pos + 2] in _ORGANIC_TWO_CHAR:
+            _add_atom()
+            pos += 2
+        elif ch in _ORGANIC_ONE_CHAR or ch == "*":
+            _add_atom()
+            pos += 1
+        else:
+            pos += 1
+
+    return ({idx: (tag, slots[idx]) for idx, tag in chiral_tags.items()}, explicit_h_nodes)
 
 
 def _normalize_extended_stereo_tags(smiles: str) -> str:
@@ -191,6 +287,50 @@ def _normalize_extended_stereo_tags(smiles: str) -> str:
     return _BRACKET_ATOM_RE.sub(_rewrite_bracket, smiles)
 
 
+def _resolve_opensmiles_chiral_neighbors(
+    old: int,
+    tag: str,
+    raw_slots: list[int],
+    mol: Any,
+    id_map: dict[int, int],
+    explicit_h_nodes: set[int],
+    *,
+    add_h: bool,
+) -> tuple[int, int, int, int] | None:
+    """Map OpenSMILES raw neighbor slots for chiral atom ``old`` to final ``MolGraph`` indices."""
+    if len(raw_slots) != 4 or any(nb < 0 for nb in raw_slots):
+        return None
+    center = id_map[old]
+    added_h_neighbors: list[int] | None = None
+    mapped_list: list[int] = []
+    for nb in raw_slots:
+        if nb == old:
+            if add_h:
+                if added_h_neighbors is None:
+                    added_h_neighbors = [
+                        int(cand)
+                        for cand in mol[old]
+                        if (ndata := mol.nodes.get(cand)) is not None
+                        and ndata.get("element") == "H"
+                        and "_atom_str" not in ndata
+                    ]
+                if len(added_h_neighbors) != 1 or added_h_neighbors[0] not in id_map:
+                    return None
+                mapped_list.append(id_map[added_h_neighbors[0]])
+            else:
+                mapped_list.append(center)
+        elif nb in id_map:
+            mapped_list.append(id_map[nb])
+        elif not add_h and nb in explicit_h_nodes:
+            # pysmiles folds uncharged explicit [H] into hcount when explicit_hydrogen=False.
+            mapped_list.append(center)
+        else:
+            return None
+    if tag == "@@":
+        mapped_list[2], mapped_list[3] = mapped_list[3], mapped_list[2]
+    return (mapped_list[0], mapped_list[1], mapped_list[2], mapped_list[3])
+
+
 def _parse_chiral_centers(
     mol: Any,
     raw_ids: list[int],
@@ -202,6 +342,7 @@ def _parse_chiral_centers(
     text: str,
 ) -> list[ChiralCenter]:
     chiral: list[ChiralCenter] = []
+    opensmiles_specs, explicit_h_nodes = _scan_opensmiles_chiral_order(text)
     for old in raw_ids:
         raw_chiral = mol.nodes[old].get("rs_isomer")
         if raw_chiral is None or raw_chiral == ():
@@ -213,24 +354,24 @@ def _parse_chiral_centers(
                 f"Unsupported or unparseable chiral stereochemistry {raw_chiral!r} on atom "
                 f"{center} ({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"
             )
-        # Upstream pysmiles unconditionally runs ``neighbours.insert(1, node)`` for
-        # bracket hydrogens, even when the chiral atom has no preceding SMILES neighbor
-        # (OpenSMILES puts that hydrogen at index 0), inverting @ <-> @@.
-        nb1 = mol.nodes.get(neighs[1])
-        is_bracket_h = neighs[1] == old or (
-            add_h and nb1 is not None and nb1.get("element") == "H" and "_atom_str" not in nb1
+        # Upstream pysmiles places ring-closure bonds before the preceding SMILES atom,
+        # orders multiple ring closures by closing order rather than digit order, and
+        # unconditionally inserts bracket H at slot 1 even for leading chiral atoms.
+        # Derive exact OpenSMILES §3.9 neighbor order directly from the SMILES text.
+        spec = opensmiles_specs.get(old)
+        mapped = (
+            _resolve_opensmiles_chiral_neighbors(
+                old, spec[0], spec[1], mol, id_map, explicit_h_nodes, add_h=add_h
+            )
+            if spec is not None
+            else None
         )
-        if is_bracket_h and "_atom_str" in mol.nodes[old] and all(int(nb) > old for nb in mol[old]):
-            neighs = (neighs[1], neighs[0], neighs[2], neighs[3])
-        try:
-            mapped = (id_map[neighs[0]], id_map[neighs[1]], id_map[neighs[2]], id_map[neighs[3]])
-        except KeyError as exc:
-            raise ValueError(
-                f"Unmapped chiral neighbor {exc} on atom {center} ({elements[center]}) in "
-                f"SMILES {text!r}; try embedder='rdkit'"
-            ) from exc
         allow_implicit_h_center = not add_h and implicit_h[center] == 1
-        if len(set(mapped)) != 4 or (center in mapped and not allow_implicit_h_center):
+        if (
+            mapped is None
+            or len(set(mapped)) != 4
+            or (center in mapped and not allow_implicit_h_center)
+        ):
             raise ValueError(
                 f"Unsupported non-tetrahedral chiral specification on atom {center} "
                 f"({elements[center]}) in SMILES {text!r}; try embedder='rdkit'"

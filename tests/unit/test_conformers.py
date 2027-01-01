@@ -192,7 +192,8 @@ class TestGlobalConformerSearch:
             energy_tol=0.0,
             energy_window=10.0,
         )
-        assert len(kept_zero) == 1 and pruned_zero == 1
+        assert len(kept_zero) == 1
+        assert pruned_zero == 1
         kept_pos, pruned_pos, _win_pos = _deduplicate_candidates(
             [(0.0, p0), (0.5, p1)],
             heavy_indices=h_idx,
@@ -201,7 +202,8 @@ class TestGlobalConformerSearch:
             energy_tol=0.05,
             energy_window=10.0,
         )
-        assert len(kept_pos) == 2 and pruned_pos == 0
+        assert len(kept_pos) == 2
+        assert pruned_pos == 0
         kept_wide, pruned_wide, _win_wide = _deduplicate_candidates(
             [(0.0, p0), (0.5, p1)],
             heavy_indices=h_idx,
@@ -210,7 +212,8 @@ class TestGlobalConformerSearch:
             energy_tol=1.0,
             energy_window=10.0,
         )
-        assert len(kept_wide) == 1 and pruned_wide == 1
+        assert len(kept_wide) == 1
+        assert pruned_wide == 1
 
     def test_automorphism_truncation_emits_warning(self, caplog) -> None:
         from famex.embed.conformers import compute_heavy_automorphisms
@@ -321,7 +324,9 @@ class TestGlobalConformerSearch:
         )
         bonds = [(0, 1), (1, 2), (2, 3)]
         orders = _perceive_multiple_bond_orders_3d(but2ene, bonds)
-        assert orders[(1, 2)] == 2.0 and orders[(0, 1)] == 1.0 and orders[(2, 3)] == 1.0
+        assert orders[(1, 2)] == 2.0
+        assert orders[(0, 1)] == 1.0
+        assert orders[(2, 3)] == 1.0
         assert identify_rotatable_bonds(4, ["C"] * 4, bonds, bond_orders=orders) == []
 
         with caplog.at_level("WARNING", logger="famex.embed.conformers"):
@@ -420,7 +425,9 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
         energy_tol=0.0,
         energy_window=1.0,
     )
-    assert len(kept) == 1 and n_dup == 0 and n_win == 1
+    assert len(kept) == 1
+    assert n_dup == 0
+    assert n_win == 1
 
     # Under-delivery warning when fewer than n_conf unique conformers survive (#12)
     with caplog.at_level("WARNING", logger="famex.embed.conformers"):
@@ -440,7 +447,8 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
     assert len(ens.conformers) < 5
     assert "Conformer search returned 1 unique conformer(s)" in caplog.text
     assert "requested up to 5" in caplog.text
-    assert ens.n_failed_optimization == 0 and ens.n_truncated == 0
+    assert ens.n_failed_optimization == 0
+    assert ens.n_truncated == 0
 
     # #42: n_truncated counts candidates dropped by max_tight / n_conf caps (lightweight 3D input).
     chain = Geometry(
@@ -463,7 +471,8 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
             seed=0,
         ),
     )
-    assert len(ens_cap.conformers) == 1 and ens_cap.n_truncated >= 1
+    assert len(ens_cap.conformers) == 1
+    assert ens_cap.n_truncated >= 1
 
     # Multi-fragment SMILES, 3D Geometry, and Atoms with info['mult'] honor explicit spin.
     calc = MockCalculator()
@@ -476,4 +485,6 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
         raw,
     ):
         tpl, _c, _b, _gr = _prepare_base_inputs(inp, calculator=calc, cfg=cfg3)
-        assert tpl.mult == 3 and tpl.info["spin"] == 3 and "mult" not in tpl.info
+        assert tpl.mult == 3
+        assert tpl.info["spin"] == 3
+        assert "mult" not in tpl.info

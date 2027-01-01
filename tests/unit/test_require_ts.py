@@ -102,7 +102,8 @@ class TestRequireTsHelpers:
             check_converged=True,
         )
         explorer.calculate_frequencies.assert_called_once()
-        assert result is not None and result["is_ts"] is True
+        assert result is not None
+        assert result["is_ts"] is True
 
 
 class TestLocalTSRequireTs:
@@ -226,5 +227,6 @@ class TestMultiStructureRequireTs:
                 refine_ts=True,
                 require_ts=True,
             )
-        assert captured_kwargs and all(kw.get("require_ts") is False for kw in captured_kwargs)
+        assert captured_kwargs
+        assert all(kw.get("require_ts") is False for kw in captured_kwargs)
         assert result.get("is_ts") is True

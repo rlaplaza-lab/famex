@@ -46,7 +46,8 @@ class TestConstraintParsing:
         expected_k: float | None,
     ) -> None:
         constraints = parse_constraints(spec, h2o_molecule.copy())
-        assert len(constraints) == 1 and isinstance(constraints[0], expected_cls)
+        assert len(constraints) == 1
+        assert isinstance(constraints[0], expected_cls)
         c = constraints[0]
         actual = list(c.get_indices()) if isinstance(c, FixAtoms) else list(c.indices)
         assert actual == expected_indices
@@ -61,13 +62,15 @@ class TestConstraintParsing:
             "fixinternals_dihedral 0,1,2,3 value=-60.0",
         ):
             constraints = parse_constraints(spec, _h2o2())
-            assert len(constraints) == 1 and isinstance(constraints[0], FixInternals)
+            assert len(constraints) == 1
+            assert isinstance(constraints[0], FixInternals)
 
         combined = parse_constraints(
             "fixinternals_bond 0,1 value=1.0; fixinternals_bond 0,2 value=1.0",
             h2o_molecule.copy(),
         )
-        assert len(combined) == 1 and isinstance(combined[0], FixInternals)
+        assert len(combined) == 1
+        assert isinstance(combined[0], FixInternals)
 
     @pytest.mark.parametrize(
         ("spec", "match"),
@@ -113,7 +116,8 @@ class TestHarmonicConstraintInternals:
             parse_constraints("harmonic_bond 0,1 k=10.0", periodic)
 
         ase_constraints = parse_constraints("harmonic_position 0,2 k=10.0", h2o_molecule.copy())
-        assert len(ase_constraints) == 2 and all(isinstance(ac, Hookean) for ac in ase_constraints)
+        assert len(ase_constraints) == 2
+        assert all(isinstance(ac, Hookean) for ac in ase_constraints)
 
         bond = HarmonicBondASEConstraint([0, 2], r0=1.0, k=5.0)
         bond.index_shuffle(h2o_molecule, [2, 1, 0])
@@ -163,7 +167,8 @@ class TestHarmonicConstraintInternals:
         for geom in (linear, folded):
             f_kick = np.zeros((3, 3))
             bent_target.adjust_forces(geom, f_kick)
-            assert np.all(np.isfinite(f_kick)) and np.linalg.norm(f_kick) > 0.0
+            assert np.all(np.isfinite(f_kick))
+            assert np.linalg.norm(f_kick) > 0.0
             np.testing.assert_allclose(f_kick.sum(axis=0), 0.0, atol=1e-12)
             stepped = geom.copy()
             stepped.positions += 1e-2 * f_kick / np.linalg.norm(f_kick)
@@ -186,7 +191,8 @@ class TestParseConstraintsFunction:
             len(parse_constraints(["fix 0", "harmonic_bond 1,2 k=5.0"], h2o_molecule.copy())) == 2
         )
         res = parse_constraints([FixAtoms(indices=[0, 1])], h2o_molecule.copy())
-        assert len(res) == 1 and isinstance(res[0], FixAtoms)
+        assert len(res) == 1
+        assert isinstance(res[0], FixAtoms)
 
         with pytest.raises(ValueError, match="Unsupported constraint specification"):
             parse_constraints([123, "fix 0"], h2o_molecule.copy())  # type: ignore[list-item]
@@ -203,7 +209,8 @@ class TestParseConstraintsFunction:
         caplog.clear()
         with caplog.at_level("INFO", logger="famex.constraints.constraints"):
             result_quiet = parse_constraints("fix 0", h2o_molecule.copy(), verbose=0)
-        assert len(result_quiet) == 1 and isinstance(result_quiet[0], FixAtoms)
+        assert len(result_quiet) == 1
+        assert isinstance(result_quiet[0], FixAtoms)
         assert "Applied constraints" not in caplog.text
 
     def test_constraint_idempotence_across_multi_structure_strategies(self) -> None:
@@ -255,7 +262,8 @@ class TestParseConstraintsFunction:
         atoms = water_c2v.copy()
         assert len(manager.apply_constraints(atoms)) == 2
         copied = atoms.copy()
-        assert len(manager.apply_constraints(copied)) == 2 and len(copied.constraints) == 2
+        assert len(manager.apply_constraints(copied)) == 2
+        assert len(copied.constraints) == 2
 
         atoms_u = h2_atoms()
         user_c = MagicMock(name="user_c", adjust_positions=MagicMock())
@@ -264,16 +272,16 @@ class TestParseConstraintsFunction:
         mc2 = MagicMock(name="mc2", adjust_positions=MagicMock())
         mgr_u = ConstraintManager(constraints_spec=[mc1])
         applied1 = mgr_u.apply_constraints(atoms_u)
-        assert len(applied1) == 2 and applied1[0] is user_c and applied1[1] is not mc1
+        assert len(applied1) == 2
+        assert applied1[0] is user_c
+        assert applied1[1] is not mc1
         assert mgr_u.apply_constraints(atoms_u) == applied1
         mgr_u.constraints_spec = [mc2]
         applied2 = mgr_u.apply_constraints(atoms_u)
-        assert (
-            len(applied2) == 2
-            and applied2[0] is user_c
-            and applied2[1] is not applied1[1]
-            and applied2[1] is not mc2
-        )
+        assert len(applied2) == 2
+        assert applied2[0] is user_c
+        assert applied2[1] is not applied1[1]
+        assert applied2[1] is not mc2
 
 
 def test_constraint_manager_rollback_none_stripping_and_duplicate_signature() -> None:
@@ -292,7 +300,8 @@ def test_constraint_manager_rollback_none_stripping_and_duplicate_signature() ->
     assert atoms.constraints == prev_constraints
 
     mgr.constraints_spec = None
-    assert mgr.apply_constraints(atoms) == [user_fix] and atoms.constraints == [user_fix]
+    assert mgr.apply_constraints(atoms) == [user_fix]
+    assert atoms.constraints == [user_fix]
 
     mgr2 = ConstraintManager("fix 0")
     mgr2.apply_constraints(atoms)
@@ -302,7 +311,8 @@ def test_constraint_manager_rollback_none_stripping_and_duplicate_signature() ->
 
     ConstraintManager("fix 1").apply_constraints(copied)
     fix_sets = [sorted(int(i) for i in c.get_indices()) for c in copied.constraints]
-    assert [0] in fix_sets and [1] in fix_sets
+    assert [0] in fix_sets
+    assert [1] in fix_sets
 
     shared_fix = FixAtoms(indices=[0])
     atoms_a, atoms_b, atoms_c = h2_atoms(), h2_atoms(), h2_atoms()
@@ -421,7 +431,9 @@ def test_constraint_manager_anchor_idempotency_spec_tokens_and_large_coord_mask(
 
     hookeans = [c for c in copied.constraints if isinstance(c, Hookean)]
     fixed = [c for c in copied.constraints if isinstance(c, FixAtoms)]
-    assert len(hookeans) == 1 and len(fixed) == 1 and list(fixed[0].get_indices()) == [1]
+    assert len(hookeans) == 1
+    assert len(fixed) == 1
+    assert list(fixed[0].get_indices()) == [1]
     np.testing.assert_allclose(hookeans[0].todict()["kwargs"]["a2"], orig_anchor, atol=1e-9)
     forces = np.zeros((3, 3), dtype=np.float64)
     hookeans[0].adjust_forces(copied, forces)
@@ -503,7 +515,8 @@ def test_holonomic_projections_force_constraints_and_harmonic_bond_fd_forces() -
     mgr.apply_constraints(a1)
     a2.set_constraint(FixAtoms(indices=[0]))
     applied = mgr.apply_constraints(a2)
-    assert len(applied) == 2 and {int(i) for c in applied for i in c.get_indices()} == {0, 1}
+    assert len(applied) == 2
+    assert {int(i) for c in applied for i in c.get_indices()} == {0, 1}
 
 
 def test_harmonic_canonical_dedup_conflict_rollback_and_public_exports() -> None:
@@ -558,20 +571,19 @@ def test_harmonic_canonical_dedup_conflict_rollback_and_public_exports() -> None
     assert u_atoms.constraints == [user_fix]
 
     assert CONSTRAINT_TANGENT_NORM_FLOOR > 0.0
-    assert isinstance(MANAGED_CONSTRAINT_ATTR, str) and isinstance(
-        MANAGED_CONSTRAINT_TOKEN_ATTR, str
-    )
+    assert isinstance(MANAGED_CONSTRAINT_ATTR, str)
+    assert isinstance(MANAGED_CONSTRAINT_TOKEN_ATTR, str)
     assert HarmonicBondASEConstraint in SOFT_CONSTRAINT_TYPES
     hb = HarmonicBondASEConstraint([0, 1], r0=1.0, k=5.0)
     hk = Hookean(a1=0, a2=(0.0, 0.0, 0.0), k=5.0, rt=0.0)
     fa = FixAtoms(indices=[0])
     fi = FixInternals(bonds=[[1.0, [0, 1]]])
-    assert is_additive_restraint(hb) is True and is_additive_restraint(fa) is False
-    assert (
-        is_nonlinear_holonomic_constraint(fi) is True
-        and is_nonlinear_holonomic_constraint(fa) is False
-    )
-    assert has_external_lab_tether([hk]) is True and has_external_lab_tether([hb]) is False
+    assert is_additive_restraint(hb) is True
+    assert is_additive_restraint(fa) is False
+    assert is_nonlinear_holonomic_constraint(fi) is True
+    assert is_nonlinear_holonomic_constraint(fa) is False
+    assert has_external_lab_tether([hk]) is True
+    assert has_external_lab_tether([hb]) is False
     assert order_constraints_soft_first([fa, hb]) == [hb, fa]
     setattr(hb, MANAGED_CONSTRAINT_ATTR, True)
     setattr(hb, MANAGED_CONSTRAINT_TOKEN_ATTR, ("tok",))
@@ -644,10 +656,12 @@ def test_repeated_fix_specs_merge_and_multi_freeze_fast_path() -> None:
 
     atoms = Atoms("H3", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
     parsed = parse_constraints("fix 0; fix 0; fix 2", atoms)
-    assert len(parsed) == 1 and isinstance(parsed[0], FixAtoms)
+    assert len(parsed) == 1
+    assert isinstance(parsed[0], FixAtoms)
     assert parsed[0].get_indices().tolist() == [0, 2]
     parsed_again = parse_constraints("fix 0", atoms)
-    assert len(parsed_again) == 1 and parsed_again[0].get_indices().tolist() == [0, 2]
+    assert len(parsed_again) == 1
+    assert parsed_again[0].get_indices().tolist() == [0, 2]
 
     atoms.set_constraint([FixAtoms(indices=[0]), FixCartesian(1, mask=[True, False, True])])
     f = np.ones((3, 3), dtype=float)
@@ -655,3 +669,205 @@ def test_repeated_fix_specs_merge_and_multi_freeze_fast_path() -> None:
     np.testing.assert_allclose(f[0], [0.0, 0.0, 0.0])
     np.testing.assert_allclose(f[1], [0.0, 1.0, 0.0])
     np.testing.assert_allclose(f[2], [1.0, 1.0, 1.0])
+
+
+def test_constraint_manager_preserves_user_fix_atoms_across_lifecycle() -> None:
+    """User-owned FixAtoms([0]) survives fresh apply, spec change, None, and clear-then-readd."""
+    from famex.constraints import MANAGED_CONSTRAINT_ATTR
+
+    mgr = ConstraintManager("fix 0")
+    other = Atoms("H3", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    mgr.apply_constraints(other)
+
+    # Fresh Atoms with user-owned FixAtoms([0]) after applying to another structure.
+    fresh = Atoms("H3", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    user_fix = FixAtoms(indices=[0])
+    fresh.set_constraint([user_fix])
+    mgr.apply_constraints(fresh)
+    assert user_fix in fresh.constraints
+    assert getattr(user_fix, MANAGED_CONSTRAINT_ATTR, False) is False
+
+    # Spec replacement must keep user-owned FixAtoms([0]) untouched.
+    mgr.constraints_spec = "fix 1"
+    mgr.apply_constraints(fresh)
+    assert user_fix in fresh.constraints
+    assert getattr(user_fix, MANAGED_CONSTRAINT_ATTR, False) is False
+    assert len(fresh.constraints) == 2
+    assert {int(i) for c in fresh.constraints for i in c.get_indices()} == {0, 1}
+
+    mgr.set_spec_for_atoms("fix 2", [fresh])
+    assert user_fix in fresh.constraints
+    assert getattr(user_fix, MANAGED_CONSTRAINT_ATTR, False) is False
+    assert {int(i) for c in fresh.constraints for i in c.get_indices()} == {0, 2}
+
+    # constraints_spec=None strips managed constraints without touching user-owned FixAtoms([0]).
+    fresh_unmanaged = Atoms("H3", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    user_fix_unmanaged = FixAtoms(indices=[0])
+    fresh_unmanaged.set_constraint([user_fix_unmanaged])
+    assert ConstraintManager(None).apply_constraints(fresh_unmanaged) == [user_fix_unmanaged]
+    assert fresh_unmanaged.constraints == [user_fix_unmanaged]
+
+    mgr.constraints_spec = None
+    assert mgr.apply_constraints(fresh) == [user_fix]
+    assert fresh.constraints == [user_fix]
+
+    # Clear-then-readd preserves user-owned FixAtoms([0]) across reapplication and second clear.
+    mgr.constraints_spec = "fix 0"
+    mgr.apply_constraints(fresh)
+    assert user_fix in fresh.constraints
+    assert getattr(user_fix, MANAGED_CONSTRAINT_ATTR, False) is False
+    assert len(fresh.constraints) == 2
+
+    mgr.constraints_spec = None
+    assert mgr.apply_constraints(fresh) == [user_fix]
+    assert fresh.constraints == [user_fix]
+
+
+def test_apply_holonomic_force_constraints_coupled_solvers_and_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify exact <1e-12 coupled holonomic projections, idempotence, and max-sweep warning."""
+    import math
+
+    from ase.constraints import FixBondLengths, FixCom
+
+    from famex.constraints import apply_holonomic_force_constraints
+
+    def _assert_projected_and_idempotent(atoms: Atoms, raw_forces: np.ndarray) -> np.ndarray:
+        projected = raw_forces.copy()
+        apply_holonomic_force_constraints(atoms, projected)
+        for constraint in atoms.constraints:
+            check = projected.copy()
+            constraint.adjust_forces(atoms, check)
+            assert float(np.max(np.abs(check - projected))) < 1e-12
+        again = projected.copy()
+        apply_holonomic_force_constraints(atoms, again)
+        assert float(np.max(np.abs(again - projected))) < 1e-12
+        return projected
+
+    # 1. FixAtoms + FixInternals on HOOH.
+    hooh = _h2o2()
+    d01 = float(hooh.get_distance(0, 1))
+    d12 = float(hooh.get_distance(1, 2))
+    ang012 = float(hooh.get_angle(0, 1, 2))
+    dih0123 = float(hooh.get_dihedral(0, 1, 2, 3))
+    hooh.set_constraint(
+        [
+            FixAtoms(indices=[0]),
+            FixInternals(
+                bonds=[[d01, [0, 1]], [d12, [1, 2]]],
+                angles_deg=[[ang012, [0, 1, 2]]],
+                dihedrals_deg=[[dih0123, [0, 1, 2, 3]]],
+            ),
+        ]
+    )
+    f_hooh = np.array(
+        [[1.3, -0.7, 0.5], [-0.9, 1.1, -0.4], [0.6, -1.2, 0.8], [-0.5, 0.3, -1.1]],
+        dtype=float,
+    )
+    proj_hooh = _assert_projected_and_idempotent(hooh, f_hooh)
+    assert float(np.max(np.abs(proj_hooh[0]))) < 1e-12
+
+    # 2. FixAtoms + FixInternals on acute-angle H2O (30 deg).
+    theta = math.radians(30.0)
+    acute_h2o = Atoms(
+        "OHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.96, 0.0, 0.0],
+            [0.96 * math.cos(theta), 0.96 * math.sin(theta), 0.0],
+        ],
+    )
+    acute_h2o.set_constraint(
+        [
+            FixAtoms(indices=[1]),
+            FixInternals(
+                bonds=[[0.96, [0, 1]], [0.96, [0, 2]]],
+                angles_deg=[[30.0, [1, 0, 2]]],
+            ),
+        ]
+    )
+    f_acute = np.array([[1.2, -0.8, 0.4], [-0.6, 0.9, -0.3], [0.5, 1.1, -0.7]], dtype=float)
+    proj_acute = _assert_projected_and_idempotent(acute_h2o, f_acute)
+    assert float(np.max(np.abs(proj_acute[1]))) < 1e-12
+
+    # 3. FixInternals + FixCom on HOOH.
+    hooh_com = _h2o2()
+    hooh_com.set_constraint(
+        [
+            FixInternals(bonds=[[d01, [0, 1]]], angles_deg=[[ang012, [0, 1, 2]]]),
+            FixCom(),
+        ]
+    )
+    proj_com = _assert_projected_and_idempotent(hooh_com, f_hooh)
+    assert float(np.max(np.abs(np.sum(proj_com, axis=0)))) < 1e-12
+
+    # 4. FixBondLengths + FixAtoms on HOOH.
+    hooh_bl = _h2o2()
+    hooh_bl.set_constraint([FixBondLengths([(0, 1), (1, 2)]), FixAtoms(indices=[0])])
+    proj_bl = _assert_projected_and_idempotent(hooh_bl, f_hooh)
+    assert float(np.max(np.abs(proj_bl[0]))) < 1e-12
+    masses = hooh_bl.get_masses()
+    for a, b in ((0, 1), (1, 2)):
+        rel_acc = proj_bl[a] / masses[a] - proj_bl[b] / masses[b]
+        bond_vec = hooh_bl.positions[a] - hooh_bl.positions[b]
+        assert abs(float(np.dot(rel_acc, bond_vec))) < 1e-12
+
+    # 5. Non-converging custom holonomic constraints emit WARNING on max sweeps.
+    class _FlippingHolo:
+        def __init__(self, col: int) -> None:
+            self._col = col
+
+        def adjust_forces(self, _atoms: Atoms, forces: np.ndarray) -> None:
+            forces[0, self._col] = -forces[0, self._col]
+
+    nonconv = h2_atoms()
+    nonconv.set_constraint([_FlippingHolo(0), _FlippingHolo(1)])
+    with caplog.at_level(logging.WARNING, logger="famex.constraints.constraints"):
+        apply_holonomic_force_constraints(nonconv, np.ones((2, 3), dtype=float))
+    assert any(
+        rec.levelname == "WARNING" and "did not converge" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_holonomic_dof_exhaustion_emits_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """Exhausting all 3N DOFs via FixAtoms + FixInternals emits warnings on setup and projection."""
+    from famex.constraints import apply_holonomic_force_constraints
+
+    hooh = Atoms(
+        "H2O2",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.45, 0.0, 0.0],
+            [-0.25, 0.93, 0.0],
+            [1.70, -0.35, 0.86],
+        ],
+    )
+    # 4 atoms -> 12 DOFs; FixAtoms([0, 1]) (6 DOFs) + FixInternals (6 TR + 1 dihedral) = rank 12.
+    with caplog.at_level(logging.WARNING, logger="famex.constraints.constraints"):
+        parse_constraints("fix 0,1; fixinternals_dihedral 2,0,1,3", hooh, verbose=0)
+    assert any(
+        rec.levelname == "WARNING" and "zero free degrees of freedom" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Direct ASE attachment bypassing parse_constraints also warns on exact projection.
+    caplog.clear()
+    direct = hooh.copy()
+    direct.set_constraint(
+        [
+            FixAtoms(indices=[0, 1]),
+            FixInternals(dihedrals_deg=[[direct.get_dihedral(2, 0, 1, 3), [2, 0, 1, 3]]]),
+        ]
+    )
+    forces = np.array(
+        [[0.5, -0.4, 0.2], [-0.3, 0.6, -0.1], [0.7, 0.3, -0.5], [-0.2, -0.4, 0.8]], dtype=float
+    )
+    with caplog.at_level(logging.WARNING, logger="famex.constraints.constraints"):
+        apply_holonomic_force_constraints(direct, forces)
+    assert float(np.linalg.norm(forces)) < 1e-13
+    assert any(
+        rec.levelname == "WARNING" and "zero free degrees of freedom" in rec.getMessage()
+        for rec in caplog.records
+    )

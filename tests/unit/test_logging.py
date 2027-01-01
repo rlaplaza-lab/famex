@@ -132,7 +132,8 @@ class TestSetupFamexLogging:
             handler.stream = closed_file
         setup_famex_logging(verbosity=1, force=False)
         after = [h for h in clear_famex_logger.handlers if isinstance(h, logging.StreamHandler)]
-        assert after and all(not handler.stream.closed for handler in after)
+        assert after
+        assert all(not handler.stream.closed for handler in after)
 
 
 class TestGetFamexLoggerAndQuietContext:
@@ -158,7 +159,8 @@ class TestPrintModelInfo:
         setup_famex_logging(verbosity=1, force=True)
         print_model_info("uma", model_name=DEFAULT_UMA_MODEL, device="cpu")
         out = capsys.readouterr().out
-        assert "UMA" in out and DEFAULT_UMA_MODEL in out
+        assert "UMA" in out
+        assert DEFAULT_UMA_MODEL in out
 
         print_model_info("aimnet2", model_path="local_model.jpt", device="cpu")
         assert "local_model.jpt" in capsys.readouterr().out

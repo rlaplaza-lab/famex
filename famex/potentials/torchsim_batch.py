@@ -44,7 +44,7 @@ from famex.utils.device import (
     tensor_to_numpy,
 )
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import ZERO_NORM_TOL, require_non_periodic
+from famex.utils.validation import ZERO_NORM_TOL, require_non_periodic, require_positive_float
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -414,12 +414,15 @@ def optimize_independent_lbfgs(
     *,
     fmax: float,
     max_steps: int,
+    max_step: float | None = None,
     charge_spin: _BatchChargeSpinConfig = _DEFAULT_BATCH_CHARGE_SPIN,
 ) -> tuple[list[Atoms], list[bool], list[int]]:
     """Batched LBFGS over uncoupled structures via ``ts.optimize``."""
     ts = deps.get("torch_sim")
     if ts is None:
         raise DependencyError("torch_sim", "batched LBFGS", format_install_command("torch_sim"))
+    if max_step is not None:
+        max_step = require_positive_float("max_step", max_step)
     if not atoms_list:
         return [], [], []
     fits = packed_forward_fits(model, atoms_list, charge_spin=charge_spin)
@@ -446,6 +449,7 @@ def optimize_independent_lbfgs(
         )
 
     conv_fn = _max_atomic_force_convergence_fn(fmax)
+    opt_kwargs: dict[str, Any] = {"max_step": max_step} if max_step is not None else {}
     final_state = ts.optimize(
         atoms_to_sim_state(
             atoms_list,
@@ -458,6 +462,7 @@ def optimize_independent_lbfgs(
         convergence_fn=conv_fn,
         max_steps=max_steps,
         autobatcher=not fits,
+        **opt_kwargs,
     )
 
     system_idx = tensor_to_numpy(final_state.system_idx, dtype=np.int64)
@@ -594,9 +599,12 @@ def try_optimize_independent_lbfgs(
     *,
     fmax: float,
     max_steps: int,
+    max_step: float | None = None,
 ) -> tuple[list[Atoms], list[bool], list[int]] | None:
     """Run batched LBFGS when a TorchSim model is available; else return ``None``."""
     atoms_seq = atoms_list if isinstance(atoms_list, list) else list(atoms_list)
+    if max_step is not None:
+        max_step = require_positive_float("max_step", max_step)
     if not atoms_seq:
         return [], [], []
     if any(getattr(atoms, "constraints", None) for atoms in atoms_seq):
@@ -616,6 +624,7 @@ def try_optimize_independent_lbfgs(
                 sanitized_seq,
                 fmax=fmax,
                 max_steps=max_steps,
+                max_step=max_step,
                 charge_spin=charge_spin,
             )
         clear_calculator_state(calculator)

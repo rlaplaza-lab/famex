@@ -15,7 +15,10 @@ from famex.backends.constants import (
     MODEL_PATH_BACKENDS,
     normalize_backend_name,
 )
-from famex.backends.model_names import backend_model_supports_charge_spin
+from famex.backends.model_names import (
+    backend_model_supports_charge_spin,
+    format_unsupported_charge_spin_warning,
+)
 from famex.backends.registry import (
     calculator_registry,
     create_calculator,
@@ -128,22 +131,17 @@ class CalculatorManager:
             )
         ):
             backend_key = normalize_backend_name(self.backend)
-            eff_model = (
-                clean_optional_str(self.model_name)
-                or clean_optional_str(self.model_path)
-                or DEFAULT_MODELS.get(backend_key, self.backend)
+            eff_model, msg = format_unsupported_charge_spin_warning(
+                self.backend,
+                model_name=self.model_name,
+                model_path=self.model_path,
+                charge=charge,
+                mult=spin,
             )
             warn_key = (backend_key, eff_model)
             if warn_key not in self._warned_charge_spin_keys:
                 self._warned_charge_spin_keys.add(warn_key)
-                logger.warning(
-                    "%s model '%s' does not model net charge or spin multiplicity "
-                    "(got charge=%d, mult=%d); it will evaluate the neutral closed-shell potential.",
-                    self.backend,
-                    eff_model,
-                    charge,
-                    spin,
-                )
+                logger.warning("%s", msg)
         return charge, spin, c_pres, s_pres
 
     def get_effective_model_name(self) -> str:
@@ -169,6 +167,8 @@ class CalculatorManager:
         molecular_symmetry: Any = None,
         use_manager_symmetry: bool = True,
     ) -> Any:
+        # BasePotential emits the warning on evaluation; warn_unsupported=True is used for
+        # preflight / --dry-run checks where no calculator is instantiated.
         charge, spin, charge_present, spin_present = self.validate_electronic_state(
             atoms, warn_unsupported=False
         )

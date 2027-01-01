@@ -106,6 +106,10 @@ class NEBOptimizer:
             lower_name="spring_constant_lower",
         )
         self.climb = climb
+        # Honor explicit spring_constant_lower even when climb=False (orthogonal to climb,
+        # matching ASE); default plain NEB (climb=False, spring_constant_lower=None) keeps
+        # uniform springs while CI-NEB defaults to ORCA energy-weighted springs.
+        self._use_energy_weighted_springs = bool(self.climb or spring_constant_lower is not None)
         self.fmax = require_positive_float("fmax", fmax)
         self.steps = require_int_at_least("steps", steps, 0)
         self.climbing_image: int | None = None
@@ -137,7 +141,8 @@ class NEBOptimizer:
         return self._evaluator.supports_batch
 
     def get_spring_constants(self, energies: Sequence[float]) -> np.ndarray:
-        if self.climb:
+        """Return per-segment spring constants (energy-weighted when CI-NEB or lower bound set)."""
+        if self._use_energy_weighted_springs:
             return energy_weighted_spring_constants(
                 energies, k_u=self.spring_constant, k_l=self.spring_constant_lower
             )
@@ -191,6 +196,7 @@ class NEBOptimizer:
         converged_max_force = 0.0
         steps_taken = 0
         endpoint_energies: tuple[float, float] | None = None
+        zero_endpoint_force = np.zeros_like(self.images[0].positions, dtype=float)
 
         def _interior_forces() -> list[np.ndarray]:
             nonlocal endpoint_energies
@@ -205,7 +211,7 @@ class NEBOptimizer:
                 )
             int_energies, int_forces = self._evaluator.evaluate_strict(self.images[1:-1])
             energies = [endpoint_energies[0], *int_energies, endpoint_energies[1]]
-            forces_list = [int_forces[0], *int_forces, int_forces[-1]]
+            forces_list = [zero_endpoint_force, *int_forces, zero_endpoint_force]
             return list(self.compute_forces(energies, forces_list)[1:-1])
 
         def _apply_interior(new_positions: list[np.ndarray]) -> None:
@@ -260,8 +266,8 @@ def _run_neb_band(
     steps: int,
     neb_kwargs: Mapping[str, Any] | None = None,
     profiler: Any | None = None,
-) -> tuple[NEBOptimizer, list[Atoms], bool]:
-    path = interpolate_and_preflight(
+) -> tuple[NEBOptimizer, list[Atoms], bool, bool]:
+    path, interp_converged = interpolate_and_preflight(
         atoms_list,
         explorer,
         npoints=npoints,
@@ -284,7 +290,7 @@ def _run_neb_band(
         optimized_path, converged = neb_opt.optimize()
     if profiler is not None:
         profiler.increment_call("optimizer_steps", neb_opt.steps_taken)
-    return neb_opt, optimized_path, converged
+    return neb_opt, optimized_path, converged, interp_converged
 
 
 class MultiStructureNEBStrategy(BaseStrategy):
@@ -339,7 +345,7 @@ class MultiStructureNEBStrategy(BaseStrategy):
             "energy_threshold", neb_extra.pop("energy_threshold", DEFAULT_DEDUP_ENERGY_THRESHOLD)
         )
 
-        neb_opt, optimized_path, converged = _run_neb_band(
+        neb_opt, optimized_path, converged, interpolation_converged = _run_neb_band(
             atoms_list,
             self.explorer,
             npoints=npoints,
@@ -371,6 +377,7 @@ class MultiStructureNEBStrategy(BaseStrategy):
             converged=converged,
             trajectory=list(optimized_path),
             climb=climb,
+            interpolation_converged=interpolation_converged,
         )
         if iteration_frames:
             result["optimization_trajectory"] = iteration_frames
@@ -443,7 +450,7 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
             setup.run_extra, NEB_OPTIMIZER_KEYS - {"record_history"}
         )
         neb_kwargs["record_history"] = False
-        neb_opt, optimized_path, band_converged = _run_neb_band(
+        neb_opt, optimized_path, band_converged, interpolation_converged = _run_neb_band(
             atoms_list,
             self.explorer,
             npoints=npoints,
@@ -483,6 +490,7 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
                 "climb": True,
                 "ts_guess_index": ts_index,
                 "band_converged": band_converged,
+                "interpolation_converged": interpolation_converged,
             },
             search_path=optimized_path,
             initial_steps_taken=neb_opt.steps_taken,

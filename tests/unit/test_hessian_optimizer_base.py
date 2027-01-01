@@ -99,11 +99,13 @@ class TestHessianOptimizerBaseShared:
 
         opt_zero = _opt(h2o_molecule_perturbed_with_mock, method)
         assert opt_zero.run(fmax=1e6, steps=5) is True
-        assert opt_zero.nsteps == 0 and opt_zero.hessian_calls == 0
+        assert opt_zero.nsteps == 0
+        assert opt_zero.hessian_calls == 0
 
         opt = _opt(atoms_run, method, hessian_update_freq=5)
         opt.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS_EXTENDED)
-        assert 0 < opt.nsteps <= QUICK_STEPS_EXTENDED and opt.get_number_of_steps() == opt.nsteps
+        assert 0 < opt.nsteps <= QUICK_STEPS_EXTENDED
+        assert opt.get_number_of_steps() == opt.nsteps
         assert not np.allclose(atoms_run.get_positions(), init_pos)
 
     def test_validates_calculator_and_paths_before_creating_files(
@@ -112,7 +114,8 @@ class TestHessianOptimizerBaseShared:
         logfile, traj = tmp_path / "no_calc.log", tmp_path / "no_calc.traj"
         with pytest.raises(ValueError, match="calculator"):
             _opt(h2o_molecule.copy(), method, logfile=str(logfile), trajectory=str(traj))
-        assert not logfile.exists() and not traj.exists()
+        assert not logfile.exists()
+        assert not traj.exists()
 
         with pytest.raises(PathSecurityError, match="Unsafe logfile path"):
             _opt(h2o_molecule_with_mock, method, logfile="../bad.log")
@@ -196,7 +199,8 @@ def test_extract_linear_frozen_dofs_rejects_nonlinear_constraints() -> None:
 
     atoms.set_constraint(FixAtoms(indices=[-1]))
     frozen_dofs, preserves_tr = extract_linear_frozen_dofs(atoms)
-    assert frozen_dofs.tolist() == [6, 7, 8] and preserves_tr is False
+    assert frozen_dofs.tolist() == [6, 7, 8]
+    assert preserves_tr is False
 
 
 def test_hessian_optimizer_base_syncs_raw_hessian_on_scipy_path() -> None:
@@ -273,7 +277,9 @@ def test_ts_driver_survives_single_rejection_at_min_trust_radius() -> None:
 
     opt._compute_ts_step = _compute_step  # type: ignore[method-assign]
     assert opt.run(fmax=1e-3, steps=5) is True
-    assert calls == 2 and opt.nsteps == 1 and opt.trust_radius >= 1e-3
+    assert calls == 2
+    assert opt.nsteps == 1
+    assert opt.trust_radius == pytest.approx(1e-3 * np.sqrt(2.0))
     np.testing.assert_allclose(atoms.get_positions().ravel(), 0.0, atol=1e-12)
 
 
@@ -302,7 +308,8 @@ def test_scipy_trust_krylov_small_max_trust_radius_and_partial_fd_hessian() -> N
     methane.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
 
     raw_h = _opt(methane, "trust-exact", ts_search=False, verbose=0)._compute_full_raw_hessian()
-    assert raw_h.shape == (15, 15) and fd_calc.call_counts["forces"] == 6
+    assert raw_h.shape == (15, 15)
+    assert fd_calc.call_counts["forces"] == 6
     np.testing.assert_allclose(raw_h[12:, 12:], 2.0 * np.eye(3), atol=1e-5)
 
     # Matrix-free stationary point under FixAtoms must NOT blindly project residual rotations.
@@ -347,14 +354,16 @@ class TestRFOTransitionState:
         )
         tx = np.zeros(n)
         tx[0::3] = 1.0
-        assert opt.hessian_calls == 0 and np.linalg.norm(projected @ tx) < 1e-10
+        assert opt.hessian_calls == 0
+        assert np.linalg.norm(projected @ tx) < 1e-10
 
         opt_conv = _opt(atoms, "rfo", hessian_update_freq=5)
         orig_conv = opt_conv.converged
         opt_conv.converged = lambda f=None: (  # type: ignore[method-assign]
             (_ for _ in ()).throw(ConvergedError) if opt_conv.nsteps > 0 else orig_conv(f)
         )
-        assert opt_conv.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS_EXTENDED) and opt_conv.nsteps > 0
+        assert opt_conv.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS_EXTENDED)
+        assert opt_conv.nsteps > 0
 
         opt_zero = _opt(atoms, "rfo", hessian_update_freq=5)
         opt_zero.nsteps = 2
@@ -364,7 +373,8 @@ class TestRFOTransitionState:
             return_value=zero_res,
         ):
             assert opt_zero.run(fmax=1e-12, steps=QUICK_STEPS) is False
-        assert opt_zero.nsteps == 2 and not hasattr(opt_zero, "_previous_energy")
+        assert opt_zero.nsteps == 2
+        assert not hasattr(opt_zero, "_previous_energy")
 
     def test_ts_driver_rejection_sync_and_non_finite_energy(
         self, water_dissociation_ts_with_mock
@@ -395,10 +405,14 @@ class TestRFOTransitionState:
             side_effect=lambda: 0.0 if np.allclose(atoms.get_positions().ravel(), x0) else 10.0,
         ):
             conv = opt._run_ts_search()
-        assert conv is False and np.allclose(atoms.get_positions().ravel(), x0)
-        assert len(seen_radii) >= 2 and seen_radii[1] < seen_radii[0]
-        assert opt.trust_radius == pytest.approx(0.01) and opt._rfo_alpha == pytest.approx(2.0)
-        assert observed == [] and opt.hessian_calls == 1
+        assert conv is False
+        assert np.allclose(atoms.get_positions().ravel(), x0)
+        assert len(seen_radii) >= 2
+        assert seen_radii[1] < seen_radii[0]
+        assert opt.trust_radius == pytest.approx(0.01)
+        assert opt._rfo_alpha == pytest.approx(2.0)
+        assert observed == []
+        assert opt.hessian_calls == 1
 
         for bad_e in (float("nan"), float("inf"), float("-inf")):
             assert _run_bad_energy_ts(atoms, x0, bad_e) is False
@@ -422,7 +436,8 @@ class TestRFOTransitionState:
             atol=1e-12,
         )
         x_final = atoms.get_positions().ravel()
-        assert np.allclose(x_final[:3], x0[:3]) and x_final[3] == pytest.approx(x0[3] + 0.01)
+        assert np.allclose(x_final[:3], x0[:3])
+        assert x_final[3] == pytest.approx(x0[3] + 0.01)
 
         with (
             patch.object(
@@ -460,11 +475,96 @@ class TestRFOTransitionState:
         opt2._last_positions = atoms2.get_positions().ravel().copy()
         atoms2.positions[0, 0] += 0.3
         opt2.run(fmax=0.05, steps=0)
-        assert opt2.hessian is None and opt2._last_positions is None
+        assert opt2.hessian is None
+        assert opt2._last_positions is None
 
     def test_matrix_free_ts_does_not_cache_projected_hessian_as_raw(
         self, water_dissociation_ts_with_mock
     ) -> None:
         opt = _opt(water_dissociation_ts_with_mock, ts_search=True, hessian_update_freq=5)
         opt._compute_ts_step(water_dissociation_ts_with_mock.get_positions().ravel())
-        assert opt._raw_hessian is None and opt._last_full_hessian_step == -1
+        assert opt._raw_hessian is None
+        assert opt._last_full_hessian_step == -1
+
+    def test_reset_geometry_state_restores_initial_trust_radius_and_counters(self) -> None:
+        atoms = h2_atoms(0.8)
+        atoms.calc = QuadraticCalculator(k=2.0)
+        opt = _opt(atoms, "rfo", trust_radius=0.04, min_trust_radius=0.005, max_trust_radius=0.1)
+        opt.trust_radius = 0.01
+        opt.hessian_calls = 5
+        opt.bfgs_updates = 3
+        opt.hessian = np.eye(6)
+        opt._raw_hessian = np.eye(6)
+        opt._last_positions = atoms.get_positions().ravel().copy()
+        opt._last_gradient = np.ones(6)
+
+        opt._reset_geometry_state()
+        assert opt.trust_radius == pytest.approx(0.04)
+        assert opt.hessian_calls == 0
+        assert opt.bfgs_updates == 0
+        assert opt.hessian is None
+        assert opt._raw_hessian is None
+        assert opt._last_positions is None
+        assert opt._last_gradient is None
+
+    def test_swapping_calc_or_atomic_numbers_invalidates_state_and_refreshes_freq_analysis(
+        self,
+    ) -> None:
+        # Swapping atoms.calc at fixed positions resets cached state and rebuilds freq_analysis.
+        atoms_c = h2_atoms(0.8)
+        atoms_c.calc = QuadraticCalculator(k=2.0)
+        opt_c = _opt(
+            atoms_c,
+            "trust-exact",
+            hessian_update_freq=None,
+            trust_radius=0.05,
+            max_trust_radius=0.2,
+        )
+        opt_c.run(fmax=1e-6, steps=1)
+        assert opt_c.hessian is not None
+        assert opt_c.hessian_calls >= 1
+        old_freq_c = opt_c.freq_analysis
+        opt_c.trust_radius = 0.01
+        opt_c.bfgs_updates = 2
+
+        new_calc = QuadraticCalculator(k=5.0)
+        atoms_c.calc = new_calc
+        opt_c.run(fmax=1e-6, steps=0)
+        assert opt_c.hessian is None
+        assert opt_c._raw_hessian is None
+        assert opt_c._last_positions is None
+        assert opt_c._last_gradient is None
+        assert opt_c.hessian_calls == 0
+        assert opt_c.bfgs_updates == 0
+        assert opt_c.trust_radius == pytest.approx(0.05)
+        assert opt_c.freq_analysis is not old_freq_c
+        assert opt_c.freq_analysis.calculator is new_calc
+
+        # Mutating atoms.numbers at fixed positions also resets cached state and rebuilds freq_analysis.
+        atoms_n = h2_atoms(0.8)
+        atoms_n.calc = QuadraticCalculator(k=2.0)
+        opt_n = _opt(
+            atoms_n,
+            "trust-exact",
+            hessian_update_freq=None,
+            trust_radius=0.05,
+            max_trust_radius=0.2,
+        )
+        opt_n.run(fmax=1e-6, steps=1)
+        assert opt_n.hessian is not None
+        assert opt_n.hessian_calls >= 1
+        old_freq_n = opt_n.freq_analysis
+        opt_n.trust_radius = 0.01
+        opt_n.bfgs_updates = 2
+
+        atoms_n.numbers = [6, 6]
+        opt_n.run(fmax=1e-6, steps=0)
+        assert opt_n.hessian is None
+        assert opt_n._raw_hessian is None
+        assert opt_n._last_positions is None
+        assert opt_n._last_gradient is None
+        assert opt_n.hessian_calls == 0
+        assert opt_n.bfgs_updates == 0
+        assert opt_n.trust_radius == pytest.approx(0.05)
+        assert opt_n.freq_analysis is not old_freq_n
+        np.testing.assert_array_equal(opt_n.freq_analysis.atoms.get_atomic_numbers(), [6, 6])

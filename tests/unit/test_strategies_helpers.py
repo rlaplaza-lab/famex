@@ -106,11 +106,15 @@ class TestValidateTSStructure:
             original(a, needs_hessian=needs_hessian, **kw),
         )[1]
         validate_ts_structure(atoms, explorer, threshold=50.0)
-        assert calls and calls[0] is True and atoms.calc is None
+        assert calls
+        assert calls[0] is True
+        assert atoms.calc is None
 
         result, freq = validate_ts_structure(atoms, explorer, threshold=50.0, return_hessian=True)
-        assert isinstance(result, dict) and isinstance(freq, FrequencyAnalysis)
-        assert freq._hessian is not None and freq._hessian.shape == (9, 9)
+        assert isinstance(result, dict)
+        assert isinstance(freq, FrequencyAnalysis)
+        assert freq._hessian is not None
+        assert freq._hessian.shape == (9, 9)
 
         # force_finite_diff_hessian is honored
         exp_fd = Explorer(
@@ -188,7 +192,8 @@ class TestCreateLocalOptimizer:
         if expected_cls is VerboseOptimizerWrapper:
             assert type(opt.wrapped_optimizer).__name__ == expected_detail
         else:
-            assert opt.method == expected_detail and opt.ts_search is (target == "ts")
+            assert opt.method == expected_detail
+            assert opt.ts_search is (target == "ts")
 
     @pytest.mark.parametrize("bad_name", ["unknown_optimizer", "l-bfgs", "rfo-ts"])
     def test_unknown_optimizer_raises(self, bad_name):
@@ -225,7 +230,8 @@ class TestOptimizerKwargsAndFinalization:
             for target in ("minima", "ts"):
                 kw = build_optimizer_kwargs(unsupported, explorer, target=target)  # type: ignore[arg-type]
                 assert "initial_hessian" not in kw
-                assert "cleanup_frequency_optimizer" not in kw and kw["maxstep"] == 0.1
+                assert "cleanup_frequency_optimizer" not in kw
+                assert kw["maxstep"] == 0.1
                 if target == "ts":
                     assert "require_ts" not in kw
 
@@ -233,13 +239,15 @@ class TestOptimizerKwargsAndFinalization:
         explorer.optimizer_kwargs["ts_search"] = True
         for supported in ("rfo", "trust-krylov", "trust-ncg", "trust-exact"):
             kw_ts = build_optimizer_kwargs(supported, explorer, target="ts")
-            assert "initial_hessian" in kw_ts and "require_ts" not in kw_ts
+            assert "initial_hessian" in kw_ts
+            assert "require_ts" not in kw_ts
             assert (
                 ("ts_search" not in kw_ts) if supported == "rfo" else (kw_ts["ts_search"] is True)
             )
         for supported in ("trust-krylov", "trust-ncg", "trust-exact", "newton-cg"):
             kw_min = build_optimizer_kwargs(supported, explorer, target="minima")
-            assert "initial_hessian" in kw_min and kw_min["ts_search"] is False
+            assert "initial_hessian" in kw_min
+            assert kw_min["ts_search"] is False
 
     def test_finalize_and_merge_ts_frequency_fields(self):
         atoms = h2_atoms(0.9, axis="z")
@@ -253,7 +261,9 @@ class TestOptimizerKwargsAndFinalization:
             require_ts=False,
             publish_frequency_fields=True,
         )
-        assert returned is None and "ts_validation" in result and "frequency_analysis" not in result
+        assert returned is None
+        assert "ts_validation" in result
+        assert "frequency_analysis" not in result
 
         # require_ts sets free_energy_correction
         exp_mock = MagicMock()
@@ -264,7 +274,8 @@ class TestOptimizerKwargsAndFinalization:
         }
         res_req: dict = {}
         finalize_ts_frequency_result(res_req, atoms, exp_mock, require_ts=True)
-        assert res_req["is_ts"] is True and res_req["free_energy_correction"] == pytest.approx(0.42)
+        assert res_req["is_ts"] is True
+        assert res_req["free_energy_correction"] == pytest.approx(0.42)
 
         # ts_result merging preserves frequency_cleanup and frequency fields
         merged: dict = {}
@@ -280,11 +291,9 @@ class TestOptimizerKwargsAndFinalization:
                 "frequency_cleanup": cleanup_summary,
             },
         )
-        assert (
-            merged["frequency_cleanup"] is cleanup_summary
-            and merged["free_energy_correction"] == 0.25
-            and merged["is_ts"] is True
-        )
+        assert merged["frequency_cleanup"] is cleanup_summary
+        assert merged["free_energy_correction"] == 0.25
+        assert merged["is_ts"] is True
 
     def test_common_optimization_runs_cleanup_and_handles_none_steps(self):
         atoms = h2_atoms(0.8, axis="z")
@@ -341,9 +350,9 @@ class TestOptimizerKwargsAndFinalization:
                 ),
             )
 
-        assert (
-            attach_needs_hessian == [True] and events == ["cleanup"] and result["converged"] is True
-        )
+        assert attach_needs_hessian == [True]
+        assert events == ["cleanup"]
+        assert result["converged"] is True
         strategy.profiler.increment_call.assert_not_called()
 
     def test_run_ts_refinement_reuses_frequencies_without_extra_validation(self, monkeypatch):
@@ -423,15 +432,18 @@ class TestOptimizerKwargsAndFinalization:
         )
         assert len(seen_calls) == 2
         assert all(call["calculate_frequencies"] is True for call in seen_calls)
-        assert res["optimized_atoms"] is c2 and res["steps_taken"] == 7
-        assert "frequency_analysis" not in res and "is_ts" not in res
+        assert res["optimized_atoms"] is c2
+        assert res["steps_taken"] == 7
+        assert "frequency_analysis" not in res
+        assert "is_ts" not in res
 
 
 class TestStepConvergenceAndBatchEvaluator:
     def test_step_count_and_convergence_helpers(self):
         assert get_step_count(MagicMock(spec=["nsteps"], nsteps=5)) == 5
         res_f = get_step_count(MagicMock(spec=["nsteps"], nsteps=5.0))
-        assert res_f == 5 and type(res_f) is int
+        assert res_f == 5
+        assert type(res_f) is int
         assert get_step_count(MagicMock(get_number_of_steps=MagicMock(return_value=10))) == 10
         assert get_step_count(MagicMock(spec=[])) is None
 
@@ -455,7 +467,8 @@ class TestStepConvergenceAndBatchEvaluator:
         ev_s = BatchedMLIPEvaluator(calc_serial, allow_batch=False)
         e_b, f_b = ev_b.evaluate_strict(path_b)
         e_s, f_s = ev_s.evaluate_strict(path_s)
-        assert ev_b.supports_batch is True and ev_s.supports_batch is False
+        assert ev_b.supports_batch is True
+        assert ev_s.supports_batch is False
         assert (calc_batch.batch_calls, calc_batch.single_calls) == (1, 0)
         assert (calc_serial.batch_calls, calc_serial.single_calls) == (0, 2)
         assert e_b == pytest.approx(e_s, abs=1e-12, rel=0.0)
@@ -486,7 +499,8 @@ class TestStepConvergenceAndBatchEvaluator:
         ):
             ev = BatchedMLIPEvaluator(calc, allow_batch=use_batch)
             energies, forces_list = ev.evaluate_strict([atoms1, atoms2])
-            assert ev.supports_batch is False and energies == pytest.approx(expected_e, abs=1e-12)
+            assert ev.supports_batch is False
+            assert energies == pytest.approx(expected_e, abs=1e-12)
             for got_f, exp_f in zip(forces_list, expected_f, strict=True):
                 np.testing.assert_allclose(got_f, exp_f, atol=1e-12)
 
@@ -506,7 +520,9 @@ class TestStepConvergenceAndBatchEvaluator:
         energies, forces_list = ev.evaluate_strict(
             [_OrderAtoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])]
         )
-        assert ev.supports_batch is False and energies == [-1.0] and len(forces_list) == 1
+        assert ev.supports_batch is False
+        assert energies == [-1.0]
+        assert len(forces_list) == 1
         assert call_order == ["forces", "energy"]
 
 

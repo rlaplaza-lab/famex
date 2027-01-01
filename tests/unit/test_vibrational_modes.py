@@ -136,7 +136,8 @@ def test_modes_displace_preserves_isotopes_arrays_and_info() -> None:
     moved = _displace(atoms, np.array([[0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]))
     np.testing.assert_allclose(moved.get_masses(), [15.999, 2.014, 2.014])
     np.testing.assert_array_equal(moved.get_tags(), [10, 20, 30])
-    assert moved.info["charge"] == -1 and moved.info["custom"] == "keep-me"
+    assert moved.info["charge"] == -1
+    assert moved.info["custom"] == "keep-me"
     assert moved.positions[0, 0] == pytest.approx(0.1)
     assert atoms.positions[0, 0] == pytest.approx(0.0)
 

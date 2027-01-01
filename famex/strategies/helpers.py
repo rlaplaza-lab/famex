@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from ase import Atoms
 
@@ -183,6 +183,13 @@ def optimizer_context(optimizer: Any) -> AbstractContextManager[Any]:
     return nullcontext(optimizer)
 
 
+class InterpolatedPath(NamedTuple):
+    """Interpolated image sequence paired with iterative-interpolator convergence status."""
+
+    images: list[Atoms]
+    converged: bool
+
+
 def interpolate_and_preflight(
     atoms_list: Sequence[Atoms],
     explorer: Any,
@@ -192,15 +199,15 @@ def interpolate_and_preflight(
     method_name: str,
     profiler: Any | None = None,
     attach_calculators: bool = True,
-) -> list[Atoms]:
-    """Interpolate endpoints and optionally attach calculators."""
+) -> InterpolatedPath:
+    """Interpolate endpoints, optionally attach calculators, and preserve convergence status."""
     prepared_endpoints = PathManager.prepare_constrained_endpoints(explorer, atoms_list)
+    manager = PathManager(prepared_endpoints)
     with profiler_section(profiler, "interpolation"):
-        path: list[Atoms] = list(
-            PathManager(prepared_endpoints).interpolate(npoints=npoints, method=method)
-        )
+        path: list[Atoms] = list(manager.interpolate(npoints=npoints, method=method))
+    interp_converged = True if manager.last_converged is None else bool(manager.last_converged)
     if not attach_calculators:
-        return path
+        return InterpolatedPath(path, interp_converged)
     if explorer is not None:
         with profiler_section(profiler, "calculator_setup"):
             PathManager.attach_calculators(explorer, path)
@@ -212,7 +219,7 @@ def interpolate_and_preflight(
     if profiler is not None:
         for img in path:
             wrap_calculator_with_profiler(img, profiler)
-    return path
+    return InterpolatedPath(path, interp_converged)
 
 
 @dataclass(frozen=True)

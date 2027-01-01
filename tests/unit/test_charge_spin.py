@@ -9,6 +9,7 @@ from famex.backends.registry import calculator_registry, create_calculator
 from famex.core.calculator_manager import CalculatorManager
 from famex.core.charge_spin import (
     apply_charge_spin_override,
+    copy_atoms_preserving_charge_spin,
     effective_uma_default_spin,
     ensure_atoms_charge_spin,
     extract_charge_spin_from_atoms,
@@ -157,7 +158,8 @@ def test_charge_spin_no_inference_and_strict_parity(
 
     h2._mult_explicit = True  # type: ignore[attr-defined]
     ensure_atoms_charge_spin(h2, charge=0, spin=0, overwrite=True)
-    assert h2.info["spin"] == 0 and h2._mult_explicit is False  # type: ignore[attr-defined]
+    assert h2.info["spin"] == 0
+    assert h2._mult_explicit is False
 
     assert resolve_charge_and_spin(h2, default_charge=0, default_spin=0, allow_zero_spin=True) == (
         0,
@@ -303,7 +305,8 @@ def test_calculator_manager_charge_spin_validation_and_warnings(
     h2_alias = h2_atoms()
     h2_alias.info = {"mult": 3}
     ensure_atoms_charge_spin(h2_alias, charge=0, spin=1, overwrite=False)
-    assert h2_alias.info["spin"] == 3 and "mult" not in h2_alias.info
+    assert h2_alias.info["spin"] == 3
+    assert "mult" not in h2_alias.info
 
     h2_bad_alias = h2_atoms()
     h2_bad_alias.info = {"mult": "garbage"}
@@ -317,7 +320,8 @@ def test_calculator_manager_charge_spin_validation_and_warnings(
     mgr_std.create_and_attach_calculator(h2_stamped_override)
     h2_stamped_override.info["mult"] = 3
     ensure_atoms_charge_spin(h2_stamped_override, charge=0, spin=1, overwrite=False)
-    assert h2_stamped_override.info["spin"] == 3 and "mult" not in h2_stamped_override.info
+    assert h2_stamped_override.info["spin"] == 3
+    assert "mult" not in h2_stamped_override.info
 
     # Regression: DEBUG log on standard defaults (structure 0) must not suppress WARNING on
     # non-standard defaults (structure 1).
@@ -335,3 +339,57 @@ def test_calculator_manager_charge_spin_validation_and_warnings(
         assert not any(r.levelname == "WARNING" for r in caplog.records)
         mgr_mixed.create_and_attach_calculator(s1)
     assert any(r.levelname == "WARNING" and "spin=3" in r.message for r in caplog.records)
+
+
+def test_copy_atoms_preserving_charge_spin() -> None:
+    """Preserve explicit charge/mult attrs, info independence, calc flag, and Geometry subclass."""
+    from famex.potentials.mock_potential import MockCalculator
+
+    calc = MockCalculator()
+    plain = h2_atoms()
+    plain.charge = 1  # type: ignore[attr-defined]
+    plain.mult = 2  # type: ignore[attr-defined]
+    plain._charge_explicit = True  # type: ignore[attr-defined]
+    plain._mult_explicit = True  # type: ignore[attr-defined]
+    plain.info["tag"] = "orig"
+    plain.calc = calc
+
+    copied = copy_atoms_preserving_charge_spin(plain)
+    assert type(copied) is Atoms
+    assert copied.calc is None
+    assert copied.charge == 1  # type: ignore[attr-defined]
+    assert copied.mult == 2  # type: ignore[attr-defined]
+    assert copied._charge_explicit is True  # type: ignore[attr-defined]
+    assert copied._mult_explicit is True  # type: ignore[attr-defined]
+    assert copied.info is not plain.info
+    copied.info["tag"] = "mutated"
+    assert plain.info["tag"] == "orig"
+
+    copied_with_calc = copy_atoms_preserving_charge_spin(plain, copy_calc=True)
+    assert type(copied_with_calc) is Atoms
+    assert copied_with_calc.calc is calc
+    assert copied_with_calc.charge == 1  # type: ignore[attr-defined]
+    assert copied_with_calc.mult == 2  # type: ignore[attr-defined]
+
+    geom = Geometry(ase_atoms=h2_atoms())
+    geom.charge = -1
+    geom.mult = 3
+    geom.info["marker"] = "geom_orig"
+    geom.calc = calc
+
+    geom_copy = copy_atoms_preserving_charge_spin(geom)
+    assert isinstance(geom_copy, Geometry)
+    assert geom_copy.calc is None
+    assert geom_copy.charge == -1
+    assert geom_copy.mult == 3
+    assert geom_copy._charge_explicit is True
+    assert geom_copy._mult_explicit is True
+    assert geom_copy.info is not geom.info
+    geom_copy.info["marker"] = "geom_mutated"
+    assert geom.info["marker"] == "geom_orig"
+
+    geom_copy_calc = copy_atoms_preserving_charge_spin(geom, copy_calc=True)
+    assert isinstance(geom_copy_calc, Geometry)
+    assert geom_copy_calc.calc is calc
+    assert geom_copy_calc.charge == -1
+    assert geom_copy_calc.mult == 3

@@ -292,7 +292,8 @@ class TestMLIPRigidDocking:
             main,
             f"minima --strategy dock {f1} {f2} --backend mock --n-poses 6 --n-refine 2 --steps 20 --fmax 5.0 --output {out_xyz}".split(),
         )
-        assert cli_res.exit_code == 0 and out_xyz.exists()
+        assert cli_res.exit_code == 0
+        assert out_xyz.exists()
 
     def test_bilateral_reaction_docking_anchors_largest_fragment_and_sorts_indices(self) -> None:
         calc = BatchedMockCalculator()
@@ -405,14 +406,18 @@ class TestMLIPRigidDocking:
         sn2_aligned = align_endpoints(list(_sn2_raw()))
         exp_bi = famex.Explorer(atoms=sn2_aligned, backend="mock", target="minima", strategy="dock")
         res_zero = exp_bi.run(n_poses=4, n_refine=2, steps=0, polish_steps=0)
-        assert res_zero["n_screened"] == 8 and res_zero["steps_taken"] == 0
+        assert res_zero["n_screened"] == 8
+        assert res_zero["steps_taken"] == 0
 
         res_bi = exp_bi.run(
             n_poses=4, n_refine=2, steps=5, fmax=5.0, polish_steps=2, record_history=True
         )
-        assert res_bi["converged"] is True and len(res_bi["docked_endpoints"]) == 2
-        assert res_bi["n_screened"] == 8 and res_bi["n_refined"] >= 2
-        assert res_bi["steps_taken"] > 0 and len(res_bi["optimization_trajectory"]) >= 2
+        assert res_bi["converged"] is True
+        assert len(res_bi["docked_endpoints"]) == 2
+        assert res_bi["n_screened"] == 8
+        assert res_bi["n_refined"] >= 2
+        assert res_bi["steps_taken"] > 0
+        assert len(res_bi["optimization_trajectory"]) >= 2
 
         res_relax = exp_bi.run(
             n_poses=4,
@@ -424,7 +429,8 @@ class TestMLIPRigidDocking:
             record_history=True,
         )
         assert res_relax["converged"] is True
-        assert res_relax["n_screened"] == 8 and res_relax["steps_taken"] >= res_bi["steps_taken"]
+        assert res_relax["n_screened"] == 8
+        assert res_relax["steps_taken"] >= res_bi["steps_taken"]
         assert len(res_relax["optimization_trajectory"]) >= 1
 
         exp_rxn = famex.Explorer(
@@ -461,7 +467,8 @@ class TestMLIPRigidDocking:
             dimer, backend="mock", target="minima", strategy="dock", dock_config=base_cfg
         )
         res_cfg = DockMinimaStrategy(exp_cfg).run([dimer], fmax=0.03)
-        assert len(seen_cfg) == 1 and res_cfg["converged"] is False
+        assert len(seen_cfg) == 1
+        assert res_cfg["converged"] is False
         c0 = seen_cfg[0]
         assert (c0.n_poses, c0.n_refine, c0.max_steps, c0.seed, c0.fmax) == (
             7,
@@ -502,8 +509,10 @@ class TestMLIPRigidDocking:
             is True
         )
         res_b2 = DockMinimaStrategy(exp_b2).run([dimer, dimer_p], relax_docked=True)
-        assert len(seen_relax_targets) == 1 and len(seen_relax_targets[0]) == 2
-        assert res_b2["converged"] is False and res_b2["steps_taken"] == 14
+        assert len(seen_relax_targets) == 1
+        assert len(seen_relax_targets[0]) == 2
+        assert res_b2["converged"] is False
+        assert res_b2["steps_taken"] == 14
         np.testing.assert_allclose(res_b2["optimized_atoms"].positions, relaxed_r.positions)
         np.testing.assert_allclose(res_b2["docked_endpoints"][0].positions, relaxed_r.positions)
         np.testing.assert_allclose(res_b2["docked_endpoints"][1].positions, relaxed_p.positions)
@@ -538,7 +547,8 @@ class TestMLIPRigidDocking:
         )
         pos = nacl.get_positions()
         bias = DockingBiasPotential([11, 17], [[0], [1]], positions=pos)
-        assert bias.confinement_radii is not None and len(bias.confinement_radii) == 1
+        assert bias.confinement_radii is not None
+        assert len(bias.confinement_radii) == 1
         pipe = _DockPipeline(
             nacl,
             [[0], [1]],
@@ -550,7 +560,8 @@ class TestMLIPRigidDocking:
         _poses, energies, ok, _conv, _steps = pipe._optimize_se3(
             [pos], max_steps=3, max_step=0.2, include_reactive=False, include_ref_tether=False
         )
-        assert not ok[0] and np.isnan(energies[0])
+        assert not ok[0]
+        assert np.isnan(energies[0])
 
         rb = RigidBodySystem(_water_pair(4.0).get_positions(), [[0, 1, 2], [3, 4, 5]])
         orig_pos = rb.forward(rb.zero_coords()).copy()
@@ -587,7 +598,8 @@ class TestMLIPRigidDocking:
             retract_fn=_retract,
             rollback_fn=_rollback,
         )
-        assert calls["recentered"] == 1 and calls["rolled_back"] == 1
+        assert calls["recentered"] == 1
+        assert calls["rolled_back"] == 1
         np.testing.assert_allclose(rb.forward(res.coords[0]), orig_pos, atol=1e-12)
 
     def test_docking_bias_validation_and_explorer_preflight_order(self, caplog) -> None:
@@ -657,6 +669,12 @@ class TestMLIPRigidDocking:
         with pytest.raises(ValueError, match="partition all 4 atoms"):
             validate_fragments([[0, 1], [2]], n_atoms=4)
         validate_fragments([[0, 1], [2, 3]], n_atoms=4)
+
+        with pytest.raises(ValueError, match="partition all 3 atoms"):
+            validate_fragments([], n_atoms=3, min_fragments=0)
+        with pytest.raises(ValueError, match="partition all 3 atoms"):
+            DockingBiasPotential([1, 1, 1], [])
+        assert validate_fragments([], n_atoms=0, min_fragments=0) == ()
 
         np.testing.assert_allclose(
             quaternion_to_rotation_matrix(np.array([0.0, 0.0, 0.0, 1.0])), np.eye(3), atol=1e-12

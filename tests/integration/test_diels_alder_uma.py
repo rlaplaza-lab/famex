@@ -48,7 +48,8 @@ def _opt_minima(atoms, *, fmax: float = 0.05, steps: int = 200):
 def test_diels_alder_from_smiles_mapping_and_minima():
     """Assemble unmapped DA from SMILES, dock poses, and optimize both ends with UMA."""
     left, right = split_reaction_smiles(DIELS_ALDER_RXN)
-    assert left is not None and right is not None
+    assert left is not None
+    assert right is not None
 
     reactant = load_complex([left], charge=0, spin=1)
     product = load_complex([right], charge=0, spin=1)
@@ -87,7 +88,8 @@ def test_diels_alder_from_smiles_mapping_and_minima():
 
     opt_r, e_r, conv_r = _opt_minima(aligned[0], fmax=0.1, steps=80)
     opt_p, e_p, conv_p = _opt_minima(aligned[1], fmax=0.05, steps=200)
-    assert conv_r and conv_p
+    assert conv_r
+    assert conv_p
     assert e_p < e_r, f"cyclohexene should be below the complex: {e_p} vs {e_r}"
     assert len(opt_r) == len(opt_p) == 16
 
@@ -140,7 +142,8 @@ def test_diels_alder_from_xyz_fixtures():
     )
     path_result = path_explorer.run(npoints=9, method="geodesic")
     frames = path_result["optimized_atoms"]
-    assert isinstance(frames, list) and len(frames) == 9
+    assert isinstance(frames, list)
+    assert len(frames) == 9
 
 
 @pytest.mark.integration

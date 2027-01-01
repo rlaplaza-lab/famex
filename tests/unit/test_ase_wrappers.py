@@ -172,10 +172,12 @@ class TestProfilerCalculatorWrapper:
         assert isinstance(wrapper.check_state(water_molecule), list)
 
         _ = wrapper.get_potential_energy(water_molecule)
-        assert "energy" in wrapper.results and wrapper.atoms is not None
+        assert "energy" in wrapper.results
+        assert wrapper.atoms is not None
 
         wrapper.reset()
-        assert wrapper.results == {} and mock_backend.results == {}
+        assert wrapper.results == {}
+        assert mock_backend.results == {}
 
         # Wrapped calculation_required exception falls back to True cleanly.
         bad_calc = types.SimpleNamespace(
@@ -231,7 +233,8 @@ class TestSymmetryCalculatorWrapper:
         assert calc.calls == 0
 
         hessian = wrapper.get_property("hessian", water, allow_calculation=True)
-        assert calc.calls == 1 and hessian.shape == (9, 9)
+        assert calc.calls == 1
+        assert hessian.shape == (9, 9)
         assert hessian[3, 3] == pytest.approx(hessian[6, 6], abs=1e-8)
 
         cached_forces = wrapper.get_property("forces", water, allow_calculation=False)
@@ -243,7 +246,8 @@ class TestSymmetryCalculatorWrapper:
         assert calc.last_system_changes
         assert isinstance(wrapper.check_state(water), list)
         wrapper.reset()
-        assert wrapper.results == {} and calc.results == {}
+        assert wrapper.results == {}
+        assert calc.results == {}
 
     def test_init_no_atoms_safe_and_no_double_or_stale_projection(self):
         water = water_c2v_atoms()
@@ -272,7 +276,8 @@ class TestVerboseOptimizerWrapper:
         for logfile_mode, expect_lf in ((None, False), ("-", True), ("file", False)):
             logfile = str(tmp_path / "test.log") if logfile_mode == "file" else logfile_mode
             wrapper = VerboseOptimizerWrapper(water_molecule, BFGS, logfile=logfile, verbose=1)
-            assert wrapper.verbose == 1 and (wrapper._logging_file is not None) is expect_lf
+            assert wrapper.verbose == 1
+            assert (wrapper._logging_file is not None) is expect_lf
             assert wrapper.converged(forces=np.zeros(9)) is True
             if logfile_mode == "file":
                 wrapper.run(fmax=0.5, steps=1)
@@ -280,11 +285,9 @@ class TestVerboseOptimizerWrapper:
 
         w0 = VerboseOptimizerWrapper(water_molecule, BFGS, verbose=0)
         raw_log = w0.wrapped_optimizer.logfile
-        assert (
-            w0.verbose == 0
-            and w0._logging_file is None
-            and getattr(raw_log, "_logfile", raw_log) is None
-        )
+        assert w0.verbose == 0
+        assert w0._logging_file is None
+        assert getattr(raw_log, "_logfile", raw_log) is None
 
         water_molecule.calc = None
         assert VerboseOptimizerWrapper(water_molecule, BFGS, verbose=1).atoms.calc is None
@@ -347,7 +350,8 @@ class TestVerboseOptimizerWrapper:
             w1.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
             assert w1.nsteps == w1.wrapped_optimizer.nsteps > 0
             assert w1.fmax == pytest.approx(LOOSE_FMAX)
-            assert w1.max_steps == w1.wrapped_optimizer.max_steps and len(observed) >= 1
+            assert w1.max_steps == w1.wrapped_optimizer.max_steps
+            assert len(observed) >= 1
             w2 = VerboseOptimizerWrapper(water_molecule, BFGS, verbose=0, profiler=profiler)
             assert isinstance(w2.atoms.calc, ProfilerCalculatorWrapper)
             assert not isinstance(w2.atoms.calc.calculator, ProfilerCalculatorWrapper)
@@ -401,7 +405,8 @@ class TestVerboseOptimizerWrapper:
 
 class TestSellaAnalyticalAndFactory:
     def test_create_ase_optimizer_and_sella_analytical(self, h2_equilibrium_molecule, mock_backend):
-        assert is_sella_optimizer("sella") and not is_sella_optimizer("rfo")
+        assert is_sella_optimizer("sella")
+        assert not is_sella_optimizer("rfo")
         assert is_sella_optimizer("sella-analytical")
         assert is_sella_analytical_optimizer("sella-analytical")
         assert not is_sella_optimizer("sella_analytical")
@@ -435,7 +440,8 @@ class TestSellaAnalyticalAndFactory:
         calc.get_property.return_value = np.eye(6).reshape(2, 3, 2, 3)
         atoms.calc = calc
         hess4d = hessian_fn(atoms)
-        assert hess4d.shape == (6, 6) and np.allclose(hess4d, np.eye(6))
+        assert hess4d.shape == (6, 6)
+        assert np.allclose(hess4d, np.eye(6))
 
 
 def test_verbose_sella_path_security_and_soft_constraints() -> None:
@@ -482,13 +488,15 @@ def test_sella_analytical_hessian_includes_soft_constraints_and_profiler_replace
     wrap_calculator_with_profiler(h2_wrap, prof2)
     assert isinstance(h2_wrap.calc, SymmetryCalculatorWrapper)
     assert isinstance(h2_wrap.calc.calculator, ProfilerCalculatorWrapper)
-    assert h2_wrap.calc.calculator.profiler is prof2 and h2_wrap.calc.calculator.calculator is calc
+    assert h2_wrap.calc.calculator.profiler is prof2
+    assert h2_wrap.calc.calculator.calculator is calc
 
     # Nested ProfilerCalculatorWrapper layers directly and under rewrappable wrappers are stripped.
     h2_wrap.calc = ProfilerCalculatorWrapper(ProfilerCalculatorWrapper(calc, prof1), prof2)
     wrap_calculator_with_profiler(h2_wrap, prof2)
     assert isinstance(h2_wrap.calc, ProfilerCalculatorWrapper)
-    assert h2_wrap.calc.profiler is prof2 and h2_wrap.calc.calculator is calc
+    assert h2_wrap.calc.profiler is prof2
+    assert h2_wrap.calc.calculator is calc
 
     rewrappable = types.SimpleNamespace(
         calculator=ProfilerCalculatorWrapper(calc, prof1),
@@ -496,7 +504,8 @@ def test_sella_analytical_hessian_includes_soft_constraints_and_profiler_replace
     )
     h2_wrap.calc = rewrappable
     wrap_calculator_with_profiler(h2_wrap, prof2)
-    assert isinstance(h2_wrap.calc, ProfilerCalculatorWrapper) and h2_wrap.calc.profiler is prof2
+    assert isinstance(h2_wrap.calc, ProfilerCalculatorWrapper)
+    assert h2_wrap.calc.profiler is prof2
     assert isinstance(h2_wrap.calc.calculator, types.SimpleNamespace)
     assert h2_wrap.calc.calculator.calculator is calc
 
@@ -540,9 +549,12 @@ def test_sella_analytical_hessian_includes_soft_constraints_and_profiler_replace
     ev = BatchedMLIPEvaluator.for_images(imgs, profiler=prof_batch)
     assert ev.supports_batch is True
     energies, forces = ev.evaluate_strict(imgs)
-    assert len(energies) == 2 and len(forces) == 2 and batch_base.batch_calls == 1
+    assert len(energies) == 2
+    assert len(forces) == 2
+    assert batch_base.batch_calls == 1
     calls = prof_batch.get_summary()["calculator_calls"]
-    assert calls["energy"] == 2 and calls["forces"] == 2
+    assert calls["energy"] == 2
+    assert calls["forces"] == 2
 
 
 def test_optimizer_constants_helpers() -> None:
@@ -578,18 +590,24 @@ def test_unwrap_and_profiler_from_calculator_table() -> None:
 
     # None, bare calc, single and nested ProfilerCalculatorWrapper + profiler_from_calculator
     p_wrap = ProfilerCalculatorWrapper(base, prof)
-    assert unwrap_profiler_calculator(None) is None and profiler_from_calculator(None) is None
-    assert unwrap_profiler_calculator(base) is base and profiler_from_calculator(base) is None
-    assert unwrap_profiler_calculator(p_wrap) is base and profiler_from_calculator(p_wrap) is prof
+    assert unwrap_profiler_calculator(None) is None
+    assert profiler_from_calculator(None) is None
+    assert unwrap_profiler_calculator(base) is base
+    assert profiler_from_calculator(base) is None
+    assert unwrap_profiler_calculator(p_wrap) is base
+    assert profiler_from_calculator(p_wrap) is prof
     assert unwrap_profiler_calculator(ProfilerCalculatorWrapper(p_wrap, prof)) is base
-    assert p_wrap.rewrap(base).profiler is prof and p_wrap.rewrap(base).calculator is base
+    assert p_wrap.rewrap(base).profiler is prof
+    assert p_wrap.rewrap(base).calculator is base
 
     # SymmetryCalculatorWrapper wrapping nested profilers returns fresh symmetry wrapper over base
     sym_wrapped = SymmetryCalculatorWrapper(p_wrap, sym)
     assert profiler_from_calculator(sym_wrapped) is prof
     unwrapped_sym = unwrap_profiler_calculator(sym_wrapped)
-    assert isinstance(unwrapped_sym, SymmetryCalculatorWrapper) and unwrapped_sym is not sym_wrapped
-    assert unwrapped_sym.calculator is base and unwrapped_sym.molecular_symmetry is sym
+    assert isinstance(unwrapped_sym, SymmetryCalculatorWrapper)
+    assert unwrapped_sym is not sym_wrapped
+    assert unwrapped_sym.calculator is base
+    assert unwrapped_sym.molecular_symmetry is sym
 
     # Self-referential and 2-node cycles terminate cleanly without RecursionError
     self_cycle = ProfilerCalculatorWrapper(base, prof)

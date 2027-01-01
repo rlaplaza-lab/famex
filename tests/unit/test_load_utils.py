@@ -29,7 +29,9 @@ def test_run_with_oom_release_branches() -> None:
         val, was_oom, exc = run_with_oom_release(
             _raise_oom, caught=(RuntimeError,), reraise_non_oom=True
         )
-    assert val is None and was_oom is True and isinstance(exc, RuntimeError)
+    assert val is None
+    assert was_oom is True
+    assert isinstance(exc, RuntimeError)
     assert exc.__traceback__ is None
     mock_release.assert_called_once_with(run_gc=True)
 
@@ -40,7 +42,9 @@ def test_run_with_oom_release_branches() -> None:
             caught=(ValueError,),
             reraise_non_oom=False,
         )
-        assert val2 is None and was_oom2 is False and isinstance(exc2, ValueError)
+        assert val2 is None
+        assert was_oom2 is False
+        assert isinstance(exc2, ValueError)
         with pytest.raises(ValueError, match="bad"):
             run_with_oom_release(
                 lambda: (_ for _ in ()).throw(ValueError("bad")),
@@ -61,7 +65,9 @@ def test_run_with_oom_release_branches() -> None:
         caught=(RuntimeError,),
         catch_dependency_error=True,
     )
-    assert val_d is None and oom_d is False and exc_d is dep_err
+    assert val_d is None
+    assert oom_d is False
+    assert exc_d is dep_err
 
 
 def test_unpack_batch_energy_forces_contracts_and_errors() -> None:
@@ -83,7 +89,8 @@ def test_unpack_batch_energy_forces_contracts_and_errors() -> None:
         want_forces=True,
         label="single",
     )
-    assert single[0]["energy"] == -3.0 and single[0]["forces"].shape == (3, 3)
+    assert single[0]["energy"] == -3.0
+    assert single[0]["forces"].shape == (3, 3)
 
     # Variable-size forces_list happy path and mismatch error
     var = unpack_batch_energy_forces(
@@ -94,7 +101,8 @@ def test_unpack_batch_energy_forces_contracts_and_errors() -> None:
         label="var",
         forces_list=[np.zeros((2, 3)), np.ones((3, 3))],
     )
-    assert var[0]["forces"].shape == (2, 3) and var[1]["forces"].shape == (3, 3)
+    assert var[0]["forces"].shape == (2, 3)
+    assert var[1]["forces"].shape == (3, 3)
 
     with pytest.raises(TypeError, match="expected a dict"):
         unpack_batch_energy_forces([], [2], want_energy=True, want_forces=False, label="bad")

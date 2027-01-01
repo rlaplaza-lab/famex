@@ -31,6 +31,7 @@ _ASE_EIG_TO_CM1 = float(
 __all__ = [
     "LINEARITY_MOMENT_THRESHOLD_AMU_ANG2",
     "MAX_CONDITION_NUMBER",
+    "RELATIVE_INERTIA_TOL",
     "autograd_hessian_rows_from_forces",
     "build_residual_tr_basis",
     "build_translation_rotation_basis",
@@ -41,6 +42,7 @@ __all__ = [
     "frequencies_from_hessian",
     "is_linear_molecule",
     "is_residual_tr_symmetry_preserved",
+    "linearity_moment_tol",
     "max_hessian_asymmetry",
     "mode_atom_indices",
     "principal_moments_and_axes",
@@ -114,6 +116,7 @@ def autograd_hessian_rows_from_forces(forces: Any, positions: Any) -> list[Any]:
 
 
 def linearity_moment_tol(max_moment: float) -> float:
+    """Return the principal-moment threshold (amu·Å²) below which a rotor axis is treated as linear."""
     return max(LINEARITY_MOMENT_THRESHOLD_AMU_ANG2, RELATIVE_INERTIA_TOL * max_moment)
 
 

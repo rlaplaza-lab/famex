@@ -87,7 +87,8 @@ class TestLoadAtomsFromPath:
         xyz_file = tmp_path / "h2.xyz"
         atoms.write(str(xyz_file))
         loaded = load_atoms_from_path(xyz_file)
-        assert len(loaded) == 2 and loaded.get_chemical_symbols() == ["H", "H"]
+        assert len(loaded) == 2
+        assert loaded.get_chemical_symbols() == ["H", "H"]
 
         multi = tmp_path / "multi.xyz"
         multi.write_text(
@@ -137,7 +138,7 @@ def _freq_analysis(*, frequencies, zpe=0.5, thermo=None, **meta):
 
 
 class TestPrintFrequencySummary:
-    def test_print_summary_variants(self, capsys):
+    def test_print_summary_rrho_and_ts_variants(self, capsys):
         min_ok = {"is_minimum": True, "minima_analysis": {"n_significant_imaginary_frequencies": 0}}
         ts_ok = {"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 1}}
         cases = [
@@ -162,20 +163,32 @@ class TestPrintFrequencySummary:
                 ["Valid transition state", "Imaginary frequencies: -100.0"],
                 [],
             ),
+        ]
+        for payload, target, expected, absent in cases:
+            print_frequency_summary(
+                payload, target=target, validate=("zero_point_energy" in payload)
+            )
+            out = capsys.readouterr().out
+            for needle in expected:
+                assert needle in out
+            for forbidden in absent:
+                assert forbidden not in out
+
+    def test_print_summary_quasiharmonic_methods(self, capsys):
+        min_ok = {"is_minimum": True, "minima_analysis": {"n_significant_imaginary_frequencies": 0}}
+        cases = [
             (
                 _freq_analysis(
                     frequencies=[100.0, 200.0, 300.0],
                     thermo=_full_thermo_props(method="grimme", enthalpy_vib=0.53),
                     **min_ok,
                 ),
-                "minima",
                 [
                     "Grimme qRRHO (cutoff=100 cm⁻¹)",
                     "G − E uses Grimme qRRHO",
                     "folded into the vibrational enthalpy",
                     "H_vib (incl. ZPE, Grimme qRRHO)",
                 ],
-                [],
             ),
             (
                 _freq_analysis(
@@ -183,10 +196,19 @@ class TestPrintFrequencySummary:
                     thermo=_full_thermo_props(method="truhlar", freq_cutoff=50.0),
                     **min_ok,
                 ),
-                "minima",
                 ["Truhlar qRRHO (cutoff=50 cm⁻¹)", "vibrational entropy uses Truhlar qRRHO"],
-                [],
             ),
+        ]
+        for payload, expected in cases:
+            print_frequency_summary(payload, target="minima", validate=True)
+            out = capsys.readouterr().out
+            for needle in expected:
+                assert needle in out
+
+    def test_print_summary_partial_thermo_and_complex_frequencies(self, capsys):
+        min_ok = {"is_minimum": True, "minima_analysis": {"n_significant_imaginary_frequencies": 0}}
+        ts_ok = {"is_ts": True, "ts_analysis": {"n_imaginary_frequencies": 1}}
+        cases = [
             (
                 _freq_analysis(
                     frequencies=np.array([50.0, 100.0, 150.0]),
@@ -268,7 +290,8 @@ class TestPrintFrequencySummary:
         )
         print_frequency_summary(gas_fa, target="minima")
         gas_out = capsys.readouterr().out
-        assert "U_trans" in gas_out and "PV (= kT)" in gas_out
+        assert "U_trans" in gas_out
+        assert "PV (= kT)" in gas_out
         assert f"{(h_trans - pv):+.4f} eV" in gas_out
 
         sol_fa = {
@@ -283,19 +306,20 @@ class TestPrintFrequencySummary:
         }
         print_frequency_summary(sol_fa, target="minima")
         sol_out = capsys.readouterr().out
-        assert "PV (= kT)" not in sol_out and "H_trans" in sol_out
+        assert "PV (= kT)" not in sol_out
+        assert "H_trans" in sol_out
 
         # Empty dict, bad frequencies, 0-D ndarray, and invalid temperatures.
         print_frequency_summary({}, target="minima")
         captured = capsys.readouterr()
-        assert captured.out == "" and "empty" in captured.err.lower()
+        assert captured.out == ""
+        assert "empty" in captured.err.lower()
 
         for bad in ([True, 100.0], [None, 100.0], np.array([[True, False]])):
             print_frequency_summary(_freq_analysis(frequencies=bad), target="minima")
             cap = capsys.readouterr()
-            assert (
-                "Could not display frequencies" in cap.err and "Lowest frequencies:" not in cap.out
-            )
+            assert "Could not display frequencies" in cap.err
+            assert "Lowest frequencies:" not in cap.out
 
         w_0d = validate_frequency_analysis(_freq_analysis(frequencies=np.array(100.0)))
         assert any("invalid values" in w.lower() for w in w_0d)
@@ -361,7 +385,9 @@ class TestSaveResultsJSON:
         save_results_json(results, out_xyz)
         assert [p.name for p in tmp_path.iterdir()] == ["run.json"]
         data = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
-        assert data["converged"] is True and data["steps_taken"] == 7 and data["note"] is None
+        assert data["converged"] is True
+        assert data["steps_taken"] == 7
+        assert data["note"] is None
         assert not (
             {"optimized_atoms", "optimization_trajectory", "custom_atoms", "custom_atoms_list"}
             & set(data)
@@ -391,10 +417,13 @@ class TestStrategyDefaults:
         minima_defaults = {param.name: param.default for param in minima.params}
         ts_defaults = {param.name: param.default for param in ts.params}
         path_defaults = {param.name: param.default for param in path.params}
-        assert minima_defaults["steps"] is None and minima_defaults["rmsd_tol"] is None
-        assert ts_defaults["steps"] is None and ts_defaults["npoints"] is None
+        assert minima_defaults["steps"] is None
+        assert minima_defaults["rmsd_tol"] is None
+        assert ts_defaults["steps"] is None
+        assert ts_defaults["npoints"] is None
         assert "max_images" not in ts_defaults
-        assert path_defaults["steps"] is None and path_defaults["spring_constant"] == 5.0
+        assert path_defaults["steps"] is None
+        assert path_defaults["spring_constant"] == 5.0
         assert "torchsim_mace" not in CliRunner().invoke(main, ["--help"]).output
 
         omitted = _filter_strategy_run_kwargs(
@@ -482,8 +511,10 @@ class TestCLIRegressions:
         mixed = tmp_path / "mixed.xyz"
         mixed.write_text("1\nf0\nHe 0 0 0\n2\nf1\nH 0 0 0\nH 0 0 0.74\n", encoding="utf-8")
         last_loaded = load_path_structures((str(mixed),), last_only=True)
-        assert len(last_loaded) == 1 and last_loaded[0].get_chemical_symbols() == ["H", "H"]
-        assert "formed_bonds" not in last_loaded[0].info and "last frame" in capsys.readouterr().err
+        assert len(last_loaded) == 1
+        assert last_loaded[0].get_chemical_symbols() == ["H", "H"]
+        assert "formed_bonds" not in last_loaded[0].info
+        assert "last frame" in capsys.readouterr().err
 
         # Empty file, zero frames, OSError propagation, and strategy requirements.
         empty_xyz = tmp_path / "empty.xyz"
@@ -586,7 +617,8 @@ class TestCLIRegressions:
                 "--dry-run",
             ],
         )
-        assert result.exit_code == 0 and "--product ignored for IRC strategy" in result.output
+        assert result.exit_code == 0
+        assert "--product ignored for IRC strategy" in result.output
 
     def test_quiet_backend_loading_wraps_explorer_construction(self, tmp_path, monkeypatch):
         from famex.utils.logging import is_in_quiet_context
@@ -606,7 +638,8 @@ class TestCLIRegressions:
         result = CliRunner().invoke(
             main, ["minima", str(xyz_path), "--backend", "mock", "--dry-run"]
         )
-        assert result.exit_code == 0 and seen_quiet_during_init == [True]
+        assert result.exit_code == 0
+        assert seen_quiet_during_init == [True]
 
 
 def test_cli_static_strategy_and_interp_choices_match_registries() -> None:
@@ -746,7 +779,8 @@ def test_cli_preflight_rejects_symlinks(tmp_path: Path, case: str) -> None:
                 str(h2_file),
             ],
         )
-        assert res.exit_code != 0 and "symlink" in res.output.lower()
+        assert res.exit_code != 0
+        assert "symlink" in res.output.lower()
     elif case == "model_path":
         real_dir = tmp_path / "real_models"
         real_dir.mkdir()
@@ -765,7 +799,8 @@ def test_cli_preflight_rejects_symlinks(tmp_path: Path, case: str) -> None:
                 "--dry-run",
             ],
         )
-        assert res.exit_code != 0 and "symlink" in res.output.lower()
+        assert res.exit_code != 0
+        assert "symlink" in res.output.lower()
     elif case == "irc_history":
         real_f = tmp_path / "real.xyz"
         real_f.write_text("", encoding="utf-8")
@@ -786,12 +821,8 @@ def test_cli_preflight_rejects_symlinks(tmp_path: Path, case: str) -> None:
             )
 
 
-def test_cli_option_validators_and_frequency_mode_handlers(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Cover option validators, _handle_frequency_results (single/list/edge), and mode writing."""
-    from ase.io import read as ase_read
-
+def test_cli_option_validators() -> None:
+    """Cover CLI option validation callbacks for floats, backend, device, and model path."""
     param = MagicMock(human_readable_name="--mode-amplitude", name="mode_amplitude")
     for bad_amp in (0.0, -0.1, float("nan"), float("inf")):
         with pytest.raises(click.BadParameter, match="positive finite"):
@@ -814,11 +845,17 @@ def test_cli_option_validators_and_frequency_mode_handlers(
     with pytest.raises(click.BadParameter, match="Unsafe model path"):
         validate_model_path(None, None, "../bad.pt")
 
-    # _handle_frequency_results: off, missing, bad format, empty-freq single warning, list of dicts.
+
+def test_handle_frequency_results_single_error_and_empty_cases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover _handle_frequency_results when disabled, missing, malformed, or empty."""
     out_xyz = str(tmp_path / "run.minima.xyz")
     _handle_frequency_results({}, out_xyz, "minima", calculate_frequencies=False)
     cap_off = capsys.readouterr()
-    assert cap_off.out == "" and cap_off.err == "" and not (tmp_path / "run.minima.json").exists()
+    assert cap_off.out == ""
+    assert cap_off.err == ""
+    assert not (tmp_path / "run.minima.json").exists()
 
     _handle_frequency_results({}, out_xyz, "minima", calculate_frequencies=True)
     assert "not found in results" in capsys.readouterr().err
@@ -845,7 +882,11 @@ def test_cli_option_validators_and_frequency_mode_handlers(
     )
     assert capsys.readouterr().err.count("Frequencies list is empty") == 1
 
-    # List-of-dicts frequency results (e.g. minima:interpolate).
+
+def test_handle_frequency_results_list_of_dicts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover list-of-dicts frequency results (e.g., minima:interpolate)."""
     interp_xyz = tmp_path / "interp.xyz"
     _handle_frequency_results(
         {
@@ -870,11 +911,18 @@ def test_cli_option_validators_and_frequency_mode_handlers(
     )
     cap_list = capsys.readouterr()
     assert "unexpected type" not in cap_list.err.lower()
-    assert "Image 0:" in cap_list.out and "Image 1:" in cap_list.out
+    assert "Image 0:" in cap_list.out
+    assert "Image 1:" in cap_list.out
     saved = json.loads((tmp_path / "interp.json").read_text(encoding="utf-8"))
-    assert isinstance(saved["frequency_analysis"], list) and len(saved["frequency_analysis"]) == 2
+    assert isinstance(saved["frequency_analysis"], list)
+    assert len(saved["frequency_analysis"]) == 2
 
-    # Happy-path mode writing via _prepare_mode_jobs + _handle_frequency_results.
+
+def test_prepare_mode_jobs_and_mode_xyz_writing(tmp_path: Path) -> None:
+    """Cover happy-path mode animation export via _prepare_mode_jobs + _handle_frequency_results."""
+    from ase.io import read as ase_read
+
+    out_xyz = str(tmp_path / "run.minima.xyz")
     h2 = h2_atoms()
     res_good = {
         "optimized_atoms": h2,
@@ -893,7 +941,63 @@ def test_cli_option_validators_and_frequency_mode_handlers(
     )
     assert (tmp_path / "run.minima.json").exists()
     mode_files = list((tmp_path / "run.minima_modes").glob("*.xyz"))
-    assert len(mode_files) == 1 and len(ase_read(str(mode_files[0]), index=":")) == 3
+    assert len(mode_files) == 1
+    assert len(ase_read(str(mode_files[0]), index=":")) == 3
+
+
+def test_cli_double_verbose_configures_logging_before_structure_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI -vv configures setup_famex_logging before loading structures so xyz_io DEBUG logs emit."""
+    from famex.io import geometry as geometry_mod
+    from famex.io import xyz_io as xyz_io_mod
+    from famex.utils import logging as logging_mod
+
+    bad_xyz = tmp_path / "broken.xyz"
+    bad_xyz.write_text("2\ncomment\nH 0.0 0.0 0.0\n", encoding="utf-8")
+
+    events: list[str] = []
+    real_setup = logging_mod.setup_famex_logging
+    real_read = xyz_io_mod.read_xyz_with_metadata
+
+    def _spy_setup(verbosity: int = 1, force: bool = False) -> None:
+        events.append(f"setup:{verbosity}")
+        real_setup(verbosity=verbosity, force=force)
+
+    def _spy_read(*args, **kwargs):
+        events.append("read_xyz")
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(logging_mod, "setup_famex_logging", _spy_setup)
+    monkeypatch.setattr(xyz_io_mod, "read_xyz_with_metadata", _spy_read)
+    monkeypatch.setattr(geometry_mod, "read_xyz_with_metadata", _spy_read)
+
+    runner = CliRunner()
+    try:
+        res_vv = runner.invoke(
+            main, ["minima", "-vv", str(bad_xyz), "--backend", "mock", "--dry-run"]
+        )
+        assert res_vv.exit_code != 0
+        assert "setup:2" in events
+        assert "read_xyz" in events
+        assert events.index("setup:2") < events.index("read_xyz")
+        assert "[DEBUG] Failed to read XYZ file" in res_vv.output
+
+        events.clear()
+        res_path_vv = runner.invoke(
+            main, ["path", "-vv", str(bad_xyz), "--backend", "mock", "--dry-run"]
+        )
+        assert res_path_vv.exit_code != 0
+        assert "setup:2" in events
+        assert "read_xyz" in events
+        assert events.index("setup:2") < events.index("read_xyz")
+        assert "[DEBUG] Failed to read XYZ file" in res_path_vv.output
+
+        res_quiet = runner.invoke(main, ["minima", str(bad_xyz), "--backend", "mock", "--dry-run"])
+        assert res_quiet.exit_code != 0
+        assert "[DEBUG] Failed to read XYZ file" not in res_quiet.output
+    finally:
+        real_setup(verbosity=0)
 
 
 @pytest.mark.parametrize(
@@ -975,4 +1079,5 @@ def test_input_stem_parent_resolution_slug_and_symmetry_tolerance_cli(
         main,
         ["minima", str(xyz), "--backend", "mock", "--symmetry-tolerance", "0.025", "--dry-run"],
     )
-    assert res.exit_code == 0 and seen_tol == [pytest.approx(0.025)]
+    assert res.exit_code == 0
+    assert seen_tol == [pytest.approx(0.025)]

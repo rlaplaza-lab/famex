@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import weakref
 from collections import Counter
 from typing import Any, cast
 
@@ -20,9 +21,8 @@ from famex.constraints.constraints import (
     parse_constraints,
 )
 
-# Match CONSTRAINT_TARGET_EQ_TOL precision; 32-entry FIFO bounds history memory.
+# Match CONSTRAINT_TARGET_EQ_TOL precision for constraint signatures.
 _SIG_FLOAT_DECIMALS = round(-math.log10(CONSTRAINT_TARGET_EQ_TOL))
-_MAX_TOKEN_HISTORY = 32
 _MISSING = object()
 _TAG_ATTRS = (MANAGED_CONSTRAINT_ATTR, MANAGED_CONSTRAINT_TOKEN_ATTR)
 
@@ -54,11 +54,6 @@ def _clone_constraint_spec(
             if not (id(item) in seen or seen.add(id(item)))  # type: ignore[func-returns-value]
         ]
     return cast("list[str]", list(spec))
-
-
-def _merge_max_counts(dst: Counter[tuple[Any, ...]], src: Counter[tuple[Any, ...]]) -> None:
-    for sig, cnt in src.items():
-        dst[sig] = max(dst[sig], cnt)
 
 
 def _freeze_signature_value(value: Any) -> Any:
@@ -115,8 +110,44 @@ class ConstraintManager:
         self._cached_spec_token: tuple[Any, ...] | None = None
         self._constraints_spec: str | list[str] | list[FixConstraint] | None = None
         self.constraints_spec = constraints_spec
-        self._signatures_by_token: dict[tuple[Any, ...], Counter[tuple[Any, ...]]] = {}
-        self._count_by_token: dict[tuple[Any, ...], int] = {}
+        # Per-Atoms applied managed-constraint state keyed by id(atoms) with a weakref
+        # guard/finalizer (ase.Atoms defines __eq__ without __hash__): maps id(atoms) to
+        # ``(atoms_ref, spec_token, sig_counts, expected_count)``.
+        self._applied_by_atoms: dict[
+            int, tuple[weakref.ref[Atoms], tuple[Any, ...], Counter[tuple[Any, ...]], int]
+        ] = {}
+
+    def _get_applied(
+        self, atoms: Atoms
+    ) -> tuple[tuple[Any, ...], Counter[tuple[Any, ...]], int] | None:
+        entry = self._applied_by_atoms.get(id(atoms))
+        if entry is None:
+            return None
+        ref, token, sigs, count = entry
+        if ref() is not atoms:
+            return None
+        return token, sigs, count
+
+    def _set_applied(
+        self,
+        atoms: Atoms,
+        token: tuple[Any, ...],
+        sigs: Counter[tuple[Any, ...]],
+        count: int,
+    ) -> None:
+        atom_id = id(atoms)
+
+        def _cleanup(_ref: weakref.ref[Atoms]) -> None:
+            existing = self._applied_by_atoms.get(atom_id)
+            if existing is not None and existing[0] is _ref:
+                self._applied_by_atoms.pop(atom_id, None)
+
+        self._applied_by_atoms[atom_id] = (weakref.ref(atoms, _cleanup), token, sigs, count)
+
+    def _pop_applied(self, atoms: Atoms) -> None:
+        entry = self._applied_by_atoms.get(id(atoms))
+        if entry is not None and entry[0]() is atoms:
+            self._applied_by_atoms.pop(id(atoms), None)
 
     @property
     def constraints_spec(self) -> str | list[str] | list[FixConstraint] | None:
@@ -129,9 +160,8 @@ class ConstraintManager:
         self._cached_spec_token = None
 
     def reset_history(self) -> None:
-        """Clear remembered constraint signatures (e.g. when loading a new structure)."""
-        self._signatures_by_token.clear()
-        self._count_by_token.clear()
+        """Clear remembered per-structure managed constraint records."""
+        self._applied_by_atoms.clear()
 
     def set_spec_for_atoms(
         self,
@@ -142,8 +172,7 @@ class ConstraintManager:
         prev_spec, prev_gen = self._constraints_spec, self._spec_generation
         prev_constraints = [list(a.constraints) for a in atoms_list]
         prev_tags = [_snapshot_managed_tags(cs) for cs in prev_constraints]
-        prev_sigs = {k: v.copy() for k, v in self._signatures_by_token.items()}
-        prev_counts = dict(self._count_by_token)
+        prev_applied = [self._get_applied(a) for a in atoms_list]
         self.constraints_spec = spec
         try:
             for atoms in atoms_list:
@@ -152,11 +181,15 @@ class ConstraintManager:
             self._constraints_spec = prev_spec
             self._spec_generation = prev_gen
             self._cached_spec_token = None
-            self._signatures_by_token = prev_sigs
-            self._count_by_token = prev_counts
-            for atoms, prev, tag_snap in zip(atoms_list, prev_constraints, prev_tags, strict=True):
+            for atoms, prev, tag_snap, applied in zip(
+                atoms_list, prev_constraints, prev_tags, prev_applied, strict=True
+            ):
                 _restore_managed_tags(tag_snap)
                 atoms.set_constraint(prev)
+                if applied is None:
+                    self._pop_applied(atoms)
+                else:
+                    self._set_applied(atoms, applied[0], applied[1], applied[2])
             raise
 
     def _spec_token(self) -> tuple[Any, ...]:
@@ -183,41 +216,43 @@ class ConstraintManager:
         return token
 
     def _rehydrate_copied_managed_tags(
-        self, existing: list[Any], active_token: tuple[Any, ...] | None
+        self, atoms: Atoms, existing: list[Any], active_token: tuple[Any, ...] | None
     ) -> None:
-        """Re-tag constraints copied via ``atoms.copy()`` that lost custom attributes."""
-        active_counts: Counter[tuple[Any, ...]] = (
-            Counter(self._signatures_by_token.get(active_token, Counter()))
-            if active_token is not None
-            else Counter()
-        )
-        known_counts: Counter[tuple[Any, ...]] = Counter()
-        for counts in self._signatures_by_token.values():
-            _merge_max_counts(known_counts, counts)
+        """Re-tag managed constraints on ``atoms`` that lost custom attributes (e.g. dict2constraint).
+
+        Only consults the currently active managed-constraint record for this exact ``atoms``
+        instance, so user-owned constraints on fresh or previously cleared structures are never
+        mistaken for managed constraints.
+        """
+        recorded = self._get_applied(atoms)
+        if recorded is None:
+            return
+        recorded_token, recorded_sigs, _ = recorded
+        remaining = Counter(recorded_sigs)
         for constraint in existing:
-            if is_managed_constraint(constraint) and (sig := _constraint_signature(constraint)):
-                if active_counts.get(sig, 0) > 0:
-                    active_counts[sig] -= 1
-                if known_counts.get(sig, 0) > 0:
-                    known_counts[sig] -= 1
+            if (
+                is_managed_constraint(constraint)
+                and (sig := _constraint_signature(constraint))
+                and remaining.get(sig, 0) > 0
+            ):
+                remaining[sig] -= 1
+        if not +remaining:
+            return
+        target_token = recorded_token if active_token == recorded_token else None
         for constraint in reversed(existing):
             if is_managed_constraint(constraint) or not (sig := _constraint_signature(constraint)):
                 continue
-            if active_counts.get(sig, 0) > 0:
-                active_counts[sig] -= 1
-                if known_counts.get(sig, 0) > 0:
-                    known_counts[sig] -= 1
-                _tag_managed(constraint, active_token)
-            elif known_counts.get(sig, 0) > 0:
-                known_counts[sig] -= 1
-                _tag_managed(constraint, None)
+            if remaining.get(sig, 0) > 0:
+                remaining[sig] -= 1
+                _tag_managed(constraint, target_token)
 
     def apply_constraints(self, atoms: Atoms) -> list[Any]:
         """Apply Explorer-managed constraints idempotently while preserving initial references."""
         existing = list(atoms.constraints)
         existing_tags = _snapshot_managed_tags(existing)
         if self.constraints_spec is None:
-            self._rehydrate_copied_managed_tags(existing, None)
+            self._rehydrate_copied_managed_tags(atoms, existing, None)
+            self._pop_applied(atoms)
             if any(is_managed_constraint(c) for c in existing):
                 user_only = [c for c in existing if not is_managed_constraint(c)]
                 atoms.set_constraint(user_only)
@@ -225,7 +260,8 @@ class ConstraintManager:
             return existing
 
         spec_token = self._spec_token()
-        expected_count = self._count_by_token.get(spec_token)
+        recorded = self._get_applied(atoms)
+        expected_count = recorded[2] if recorded is not None and recorded[0] == spec_token else None
 
         def _matches_active() -> bool:
             managed = [c for c in existing if is_managed_constraint(c)]
@@ -239,13 +275,14 @@ class ConstraintManager:
 
         if _matches_active():
             return existing
-        self._rehydrate_copied_managed_tags(existing, spec_token)
+        self._rehydrate_copied_managed_tags(atoms, existing, spec_token)
         if _matches_active():
             return existing
         if not any(is_managed_constraint(c) for c in existing) and (
             self.constraints_spec == []
             or (isinstance(self.constraints_spec, str) and not self.constraints_spec.strip())
         ):
+            self._pop_applied(atoms)
             return existing
 
         user_constraints = [c for c in existing if not is_managed_constraint(c)]
@@ -261,20 +298,15 @@ class ConstraintManager:
             _restore_managed_tags(existing_tags)
             atoms.set_constraint(existing)
             raise
-        if (
-            len(self._signatures_by_token) >= _MAX_TOKEN_HISTORY
-            and spec_token not in self._signatures_by_token
-        ):
-            evicted = next(iter(self._signatures_by_token))
-            self._signatures_by_token.pop(evicted, None)
-            self._count_by_token.pop(evicted, None)
         token_counts: Counter[tuple[Any, ...]] = Counter()
         for constraint in managed_new:
             _tag_managed(constraint, spec_token)
             if (sig := _constraint_signature(constraint)) is not None:
                 token_counts[sig] += 1
-        all_constraints = order_constraints_soft_first(user_constraints + managed_new)
-        atoms.set_constraint(all_constraints)
-        _merge_max_counts(self._signatures_by_token.setdefault(spec_token, Counter()), token_counts)
-        self._count_by_token[spec_token] = len(managed_new)
-        return all_constraints
+        if managed_new:
+            self._set_applied(atoms, spec_token, token_counts, len(managed_new))
+        else:
+            self._pop_applied(atoms)
+        merged = order_constraints_soft_first(user_constraints + managed_new)
+        atoms.set_constraint(merged)
+        return merged

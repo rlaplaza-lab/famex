@@ -130,14 +130,23 @@ class PySCFPotential(BasePotential):
             recorded["forces"] = self._last_forces.copy()
         self._record_results(target, charge_mult=(charge, mult), **recorded)
         if "hessian" in props and self.results.get("hessian") is None:
-            self._finalize_hessian(self._hessian_from_mf(mf, len(target)))
+            with self._preserve_non_hessian_results(target):
+                self.get_hessian(target)
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
-        """Return analytical Hessian ``(3N, 3N)`` in eV/Å²."""
-        target = atoms if atoms is not None else self._require_atoms()
-        if self._results_are_stale(target) or self.results.get("hessian") is None:
-            self.calculate(target, properties=["hessian"])
-        return np.asarray(self.results["hessian"], dtype=np.float64).copy()
+        """Return analytical Hessian ``(3N, 3N)`` in eV/Å², with finite-difference fallback."""
+        target, cached, (charge, mult) = self._prepare_hessian_request(atoms)
+        if cached is not None:
+            return cached
+        self._require_calc()
+        # Run SCF outside the FD fallback so SCF convergence failures surface immediately.
+        mf, energy = self._run_scf(target, charge, mult)
+        self._record_results(target, charge_mult=(charge, mult), energy=energy)
+        return self._compute_hessian_with_fd_fallback(
+            target,
+            lambda: self._hessian_from_mf(mf, len(target)),
+            backend_label="PySCF",
+        )
 
     @staticmethod
     def _hessian_from_mf(mf: Any, n_atoms: int) -> np.ndarray:

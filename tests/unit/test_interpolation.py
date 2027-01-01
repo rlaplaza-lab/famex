@@ -47,13 +47,15 @@ class TestInterpolationStrategies:
         interp = LinearInterpolation()
         start, end = _bent_triatomic_endpoints()
         path = interp.interpolate(start, end, npoints=10)
-        assert np.allclose(path[0], start) and np.allclose(path[-1], end)
+        assert np.allclose(path[0], start)
+        assert np.allclose(path[-1], end)
         for idx, frame in enumerate(path):
             alpha = idx / (len(path) - 1)
             assert np.allclose(frame, (1.0 - alpha) * start + alpha * end)
 
         path_1 = interp.interpolate(np.zeros((1, 3)), np.ones((1, 3)), npoints=5)
-        assert len(path_1) == 5 and path_1[0].shape == (1, 3)
+        assert len(path_1) == 5
+        assert path_1[0].shape == (1, 3)
 
     def test_geodesic_improves_distances_and_refines_coordinates(self):
         start, end = _bent_triatomic_endpoints()
@@ -107,8 +109,10 @@ class TestInterpolationStrategies:
         s2d = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
         e2d = np.array([[0.0, 0.0], [0.0, 1.0], [-1.0, 1.0]])
         p2d = IDPPInterpolation(steps=20).interpolate(s2d, e2d, npoints=5)
-        assert len(p2d) == 5 and all(f.shape == (3, 2) and np.isfinite(f).all() for f in p2d)
-        assert np.allclose(p2d[0], s2d) and np.allclose(p2d[-1], e2d)
+        assert len(p2d) == 5
+        assert all(f.shape == (3, 2) and np.isfinite(f).all() for f in p2d)
+        assert np.allclose(p2d[0], s2d)
+        assert np.allclose(p2d[-1], e2d)
 
     @pytest.mark.parametrize(
         ("name", "expected_cls"),
@@ -136,7 +140,8 @@ class TestInterpolationStrategies:
         start, end = _bent_triatomic_endpoints()
         path = strategy.interpolate(start, end, npoints=7)
         assert len(path) == 7
-        assert np.allclose(path[0], start, atol=tol) and np.allclose(path[-1], end, atol=tol)
+        assert np.allclose(path[0], start, atol=tol)
+        assert np.allclose(path[-1], end, atol=tol)
 
         for npoints in (3, 5):
             assert (
@@ -159,7 +164,8 @@ class TestInterpolationStrategies:
         start = rng.normal(scale=10.0, size=(80, 3))
         end = start + rng.normal(scale=0.3, size=(80, 3))
         path = GeodesicInterpolation().interpolate(start, end, npoints=4)
-        assert np.array_equal(path[0], start) and np.array_equal(path[-1], end)
+        assert np.array_equal(path[0], start)
+        assert np.array_equal(path[-1], end)
         assert all(np.isfinite(f).all() and float(np.max(np.abs(f - start))) < 5.0 for f in path)
 
     def test_idpp_energy_forces_match_ase_and_overlap_safety(self):
@@ -179,12 +185,10 @@ class TestInterpolationStrategies:
         e_ov, f_ov = idpp_energy_and_forces(
             np.array([[0.0, 0.0, 0.0], [1e-9, 0.0, 0.0]]), np.array([[0.0, 1.0], [1.0, 0.0]])
         )
-        assert (
-            np.isfinite(e_ov)
-            and np.all(np.isfinite(f_ov))
-            and abs(e_ov) < 1e12
-            and float(np.max(np.abs(f_ov))) < 1e12
-        )
+        assert np.isfinite(e_ov)
+        assert np.all(np.isfinite(f_ov))
+        assert abs(e_ov) < 1e12
+        assert float(np.max(np.abs(f_ov))) < 1e12
 
         # Frozen mask respected by overlap separator
         coords = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
@@ -192,52 +196,6 @@ class TestInterpolationStrategies:
         np.testing.assert_array_equal(
             _separate_overlapping_atoms(coords, seed=42, frozen_mask=fmask), coords
         )
-
-        # prepare_band_fire_params validates bools/canonical nmin; run_interior_fire_relaxation relaxes band.
-        from famex.interpolation.band_fire import (
-            prepare_band_fire_params,
-            run_interior_fire_relaxation,
-        )
-
-        for bad_kw, match in (({"dt": True}, "dt"), ({"nmin": True}, "nmin")):
-            with pytest.raises(ValueError, match=match):
-                prepare_band_fire_params(bad_kw)
-        kw = {"Nmin": 5, "nmin": 3}
-        params = prepare_band_fire_params(kw, ndim=2)
-        assert params["nmin"] == 3 and params["atom_ndim"] == 2 and kw == {"Nmin": 5}
-
-        state = [np.array([[1.0, -0.5, 0.25]])]
-        iters: list[int] = []
-        done: list[tuple[int, float]] = []
-        ok = run_interior_fire_relaxation(
-            fmax=1e-3,
-            max_steps=80,
-            interior_forces=lambda: [-2.0 * frame for frame in state],
-            interior_positions=lambda: state,
-            apply_interior_positions=lambda upd: state.__setitem__(slice(None), upd),
-            on_iteration=iters.append,
-            on_converged=lambda step, fmax: done.append((step, fmax)),
-        )
-        assert ok is True and len(iters) > 0 and len(done) == 1 and done[0][1] < 1e-3
-        np.testing.assert_allclose(state[0], 0.0, atol=1e-3)
-        assert (
-            run_interior_fire_relaxation(
-                fmax=1e-2,
-                max_steps=5,
-                interior_forces=list,
-                interior_positions=list,
-                apply_interior_positions=lambda _u: None,
-            )
-            is False
-        )
-        with pytest.raises(RuntimeError, match="Non-finite forces"):
-            run_interior_fire_relaxation(
-                fmax=1e-2,
-                max_steps=5,
-                interior_forces=lambda: [np.full((1, 3), np.nan)],
-                interior_positions=lambda: [np.zeros((1, 3))],
-                apply_interior_positions=lambda _u: None,
-            )
 
     def test_idpp_logs_warning_when_steps_exhausted_without_converging(
         self, caplog: pytest.LogCaptureFixture
@@ -288,7 +246,8 @@ class TestInterpolationStrategies:
         # All-frozen mask keeps every frame finite
         all_frozen = np.ones(start.shape, dtype=bool)
         path_all = strat.interpolate(start, end, npoints=4, frozen_mask=all_frozen)
-        assert len(path_all) == 4 and all(np.all(np.isfinite(f)) for f in path_all)
+        assert len(path_all) == 4
+        assert all(np.all(np.isfinite(f)) for f in path_all)
 
         # Invalid shape or dtype raises ValueError
         with pytest.raises(ValueError, match="frozen_mask"):

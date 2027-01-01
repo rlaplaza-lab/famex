@@ -15,19 +15,12 @@ from famex.io.modes import write_vibrational_modes
 from famex.potentials.aimnet2_potential import AIMNet2Potential
 from famex.potentials.pet_potential import PETPotential
 from famex.utils.path_security import PathSecurityError
-
-EVIL_TRAVERSAL_PATHS = [
-    "../../../etc/passwd",
-    "..\\..\\windows\\system32\\evil",
-    "../malicious.xyz",
-    "subdir/../../etc/passwd",
-]
-
-NULL_BYTE_PATHS = [
-    "output\x00.xyz",
-    "model\x00.jpt",
-    "file\x00name.txt",
-]
+from tests.constants import (
+    ALL_UNSAFE_PATH_PAYLOADS,
+    ENCODED_AND_SHELL_PAYLOADS,
+    NULL_BYTE_PAYLOADS,
+    TRAVERSAL_PAYLOADS,
+)
 
 SAFE_OUTPUT_PATHS = [
     "output.xyz",
@@ -37,7 +30,7 @@ SAFE_OUTPUT_PATHS = [
 
 
 class TestOutputBoundaryTraversal:
-    @pytest.mark.parametrize("bad_path", [*EVIL_TRAVERSAL_PATHS, *NULL_BYTE_PATHS])
+    @pytest.mark.parametrize("bad_path", ALL_UNSAFE_PATH_PAYLOADS)
     def test_output_writers_reject_traversal_and_null_bytes(
         self, h2_equilibrium_molecule, bad_path: str
     ) -> None:
@@ -129,7 +122,10 @@ class TestOutputBoundaryTraversal:
 
 
 class TestModelBoundaryTraversal:
-    @pytest.mark.parametrize("evil_name", EVIL_TRAVERSAL_PATHS)
+    @pytest.mark.parametrize(
+        "evil_name",
+        [*TRAVERSAL_PAYLOADS, *NULL_BYTE_PAYLOADS, *ENCODED_AND_SHELL_PAYLOADS],
+    )
     def test_potential_model_paths_reject_traversal(self, evil_name: str) -> None:
         with pytest.raises(PathSecurityError, match="Unsafe model path"):
             AIMNet2Potential(model_path=evil_name, device="cpu")

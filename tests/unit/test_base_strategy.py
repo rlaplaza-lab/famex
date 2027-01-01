@@ -96,9 +96,12 @@ class TestBaseStrategy:
         )
         assert res["optimized_atoms"] == atoms
         assert res["strategy"] == "test:concrete"
-        assert res["converged"] is True and type(res["converged"]) is bool
-        assert res["steps_taken"] == 5 and type(res["steps_taken"]) is int
-        assert res["energy"] == -1.25 and type(res["energy"]) is float
+        assert res["converged"] is True
+        assert type(res["converged"]) is bool
+        assert res["steps_taken"] == 5
+        assert type(res["steps_taken"]) is int
+        assert res["energy"] == -1.25
+        assert type(res["energy"]) is float
         assert res["metadata"] == {"key": "value"}
         assert res["pair"] == (1, 2)
         assert res["values"] is arr

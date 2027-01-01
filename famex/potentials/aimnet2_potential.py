@@ -33,16 +33,25 @@ _AIMNET2_BATCH_PROPERTIES = frozenset({"energy", "forces"})
 _AIMNET2_MAX_BATCH_ATOMS = 4096
 
 
+def _is_aimnet2_family(model_name: str, family: str) -> bool:
+    """Return True if ``model_name`` belongs to ``aimnet2-{family}`` (hyphen/underscore/compact)."""
+    lowered = canonicalize_aimnet_model_name(model_name).lower()
+    normalized = lowered.replace("_", "-")
+    return (
+        normalized == f"aimnet2-{family}"
+        or normalized.startswith(f"aimnet2-{family}-")
+        or lowered.startswith(f"aimnet2{family}")
+    )
+
+
 def is_aimnet2_rxn_model(model_name: str) -> bool:
     """Return True if ``model_name`` is an AIMNet2-rxn family alias."""
-    lowered = canonicalize_aimnet_model_name(model_name).lower()
-    return lowered == "aimnet2-rxn" or lowered.startswith(("aimnet2-rxn_", "aimnet2_rxn_"))
+    return _is_aimnet2_family(model_name, "rxn")
 
 
 def is_closed_shell_aimnet2_model(model_name: str) -> bool:
     """Return True for AIMNet2 families that lack open-shell (NSE) channels."""
-    lowered = canonicalize_aimnet_model_name(model_name).lower()
-    return not (lowered == "aimnet2-nse" or lowered.startswith(("aimnet2-nse_", "aimnet2nse")))
+    return not _is_aimnet2_family(model_name, "nse")
 
 
 def validate_aimnet2_rxn_system(charge: float | int, atomic_numbers: Sequence[int]) -> None:

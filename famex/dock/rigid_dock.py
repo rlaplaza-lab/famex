@@ -816,6 +816,11 @@ def dock_reaction_endpoints_mlip(
     for atoms in (r_out, p_out):
         atoms.info["formed_bonds"] = [list(pair) for pair in formed_lists]
         atoms.info["broken_bonds"] = [list(pair) for pair in broken_lists]
+    identity_map = list(range(len(r_out)))
+    for mid in middle_out:
+        m_formed, m_broken = bond_changes(identity_map, r_bonds, get_bonds(mid))
+        mid.info["formed_bonds"] = [list(pair) for pair in serialize_bonds(m_formed)]
+        mid.info["broken_bonds"] = [list(pair) for pair in serialize_bonds(m_broken)]
     return [r_out, *middle_out, p_out]
 
 

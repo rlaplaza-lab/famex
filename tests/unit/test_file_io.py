@@ -219,15 +219,20 @@ def test_to_json_safe_and_atomic_write_json(tmp_path: Path) -> None:
         "tags": {1, 2},
     }
     safe = to_json_safe(payload)
-    assert safe["int"] == 7 and safe["nan"] is None and safe["inf"] is None
-    assert safe["arr"] == [1.0, None] and sorted(safe["tags"]) == [1, 2]
-    assert safe["zero_d_nan"] is None and safe["zero_d_str"] == "hello"
+    assert safe["int"] == 7
+    assert safe["nan"] is None
+    assert safe["inf"] is None
+    assert safe["arr"] == [1.0, None]
+    assert sorted(safe["tags"]) == [1, 2]
+    assert safe["zero_d_nan"] is None
+    assert safe["zero_d_str"] == "hello"
     assert json.dumps(safe["complex"], allow_nan=False) == '["(1+2j)"]'
     assert to_json_safe({"b", "a"}) == ["a", "b"]
 
     out = atomic_write_json(tmp_path / "out.json", payload)
     loaded = json.loads(out.read_text(encoding="utf-8"))
-    assert loaded["int"] == 7 and loaded["nan"] is None
+    assert loaded["int"] == 7
+    assert loaded["nan"] is None
 
 
 def test_to_json_safe_rejects_colliding_stringified_keys() -> None:

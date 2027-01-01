@@ -17,8 +17,37 @@ SI_ASE_EIG_TO_CM1 = math.sqrt(SI_ELEMENTARY_CHARGE / (1e-20 * SI_AMU_KG)) / (
     2.0 * math.pi * SI_SPEED_OF_LIGHT_CM
 )
 IMAGINARY_MODE_THRESHOLD_CM = 50.0
-ROTATIONAL_TEMPERATURE_FLOOR = 1e-10
 STANDARD_TEMPERATURE_K = 298.15
+
+# Canonical path-security payloads shared by unit and boundary security tests.
+TRAVERSAL_PAYLOADS: tuple[str, ...] = (
+    "../etc/passwd",
+    "../../../etc/passwd",
+    "..\\..\\windows\\system32\\evil",
+    "../malicious.xyz",
+    "subdir/../../secret",
+    "subdir/../../etc/passwd",
+)
+NULL_BYTE_PAYLOADS: tuple[str, ...] = (
+    "output\x00.xyz",
+    "model\x00.jpt",
+    "file\x00name.txt",
+)
+ENCODED_AND_SHELL_PAYLOADS: tuple[str, ...] = (
+    "file%2e%2e/etc",
+    "dir%2ffile.txt",
+    "dir%5cfile.txt",
+    "file%00.txt",
+    "model$PATH.jpt",
+    "out_${USER}.xyz",
+    "file$(id).xyz",
+    "~/secret.xyz",
+)
+ALL_UNSAFE_PATH_PAYLOADS: tuple[str, ...] = (
+    *TRAVERSAL_PAYLOADS,
+    *NULL_BYTE_PAYLOADS,
+    *ENCODED_AND_SHELL_PAYLOADS,
+)
 
 DEFAULT_DELTA = 0.01
 DEFAULT_FMAX = 0.05

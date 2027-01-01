@@ -50,15 +50,18 @@ class TestTSStep:
         idx, _mode, omega = select_transition_mode(
             np.array([-0.1, 0.2, 0.5]), np.eye(3), np.eye(3)[:, 1]
         )
-        assert idx == 1 and omega == 0.2
+        assert idx == 1
+        assert omega == 0.2
 
         # Ignores null modes both with and without previous mode
         idx2, _, omega2 = select_transition_mode(np.array([0.0, 0.0, -0.5, 1.0]), np.eye(4), None)
-        assert idx2 == 2 and omega2 == -0.5
+        assert idx2 == 2
+        assert omega2 == -0.5
         idx3, _, omega3 = select_transition_mode(
             np.array([0.0, 0.0, -0.4, 1.2]), np.eye(4), np.array([0.99, 0.0, 0.14, 0.01])
         )
-        assert idx3 == 2 and omega3 == pytest.approx(-0.4)
+        assert idx3 == 2
+        assert omega3 == pytest.approx(-0.4)
 
         # Raises without vibrational modes
         with pytest.raises(RuntimeError, match="no vibrational eigenvalues"):
@@ -128,7 +131,8 @@ class TestTSStep:
         result = compute_restricted_prfo_step(
             gradient=rng.standard_normal(6), hessian=hessian, trust_radius=0.1
         )
-        assert result.step.shape == (6,) and np.linalg.norm(result.step) <= 0.1 * 1.01
+        assert result.step.shape == (6,)
+        assert np.linalg.norm(result.step) <= 0.1 * 1.01
 
         res_small = compute_restricted_prfo_step(
             np.array([1e-8, -1e-8, 0.005, 0.01, -0.01]),
@@ -136,16 +140,22 @@ class TestTSStep:
             trust_radius=0.1,
             alpha=5.0,
         )
-        assert res_small.alpha == pytest.approx(1.0) and np.linalg.norm(res_small.step) < 0.1
-        assert res_small.step[0] == pytest.approx(0.0) and res_small.step[1] == pytest.approx(0.0)
+        assert res_small.alpha == pytest.approx(1.0)
+        assert np.linalg.norm(res_small.step) < 0.1
+        assert res_small.step[0] == pytest.approx(0.0)
+        assert res_small.step[1] == pytest.approx(0.0)
 
     def test_step_quality_and_adjust_trust_radius_bounds(self):
-        assert compute_step_quality(1.0, 1.0) == 1.0
-        assert compute_step_quality(2.5, 1.0) < 0.5
-        assert adjust_trust_radius(0.1, 0.8, 0.05, 0.001, 0.3) > 0.1
-        assert adjust_trust_radius(0.01, 0.1, 0.005, 0.001, 0.05) <= 0.01
-        assert adjust_trust_radius(0.001, 1.0, 0.0001, 0.001, 0.01) <= 0.01
-        assert adjust_trust_radius(0.001, 0.0, 0.0001, 0.001, 0.01) >= 0.001
+        assert compute_step_quality(1.0, 1.0) == pytest.approx(1.0)
+        assert compute_step_quality(2.5, 1.0) == pytest.approx(-0.5)
+        assert adjust_trust_radius(0.1, 0.8, 0.05, 0.001, 0.3) == pytest.approx(0.1 * np.sqrt(2.0))
+        assert adjust_trust_radius(0.1, 0.6, 0.05, 0.001, 0.3) == pytest.approx(0.1)
+        assert adjust_trust_radius(0.01, 0.1, 0.005, 0.001, 0.05) == pytest.approx(0.0025)
+        assert adjust_trust_radius(0.001, 1.0, 0.0001, 0.001, 0.01) == pytest.approx(
+            0.001 * np.sqrt(2.0)
+        )
+        assert adjust_trust_radius(0.008, 1.0, 0.008, 0.001, 0.01) == pytest.approx(0.01)
+        assert adjust_trust_radius(0.001, 0.0, 0.0001, 0.001, 0.01) == pytest.approx(0.001)
 
     def test_make_atoms_hessp_normalizes_vec_handles_zero_and_restores_on_error(self):
         atoms = h2_atoms(axis="z")
@@ -168,7 +178,8 @@ class TestTSStep:
         atoms.calc = _SpyCalc()
         hessp = make_atoms_hessp(atoms, x0, delta=delta)
 
-        assert np.allclose(hessp(np.zeros(6)), 0.0) and displacements == []
+        assert np.allclose(hessp(np.zeros(6)), 0.0)
+        assert displacements == []
 
         unit = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
         hv_unit, hv_scaled = hessp(unit), hessp(1e3 * unit)
@@ -185,10 +196,12 @@ class TestTSStep:
     def test_lowest_eigenpair_diatomic_all_frozen_and_rank_deficient_null(self):
         hessian = np.diag([0.0, 0.0, 0.0, 0.0, 0.0, -0.35])
         eigval, mode, _dense = lowest_eigenpair(lambda v: hessian @ v, n=6)
-        assert eigval == pytest.approx(-0.35) and abs(float(mode[5])) == pytest.approx(1.0)
+        assert eigval == pytest.approx(-0.35)
+        assert abs(float(mode[5])) == pytest.approx(1.0)
 
         eig_z, vec_z, dense_z = lowest_eigenpair(hessp=lambda v: v, n=6, null_basis=np.eye(6))
-        assert eig_z == 0.0 and dense_z is None
+        assert eig_z == 0.0
+        assert dense_z is None
         np.testing.assert_allclose(vec_z, 0.0)
 
         # Rank-deficient null_basis (duplicate columns spanning e0) must retain all 3 free modes via SVD.
@@ -198,7 +211,8 @@ class TestTSStep:
         eig_rd, mode_rd, dense_rd = lowest_eigenpair(
             lambda v: h_rd @ v, n=4, null_basis=rank_def_null
         )
-        assert eig_rd == pytest.approx(-1.5) and abs(float(mode_rd[1])) == pytest.approx(1.0)
+        assert eig_rd == pytest.approx(-1.5)
+        assert abs(float(mode_rd[1])) == pytest.approx(1.0)
         assert dense_rd is not None
         np.testing.assert_allclose(np.linalg.eigvalsh(dense_rd), [-1.5, 0.0, 2.0, 3.0], atol=1e-12)
 
@@ -218,7 +232,8 @@ class TestTSStep:
         vec = np.zeros(9)
         vec[3] = 1.0
         hv = hessp(vec)
-        assert water.calc is sym_calc and raw_calc.call_counts["forces"] == 2
+        assert water.calc is sym_calc
+        assert raw_calc.call_counts["forces"] == 2
         np.testing.assert_allclose(hv, k_diag * vec, atol=1e-6)
 
     @pytest.mark.parametrize("subproblem", ["krylov", "ncg"])
@@ -248,7 +263,8 @@ def test_arpack_retry_and_dense_fallback(
     monkeypatch.setattr("famex.optimizers.ts_step.eigsh", _fail)
     eigval, mode, _dense = lowest_eigenpair(lambda v: h_mat @ v, n_dim)
     assert seen_ncv == expect_ncv
-    assert eigval == pytest.approx(-2.0) and abs(float(mode[0])) == pytest.approx(1.0)
+    assert eigval == pytest.approx(-2.0)
+    assert abs(float(mode[0])) == pytest.approx(1.0)
 
 
 def test_select_transition_mode_aligns_sign_and_preserves_orthogonal_mode() -> None:
@@ -336,7 +352,8 @@ def test_restricted_prfo_high_alpha_monotonicity_and_matrix_free_zero_grad_escap
         float(np.linalg.norm(_restricted_prfo_eigen_step(grad, eigvals, 0, alpha)))
         for alpha in (1e4, 1e8, 1e12, 1e16)
     ]
-    assert all(np.isfinite(norms)) and norms[0] > norms[1] > norms[2] > norms[3] > 0.0
+    assert all(np.isfinite(norms))
+    assert norms[0] > norms[1] > norms[2] > norms[3] > 0.0
 
     hess_pos = np.diag([0.5, 2.0, 5.0, 8.0])
     res = compute_matrix_free_ts_step(np.zeros(4), lambda v: hess_pos @ v, trust_radius=0.1)
@@ -388,13 +405,15 @@ def test_compute_step_quality_and_select_transition_mode_regressions() -> None:
     tv_idx, mode, omega = select_transition_mode(
         eigenvalues, eigenvectors, np.array([0.10, 0.46, 0.44, 0.44, 0.44, 0.44])
     )
-    assert tv_idx == 0 and omega == pytest.approx(-2.5)
+    assert tv_idx == 0
+    assert omega == pytest.approx(-2.5)
     np.testing.assert_allclose(np.abs(mode), eigenvectors[:, 0])
 
     tv_idx_keep, _, omega_keep = select_transition_mode(
         eigenvalues, eigenvectors, np.array([0.10, 0.95, 0.0, 0.0, 0.0, 0.0])
     )
-    assert tv_idx_keep == 1 and omega_keep == pytest.approx(1.0)
+    assert tv_idx_keep == 1
+    assert omega_keep == pytest.approx(1.0)
 
 
 def test_secular_rs_prfo_solver_matches_generalized_eigh_across_regimes() -> None:
@@ -431,7 +450,8 @@ def test_secular_rs_prfo_solver_matches_generalized_eigh_across_regimes() -> Non
         alpha=1.0,
         max_iter=25,
     )
-    assert alpha_hc < 1e3 and np.linalg.norm(step_hc) == pytest.approx(0.05, rel=1e-6)
+    assert alpha_hc < 1e3
+    assert np.linalg.norm(step_hc) == pytest.approx(0.05, rel=1e-6)
 
     alpha_found, step_found = _alpha_and_eigen_for_trust_radius(
         gradient_eigen=np.array([50.0, 80.0, -60.0, 40.0]),
@@ -441,7 +461,8 @@ def test_secular_rs_prfo_solver_matches_generalized_eigh_across_regimes() -> Non
         alpha=1.0,
         max_iter=25,
     )
-    assert alpha_found > 1e5 and float(np.linalg.norm(step_found)) <= 1e-4 * 1.05
+    assert alpha_found > 1e5
+    assert float(np.linalg.norm(step_found)) <= 1e-4 * 1.05
 
     # make_atoms_hessp latches can_batch=False after a failed batch call.
     h2 = h2_atoms()

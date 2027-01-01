@@ -220,7 +220,8 @@ def test_parse_retry_after_seconds_numeric_and_http_date() -> None:
     future = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=30)
     http_date = email.utils.format_datetime(future, usegmt=True)
     parsed = _parse_retry_after_seconds(http_date)
-    assert parsed is not None and 15.0 < parsed <= 35.0
+    assert parsed is not None
+    assert 15.0 < parsed <= 35.0
 
 
 def test_dns_rebinding_rejected_on_real_session_and_socket_connect(

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.constraints import FixAtoms
+from ase.data import atomic_masses
 
+from famex.analysis.physics_constants import DEUTERIUM_MASS_AMU, TRITIUM_MASS_AMU
 from famex.io.geometry import Geometry, read_gaussian_input, read_geometry, write_geometry
 
 
@@ -42,14 +45,16 @@ class TestGeometryInitialization:
 
         overridden = Geometry(ase_atoms=atoms, charge=0, mult=1)
         assert (overridden.charge, overridden.mult) == (0, 1)
-        assert overridden._charge_explicit is True and overridden._mult_explicit is True
+        assert overridden._charge_explicit is True
+        assert overridden._mult_explicit is True
 
         bad_charge = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
         bad_charge.info["charge"] = "abc"
         with pytest.raises(ValueError, match="Invalid charge"):
             Geometry(ase_atoms=bad_charge)
         overridden_bad = Geometry(ase_atoms=bad_charge, charge=1)
-        assert overridden_bad.charge == 1 and overridden_bad.info["charge"] == 1
+        assert overridden_bad.charge == 1
+        assert overridden_bad.info["charge"] == 1
 
         conflict_spin = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
         conflict_spin.info.update({"spin": 1, "mult": 3})
@@ -59,19 +64,61 @@ class TestGeometryInitialization:
         with pytest.raises(ValueError, match="Must provide either"):
             Geometry(atoms=["H", "H"])
 
+    def test_geometry_hydrogen_isotopes_dysprosium_and_explicit_masses(self):
+        pos3 = [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]
+        pos5 = [[float(i), 0.0, 0.0] for i in range(5)]
+
+        d2o = Geometry("D2O", positions=pos3)
+        assert list(d2o.get_chemical_symbols()) == ["H", "H", "O"]
+        np.testing.assert_allclose(
+            d2o.get_masses(), [DEUTERIUM_MASS_AMU, DEUTERIUM_MASS_AMU, atomic_masses[8]]
+        )
+
+        hdo = Geometry(["D", "H", "O"], positions=pos3)
+        assert list(hdo.get_chemical_symbols()) == ["H", "H", "O"]
+        np.testing.assert_allclose(
+            hdo.get_masses(), [DEUTERIUM_MASS_AMU, atomic_masses[1], atomic_masses[8]]
+        )
+
+        t2o = Geometry("T2O", positions=pos3)
+        assert list(t2o.get_chemical_symbols()) == ["H", "H", "O"]
+        np.testing.assert_allclose(
+            t2o.get_masses(), [TRITIUM_MASS_AMU, TRITIUM_MASS_AMU, atomic_masses[8]]
+        )
+
+        dy2o3 = Geometry("Dy2O3", positions=pos5)
+        assert list(dy2o3.get_chemical_symbols()) == ["Dy", "Dy", "O", "O", "O"]
+        np.testing.assert_allclose(
+            dy2o3.get_masses(),
+            [
+                atomic_masses[66],
+                atomic_masses[66],
+                atomic_masses[8],
+                atomic_masses[8],
+                atomic_masses[8],
+            ],
+        )
+
+        custom_masses = [1.5, 2.5, 16.0]
+        d2o_explicit = Geometry("D2O", positions=pos3, masses=custom_masses)
+        assert list(d2o_explicit.get_chemical_symbols()) == ["H", "H", "O"]
+        np.testing.assert_allclose(d2o_explicit.get_masses(), custom_masses)
+
 
 class TestGeometryProperties:
     def test_coords_energy_and_forces_properties(self):
         from unittest.mock import MagicMock
 
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
-        assert geom.coords3d.shape == (2, 3) and np.allclose(geom.coords3d, [[0, 0, 0], [1, 0, 0]])
+        assert geom.coords3d.shape == (2, 3)
+        assert np.allclose(geom.coords3d, [[0, 0, 0], [1, 0, 0]])
         assert not hasattr(geom, "coords")
 
         geom.coords3d = np.array([[2, 0, 0], [3, 0, 0]])
         assert np.allclose(geom.get_positions(), [[2, 0, 0], [3, 0, 0]])
 
-        assert geom.energy is None and geom.get_forces() is None
+        assert geom.energy is None
+        assert geom.get_forces() is None
         geom.energy = -2.0
         assert geom.energy == -2.0
 
@@ -80,7 +127,8 @@ class TestGeometryProperties:
         mock_calc.get_potential_energy.return_value = -1.0
         mock_calc.get_forces.return_value = mock_forces
         geom.calc = mock_calc
-        assert geom.energy == -1.0 and np.allclose(geom.get_forces(), mock_forces)
+        assert geom.energy == -1.0
+        assert np.allclose(geom.get_forces(), mock_forces)
         with pytest.raises(ValueError, match="Cannot manually set energy"):
             geom.energy = -3.0
 
@@ -109,7 +157,8 @@ class TestGeometryMethods:
         assert (copied.charge, copied.mult, copied.energy) == (1, 2, -1.0)
         assert np.allclose(copied.get_positions(), geom.get_positions())
         assert len(copied.constraints) == 1
-        assert copied._forces is not None and copied._forces is not geom._forces
+        assert copied._forces is not None
+        assert copied._forces is not geom._forces
         assert np.array_equal(copied.get_tags(), geom.get_tags())
         assert np.allclose(copied.get_momenta(), geom.get_momenta())
 
@@ -117,14 +166,17 @@ class TestGeometryMethods:
         copied.charge = 2
         copied._forces[0, 0] = 9.0
         copied.info["bonds"].append([1, 0])
-        assert geom.charge == 1 and geom._forces[0, 0] == pytest.approx(0.1)
-        assert geom.info["bonds"] == [[0, 1]] and base.info["bonds"] == [[0, 1]]
+        assert geom.charge == 1
+        assert geom._forces[0, 0] == pytest.approx(0.1)
+        assert geom.info["bonds"] == [[0, 1]]
+        assert base.info["bonds"] == [[0, 1]]
 
         # Geometry.with_positions() preserves explicit charge/mult and bond metadata.
         geom.charge, geom.mult = 2, 3
         shifted = geom.with_positions(geom.get_positions() + np.array([1.0, 0.0, 0.0]))
         assert (shifted.charge, shifted.mult) == (2, 3)
-        assert shifted._charge_explicit is True and shifted._mult_explicit is True
+        assert shifted._charge_explicit is True
+        assert shifted._mult_explicit is True
         assert shifted.info["bonds"] == [[0, 1]]
 
     def test_reorder_atoms(self):
@@ -149,6 +201,39 @@ class TestGeometryMethods:
         with pytest.raises(ValueError, match="Cannot remap constraint"):
             geom.reorder_atoms([1, 0])
 
+    def test_reorder_atoms_mismatched_atom_map_and_unhandled_info_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        geom_bad_map = Geometry(
+            atoms=["O", "H", "H"],
+            positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]],
+        )
+        geom_bad_map.info["atom_map"] = [0, 1]
+        with pytest.raises(ValueError, match="atom_map must be a sequence of length 3"):
+            geom_bad_map.reorder_atoms([1, 0, 2])
+
+        geom_warn = Geometry(
+            atoms=["O", "H", "H"],
+            positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]],
+        )
+        geom_warn.info["custom_list"] = [10, 20, 30]
+        geom_warn.info["custom_arr"] = np.array([1.0, 2.0, 3.0])
+
+        # Identity permutation should not emit a warning.
+        with caplog.at_level(logging.WARNING, logger="famex.io.geometry"):
+            geom_warn.reorder_atoms([0, 1, 2])
+        assert caplog.records == []
+
+        # Non-trivial permutation warns about unhandled length-n_atoms sequence/ndarray info keys.
+        with caplog.at_level(logging.WARNING, logger="famex.io.geometry"):
+            reordered = geom_warn.reorder_atoms([2, 0, 1])
+        assert len(caplog.records) == 1
+        warning_msg = caplog.records[0].getMessage()
+        assert "custom_arr" in warning_msg
+        assert "custom_list" in warning_msg
+        assert "without reordering" in warning_msg
+        assert reordered.info["custom_list"] == [10, 20, 30]
+
 
 class TestReadGeometry:
     @pytest.mark.parametrize("as_str", [True, False])
@@ -167,7 +252,8 @@ class TestReadGeometry:
             encoding="utf-8",
         )
         geom = read_geometry(test_file)
-        assert isinstance(geom, Geometry) and (geom.charge, geom.mult) == (1, 2)
+        assert isinstance(geom, Geometry)
+        assert (geom.charge, geom.mult) == (1, 2)
         np.testing.assert_allclose(geom.get_positions(), [[0, 0, 0], [0, 0, 0.80]], atol=1e-6)
 
     def test_read_geometry_nonexistent_file(self):
@@ -181,7 +267,8 @@ class TestReadGeometry:
         loaded = read_geometry(str(out))
         assert isinstance(loaded, Geometry)
         assert (loaded.charge, loaded.mult) == (1, 2)
-        assert loaded.info["charge"] == 1 and loaded.info["spin"] == 2
+        assert loaded.info["charge"] == 1
+        assert loaded.info["spin"] == 2
         np.testing.assert_allclose(
             loaded.get_positions(), water_molecule.get_positions(), atol=1e-6
         )
@@ -197,7 +284,8 @@ class TestWriteGeometry:
         nested = tmp_path / "nested" / "out.xyz"
         write_geometry(h2, nested)
         loaded_h2 = read_geometry(nested)
-        assert isinstance(loaded_h2, Geometry) and list(loaded_h2.get_chemical_symbols()) == [
+        assert isinstance(loaded_h2, Geometry)
+        assert list(loaded_h2.get_chemical_symbols()) == [
             "H",
             "H",
         ]
@@ -216,7 +304,8 @@ class TestWriteGeometry:
         write_geometry(geom_fmt, str(fmt_out), format="xyz")
         loaded_fmt = read_xyz_with_metadata(str(fmt_out))
         assert isinstance(loaded_fmt, Atoms)
-        assert loaded_fmt.info["charge"] == -1 and loaded_fmt.info["spin"] == 2
+        assert loaded_fmt.info["charge"] == -1
+        assert loaded_fmt.info["spin"] == 2
 
         with pytest.raises(ValueError, match="Unsafe output path"):
             write_geometry(h2, "../unsafe.xyz")
@@ -261,7 +350,8 @@ class TestReadGaussianInput:
         gjf = tmp_path / "job.gjf"
         gjf.write_text(content, encoding="utf-8")
         geom, job_type = read_gaussian_input(gjf)
-        assert isinstance(geom, Geometry) and job_type == exp_job
+        assert isinstance(geom, Geometry)
+        assert job_type == exp_job
         assert (geom.charge, geom.mult, len(geom)) == (*exp_cm, exp_len)
 
     @pytest.mark.parametrize(
@@ -300,7 +390,8 @@ some trailing four words
         assert (geom.charge, geom.mult) == (-1, 2)
         assert list(geom.get_chemical_symbols()) == ["C", "H"]
         assert np.allclose(geom.get_positions(), [[0.0, 0.0, 0.0], [0.0, 0.0, 1.09]])
-        assert len(geom.constraints) == 1 and isinstance(geom.constraints[0], FixAtoms)
+        assert len(geom.constraints) == 1
+        assert isinstance(geom.constraints[0], FixAtoms)
         assert list(geom.constraints[0].get_indices()) == [1]
 
     def test_structure_load_strips_whitespace_and_extra_suffixes(self, tmp_path):
@@ -339,7 +430,8 @@ some trailing four words
         out_xyz = tmp_path / "roundtrip_forces.xyz"
         write_xyz_with_metadata(loaded, out_xyz)
         reloaded = read_xyz_with_metadata(out_xyz)
-        assert isinstance(reloaded, Geometry) and reloaded._forces is not None
+        assert isinstance(reloaded, Geometry)
+        assert reloaded._forces is not None
         np.testing.assert_allclose(reloaded._forces, loaded._forces, atol=1e-8)
 
     def test_reorder_atoms_strips_cell_preserves_arrays_deep_info_and_rejects_pbc(self):
@@ -437,7 +529,8 @@ def test_read_gaussian_input_symbols_freeze_flags_title_and_higher_saddle(tmp_pa
     assert (geom.charge, geom.mult) == (0, 1)
     assert (geom.info["charge"], geom.info["spin"]) == (0, 1)
     assert geom.get_chemical_symbols() == ["C", "H", "H", "H", "H"]
-    assert len(geom.constraints) == 1 and isinstance(geom.constraints[0], FixAtoms)
+    assert len(geom.constraints) == 1
+    assert isinstance(geom.constraints[0], FixAtoms)
     assert list(geom.constraints[0].get_indices()) == [0, 2]
 
     gjf_saddle2 = tmp_path / "second_order_saddle.gjf"
@@ -453,7 +546,8 @@ def test_read_gaussian_input_symbols_freeze_flags_title_and_higher_saddle(tmp_pa
     parsed_geom, non_opt_job = _parse_gaussian_input(gjf_saddle2, require_opt_route=False)
     assert non_opt_job == "saddle_2"
     loaded_geom = read_geometry(gjf_saddle2)
-    assert isinstance(loaded_geom, Geometry) and len(loaded_geom) == len(parsed_geom) == 3
+    assert isinstance(loaded_geom, Geometry)
+    assert len(loaded_geom) == len(parsed_geom) == 3
 
 
 def test_remap_constraints_fallback_paths() -> None:
@@ -492,11 +586,14 @@ def test_remap_constraints_fallback_paths() -> None:
         atoms=atoms,
         allow_fix_com=True,
     )
-    assert skipped == [] and len(remapped) == 4
+    assert skipped == []
+    assert len(remapped) == 4
     assert isinstance(remapped[0], FixCom)
-    assert isinstance(remapped[1], FixCartesian) and list(remapped[1].get_indices()) == [1]
+    assert isinstance(remapped[1], FixCartesian)
+    assert list(remapped[1].get_indices()) == [1]
     assert remapped[2].index == 0
-    assert isinstance(remapped[3].indices, np.ndarray) and remapped[3].indices.tolist() == [1, 0]
+    assert isinstance(remapped[3].indices, np.ndarray)
+    assert remapped[3].indices.tolist() == [1, 0]
 
     with pytest.raises(ValueError, match="Cannot remap constraint"):
         remap_constraints(

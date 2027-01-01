@@ -6,7 +6,11 @@ import numpy as np
 from ase import units
 from numpy.typing import NDArray
 
-from famex.backends.constants import DEFAULT_SYMMETRY_TOLERANCE, STANDARD_TEMPERATURE_K
+from famex.backends.constants import (
+    DEFAULT_SYMMETRY_TOLERANCE,
+    DEFAULT_THERMO_SYMMETRY_TOLERANCE,
+    STANDARD_TEMPERATURE_K,
+)
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_positive_float, require_positive_int
 
@@ -186,6 +190,7 @@ __all__ = [
     "DEFAULT_SOFT_CONSTRAINT_FD_DELTA",
     "DEFAULT_SYMMETRY_TOLERANCE",
     "DEFAULT_TARGET_FORCE_NOISE",
+    "DEFAULT_THERMO_SYMMETRY_TOLERANCE",
     "DEUTERIUM_MASS_AMU",
     "ENERGY_FD_MAX_ATOMS",
     "EV_TO_MEV",

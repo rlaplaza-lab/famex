@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import math
 import warnings
 from types import SimpleNamespace
@@ -12,16 +11,9 @@ from ase.calculators.emt import EMT
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.physics_constants import (
+    ROTATIONAL_TEMPERATURE_FLOOR,
     filter_positive_frequencies,
     ideal_gas_concentration,
-)
-from famex.analysis.symmetry import (
-    detect_symmetry_from_atoms,
-    get_point_group_symmetry_number,
-    resolve_symmetry,
-)
-from famex.analysis.symmetry import (
-    logger as symmetry_logger,
 )
 from famex.analysis.thermodynamics import (
     ThermodynamicProperties,
@@ -44,7 +36,6 @@ from famex.analysis.thermodynamics import (
 )
 from famex.core.explorer import Explorer
 from tests.constants import (
-    ROTATIONAL_TEMPERATURE_FLOOR,
     SI_AMU_KG,
     SI_AVOGADRO_NA,
     SI_BOLTZMANN_KB,
@@ -64,47 +55,10 @@ PLANCK_CONSTANT, SPEED_OF_LIGHT = SI_PLANCK_H, SI_SPEED_OF_LIGHT_CM
 _TEMPERATURE = STANDARD_TEMPERATURE_K
 
 
-def _thermal_factor(frequency_cm: float, temperature: float = _TEMPERATURE) -> float:
-    return PLANCK_CONSTANT * frequency_cm * SPEED_OF_LIGHT / (BOLTZMANN_CONSTANT * temperature)
-
-
-def _rrho_entropy(frequency_cm: float, temperature: float = _TEMPERATURE) -> float:
-    x = _thermal_factor(frequency_cm, temperature)
-    return GAS_CONSTANT * (x / math.expm1(x) - math.log(-math.expm1(-x)))
-
-
-def _rrho_energy(frequency_cm: float, temperature: float = _TEMPERATURE) -> float:
-    x = _thermal_factor(frequency_cm, temperature)
-    return GAS_CONSTANT * temperature * (0.5 * x + x / math.expm1(x))
-
-
-def _sackur_tetrode(
-    mass_amu: float,
-    temperature: float,
-    concentration: float,
-    free_space_ml_per_l: float = 1000.0,
-) -> float:
-    mass_kg = mass_amu * AMU_TO_KG
-    inverse_wavelength_cubed = (
-        2.0 * math.pi * mass_kg * BOLTZMANN_CONSTANT * temperature / PLANCK_CONSTANT**2
-    ) ** 1.5
-    number_density = concentration * 1000.0 * AVOGADRO_CONSTANT / (free_space_ml_per_l / 1000.0)
-    return GAS_CONSTANT * (math.log(inverse_wavelength_cubed / number_density) + 2.5)
-
-
-def _free_rotor_entropy(
-    frequency_cm: float,
-    temperature: float = _TEMPERATURE,
-    average_moment: float = 1.0e-44,
-) -> float:
-    mu = PLANCK_CONSTANT / (8.0 * math.pi**2 * frequency_cm * SPEED_OF_LIGHT)
-    mu_primed = mu * average_moment / (mu + average_moment)
-    factor = 8.0 * math.pi**3 * mu_primed * BOLTZMANN_CONSTANT * temperature / PLANCK_CONSTANT**2
-    return (0.5 + math.log(math.sqrt(factor))) * GAS_CONSTANT
-
-
-def _damping(frequency_cm: float, cutoff: float, alpha: float = 4.0) -> float:
-    return 1.0 / (1.0 + (cutoff / frequency_cm) ** alpha)
+def _harmonic_helmholtz_free_energy(frequency_cm: float, temperature: float) -> float:
+    """Quantum harmonic oscillator Helmholtz free energy A = -R T ln q (J/mol)."""
+    x = PLANCK_CONSTANT * frequency_cm * SPEED_OF_LIGHT / (BOLTZMANN_CONSTANT * temperature)
+    return GAS_CONSTANT * temperature * (0.5 * x + math.log(-math.expm1(-x)))
 
 
 def _h2_rotational_temperature(atoms: Atoms) -> float:
@@ -147,57 +101,92 @@ def _fixed_frequency_thermo_report(
 
 
 class TestQuasiHarmonic:
-    def test_rrho_truhlar_grimme_and_high_frequency_limits(self):
+    def test_rrho_thermodynamic_identities_and_high_frequency_limit(self):
+        # Independent thermodynamic identities on RRHO: S_vib = -dA_vib/dT and U_vib = A_vib + T*S_vib.
         freqs = np.array([100.0, 500.0, 1000.0])
-        _, entropy = vibrational_entropy(freqs, _TEMPERATURE, method="rrho")
-        assert entropy == pytest.approx([_rrho_entropy(f) for f in freqs], rel=1e-5)
-        assert entropy[2] < entropy[1] < entropy[0]
-        assert vibrational_energy(np.array([1000.0]), _TEMPERATURE, method="rrho")[1][
-            0
-        ] == pytest.approx(_rrho_energy(1000.0), rel=1e-5)
+        _, s_vib = vibrational_entropy(freqs, _TEMPERATURE, method="rrho")
+        _, u_vib = vibrational_energy(freqs, _TEMPERATURE, method="rrho")
+        dt = 1e-3
+        for idx, freq in enumerate(freqs):
+            a_t = _harmonic_helmholtz_free_energy(float(freq), _TEMPERATURE)
+            a_plus = _harmonic_helmholtz_free_energy(float(freq), _TEMPERATURE + dt)
+            a_minus = _harmonic_helmholtz_free_energy(float(freq), _TEMPERATURE - dt)
+            s_fd = -(a_plus - a_minus) / (2.0 * dt)
+            assert s_vib[idx] == pytest.approx(s_fd, rel=1e-5)
+            assert u_vib[idx] == pytest.approx(a_t + _TEMPERATURE * s_vib[idx], rel=1e-5)
+        assert s_vib[2] < s_vib[1] < s_vib[0]
         assert harmonic_zero_point_energy_ev(freqs) == pytest.approx(
             0.5 * float(np.sum(freqs)) * units.invcm
         )
 
-        # Truhlar energy matches harmonic; low-freq entropy clamped at cutoff (after scale factor).
-        f_truhlar = np.array([50.0, 1000.0, 10000.0])
-        _, per_mode = vibrational_energy(f_truhlar, _TEMPERATURE, method="truhlar")
-        assert per_mode == pytest.approx([_rrho_energy(f) for f in f_truhlar], rel=1e-5)
-        s_low, _ = vibrational_entropy(
-            np.array([50.0]), _TEMPERATURE, method="truhlar", freq_cutoff=100.0
+        # High-frequency limit vanishes cleanly for S and approaches exact ZPE for U.
+        _, s_hi = vibrational_entropy(np.array([1.0e6]), _TEMPERATURE, method="rrho")
+        _, e_hi = vibrational_energy(np.array([1.0e6]), _TEMPERATURE, method="rrho")
+        zpe_hi = 0.5 * PLANCK_CONSTANT * 1.0e6 * SPEED_OF_LIGHT * AVOGADRO_CONSTANT
+        assert np.isfinite(s_hi[0])
+        assert s_hi[0] == pytest.approx(0.0, abs=1e-12)
+        assert e_hi[0] == pytest.approx(zpe_hi, rel=1e-5)
+
+    def test_grimme_and_truhlar_literature_references_scaling_and_asymptotics(self):
+        # Literature-pinned GoodVibes / Grimme (2012) / Truhlar (2011) reference values at
+        # 50, 100, 200 cm^-1, T = 298.15 K, freq_cutoff = 100 cm^-1, B_av = 1e-44 kg*m^2.
+        ref_freqs = np.array([50.0, 100.0, 200.0])
+        _, s_rrho_ref = vibrational_entropy(ref_freqs, _TEMPERATURE, method="rrho")
+        _, u_rrho_ref = vibrational_energy(ref_freqs, _TEMPERATURE, method="rrho")
+        _, s_truhlar_ref = vibrational_entropy(
+            ref_freqs, _TEMPERATURE, method="truhlar", freq_cutoff=100.0
         )
-        assert s_low == pytest.approx(_rrho_entropy(100.0))
-        s_scaled, _ = vibrational_entropy(
+        _, u_truhlar_ref = vibrational_energy(
+            ref_freqs, _TEMPERATURE, method="truhlar", freq_cutoff=100.0
+        )
+        _, s_grimme_ref = vibrational_entropy(
+            ref_freqs, _TEMPERATURE, method="grimme", freq_cutoff=100.0
+        )
+        _, u_grimme_ref = vibrational_energy(
+            ref_freqs, _TEMPERATURE, method="grimme", freq_cutoff=100.0
+        )
+
+        assert s_rrho_ref == pytest.approx([20.155932, 14.452857, 8.924871], rel=1e-5)
+        assert u_rrho_ref == pytest.approx([2490.9712, 2526.8772, 2668.4602], rel=1e-5)
+        assert s_truhlar_ref == pytest.approx([14.452857, 14.452857, 8.924871], rel=1e-5)
+        assert u_truhlar_ref == pytest.approx(u_rrho_ref, rel=1e-10)
+        assert s_grimme_ref == pytest.approx([15.138090, 13.198461, 8.933001], rel=1e-5)
+        assert u_grimme_ref == pytest.approx([1313.0953, 1883.1776, 2584.4024], rel=1e-5)
+
+        # Frequency scaling applies before Truhlar clamping and Grimme damping.
+        s_truhlar_scaled, _ = vibrational_entropy(
             np.array([150.0]),
             _TEMPERATURE,
             method="truhlar",
             freq_cutoff=100.0,
             freq_scale_factor=0.5,
         )
-        assert s_scaled == pytest.approx(_rrho_entropy(100.0))
+        assert s_truhlar_scaled == pytest.approx(14.452857, rel=1e-5)
 
-        # High-frequency limit vanishes cleanly; damping is 0.5 at cutoff.
-        _, s_hi = vibrational_entropy(np.array([1.0e6]), _TEMPERATURE, method="rrho")
-        _, e_hi = vibrational_energy(np.array([1.0e6]), _TEMPERATURE, method="rrho")
-        zpe_hi = 0.5 * PLANCK_CONSTANT * 1.0e6 * SPEED_OF_LIGHT * AVOGADRO_CONSTANT
-        assert np.isfinite(s_hi[0]) and s_hi[0] == pytest.approx(0.0, abs=1e-12)
-        assert e_hi[0] == pytest.approx(zpe_hi, rel=1e-5)
+        grimme_scaled_kw = {"method": "grimme", "freq_cutoff": 100.0, "freq_scale_factor": 0.5}
+        gs_scaled, _ = vibrational_entropy(np.array([200.0]), _TEMPERATURE, **grimme_scaled_kw)
+        ge_scaled, _ = vibrational_energy(np.array([200.0]), _TEMPERATURE, **grimme_scaled_kw)
+        assert gs_scaled == pytest.approx(13.198461, rel=1e-5)
+        assert ge_scaled == pytest.approx(1883.1776, rel=1e-5)
 
+        # Exact damping boundary w(cutoff) == 0.5 and Grimme asymptotics (nu -> 0, nu -> inf).
         damp = calculate_damping_function(np.array([50.0, 100.0, 500.0, 1000.0]), 100.0)
-        assert damp[1] == pytest.approx(0.5) and damp[3] > damp[2] > damp[1] > damp[0]
-        assert np.all((damp >= 0.0) & (damp <= 1.0))
+        assert damp[1] == pytest.approx(0.5)
+        assert damp[3] > damp[2] > damp[1] > damp[0]
+        assert np.all(damp >= 0.0)
+        assert np.all(damp <= 1.0)
 
-        # Grimme damping uses scaled frequencies.
-        w = _damping(75.0, 100.0)
-        grimme_kw = {"method": "grimme", "freq_cutoff": 100.0, "freq_scale_factor": 0.5}
-        gs, _ = vibrational_entropy(np.array([150.0]), _TEMPERATURE, **grimme_kw)
-        ge, _ = vibrational_energy(np.array([150.0]), _TEMPERATURE, **grimme_kw)
-        assert gs == pytest.approx(
-            w * _rrho_entropy(75.0) + (1.0 - w) * _free_rotor_entropy(75.0), rel=1e-5
+        s_grimme_low, _ = vibrational_entropy(
+            np.array([1.0]), _TEMPERATURE, method="grimme", freq_cutoff=100.0
         )
-        assert ge == pytest.approx(
-            w * _rrho_energy(75.0) + (1.0 - w) * 0.5 * GAS_CONSTANT * _TEMPERATURE, rel=1e-5
+        s_free_low = float(calculate_free_rotor_entropy(np.array([1.0]), _TEMPERATURE)[0])
+        assert s_grimme_low == pytest.approx(s_free_low, rel=1e-6)
+
+        s_grimme_high, _ = vibrational_entropy(
+            np.array([2000.0]), _TEMPERATURE, method="grimme", freq_cutoff=100.0
         )
+        s_rrho_high, _ = vibrational_entropy(np.array([2000.0]), _TEMPERATURE, method="rrho")
+        assert s_grimme_high == pytest.approx(s_rrho_high, rel=1e-3)
 
     def test_quasiharmonic_functions_handle_nonpositive_frequencies_cleanly(self):
         mixed = np.array([-200.0, -0.5, 0.0, 50.0, 1000.0])
@@ -217,7 +206,8 @@ class TestQuasiHarmonic:
 
         s_pos_tot, s_pos = vibrational_entropy(positive, _TEMPERATURE, method="rrho")
         e_pos_tot, e_pos = vibrational_energy(positive, _TEMPERATURE, method="rrho")
-        assert s_rrho_tot == pytest.approx(s_pos_tot) and e_rrho_tot == pytest.approx(e_pos_tot)
+        assert s_rrho_tot == pytest.approx(s_pos_tot)
+        assert e_rrho_tot == pytest.approx(e_pos_tot)
         np.testing.assert_allclose(s_rrho, s_pos)
         np.testing.assert_allclose(e_rrho, e_pos)
         np.testing.assert_allclose(s_free[3:], calculate_free_rotor_entropy(positive, _TEMPERATURE))
@@ -234,10 +224,25 @@ class TestStatisticalThermodynamics:
         assert calculate_translational_energy(_TEMPERATURE) == pytest.approx(
             1.5 * GAS_CONSTANT * _TEMPERATURE
         )
+        # Independent Sackur-Tetrode thermodynamic scaling derivatives:
+        # dS/d(ln V)_T = R, dS/d(ln m)_{T,V} = 1.5 R, dS/d(ln T)_P = 2.5 R.
         conc = ideal_gas_concentration(_TEMPERATURE)
-        assert calculate_translational_entropy(18.0, _TEMPERATURE, conc) == pytest.approx(
-            _sackur_tetrode(18.0, _TEMPERATURE, conc)
+        s_base = calculate_translational_entropy(18.0, _TEMPERATURE, conc)
+        s_double_vol = calculate_translational_entropy(18.0, _TEMPERATURE, conc / 2.0)
+        assert (s_double_vol - s_base) / math.log(2.0) == pytest.approx(GAS_CONSTANT, rel=1e-5)
+
+        s_double_mass = calculate_translational_entropy(36.0, _TEMPERATURE, conc)
+        assert (s_double_mass - s_base) / math.log(2.0) == pytest.approx(
+            1.5 * GAS_CONSTANT, rel=1e-5
         )
+
+        s_double_temp_const_p = calculate_translational_entropy(
+            18.0, 2.0 * _TEMPERATURE, ideal_gas_concentration(2.0 * _TEMPERATURE)
+        )
+        assert (s_double_temp_const_p - s_base) / math.log(2.0) == pytest.approx(
+            2.5 * GAS_CONSTANT, rel=1e-5
+        )
+
         assert calculate_rotational_energy(_TEMPERATURE, linear=True) == pytest.approx(
             GAS_CONSTANT * _TEMPERATURE
         )
@@ -273,13 +278,21 @@ class TestStatisticalThermodynamics:
         with pytest.raises(ValueError, match="3 positive"):
             calculate_rotational_entropy([10.0, 10.0], 1, _TEMPERATURE, linear=False)
 
-        tiny = ROTATIONAL_TEMPERATURE_FLOOR * 0.1
+        # Both sides of the 1e-8 K ROTATIONAL_TEMPERATURE_FLOOR boundary.
+        assert float(ROTATIONAL_TEMPERATURE_FLOOR) == pytest.approx(1e-8)
+        below_floor = 0.5 * ROTATIONAL_TEMPERATURE_FLOOR
+        above_floor = 2.0 * ROTATIONAL_TEMPERATURE_FLOOR
         with pytest.raises(ValueError, match="3 positive rotational temperatures"):
             calculate_rotational_entropy(
-                [tiny, 5.0, 5.0], temperature=298.15, symmetry_number=1, linear=False
+                [below_floor, 5.0, 5.0], temperature=298.15, symmetry_number=1, linear=False
             )
+        s_above = calculate_rotational_entropy(
+            [above_floor, 5.0, 5.0], temperature=298.15, symmetry_number=1, linear=False
+        )
+        assert math.isfinite(s_above)
+        assert s_above > 0.0
         assert calculate_rotational_entropy(
-            [tiny, 5.0, 5.0], temperature=298.15, symmetry_number=1, linear=True
+            [below_floor, 5.0, 5.0], temperature=298.15, symmetry_number=1, linear=True
         ) == pytest.approx(GAS_CONSTANT * (math.log(298.15 / 5.0) + 1.0), rel=1e-5)
 
         atom = Atoms("H", positions=[[0.0, 0.0, 0.0]])
@@ -327,38 +340,19 @@ class TestSolvation:
         assert _conc(solvent="H2O", pressure=1.0e6) == pytest.approx(1.0)
 
 
-class TestSymmetry:
-    def test_point_group_symmetry_numbers_and_resolver(self, caplog, water_c2v):
-        # fmt: off
-        expected = {
-            "C1": 1, "Cs": 1, "Ci": 1, "C2v": 2, "C3": 3, "C3v": 3, "C6v": 6,
-            "C2h": 2, "C4h": 4, "D2": 4, "D3": 6, "D2h": 4, "D3h": 6, "D6h": 12,
-            "D3d": 6, "D6d": 12, "S4": 2, "S6": 3, "S8": 4, "T": 12, "Th": 12,
-            "Td": 12, "O": 24, "Oh": 24, "I": 60, "Ih": 60, "Cinfv": 1, "Dinfh": 2,
-        }
-        # fmt: on
-        for pg, sigma in expected.items():
-            assert get_point_group_symmetry_number(pg) == sigma
-        with pytest.raises(ValueError, match="Unknown point group"):
-            get_point_group_symmetry_number("unknown")
+def test_include_rotation_false_classifies_linear_and_zeros_rotational_terms():
+    co2 = Atoms("CO2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, -1.16], [0.0, 0.0, 1.16]])
+    tp = ThermodynamicProperties(
+        np.array([]), co2, rotational_temperatures=np.array([1.0]), include_rotation=False
+    )
+    res = tp.calculate_complete_thermodynamics(energy=0.0)
+    assert tp.linear is True
+    assert res["enthalpy_rot"] == 0.0
+    assert res["entropy_rot"] == 0.0
 
-        with caplog.at_level(logging.WARNING, logger=symmetry_logger.name):
-            assert resolve_symmetry() == (1, "C1")
-        assert "C1 symmetry" in caplog.text
-        assert resolve_symmetry(symmetry_number=12)[0] == 12
-        assert resolve_symmetry(point_group="C2v") == (2, "C2v")
-        assert resolve_symmetry(point_group="Dinfh") == (2, "Dinfh")
-        assert detect_symmetry_from_atoms(water_c2v) == (2, "C2v")
-        assert resolve_symmetry(atoms=water_c2v) == (2, "C2v")
 
-        # Regression: include_rotation=False classifies linear molecules & zeros rotational E/S.
-        co2 = Atoms("CO2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, -1.16], [0.0, 0.0, 1.16]])
-        tp = ThermodynamicProperties(
-            np.array([]), co2, rotational_temperatures=np.array([1.0]), include_rotation=False
-        )
-        res = tp.calculate_complete_thermodynamics(energy=0.0)
-        assert tp.linear is True and res["enthalpy_rot"] == 0.0 and res["entropy_rot"] == 0.0
-        assert harmonic_heat_capacity_factor(np.array([1e-200]))[0] == pytest.approx(1.0)
+def test_harmonic_heat_capacity_factor_small_x_limit():
+    assert harmonic_heat_capacity_factor(np.array([1e-200]))[0] == pytest.approx(1.0)
 
 
 def _thermo_dict(
@@ -379,25 +373,35 @@ class TestCompleteThermodynamics:
         frequencies = np.array([4401.0])
         results = _thermo_dict(frequencies, atoms, symmetry_number=2, linear=True)
 
+        assert results["enthalpy_trans"] == pytest.approx(
+            2.5 * GAS_CONSTANT * _TEMPERATURE * J_PER_MOL_TO_EV
+        )
         assert results["enthalpy_rot"] == pytest.approx(
             GAS_CONSTANT * _TEMPERATURE * J_PER_MOL_TO_EV
         )
         expected_s_rot = GAS_CONSTANT * (math.log((_TEMPERATURE / theta) / 2.0) + 1.0)
         assert results["entropy_rot"] == pytest.approx(expected_s_rot * J_PER_MOL_TO_EV)
-
-        mass = float(np.sum(atoms.get_masses()))
-        concentration = ideal_gas_concentration(_TEMPERATURE, 101325.0)
-        enthalpy = 3.5 * GAS_CONSTANT * _TEMPERATURE + _rrho_energy(frequencies[0])
-        entropy = (
-            _sackur_tetrode(mass, _TEMPERATURE, concentration)
-            + expected_s_rot
-            + _rrho_entropy(frequencies[0])
+        assert results["enthalpy_total"] == pytest.approx(
+            results["enthalpy_trans"]
+            + results["enthalpy_rot"]
+            + results["zpe"]
+            + results["enthalpy_vib"],
+            rel=1e-12,
         )
-        assert results["enthalpy_total"] == pytest.approx(enthalpy * J_PER_MOL_TO_EV, rel=1e-5)
-        assert results["entropy_total"] == pytest.approx(entropy * J_PER_MOL_TO_EV, rel=1e-5)
+        assert results["entropy_total"] == pytest.approx(
+            results["entropy_trans"]
+            + results["entropy_rot"]
+            + results["entropy_vib"]
+            + results["entropy_elec"],
+            rel=1e-12,
+        )
         assert results["gibbs_free_energy"] == pytest.approx(
-            (enthalpy - _TEMPERATURE * entropy) * J_PER_MOL_TO_EV, rel=1e-5
+            results["enthalpy_total"] - _TEMPERATURE * results["entropy_total"], rel=1e-12
         )
+        # NIST-JANAF 1-bar standard molar entropy of H2 at 298.15 K is 130.680 J/(mol·K)
+        # (classical high-T rigid rotor differs by ~0.37 J/(mol·K) due to Theta_rot ~ 88 K).
+        res_1bar = _thermo_dict(frequencies, atoms, pressure=1.0e5, symmetry_number=2, linear=True)
+        assert res_1bar["entropy_total"] / J_PER_MOL_TO_EV == pytest.approx(130.680, abs=0.5)
 
     def test_symmetry_number_changes_free_energy_by_rt_log_sigma(self, water_c2v):
         frequencies = np.array([1595.0, 3657.0, 3756.0])
@@ -451,17 +455,19 @@ class TestCompleteThermodynamics:
         )
 
         scaled = ThermodynamicProperties(real, water_c2v, symmetry_number=1, freq_scale_factor=0.96)
-        scaled_frequency = 1000.0 * 0.96
-        x_scaled = _thermal_factor(scaled_frequency)
+        unscaled_ref = ThermodynamicProperties(
+            np.array([960.0]), water_c2v, symmetry_number=1, freq_scale_factor=1.0
+        )
         assert scaled.calculate_zero_point_energy() == pytest.approx(
             0.96 * baseline.calculate_zero_point_energy()
         )
         s_scaled, _ = vibrational_entropy(
             scaled.frequencies, scaled.temperature, freq_scale_factor=scaled.freq_scale_factor
         )
-        assert s_scaled == pytest.approx(_rrho_entropy(scaled_frequency), rel=1e-5)
+        s_ref, _ = vibrational_entropy(unscaled_ref.frequencies, unscaled_ref.temperature)
+        assert s_scaled == pytest.approx(s_ref, rel=1e-12)
         assert scaled.heat_capacity_vibrational() == pytest.approx(
-            units.kB * x_scaled**2 * math.exp(x_scaled) / math.expm1(x_scaled) ** 2
+            unscaled_ref.heat_capacity_vibrational(), rel=1e-12
         )
 
     def test_vibrational_breakdown_reconstructs_enthalpy(self, water_c2v):
@@ -586,7 +592,8 @@ class TestCompleteThermodynamics:
         )
         for key in ("enthalpy_trans", "entropy_trans", "enthalpy_rot", "entropy_rot"):
             assert no_tr[key] == pytest.approx(0.0)
-        assert no_tr["method"] == "grimme" and no_tr["freq_cutoff"] == pytest.approx(75.0)
+        assert no_tr["method"] == "grimme"
+        assert no_tr["freq_cutoff"] == pytest.approx(75.0)
         assert read_free_energy_correction(None) is None
         assert read_free_energy_correction(
             {"thermodynamic_properties": {"free_energy_correction": 0.25}}
@@ -676,9 +683,6 @@ class TestCompleteThermodynamics:
                 rotational_temperatures=np.array([10.0, 20.0, 30.0]),
                 rotational_constants_ghz=np.array([100.0, 200.0, 300.0]),
             )
-
-        assert resolve_symmetry(point_group="c2v") == (2, "C2v")
-        assert resolve_symmetry(point_group="d∞h") == (2, "Dinfh")
 
         freqs = np.array([1600.0, 3600.0, 3700.0])
         tp_gas = ThermodynamicProperties(
@@ -819,4 +823,97 @@ def test_frequency_analysis_thermochemistry_signature_parity():
         if k not in {"self", "energy"} and p.kind != inspect.Parameter.VAR_KEYWORD
     }
     option_keys = set(ThermochemistryOptions.__annotations__)
-    assert not (fa_explicit & option_keys) and (fa_explicit | option_keys) == tp_params
+    assert not (fa_explicit & option_keys)
+    assert (fa_explicit | option_keys) == tp_params
+
+
+def test_near_linear_co2_no_rotational_entropy_cliff() -> None:
+    """Near-linear CO2 bends (0..2 deg) stay smooth and finite without a classical entropy cliff."""
+    freqs = np.array([667.4, 667.4, 1333.0, 2349.2])
+    bl = 1.162
+    expected_h_rot = GAS_CONSTANT * _TEMPERATURE * J_PER_MOL_TO_EV
+
+    def _co2_at_bend(deg: float) -> Atoms:
+        half = math.radians(deg) / 2.0
+        return Atoms(
+            "OCO",
+            positions=[
+                [0.0, bl * math.sin(half), -bl * math.cos(half)],
+                [0.0, 0.0, 0.0],
+                [0.0, bl * math.sin(half), bl * math.cos(half)],
+            ],
+        )
+
+    s_linear = (
+        ThermodynamicProperties(
+            freqs, _co2_at_bend(0.0), temperature=_TEMPERATURE, symmetry_number=2
+        ).calculate_complete_thermodynamics(energy=0.0)["entropy_rot"]
+        / J_PER_MOL_TO_EV
+    )
+    assert math.isfinite(s_linear)
+    assert s_linear == pytest.approx(54.7242, abs=0.01)
+
+    for tol in (0.05, 1e-6):
+        for deg in (0.0, 0.3, 0.5, 1.0, 2.0):
+            tp = ThermodynamicProperties(
+                freqs,
+                _co2_at_bend(deg),
+                temperature=_TEMPERATURE,
+                symmetry_number=2,
+                symmetry_tolerance=tol,
+            )
+            res = tp.calculate_complete_thermodynamics(energy=0.0)
+            s_rot_j = res["entropy_rot"] / J_PER_MOL_TO_EV
+            assert math.isfinite(s_rot_j)
+            assert math.isfinite(res["enthalpy_rot"])
+            assert s_rot_j == pytest.approx(s_linear, abs=0.05)
+            assert res["enthalpy_rot"] == pytest.approx(expected_h_rot, rel=1e-4)
+            if tol == 1e-6 and deg >= 1.0:
+                assert tp.linear is False
+
+
+def test_thermochemistry_symmetry_tolerance_and_noisy_methane() -> None:
+    """Noisy CH4 gets Td under default 0.05 A tolerance; water tolerance changes S_rot by R ln 2."""
+    c = 1.087 / math.sqrt(3.0)
+    noisy_ch4 = Atoms(
+        "CH4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [c, c, c],
+            [c, -c, -c],
+            [-c, c, -c],
+            [-c, -c, c],
+        ],
+    )
+    rng = np.random.default_rng(42)
+    noisy_ch4.positions += rng.normal(scale=1e-3, size=noisy_ch4.positions.shape)
+    tp_ch4 = ThermodynamicProperties(np.array([1306.0]), noisy_ch4, temperature=_TEMPERATURE)
+    assert tp_ch4.point_group == "Td"
+    assert tp_ch4.symmetry_number == 12
+
+    # Asymmetric 0.003 A perturbation breaks C2v (leaves coplanar Cs, sigma=1) at tight tolerance.
+    perturbed_water = Atoms(
+        "OHH",
+        positions=[
+            [0.0, 0.0, 0.1173],
+            [0.001, 0.7602, -0.4692],
+            [-0.001, -0.7572, -0.4692],
+        ],
+    )
+    freqs = np.array([1595.0, 3657.0, 3756.0])
+    tp_tight = ThermodynamicProperties(
+        freqs, perturbed_water, temperature=_TEMPERATURE, symmetry_tolerance=1e-5
+    )
+    tp_loose = ThermodynamicProperties(
+        freqs, perturbed_water, temperature=_TEMPERATURE, symmetry_tolerance=1e-2
+    )
+    assert tp_tight.point_group == "Cs"
+    assert tp_tight.symmetry_number == 1
+    assert tp_loose.point_group == "C2v"
+    assert tp_loose.symmetry_number == 2
+
+    res_tight = tp_tight.calculate_complete_thermodynamics(energy=0.0)
+    res_loose = tp_loose.calculate_complete_thermodynamics(energy=0.0)
+    assert res_tight["entropy_rot"] - res_loose["entropy_rot"] == pytest.approx(
+        GAS_CONSTANT * math.log(2.0) * J_PER_MOL_TO_EV, rel=1e-5
+    )

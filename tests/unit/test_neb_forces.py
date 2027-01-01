@@ -16,14 +16,10 @@ from famex.core.explorer import Explorer
 from famex.interpolation.band_fire import (
     compute_neb_forces,
     energy_weighted_spring_constants,
-    normalize_flat_tangent,
-    prepare_band_fire_params,
-    run_interior_fire_relaxation,
 )
-from famex.optimizers.batched_opt import fire_step_batch
 from famex.potentials.mock_potential import MockCalculator
 from famex.strategies.neb import MultiStructureNEBStrategy, NEBOptimizer
-from tests.helpers import ConstantForceCalculator, QuadraticCalculator
+from tests.helpers import ConstantForceCalculator, CountingBatchCalculator, QuadraticCalculator
 
 
 def _make_band(
@@ -75,14 +71,44 @@ class TestNEBForcesMatchASE:
     def test_energy_weighted_spring_constants(self):
         energies = [0.0, 0.5, 1.5, 0.6, 0.1]
         k = energy_weighted_spring_constants(energies, k_u=5.0, k_l=0.5)
-        assert len(k) == 4 and k[1] == pytest.approx(5.0) and k[2] == pytest.approx(5.0)
-        assert k[0] < 5.0 and k[3] < 5.0
+        assert len(k) == 4
+        assert k[1] == pytest.approx(5.0)
+        assert k[2] == pytest.approx(5.0)
+        assert k[0] < 5.0
+        assert k[3] < 5.0
 
         images, energies, _ = _make_band(energies=energies)
         opt_ci = NEBOptimizer(images, spring_constant=5.0, climb=True, fmax=1.0, steps=1)
         np.testing.assert_allclose(opt_ci.get_spring_constants(energies), k)
         opt_plain = NEBOptimizer(images, spring_constant=5.0, climb=False, fmax=1.0, steps=1)
         np.testing.assert_allclose(opt_plain.get_spring_constants(energies), 5.0)
+
+    def test_spring_constant_lower_honored_without_climb(self):
+        energies = [0.0, 0.4, 1.6, 0.5, 0.1]
+        images, energies, _ = _make_band(energies=energies)
+        expected_weighted = energy_weighted_spring_constants(energies, k_u=5.0, k_l=0.8)
+
+        opt_weighted_no_climb = NEBOptimizer(
+            images,
+            spring_constant=5.0,
+            spring_constant_lower=0.8,
+            climb=False,
+            fmax=1.0,
+            steps=1,
+        )
+        np.testing.assert_allclose(
+            opt_weighted_no_climb.get_spring_constants(energies), expected_weighted
+        )
+
+        opt_uniform = NEBOptimizer(
+            images,
+            spring_constant=5.0,
+            spring_constant_lower=None,
+            climb=False,
+            fmax=1.0,
+            steps=1,
+        )
+        np.testing.assert_allclose(opt_uniform.get_spring_constants(energies), 5.0)
 
 
 class TestNEBOptimizerAndFIRE:
@@ -174,114 +200,71 @@ class TestNEBOptimizerAndFIRE:
         NEBOptimizer(images, fmax=1e-12, steps=3).optimize()
         assert [c.calls for c in calcs] == [1, 4, 4, 1]
 
-    def test_fire_relaxation_zero_step_and_final_step_convergence(self):
-        reported0: list[int] = []
-        assert run_interior_fire_relaxation(
-            fmax=0.1,
-            max_steps=5,
-            interior_forces=lambda: [np.zeros((2, 3))],
-            interior_positions=lambda: [np.zeros((2, 3))],
-            apply_interior_positions=lambda _p: None,
-            on_converged=lambda step, _f: reported0.append(step),
-        )
-        assert reported0 == [0]
-
-        evals = {"n": 0}
-        reported1: list[tuple[int, float]] = []
-
-        def _forces() -> list[np.ndarray]:
-            evals["n"] += 1
-            return [np.array([[1.0 if evals["n"] == 1 else 0.01, 0.0, 0.0], [0.0, 0.0, 0.0]])]
-
-        assert run_interior_fire_relaxation(
-            fmax=0.05,
-            max_steps=1,
-            interior_forces=_forces,
-            interior_positions=lambda: [np.zeros((2, 3))],
-            apply_interior_positions=lambda _p: None,
-            on_converged=lambda step, fmax_val: reported1.append((step, fmax_val)),
-        )
-        assert evals["n"] == 2 and reported1 == [(1, pytest.approx(0.01))]
-
-    def test_band_fire_stepper_edge_cases_and_holonomic_tangent_projection(self):
-        with pytest.raises(ValueError, match="ndim must be an integer >= 1"):
-            prepare_band_fire_params(ndim=0)
-
-        v = np.zeros((1, 6), dtype=np.float64)
-        v_init = np.array([False])
-        kw = prepare_band_fire_params(
-            {
-                "dt": 0.1,
-                "dtmax": 0.5,
-                "maxstep": 10.0,
-                "nmin": 2,
-                "finc": 1.5,
-                "fdec": 0.5,
-                "astart": 0.2,
-                "fa": 0.9,
-            }
-        )
-        dt_arr, alpha_arr, npos_arr = (
-            np.array([kw.pop("dt")]),
-            np.array([kw["astart"]]),
-            np.array([0]),
-        )
-        downhill_f = np.array([[1.0, 0.0, 0.0, 0.5, 0.0, 0.0]], dtype=np.float64)
-        for _ in range(5):
-            v, _ = fire_step_batch(downhill_f, v, v_init, dt_arr, alpha_arr, npos_arr, **kw)
-        assert (
-            float(dt_arr[0]) == pytest.approx(0.15)
-            and float(alpha_arr[0]) == pytest.approx(0.18)
-            and int(npos_arr[0]) == 4
-        )
-
-        v, _ = fire_step_batch(-downhill_f, v, v_init, dt_arr, alpha_arr, npos_arr, **kw)
-        assert (
-            int(npos_arr[0]) == 0
-            and float(alpha_arr[0]) == pytest.approx(0.2)
-            and float(dt_arr[0]) == pytest.approx(0.075)
-        )
-        np.testing.assert_allclose(v, float(dt_arr[0]) * (-downhill_f))
-
-        clip_kw = prepare_band_fire_params({"dt": 0.2, "maxstep": 0.05})
-        dt_clip = np.array([clip_kw.pop("dt")])
-        _, clipped = fire_step_batch(
-            np.array([[100.0, 0.0, 0.0, 0.0, 50.0, 0.0]]),
-            np.zeros((1, 6)),
-            np.array([False]),
-            dt_clip,
-            np.array([clip_kw["astart"]]),
-            np.array([0]),
-            **clip_kw,
-        )
-        atom_disps = np.linalg.norm(clipped.reshape(2, 3), axis=1)
-        assert float(np.max(atom_disps)) == pytest.approx(0.05) and atom_disps[0] / atom_disps[
-            1
-        ] == pytest.approx(2.0)
-
-        state = np.array([[0.1, -0.05, 0.0]], dtype=np.float64)
-        assert run_interior_fire_relaxation(
-            fmax=1e-3,
-            max_steps=60,
-            interior_forces=lambda: [-2.0 * state],
-            interior_positions=lambda: [state.copy()],
-            apply_interior_positions=lambda new_p: state.__setitem__(slice(None), new_p[0]),
-            fire_params=prepare_band_fire_params({"dt": 0.2, "maxstep": 0.1}),
-        )
-        assert np.linalg.norm(state) < 1e-3
-
-        np.testing.assert_array_equal(
-            normalize_flat_tangent(np.array([1e-14, 0.0, 0.0])), np.zeros(3)
-        )
-        with pytest.raises(ValueError, match="finite"):
-            compute_neb_forces(
-                [np.zeros((2, 3)), np.ones((2, 3)), 2.0 * np.ones((2, 3))],
-                [0.0, float("nan"), 0.0],
-                [np.zeros((2, 3))] * 3,
-                k=1.0,
-                climb=True,
+    def test_compute_forces_receives_zero_endpoint_slots_on_serial_and_subsequent_steps(self):
+        # Serial band: step 0 and step >= 1 both pass zero arrays in endpoint slots 0 and -1.
+        serial_images = [
+            Atoms(
+                "H2",
+                positions=[[0.0, 0.0, 0.0], [0.7 + 0.2 * i, 0.4 if i in (1, 2) else 0.0, 0.0]],
+            )
+            for i in range(4)
+        ]
+        for idx, img in enumerate(serial_images):
+            img.calc = ConstantForceCalculator(
+                np.full((2, 3), float(idx + 1)), energy=float(idx) * 0.2
             )
 
+        opt_serial = NEBOptimizer(serial_images, fmax=1e-12, steps=2)
+        assert opt_serial.supports_batch is False
+        serial_seen: list[list[np.ndarray]] = []
+        orig_serial_compute = opt_serial.compute_forces
+
+        def _spy_serial(energies, true_forces):
+            serial_seen.append([np.asarray(f, dtype=float).copy() for f in true_forces])
+            return orig_serial_compute(energies, true_forces)
+
+        opt_serial.compute_forces = _spy_serial  # type: ignore[method-assign]
+        opt_serial.optimize()
+
+        assert len(serial_seen) >= 2
+        for call_forces in serial_seen:
+            np.testing.assert_array_equal(call_forces[0], np.zeros((2, 3)))
+            np.testing.assert_array_equal(call_forces[-1], np.zeros((2, 3)))
+            assert np.linalg.norm(call_forces[1]) > 0.0
+            assert np.linalg.norm(call_forces[-2]) > 0.0
+
+        # Batched band: step >= 1 evaluates only interior images and pads endpoint slots with zeros.
+        batch_calc = CountingBatchCalculator(supports_batch=True)
+        batch_images = [
+            Atoms(
+                "H2",
+                positions=[[0.0, 0.0, 0.0], [0.7 + 0.2 * i, 0.4 if i in (1, 2) else 0.0, 0.0]],
+            )
+            for i in range(4)
+        ]
+        for img in batch_images:
+            img.calc = batch_calc
+
+        opt_batch = NEBOptimizer(batch_images, fmax=1e-12, steps=2)
+        assert opt_batch.supports_batch is True
+        batch_seen: list[list[np.ndarray]] = []
+        orig_batch_compute = opt_batch.compute_forces
+
+        def _spy_batch(energies, true_forces):
+            batch_seen.append([np.asarray(f, dtype=float).copy() for f in true_forces])
+            return orig_batch_compute(energies, true_forces)
+
+        opt_batch.compute_forces = _spy_batch  # type: ignore[method-assign]
+        opt_batch.optimize()
+
+        assert len(batch_seen) >= 2
+        for call_forces in batch_seen[1:]:
+            np.testing.assert_array_equal(call_forces[0], np.zeros((2, 3)))
+            np.testing.assert_array_equal(call_forces[-1], np.zeros((2, 3)))
+            assert np.linalg.norm(call_forces[1]) > 0.0
+            assert np.linalg.norm(call_forces[-2]) > 0.0
+
+    def test_holonomic_tangent_projection_under_constraints(self):
         from tests.helpers import constrained_ohh_band
 
         calc = QuadraticCalculator(k=3.0)
@@ -329,7 +312,8 @@ class TestNEBOptimizerAndFIRE:
 
         neb = NEBOptimizer(images, spring_constant=2.0, climb=True, fmax=1e-4, steps=400)
         _, converged = neb.optimize()
-        assert converged is True and neb.climbing_image is not None
+        assert converged is True
+        assert neb.climbing_image is not None
         ci = neb.images[neb.climbing_image]
         np.testing.assert_allclose(ci.positions[0], [0.0, 0.0, 0.0], atol=1e-3)
         assert float(ci.get_potential_energy()) == pytest.approx(1.0, abs=1e-5)

@@ -53,11 +53,15 @@ class PathInterpolateStrategy(BaseStrategy):
         self.validate_inputs(atoms_list)
         npoints = require_int_at_least("npoints", npoints, 2)
         reject_unknown_kwargs(kwargs, frozenset(), context="path:interpolate")
-        prepared = PathManager.prepare_constrained_endpoints(self.explorer, atoms_list)
-        manager = PathManager(prepared)
-        with profiler_section(self.profiler, "interpolation"):
-            path = manager.interpolate(npoints=npoints, method=method)
-        converged = True if manager.last_converged is None else manager.last_converged
+        path, converged = interpolate_and_preflight(
+            atoms_list,
+            self.explorer,
+            npoints=npoints,
+            method=method,
+            method_name="path interpolation",
+            profiler=self.profiler,
+            attach_calculators=False,
+        )
         result = self.prepare_result(
             optimized_atoms=path, steps_taken=0, converged=converged, trajectory=list(path)
         )
@@ -94,7 +98,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         run_extra = take_allowed_kwargs(
             kwargs, LOCAL_OPTIMIZATION_RUN_KEYS, context="minima:interpolate"
         )
-        initial_path = interpolate_and_preflight(
+        initial_path, interp_converged = interpolate_and_preflight(
             atoms_list,
             self.explorer,
             npoints=npoints,
@@ -115,6 +119,7 @@ class MultiStructureMinimaInterpolateStrategy(BaseStrategy):
         optimized = local_result["optimized_atoms"]
         local_result["strategy"] = self.metadata.name
         local_result["trajectory"] = list(optimized)
+        local_result["interpolation_converged"] = interp_converged
         return local_result
 
 
@@ -158,7 +163,7 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
         )
         npoints = require_int_at_least("npoints", npoints, 3)
 
-        path = interpolate_and_preflight(
+        path, interp_converged = interpolate_and_preflight(
             atoms_list,
             self.explorer,
             npoints=npoints,
@@ -176,7 +181,10 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
             validate_ts=validate_ts,
             cleanup_frequencies=cleanup_frequencies,
             require_ts=require_ts,
-            prepare_result_kwargs={"ts_guess_index": ts_index},
+            prepare_result_kwargs={
+                "ts_guess_index": ts_index,
+                "interpolation_converged": interp_converged,
+            },
             search_path=path,
             initial_steps_taken=len(path),
         )

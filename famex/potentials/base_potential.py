@@ -27,7 +27,10 @@ from famex.analysis.physics_constants import (
     HESSIAN_ASYMMETRY_WARN_THRESHOLD,
 )
 from famex.backends.constants import BACKEND_GENERIC
-from famex.backends.model_names import backend_model_supports_charge_spin
+from famex.backends.model_names import (
+    backend_model_supports_charge_spin,
+    format_unsupported_charge_spin_warning,
+)
 from famex.core.charge_spin import (
     DEFAULT_CHARGE,
     DEFAULT_MULTIPLICITY,
@@ -141,15 +144,14 @@ class BasePotential(Calculator):
         if not self.supports_charge_spin and (
             charge != DEFAULT_CHARGE or mult != DEFAULT_MULTIPLICITY
         ):
-            self._warn_once(
-                "unsupported_charge_spin",
-                "%s model '%s' does not model net charge or spin multiplicity "
-                "(got charge=%d, mult=%d); evaluating neutral closed-shell potential.",
+            _, msg = format_unsupported_charge_spin_warning(
                 self.backend or type(self).__name__,
-                self.model_name or self.backend or type(self).__name__,
-                charge,
-                mult,
+                model_name=self.model_name,
+                model_path=getattr(self, "model_path", None),
+                charge=charge,
+                mult=mult,
             )
+            self._warn_once("unsupported_charge_spin", "%s", msg)
 
     def _reset_backend_calculators(self) -> None:
         self._backend_charge_mult = None

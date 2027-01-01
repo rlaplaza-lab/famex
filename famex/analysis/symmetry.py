@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 from famex.analysis.physics_constants import (
     DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
     DEFAULT_SYMMETRY_TOLERANCE,
+    DEFAULT_THERMO_SYMMETRY_TOLERANCE,
 )
 from famex.analysis.utils import (
     atom_indices_to_dofs,
@@ -52,7 +53,10 @@ logger = get_famex_logger(__name__)
 
 _AXIAL_PG_RE = re.compile(r"^([CDS])(\d+)([vhd]?)$")
 _AXIS_DOT_TOL = 1e-2  # ~8.1 deg angular pre-filter before exact operation verification
-_ORDER_MISMATCH_TIGHTEN_FACTOR = 0.25  # Tolerance tightening factor when molsymm order disagrees
+# Geometric tolerance tightening schedule when molsymm reports an inconsistent group order.
+_ORDER_MISMATCH_TIGHTEN_FACTOR = 0.25
+_ORDER_MISMATCH_MAX_RETRIES = 4
+_ORDER_MISMATCH_MIN_TOLERANCE = 1e-6
 _PATH_STRATEGIES = frozenset({"neb", "cineb", "growing_string", "gsm", "dhs", "irc", "interpolate"})
 _FIXED_POINT_GROUPS: dict[str, tuple[int, int | None]] = {
     "C1": (1, 1),
@@ -216,13 +220,18 @@ def _analyze_validated(
     refined = _run_analysis(primary)
     valid = _has_consistent_order(refined)
     if not valid:
-        tighter = min(primary * _ORDER_MISMATCH_TIGHTEN_FACTOR, DEFAULT_SYMMETRY_TOLERANCE)
-        if tighter < primary:
+        tol = primary
+        for _ in range(_ORDER_MISMATCH_MAX_RETRIES):
+            tol *= _ORDER_MISMATCH_TIGHTEN_FACTOR
+            if tol < _ORDER_MISMATCH_MIN_TOLERANCE:
+                break
             try:
-                refined = _run_analysis(tighter)
+                refined = _run_analysis(tol)
                 valid = _has_consistent_order(refined)
             except (RuntimeError, ValueError):
                 valid = False
+            if valid:
+                break
     if not valid:
         pg = str(refined.point_group)
         logger.debug(
@@ -241,8 +250,18 @@ def detect_symmetry_from_atoms(
     *,
     primary: float = DEFAULT_SYMMETRY_TOLERANCE,
     distinguish_isotopes: bool = True,
+    warn_on_assumptions: bool = True,
 ) -> tuple[int, str]:
-    """Return ``(symmetry_number, point_group)`` via molsymm, or ``(1, "C1")`` on failure."""
+    """Return ``(symmetry_number, point_group)`` via molsymm, or ``(1, "C1")`` on failure.
+
+    ``primary`` defaults to :data:`DEFAULT_SYMMETRY_TOLERANCE` (``1e-3`` Å, matching
+    ``molsymm.analyze`` and PES force/Hessian symmetrization). Callers evaluating
+    thermochemical symmetry numbers on realistic MLIP/DFT-optimized geometries should
+    pass ``primary=DEFAULT_THERMO_SYMMETRY_TOLERANCE`` (``0.05`` Å) or use
+    :func:`resolve_symmetry`. Valid ``C1`` detections return ``(1, "C1")`` without
+    warning; warnings are emitted only when ``molsymm`` fails or reports an inconsistent
+    group order.
+    """
     require_non_periodic(atoms, "detect_symmetry_from_atoms")
     primary = require_positive_float("primary", primary)
     if len(atoms) == 0:
@@ -254,12 +273,17 @@ def detect_symmetry_from_atoms(
             distinguish_isotopes=distinguish_isotopes,
         )
         if validated is None:
+            if warn_on_assumptions:
+                _warn_assumption(
+                    "molsymm reported an inconsistent point-group order; assuming C1 symmetry"
+                )
             return 1, "C1"
         analysis, _com = validated
         symmetry_number = int(analysis.symmetry_number)
         return (symmetry_number, str(analysis.point_group)) if symmetry_number > 0 else (1, "C1")
     except (RuntimeError, ValueError) as exc:
-        _warn_assumption("molsymm symmetry detection failed; assuming C1 symmetry", exc)
+        if warn_on_assumptions:
+            _warn_assumption("molsymm symmetry detection failed; assuming C1 symmetry", exc)
         return 1, "C1"
 
 
@@ -618,10 +642,17 @@ def resolve_symmetry(
     point_group: str | None = None,
     atoms: Atoms | None = None,
     *,
-    symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
+    symmetry_tolerance: float = DEFAULT_THERMO_SYMMETRY_TOLERANCE,
     warn_on_assumptions: bool = True,
 ) -> tuple[int, str]:
-    """Resolve ``(symmetry_number, point_group)``: explicit σ, point group, molsymm, or C1."""
+    """Resolve ``(symmetry_number, point_group)``: explicit σ, point group, molsymm, or C1.
+
+    ``symmetry_tolerance`` defaults to :data:`DEFAULT_THERMO_SYMMETRY_TOLERANCE`
+    (``0.05`` Å) to tolerate typical optimization coordinate noise in thermochemistry.
+    Tighten ``symmetry_tolerance`` (or pass explicit ``symmetry_number`` /
+    ``point_group``) when distinguishing genuinely asymmetric conformers whose
+    structural asymmetry is smaller than ``0.05`` Å.
+    """
     tol = require_positive_float("symmetry_tolerance", symmetry_tolerance)
     if symmetry_number is not None:
         sigma = require_positive_int("symmetry_number", symmetry_number)
@@ -630,14 +661,18 @@ def resolve_symmetry(
             get_point_group_symmetry_number(pg)
             return sigma, pg
         if atoms is not None and len(atoms) > 0:
-            _, pg = detect_symmetry_from_atoms(atoms, primary=tol)
+            _, pg = detect_symmetry_from_atoms(
+                atoms, primary=tol, warn_on_assumptions=warn_on_assumptions
+            )
             return sigma, pg
         return sigma, ("C1" if sigma == 1 else "custom")
     if point_group is not None:
         pg = _normalize_point_group_symbol(point_group)
         return get_point_group_symmetry_number(pg), pg
     if atoms is not None:
-        return detect_symmetry_from_atoms(atoms, primary=tol)
+        return detect_symmetry_from_atoms(
+            atoms, primary=tol, warn_on_assumptions=warn_on_assumptions
+        )
     if warn_on_assumptions:
         _warn_assumption(
             "No symmetry number, point group, or atoms provided. "

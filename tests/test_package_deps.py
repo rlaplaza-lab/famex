@@ -54,22 +54,39 @@ class TestPackageDependencies:
         with pytest.raises(AttributeError, match="has no attribute 'invalid_attr_xyz'"):
             _ = famex.invalid_attr_xyz
 
-    @pytest.mark.parametrize(
-        "package_name",
-        [
-            "famex.core",
-            "famex.analysis",
-            "famex.backends",
-            "famex.io",
-            "famex.optimizers",
-            "famex.constraints",
-            "famex.dock",
-            "famex.embed",
-            "famex.interpolation",
-            "famex.potentials",
-            "famex.cli",
-        ],
+    _PUBLIC_SUBPACKAGES: tuple[str, ...] = (
+        "famex.core",
+        "famex.analysis",
+        "famex.backends",
+        "famex.io",
+        "famex.optimizers",
+        "famex.constraints",
+        "famex.dock",
+        "famex.embed",
+        "famex.interpolation",
+        "famex.potentials",
+        "famex.cli",
     )
+    _INTERNAL_ONLY_SUBPACKAGES: tuple[str, ...] = (
+        "famex.strategies",
+        "famex.utils",
+    )
+
+    def test_all_subpackages_accounted_for(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "famex"
+        discovered = {
+            f"famex.{p.parent.name}"
+            for p in root.glob("*/__init__.py")
+            if not p.parent.name.startswith("_")
+        }
+        expected = set(self._PUBLIC_SUBPACKAGES) | set(self._INTERNAL_ONLY_SUBPACKAGES)
+        assert discovered == expected
+        for pkg in self._INTERNAL_ONLY_SUBPACKAGES:
+            mod = importlib.import_module(pkg)
+            assert hasattr(mod, "__all__"), f"{pkg} must declare explicit __all__"
+            assert mod.__all__ == [], f"{pkg} is internal-only and should declare __all__ == []"
+
+    @pytest.mark.parametrize("package_name", _PUBLIC_SUBPACKAGES)
     def test_subpackage_exports_resolve(self, package_name: str):
         mod = importlib.import_module(package_name)
         assert mod.__all__, f"{package_name}.__all__ should not be empty"
@@ -129,14 +146,18 @@ def test_no_cross_module_underscore_imports_in_famex() -> None:
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.ImportFrom)
-                and node.module
-                and node.module.startswith("famex.")
-            ):
+            if isinstance(node, ast.ImportFrom):
+                is_internal = node.level > 0 or (
+                    node.module is not None
+                    and (node.module == "famex" or node.module.startswith("famex."))
+                )
+                if not is_internal:
+                    continue
+                mod_label = ("." * node.level) + (node.module or "")
                 offenders.extend(
-                    f"{path.relative_to(root)}:{node.lineno} from {node.module} import {alias.name}"
+                    f"{path.relative_to(root)}:{node.lineno} from {mod_label} import {alias.name}"
                     for alias in node.names
                     if alias.name.startswith("_")
+                    and not (alias.name.startswith("__") and alias.name.endswith("__"))
                 )
     assert offenders == [], "Cross-module underscore imports found:\n" + "\n".join(offenders)

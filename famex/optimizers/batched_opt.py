@@ -673,12 +673,15 @@ def relax_batch_unrestrained(
 
     fmax = require_positive_float("fmax", fmax)
     max_steps = require_int_at_least("max_steps", max_steps, 0)
+    max_step = require_positive_float("max_step", max_step)
     ev = evaluator if evaluator is not None else BatchedMLIPEvaluator(calculator)
 
     if ev.supports_batch and not any(a.constraints for a in items):
         from famex.potentials.torchsim_batch import try_optimize_independent_lbfgs
 
-        batched = try_optimize_independent_lbfgs(calculator, items, fmax=fmax, max_steps=max_steps)
+        batched = try_optimize_independent_lbfgs(
+            calculator, items, fmax=fmax, max_steps=max_steps, max_step=max_step
+        )
         if batched is not None:
             opt_atoms, _conv_flags, lbfgs_steps = batched
             energies, forces_list, valid = ev.evaluate(opt_atoms, properties=("energy", "forces"))

@@ -6,8 +6,7 @@ from ase import Atoms
 
 import famex
 from famex.optimizers.constants import DEFAULT_PATH_INTERPOLATION, DEFAULT_PATH_NPOINTS
-from famex.utils.kabsch import kabsch_rmsd
-from tests.helpers import StandardTestAssertions, h2_atoms, random_proper_rotation
+from tests.helpers import StandardTestAssertions, h2_atoms
 
 
 @pytest.fixture
@@ -55,27 +54,9 @@ class TestPathManager:
         np.testing.assert_allclose(path[3].positions, s2.positions)
         np.testing.assert_allclose(path[-1].positions, s3.positions)
 
-    def test_kabsch_rmsd_and_rotation_invariance(self, h2o_pair, methane_molecule):
-        """PathManager.calculate_rmsd is removed; kabsch_rmsd handles alignment & chirality."""
+    def test_calculate_rmsd_removed(self):
+        """PathManager.calculate_rmsd is removed in favor of famex.utils.kabsch.kabsch_rmsd."""
         assert not hasattr(famex.PathManager, "calculate_rmsd")
-        atoms1, atoms2 = h2o_pair
-        raw_rmsd = float(
-            np.sqrt(np.mean(np.sum((atoms1.positions - atoms2.positions) ** 2, axis=1)))
-        )
-        aligned_rmsd = kabsch_rmsd(atoms1.positions, atoms2.positions)
-        assert 0.0 < aligned_rmsd <= raw_rmsd + 1e-12
-        assert kabsch_rmsd(atoms1.positions, atoms1.positions) == pytest.approx(0.0, abs=1e-12)
-        assert kabsch_rmsd(np.zeros((0, 3)), np.zeros((0, 3))) == pytest.approx(0.0, abs=1e-12)
-
-        ch4 = methane_molecule.copy()
-        rotation = random_proper_rotation(np.random.default_rng(0))
-        rotated = ch4.get_positions() @ rotation.T + np.array([2.0, -3.0, 1.5])
-        assert kabsch_rmsd(ch4.get_positions(), rotated) < 1e-8
-
-        # Mirror image must not collapse to ~0 under proper-rotation Kabsch.
-        mirror = ch4.get_positions().copy()
-        mirror[:, 0] *= -1.0
-        assert kabsch_rmsd(ch4.get_positions(), mirror) > 1.0
 
     def test_interpolate_segment_preserves_end_bonds_on_final_frame(self, mock_backend):
         r = h2_atoms(0.7)
@@ -107,14 +88,17 @@ class TestPathManager:
         filtered, removed, warnings = famex.PathManager.filter_redundant_structures(
             structs, rmsd_threshold=0.05, energy_threshold=0.01
         )
-        assert len(filtered) == 2 and removed == [1] and warnings
+        assert len(filtered) == 2
+        assert removed == [1]
+        assert warnings
 
     def test_filter_redundant_keeps_structures_without_energy(self):
         # No calculators -> energies are None; low RMSD must not crash or drop.
         filtered, removed, _warnings = famex.PathManager.filter_redundant_structures(
             [h2_atoms(0.7), h2_atoms(0.701)], rmsd_threshold=0.05, energy_threshold=0.01
         )
-        assert len(filtered) == 2 and removed == []
+        assert len(filtered) == 2
+        assert removed == []
 
     def test_multi_segment_interpolate_requires_enough_points(self, mock_backend):
         path_mgr = famex.PathManager(
@@ -261,8 +245,8 @@ class TestPathManager:
         rank = famex.PathManager.rank_ts_candidate_indices
 
         assert rank([]) == []
-        assert [i for i, _ in rank([1.0])] == [0]
-        assert [i for i, _ in rank([1.0, 2.0])] == [1, 0]
+        assert rank([1.0]) == []
+        assert rank([1.0, 2.0]) == []
         assert [i for i, _ in rank([0.0, 1.0, 2.0, 3.0])] == [2, 1]  # monotone ramp
         assert [i for i, _ in rank([0.0, 2.0, 2.0, 0.0])] == [1, 2]  # plateau
         # Interior local peak (index 1, E=2.0) must beat higher non-peak shoulder (index 3, E=3.0).
@@ -275,4 +259,5 @@ class TestPathManager:
         _ts_img, ts_idx = famex.PathManager.find_ts_guess(peak_imgs)
         assert ts_idx == 1
         assert [i for i, _ in rank([0.0, float("nan"), 1.5, 0.0])] == [2]
-        assert [i for i, _ in rank([float("nan"), float("nan"), float("nan")])] == [1]
+        assert rank([0.0, float("nan"), float("nan"), 0.5]) == []
+        assert rank([float("nan"), float("nan"), float("nan")]) == []

@@ -15,7 +15,7 @@ from famex.analysis.physics_constants import (
     AVOGADRO_CONSTANT,
     BOLTZMANN_CONSTANT,
     DEFAULT_FREQ_CUTOFF,
-    DEFAULT_SYMMETRY_TOLERANCE,
+    DEFAULT_THERMO_SYMMETRY_TOLERANCE,
     GAS_CONSTANT,
     GHZ_TO_CM1,
     GRIMME_AVERAGE_MOMENT_OF_INERTIA,
@@ -250,16 +250,69 @@ def calculate_translational_entropy(
     return GAS_CONSTANT * (2.5 + math.log(inverse_thermal_wavelength**3 / number_density))
 
 
+# Threshold Θ_A / T above which the 1D axial quantum rotor sum replaces the classical
+# high-T approximation sqrt(pi * T / Θ_A). At x = 0.25, Poisson summation agrees with
+# the classical limit to < 2 * exp(-pi^2 / 0.25) ~= 1.4e-17 (float64 machine precision).
+_AXIAL_QUANTUM_ROTOR_THRESHOLD = 0.25
+
+
+def _positive_rotational_temperatures(
+    rotational_temperatures: np.ndarray | list[float],
+) -> np.ndarray:
+    rotational_temps = _require_non_negative_array(
+        "rotational_temperatures", rotational_temperatures, flatten=True
+    )
+    return rotational_temps[rotational_temps > ROTATIONAL_TEMPERATURE_FLOOR]
+
+
+def _quantum_axial_rotor_terms(theta_a: float, temperature: float) -> tuple[float, float]:
+    """Return ``(E_A / (R * T), S_A / R)`` for a 1D axial rotor with ``x = theta_a / T``.
+
+    Evaluates the exact Jacobi theta sum ``q_A(x) = 1 + 2 * sum_{K>=1} exp(-x * K^2)``
+    for ``x > _AXIAL_QUANTUM_ROTOR_THRESHOLD``, smoothly bridging the classical
+    asymmetric-top limit and the linear-rotor limit (``x -> inf``, ``E_A = S_A = 0``).
+    """
+    x = float(theta_a) / float(temperature)
+    q = 1.0
+    weighted = 0.0
+    k = 1
+    while True:
+        k2 = k * k
+        exponent = x * k2
+        if exponent > 700.0:
+            break
+        term = 2.0 * math.exp(-exponent)
+        q += term
+        weighted += k2 * term
+        if term < 1e-16 * q:
+            break
+        k += 1
+    e_over_rt = x * weighted / q
+    return e_over_rt, math.log(q) + e_over_rt
+
+
 def calculate_rotational_energy(
     temperature: float,
     linear: bool = False,
     is_atom: bool = False,
+    rotational_temperatures: np.ndarray | list[float] | None = None,
 ) -> float:
     """Calculate rotational energy contribution in J/mol."""
     require_positive_float("temperature", temperature)
     if is_atom:
         return 0.0
-    return (1.0 if linear else 1.5) * GAS_CONSTANT * temperature
+    if linear:
+        return GAS_CONSTANT * temperature
+    if rotational_temperatures is not None:
+        positive = _positive_rotational_temperatures(rotational_temperatures)
+        if positive.size == 0:
+            return 0.0
+        if positive.size == 3:
+            theta_a = float(np.max(positive))
+            if theta_a / float(temperature) > _AXIAL_QUANTUM_ROTOR_THRESHOLD:
+                e_a_over_rt, _ = _quantum_axial_rotor_terms(theta_a, temperature)
+                return (1.0 + e_a_over_rt) * GAS_CONSTANT * temperature
+    return 1.5 * GAS_CONSTANT * temperature
 
 
 def _linear_rotational_temperature(positive: np.ndarray) -> float:
@@ -288,10 +341,7 @@ def calculate_rotational_entropy(
     """Calculate rotational entropy contribution in J/(mol·K)."""
     require_positive_float("temperature", temperature)
     require_positive_int("symmetry_number", symmetry_number)
-    rotational_temps = _require_non_negative_array(
-        "rotational_temperatures", rotational_temperatures, flatten=True
-    )
-    positive = rotational_temps[rotational_temps > ROTATIONAL_TEMPERATURE_FLOOR]
+    positive = _positive_rotational_temperatures(rotational_temperatures)
     if is_atom or positive.size == 0:
         return 0.0
 
@@ -314,6 +364,12 @@ def calculate_rotational_entropy(
             "Non-linear rotational entropy expects 3 positive rotational temperatures "
             f"(> {ROTATIONAL_TEMPERATURE_FLOOR:g} K), got {positive.size}{extra}"
         )
+    sorted_vals = np.sort(positive)
+    theta_a = float(sorted_vals[2])
+    if theta_a / float(temperature) > _AXIAL_QUANTUM_ROTOR_THRESHOLD:
+        _, s_a_over_r = _quantum_axial_rotor_terms(theta_a, temperature)
+        q_bc = float(temperature) / math.sqrt(float(sorted_vals[0]) * float(sorted_vals[1]))
+        return GAS_CONSTANT * (math.log(q_bc / symmetry_number) + 1.0 + s_a_over_r)
     q_rot = math.sqrt(math.pi * float(temperature) ** 3 / float(np.prod(positive)))
     return GAS_CONSTANT * (math.log(q_rot / symmetry_number) + 1.5)
 
@@ -595,7 +651,7 @@ class ThermodynamicProperties:
         rotational_constants_ghz: np.ndarray | None = None,
         symmetry_number: int | None = None,
         point_group: str | None = None,
-        symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
+        symmetry_tolerance: float = DEFAULT_THERMO_SYMMETRY_TOLERANCE,
         linear: bool | None = None,
         multiplicity: int = 1,
         solvent: str = "none",
@@ -740,7 +796,12 @@ class ThermodynamicProperties:
             else 0.0
         )
         enthalpy_rot = (
-            calculate_rotational_energy(self.temperature, self.linear, self.is_atom)
+            calculate_rotational_energy(
+                self.temperature,
+                self.linear,
+                self.is_atom,
+                rotational_temperatures=self.rotational_temperatures,
+            )
             if self.include_rotation
             else 0.0
         )

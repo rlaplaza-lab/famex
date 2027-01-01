@@ -392,13 +392,15 @@ class TestPubChemAPI:
         # Blank V2000 title line (Line 1) must be preserved so Line 4 remains the counts line.
         blank_title_sdf = "\n" + "\n".join(_WATER_SDF.splitlines()[1:]) + "\n"
         geom_blank_title = pc._geometry_from_sdf(blank_title_sdf, cid=962, charge=0)
-        assert len(geom_blank_title) == 3 and geom_blank_title.info["bonds"] == [[0, 1], [0, 2]]
+        assert len(geom_blank_title) == 3
+        assert geom_blank_title.info["bonds"] == [[0, 1], [0, 2]]
 
         # Multi-record SDF warns and uses the first record.
         two_record_sdf = _WATER_SDF + "\n" + _WATER_SDF
         with caplog.at_level("WARNING", logger="famex.io.pubchem"):
             geom_first = pc._geometry_from_sdf(two_record_sdf, cid=962, charge=0)
-        assert len(geom_first) == 3 and geom_first.info["bonds"] == [[0, 1], [0, 2]]
+        assert len(geom_first) == 3
+        assert geom_first.info["bonds"] == [[0, 1], [0, 2]]
         assert "contains 2 records; using the first record" in caplog.text
 
         sess = SimpleNamespace()
@@ -438,5 +440,7 @@ class TestPubChemAPI:
             lambda *_a, **kw: (seen_embed_kw.update(kw), fake_geom)[1],
         )
         out = pc.fetch_pubchem("cid:42", embed_kwargs={"add_h": False, "seed": 7})
-        assert out.info["coordinates"] == "embedded" and out.info["pubchem_cid"] == 42
-        assert seen_embed_kw.get("add_h") is False and seen_embed_kw.get("seed") == 7
+        assert out.info["coordinates"] == "embedded"
+        assert out.info["pubchem_cid"] == 42
+        assert seen_embed_kw.get("add_h") is False
+        assert seen_embed_kw.get("seed") == 7

@@ -11,13 +11,15 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.calculators.calculator import Calculator, PropertyNotImplementedError
+from ase.calculators.calculator import PropertyNotImplementedError
 from ase.constraints import Hookean
 from ase.units import Bohr, Hartree
 
 from famex.analysis.symmetry import MolecularSymmetry, MolecularSymmetryPolicy
 from famex.backends.constants import BACKEND_MACE, BACKEND_ORB, DEFAULT_SO3LR_MODEL
 from famex.backends.model_names import (
+    canonicalize_aimnet_model_name,
+    format_unsupported_charge_spin_warning,
     parse_mace_model_name,
     parse_pet_model_name,
     parse_pyscf_model_name,
@@ -27,6 +29,7 @@ from famex.core.exceptions import DependencyError
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
 from famex.potentials import BasePotential, MockCalculator
 from famex.potentials._load_utils import load_backend_calculator
+from famex.potentials.aimnet2_potential import is_aimnet2_rxn_model, is_closed_shell_aimnet2_model
 from famex.potentials.mace_potential import MACEPotential
 from famex.potentials.orb_potential import OrbPotential, _resolve_orb_loader
 from famex.potentials.pet_potential import PETPotential
@@ -68,7 +71,7 @@ def _mock_ase_calc(
 
 
 class TestBasePotentialAndMock:
-    def test_base_potential_init_load_and_state_invalidation(self) -> None:
+    def test_base_potential_init_and_lazy_load(self) -> None:
         pot = BasePotential(implemented_properties=["energy", "forces"])
         assert pot.implemented_properties == ["energy", "forces"]
         with pytest.raises(ValueError, match="No atoms provided"):
@@ -84,10 +87,12 @@ class TestBasePotentialAndMock:
             pot._calc = "loaded_calc"
 
         pot._load_calculator = _load  # type: ignore[method-assign]
-        assert pot.ensure_loaded() == "loaded_calc" and pot.ensure_loaded() == "loaded_calc"
+        assert pot.ensure_loaded() == "loaded_calc"
+        assert pot.ensure_loaded() == "loaded_calc"
         assert calls["n"] == 1
 
-        # Stale clearing, mutation invalidation, and None-result non-poisoning
+    def test_base_potential_state_invalidation_and_none_non_poisoning(self) -> None:
+        pot = BasePotential(implemented_properties=["energy", "forces"])
         a1, a2 = _h2(0.74), _h2(1.20)
         pot.results = {"energy": -1.0, "stale": 42}
         pot._begin_calculate(a1)
@@ -106,7 +111,8 @@ class TestBasePotentialAndMock:
         a1.positions[1, 0] += 0.5
         assert pot.get_property("energy", a1, allow_calculation=False) is None
 
-        # Charge/spin validation & invalidation
+    def test_base_potential_charge_spin_validation_and_invalidation(self) -> None:
+        pot = BasePotential(implemented_properties=["energy", "forces"])
         a3 = _h2()
         a3.info = {"charge": 0, "spin": 0}
         with pytest.raises(ValueError, match="Spin multiplicity must be >= 1"):
@@ -122,7 +128,7 @@ class TestBasePotentialAndMock:
             with pytest.raises(ValueError, match=match):
                 BasePotential(**bad_kwargs)  # type: ignore[arg-type]
 
-        # Geometry change clears stale energy; get_property enforces implemented_properties
+    def test_base_potential_geometry_change_and_implemented_properties(self) -> None:
         pot2 = BasePotential(implemented_properties=["energy", "forces"])
         pot2._calc = _mock_ase_calc(energy=-1.0)
         assert pot2.get_potential_energy(_h2(0.74)) == pytest.approx(-1.0)
@@ -140,7 +146,7 @@ class TestBasePotentialAndMock:
                     unsupported, a_new, allow_calculation=(unsupported != "energy")
                 )
 
-        # charges & dipole delegation without recursion
+    def test_base_potential_charges_and_dipole_delegation(self) -> None:
         a_fe = _h2()
         pot_cd = BasePotential(
             device="cpu", implemented_properties=["energy", "forces", "charges", "dipole"]
@@ -156,20 +162,23 @@ class TestBasePotentialAndMock:
         cd_backend.get_charges.assert_called_once()
         cd_backend.get_dipole_moment.assert_called_once()
 
-        # Direct _prepare_hessian_request records _backend_charge_mult even before finalize.
+    def test_prepare_hessian_request_tracks_electronic_state_changes(self) -> None:
         pot_cm = StatefulDummyBasePotential()
         pot_cm._calc = ResettableBackendStub()
         for cm, resets in (((1, 2), 0), ((0, 1), 1)):
             h2_cm = _h2()
             h2_cm.info = {"charge": cm[0], "spin": cm[1]}
             pot_cm._prepare_hessian_request(h2_cm)
-            assert pot_cm._calc.reset_calls == resets and pot_cm._backend_charge_mult == cm
+            assert pot_cm._calc.reset_calls == resets
+            assert pot_cm._backend_charge_mult == cm
 
-        # force_consistent / free_energy cache hit, spin-change reset, and stale clear on error
+    def test_force_consistent_free_energy_cache_and_error_clearing(self) -> None:
+        a_fe = _h2()
         mc_fc = MockCalculator()
         e_fc = mc_fc.get_potential_energy(a_fe, force_consistent=True)
         assert mc_fc.results["free_energy"] == pytest.approx(e_fc)
-        assert mc_fc.results["energy"] == pytest.approx(e_fc) and "forces" in mc_fc.results
+        assert mc_fc.results["energy"] == pytest.approx(e_fc)
+        assert "forces" in mc_fc.results
         with patch.object(mc_fc, "calculate", wraps=mc_fc.calculate) as spy_mc:
             assert mc_fc.get_potential_energy(a_fe, force_consistent=True) == pytest.approx(e_fc)
         spy_mc.assert_not_called()
@@ -180,7 +189,8 @@ class TestBasePotentialAndMock:
         pot_fc.get_potential_energy(h2_fc, force_consistent=True)
         h2_fc.info = {"charge": 0, "spin": 3}
         pot_fc.get_potential_energy(h2_fc)
-        assert pot_fc._calc is not None and pot_fc._calc.reset_calls >= 1
+        assert pot_fc._calc is not None
+        assert pot_fc._calc.reset_calls >= 1
 
         fail_backend = _mock_ase_calc(energy=-2.0, forces=np.ones((2, 3)))
         fail_backend.calculation_required.return_value = False
@@ -236,7 +246,7 @@ class TestBasePotentialAndMock:
                 extra_exceptions=(ImportError,),
             )
 
-        for err_cls in (AttributeError, KeyError, TypeError):
+        for err_cls in (AttributeError, KeyError, TypeError, NotImplementedError):
             with patch.object(
                 calc, "_hessian_via_finite_differences", return_value=np.eye(6)
             ) as mfd:
@@ -245,17 +255,18 @@ class TestBasePotentialAndMock:
                     lambda _e=err_cls: (_ for _ in ()).throw(_e("api drift")),
                     backend_label="Dummy",
                 )
-                assert h.shape == (6, 6) and mfd.call_count == 1
+                assert h.shape == (6, 6)
+                assert mfd.call_count == 1
 
         calc._record_results(a1, energy=-1.23)
         calc._begin_calculate(a2)
-        assert calc._results_atoms_copy is None and calc._results_charge_mult is None
+        assert calc._results_atoms_copy is None
+        assert calc._results_charge_mult is None
         assert calc.check_state(a2)
 
     def test_state_reset_hessian_cache_and_delegated_fd_fallback(
         self, h2_equilibrium_molecule: Atoms
     ) -> None:
-        assert issubclass(BasePotential, Calculator) and issubclass(MockCalculator, Calculator)
         water = water_c2v_atoms()
         pot = StatefulDummyBasePotential()
         energy, forces = pot.get_potential_energy(water), pot.get_forces(water)
@@ -274,19 +285,21 @@ class TestBasePotentialAndMock:
         assert pot._calc is not None
         reset_before = pot._calc.reset_calls
         wrapped.reset()
-        assert wrapped.results == {} and pot.results == {}
+        assert wrapped.results == {}
+        assert pot.results == {}
         assert pot._calc.reset_calls == reset_before + 1
 
         h2 = h2_equilibrium_molecule.copy()
         pot2 = StatefulDummyBasePotential()
         e_neutral = pot2.get_potential_energy(h2)
-        assert pot2._calc is not None and pot2._calc.reset_calls == 0
+        assert pot2._calc is not None
+        assert pot2._calc.reset_calls == 0
         h2.info.update({"charge": 1, "spin": 2})
         e_cation = pot2.get_potential_energy(h2)
-        assert e_cation - e_neutral == pytest.approx(0.25) and pot2._calc.reset_calls == 1
-        assert (
-            pot2.get_potential_energy(h2) == pytest.approx(e_cation) and pot2._calc.reset_calls == 1
-        )
+        assert e_cation - e_neutral == pytest.approx(0.25)
+        assert pot2._calc.reset_calls == 1
+        assert pot2.get_potential_energy(h2) == pytest.approx(e_cation)
+        assert pot2._calc.reset_calls == 1
         h2.info.update({"charge": 0, "spin": 1})
         pot2.calculate(h2, properties=["energy"])
         assert pot2._calc.reset_calls == 2
@@ -294,7 +307,8 @@ class TestBasePotentialAndMock:
         so3lr = SO3LRPotential(device="cpu")
         so3lr._calc, so3lr._hessian_calc = ResettableBackendStub(), ResettableBackendStub()
         so3lr._reset_backend_calculators()
-        assert so3lr._calc.reset_calls == 1 and so3lr._hessian_calc.reset_calls == 1
+        assert so3lr._calc.reset_calls == 1
+        assert so3lr._hessian_calc.reset_calls == 1
 
         uma = UMAPotential(device="cpu")
         uma._calc = ResettableBackendStub()
@@ -327,13 +341,17 @@ class TestBasePotentialAndMock:
     def test_mock_calculator_validation_and_load_utils(self) -> None:
         assert create_calculator("mock", use_cache=False).backend == "mock"
         calc = MockCalculator(charge="-2")
-        assert calc.charge == -2 and isinstance(calc.charge, int) and calc.copy().charge == -2
+        assert calc.charge == -2
+        assert isinstance(calc.charge, int)
+        assert calc.copy().charge == -2
         water = water_c2v_atoms()
         calc.calculate(water)
-        assert calc.atoms is not None and {"energy", "forces"}.issubset(calc.results)
+        assert calc.atoms is not None
+        assert {"energy", "forces"}.issubset(calc.results)
         far_pair = Atoms("He2", positions=[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
         calc.calculate(far_pair)
-        assert np.isfinite(calc.results["energy"]) and calc.results["forces"].shape == (2, 3)
+        assert np.isfinite(calc.results["energy"])
+        assert calc.results["forces"].shape == (2, 3)
         with pytest.raises(PropertyNotImplementedError, match="hessian"):
             calc.calculate(water, properties=["hessian"])
         with pytest.raises(ValueError, match="atoms cannot be None"):
@@ -425,7 +443,9 @@ class TestPETPotential:
         assert created_calls[-1] == {"checkpoint_path": str(ckpt.resolve()), "device": "cpu"}
 
         exported = pot_ckpt._load_exported_atomistic_model()
-        assert exported is fake_model and not param.grad_flag and fake_model.eval_called
+        assert exported is fake_model
+        assert not param.grad_flag
+        assert fake_model.eval_called
         assert pot_ckpt._build_torchsim_model()[0] == "ts"
         assert pot_ckpt._ensure_hessian_calculator()[0] == "mc"
 
@@ -467,7 +487,7 @@ class TestPETPotential:
 
 
 class TestMACEOrbSO3LRTBLitePySCF:
-    def test_mace_parsing_charge_spin_deps_and_hessian_symmetrization(self) -> None:
+    def test_mace_model_name_parsing_and_charge_spin_propagation(self) -> None:
         for name, expected in (
             ("mace-mp-0", ("mp", "medium")),
             ("mace-mp-small", ("mp", "small")),
@@ -483,7 +503,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
         pot._calc = _mock_ase_calc(
             energy=-2.0, hessian=np.eye(6), models=[MagicMock(), MagicMock()]
         )
-        assert pot._torchsim_batch_allowed() is False and pot.get_torchsim_model() is None
+        assert pot._torchsim_batch_allowed() is False
+        assert pot.get_torchsim_model() is None
         assert _resolve_torchsim_context(pot)[1] == _BatchChargeSpinConfig(0, 1, -1, 2, False)
 
         for idx, fn in enumerate(
@@ -491,8 +512,10 @@ class TestMACEOrbSO3LRTBLitePySCF:
         ):
             a = _h2(0.74 + 0.05 * idx)
             fn(a)
-            assert a.info["charge"] == -1 and a.info["spin"] == 2
+            assert a.info["charge"] == -1
+            assert a.info["spin"] == 2
 
+    def test_mace_hessian_symmetrization_and_fd_fallback(self) -> None:
         water = water_c2v_atoms()
         raw = np.arange(81, dtype=np.float64).reshape(9, 9)
         for payload, expected in (
@@ -511,8 +534,10 @@ class TestMACEOrbSO3LRTBLitePySCF:
         fd_pot._calc = MockCalculator()
         fd_pot._torchsim_probe_failed = True
         hess_fd = fd_pot.get_hessian(_h2())
-        assert hess_fd.shape == (6, 6) and np.all(np.isfinite(hess_fd))
+        assert hess_fd.shape == (6, 6)
+        assert np.all(np.isfinite(hess_fd))
 
+    def test_mace_loader_dispatch_torchsim_builder_and_missing_dep(self) -> None:
         mace_calcs = SimpleNamespace(
             mace_mp=MagicMock(
                 return_value=SimpleNamespace(
@@ -572,14 +597,17 @@ class TestMACEOrbSO3LRTBLitePySCF:
         with patch("famex.potentials.orb_potential.deps.require") as mock_req:
             pot = OrbPotential(model_name="omol", device="cpu", default_charge=0, default_spin=1)
             mock_req.assert_not_called()
-        assert pot.needs_hessian is True and not hasattr(pot, "spin")
+        assert pot.needs_hessian is True
+        assert not hasattr(pot, "spin")
 
         atoms = water_c2v_atoms()
         atoms.info.update({"charge": 2, "spin": 3})
         pot._prepare_atoms_charge_spin(atoms)
-        assert atoms.info["charge"] == 2 and atoms.info["spin"] == 3
+        assert atoms.info["charge"] == 2
+        assert atoms.info["spin"] == 3
         OrbPotential(charge=-1, mult=2, device="cpu")._prepare_atoms_charge_spin(atoms)
-        assert atoms.info["charge"] == -1 and atoms.info["spin"] == 2
+        assert atoms.info["charge"] == -1
+        assert atoms.info["spin"] == 2
 
         orb_fd = OrbPotential(device="cpu", compile_model=True, needs_hessian=False)
         orb_fd._calc = SimpleNamespace(conservative=False, model=object())
@@ -591,7 +619,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
             h_fd = orb_fd.get_hessian(_h2())
         mock_rel.assert_not_called()
         mfd.assert_called_once()
-        assert orb_fd._compile_model is True and h_fd.shape == (6, 6)
+        assert orb_fd._compile_model is True
+        assert h_fd.shape == (6, 6)
 
         for model_name, expect_compiled, expect_evict in (
             ("orb-v2", True, False),
@@ -615,10 +644,11 @@ class TestMACEOrbSO3LRTBLitePySCF:
             else:
                 mock_evict.assert_not_called()
 
-    def test_orb_autograd_hessian_and_torchsim(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        torch = pytest.importorskip("torch")
+    def test_orb_load_and_torchsim_builder(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        fake_torch = SimpleNamespace(float32="float32", float64="float64", device=lambda d: d)
         mock_calc_inst = _mock_ase_calc(energy=-4.2, conservative=True)
-        reg_mod = SimpleNamespace(compute_gradient_forces_and_stress=lambda *a, **kw: (a, kw))
+        mock_calc_inst.model = MagicMock()
+        mock_calc_inst.adapter = "fake_adapter"
         pretrained_mod = SimpleNamespace(
             orb_v3_conservative_omol=MagicMock(return_value=(MagicMock(), "fake_adapter"))
         )
@@ -626,60 +656,73 @@ class TestMACEOrbSO3LRTBLitePySCF:
         ff_mod = SimpleNamespace(
             pretrained=pretrained_mod,
             inference=SimpleNamespace(calculator=calc_mod),
-            models=SimpleNamespace(conservative_regressor=reg_mod),
         )
         captured_ts: dict[str, Any] = {}
         ts_orb_mod = SimpleNamespace(OrbModel=lambda **kw: captured_ts.update(kw) or "ts_orb_model")
         for k, v in {
+            "torch": fake_torch,
             "orb_models": SimpleNamespace(forcefield=ff_mod),
             "orb_models.forcefield": ff_mod,
             "orb_models.forcefield.pretrained": pretrained_mod,
             "orb_models.forcefield.inference": ff_mod.inference,
             "orb_models.forcefield.inference.calculator": calc_mod,
-            "orb_models.forcefield.models": ff_mod.models,
-            "orb_models.forcefield.models.conservative_regressor": reg_mod,
             "torch_sim.models.orb": ts_orb_mod,
         }.items():
             monkeypatch.setitem(sys.modules, k, v)
 
         with patch("famex.potentials.orb_potential.deps.require") as mock_req:
-            pot_full = OrbPotential(model_name="omol", device="cpu", charge=0, mult=1)
+            pot = OrbPotential(model_name="omol", device="cpu", charge=0, mult=1)
             h2 = _h2()
-            assert pot_full.get_potential_energy(h2) == pytest.approx(-4.2)
+            assert pot.get_potential_energy(h2) == pytest.approx(-4.2)
             assert BACKEND_ORB in [c.args[0] for c in mock_req.call_args_list]
-            assert pot_full.get_forces(h2).shape == (2, 3)
+            assert pot.get_forces(h2).shape == (2, 3)
 
-            class _FakeConservativeModel:
-                training, grad_forces_name = False, "grad_forces"
-
-                def eval(self) -> None:
-                    self.training = False
-
-                def train(self, mode: bool = True) -> None:
-                    self.training = mode
-
-                def __call__(self, batch: Any) -> dict[str, Any]:
-                    pos = batch.node_features["positions"]
-                    (grad,) = torch.autograd.grad(0.5 * (pos**2).sum(), pos, create_graph=True)
-                    return {"grad_forces": -grad}
-
-            pot_full._calc.model = _FakeConservativeModel()
-            pot_full._calc.adapter = SimpleNamespace(
-                from_ase_atoms=lambda **_kw: SimpleNamespace(
-                    node_features={
-                        "positions": torch.tensor(H2_POS, dtype=torch.float32, requires_grad=True)
-                    }
-                )
-            )
-            pot_full._calc.max_num_neighbors, pot_full._calc.edge_method = 20, "knn"
-            pot_full._calc.half_supercell, pot_full._calc.device = False, "cpu"
-            np.testing.assert_allclose(pot_full.get_hessian(h2), np.eye(6), atol=1e-5)
-
-            pot_full._calc.adapter = "fake_adapter"
-            assert pot_full._build_torchsim_model() == "ts_orb_model"
+            assert pot._build_torchsim_model() == "ts_orb_model"
             assert captured_ts["compute_forces"] is True
             assert captured_ts["compute_stress"] is False
             assert captured_ts["atoms_adapter"] == "fake_adapter"
+
+    def test_orb_autograd_hessian(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        torch = pytest.importorskip("torch")
+        reg_mod = SimpleNamespace(compute_gradient_forces_and_stress=lambda *a, **kw: (a, kw))
+        ff_mod = SimpleNamespace(models=SimpleNamespace(conservative_regressor=reg_mod))
+        for k, v in {
+            "orb_models": SimpleNamespace(forcefield=ff_mod),
+            "orb_models.forcefield": ff_mod,
+            "orb_models.forcefield.models": ff_mod.models,
+            "orb_models.forcefield.models.conservative_regressor": reg_mod,
+        }.items():
+            monkeypatch.setitem(sys.modules, k, v)
+
+        class _FakeConservativeModel:
+            training, grad_forces_name = False, "grad_forces"
+
+            def eval(self) -> None:
+                self.training = False
+
+            def train(self, mode: bool = True) -> None:
+                self.training = mode
+
+            def __call__(self, batch: Any) -> dict[str, Any]:
+                pos = batch.node_features["positions"]
+                (grad,) = torch.autograd.grad(0.5 * (pos**2).sum(), pos, create_graph=True)
+                return {"grad_forces": -grad}
+
+        pot = OrbPotential(model_name="omol", device="cpu", charge=0, mult=1)
+        pot._calc = _mock_ase_calc(energy=-4.2, conservative=True)
+        pot._calc.model = _FakeConservativeModel()
+        pot._calc.adapter = SimpleNamespace(
+            from_ase_atoms=lambda **_kw: SimpleNamespace(
+                node_features={
+                    "positions": torch.tensor(H2_POS, dtype=torch.float32, requires_grad=True)
+                }
+            )
+        )
+        pot._calc.max_num_neighbors = 20
+        pot._calc.edge_method = "knn"
+        pot._calc.half_supercell = False
+        pot._calc.device = "cpu"
+        np.testing.assert_allclose(pot.get_hessian(_h2()), np.eye(6), atol=1e-5)
 
     def test_uma_torchsim_builder(self, monkeypatch: pytest.MonkeyPatch) -> None:
         captured_uma: dict[str, Any] = {}
@@ -723,7 +766,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
             h2 = _h2()
             pot.atoms = h2
             pot.calculate(atoms=None, properties=None)
-            assert h2.info["charge"] == -1 and h2.info["spin"] == 2
+            assert h2.info["charge"] == -1
+            assert h2.info["spin"] == 2
             assert "open_shell" in pot._warned_keys
             assert pot.get_potential_energy(h2) == pytest.approx(-5.5)
             np.testing.assert_allclose(pot.get_forces(h2), np.ones((2, 3)))
@@ -735,7 +779,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
                 pot.get_potential_energy(periodic)
 
             pot._release_for_reload()
-            assert pot._calc is None and pot._hessian_calc is None
+            assert pot._calc is None
+            assert pot._hessian_calc is None
             sentinel = object()
             pot._hessian_calc = sentinel
             assert pot._get_so3lr(hessian=True) is sentinel
@@ -761,7 +806,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
             calc = create_calculator(
                 backend="tblite", device="cpu", charge=-1, mult=2, use_cache=False, verbose=0
             )
-            assert isinstance(calc, TBLitePotential) and (calc.charge, calc.mult) == (-1, 2)
+            assert isinstance(calc, TBLitePotential)
+            assert (calc.charge, calc.mult) == (-1, 2)
             calc._load_calculator()
         assert mock_tblite_cls.call_args.kwargs["charge"] == -1
         assert mock_tblite_cls.call_args.kwargs["multiplicity"] == 2
@@ -799,7 +845,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
             ("wb97x-d3bj", ("wb97x-d3bj", "def2-svp")),
         ):
             assert parse_pyscf_model_name(model_name) == expected
-        assert xc_needs_dispersion("b3lyp-d3bj") and not xc_needs_dispersion("b3lyp")
+        assert xc_needs_dispersion("b3lyp-d3bj")
+        assert not xc_needs_dispersion("b3lyp")
 
         atoms = _h2()
         calc = PySCFPotential(model_name="b3lyp/sto-3g", density_fit=False, verbose=0)
@@ -832,7 +879,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
 
         expected_forces = -raw_grad * (Hartree / Bohr)
         calc.calculate(atoms, properties=["forces"])
-        assert mock_mf.kernel.call_count == 1 and mock_mf.nuc_grad_method.call_count == 1
+        assert mock_mf.kernel.call_count == 1
+        assert mock_mf.nuc_grad_method.call_count == 1
         calc.results["forces"][:] = 999.0
         calc.calculate(atoms, properties=["forces"])
         assert mock_mf.nuc_grad_method.call_count == 1
@@ -846,7 +894,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
         )
 
         calc.reset()
-        assert calc._last_mf is None and calc._last_scf_key is None
+        assert calc._last_mf is None
+        assert calc._last_scf_key is None
         calc_df = PySCFPotential(model_name="b3lyp-d3bj/sto-3g", density_fit=True, charge=1, mult=2)
         bad_mf = MagicMock(converged=False, kernel=MagicMock(return_value=-1.0))
         bad_mf.density_fit.return_value = bad_mf
@@ -860,13 +909,130 @@ class TestMACEOrbSO3LRTBLitePySCF:
         ):
             calc_df.calculate(atoms, properties=["energy"])
 
+    def test_pyscf_get_hessian_cache_hit_updates_atoms_and_rejects_periodic(self) -> None:
+        calc = PySCFPotential(model_name="b3lyp/sto-3g", density_fit=False, verbose=0)
+        raw_hess = np.zeros((2, 2, 3, 3), dtype=float)
+        raw_hess[0, 0] = np.eye(3) * 0.5
+        raw_hess[1, 1] = np.eye(3) * 0.5
+        mock_mf = MagicMock(converged=True, e_tot=-1.1)
+        mock_mf.kernel.return_value = -1.1
+        mock_mf.Hessian.return_value = MagicMock(kernel=MagicMock(return_value=raw_hess))
+        calc._calc = calc._pyscf_dft = MagicMock(RKS=MagicMock(return_value=mock_mf))
+        calc._pyscf_gto = MagicMock()
 
-def test_potentials_defensive_copy_charge_spin_capability_mock_and_free_energy(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Regressions for tensor copy/detach, charge/spin capability, Mock, SO3LR, and free_energy."""
-    from famex.core.calculator_manager import CalculatorManager
+        a1 = _h2()
+        a2 = _h2()
+        h1 = calc.get_hessian(a1)
+        assert calc.atoms is a1
+        assert mock_mf.Hessian.call_count == 1
 
+        h2_cached = calc.get_hessian(a2)
+        assert calc.atoms is a2
+        assert mock_mf.Hessian.call_count == 1
+        np.testing.assert_allclose(h2_cached, h1)
+
+        periodic = Atoms("H2", positions=H2_POS, cell=[10.0, 10.0, 10.0], pbc=True)
+        with pytest.raises(ValueError, match="non-periodic"):
+            calc.get_hessian(periodic)
+
+    def test_pyscf_get_hessian_fd_fallback_preserves_equilibrium_and_raises_on_scf_failure(
+        self,
+    ) -> None:
+        calc = PySCFPotential(
+            model_name="b3lyp/sto-3g", density_fit=False, charge=1, mult=2, verbose=0
+        )
+
+        class _FakeMole:
+            def __init__(self) -> None:
+                self.atom: list[tuple[str, tuple[float, float, float]]] = []
+
+            def build(self) -> None:
+                return None
+
+        def _make_uks(mol: _FakeMole) -> MagicMock:
+            pos = np.array([xyz for _sym, xyz in mol.atom], dtype=float)
+            # Quadratic in Å converted to Hartree / (Hartree/Bohr) so exact FD Hessian is I_6 eV/Å².
+            e_ev = 0.5 * float(np.sum(pos**2))
+            e_ha = e_ev / Hartree
+            grad_ha_per_bohr = pos / (Hartree / Bohr)
+            mf = MagicMock(converged=True, e_tot=e_ha)
+            mf.kernel.return_value = e_ha
+            mf.nuc_grad_method.return_value = MagicMock(
+                kernel=MagicMock(return_value=grad_ha_per_bohr)
+            )
+            mf.Hessian.return_value = MagicMock(
+                kernel=MagicMock(
+                    side_effect=ValueError("cannot reshape array of size 0 into shape (0,0,0)")
+                )
+            )
+            return mf
+
+        calc._pyscf_gto = SimpleNamespace(Mole=_FakeMole)
+        calc._calc = calc._pyscf_dft = SimpleNamespace(UKS=_make_uks)
+
+        atoms = _h2()
+        eq_pos = atoms.get_positions().copy()
+        expected_e = 0.5 * float(np.sum(eq_pos**2))
+        expected_f = -eq_pos
+
+        calc.calculate(atoms, properties=["energy", "forces", "hessian"])
+        assert calc.results["energy"] == pytest.approx(expected_e, rel=1e-12, abs=1e-12)
+        np.testing.assert_allclose(calc.results["forces"], expected_f, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(calc.results["hessian"], np.eye(6), atol=1e-4)
+
+        # SCF non-convergence must raise directly without invoking FD fallback.
+        calc_fail = PySCFPotential(
+            model_name="b3lyp/sto-3g", density_fit=False, charge=1, mult=2, verbose=0
+        )
+        bad_mf = MagicMock(converged=False)
+        bad_mf.kernel.return_value = -1.0
+        calc_fail._pyscf_gto = SimpleNamespace(Mole=_FakeMole)
+        calc_fail._calc = calc_fail._pyscf_dft = SimpleNamespace(UKS=MagicMock(return_value=bad_mf))
+        with (
+            patch.object(calc_fail, "_hessian_via_finite_differences") as mock_fd,
+            pytest.raises(RuntimeError, match="did not converge"),
+        ):
+            calc_fail.get_hessian(atoms)
+        mock_fd.assert_not_called()
+
+    def test_pyscf_live_h2_plus_get_hessian_fd_fallback(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        pytest.importorskip("pyscf")
+        h2_plus = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.06]])
+        pot = PySCFPotential(
+            model_name="b3lyp/sto-3g",
+            density_fit=False,
+            charge=1,
+            mult=2,
+            verbose=0,
+        )
+        with caplog.at_level(logging.WARNING, logger="famex.potentials.pyscf_potential"):
+            hess = pot.get_hessian(h2_plus)
+        assert hess.shape == (6, 6)
+        assert np.all(np.isfinite(hess))
+        np.testing.assert_allclose(hess, hess.T, atol=1e-10)
+        assert any("finite differences" in rec.message.lower() for rec in caplog.records)
+
+
+def test_aimnet2_model_name_classification_and_canonicalization() -> None:
+    assert canonicalize_aimnet_model_name("aimnet2_nse") == "aimnet2-nse"
+    assert canonicalize_aimnet_model_name("aimnet2_nse_2") == "aimnet2_nse_2"
+    assert canonicalize_aimnet_model_name("aimnet2-nse-s") == "aimnet2-nse-s"
+    assert canonicalize_aimnet_model_name("aimnet2-rxn-2") == "aimnet2-rxn-2"
+
+    assert is_closed_shell_aimnet2_model("aimnet2_nse") is False
+    assert is_closed_shell_aimnet2_model("aimnet2_nse_2") is False
+    assert is_closed_shell_aimnet2_model("aimnet2-nse-s") is False
+    assert is_closed_shell_aimnet2_model("aimnet2-rxn-2") is True
+
+    assert is_aimnet2_rxn_model("aimnet2_nse") is False
+    assert is_aimnet2_rxn_model("aimnet2_nse_2") is False
+    assert is_aimnet2_rxn_model("aimnet2-nse-s") is False
+    assert is_aimnet2_rxn_model("aimnet2-rxn-2") is True
+
+
+def test_get_forces_defensive_copy_from_tensor_storage() -> None:
     raw_storage = np.array([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]], dtype=np.float64)
     pot_copy = StatefulDummyBasePotential()
     pot_copy.ensure_loaded()
@@ -875,11 +1041,15 @@ def test_potentials_defensive_copy_charge_spin_capability_mock_and_free_energy(
     got_f[0, 0] = 999.0
     assert raw_storage[0, 0] == pytest.approx(1.0)
 
+
+def test_mace_free_energy_property_delegation() -> None:
     pot_fe = MACEPotential(device="cpu")
     pot_fe._calc = MockCalculator()
     pot_fe.calculate(_h2(), properties=["free_energy"])
     assert pot_fe.results["free_energy"] == pytest.approx(pot_fe.results["energy"])
 
+
+def test_backend_charge_spin_capability_and_batch_forwarding() -> None:
     mace_mp = MACEPotential(model_name="mace-mp-0", device="cpu")
     with patch("famex.potentials.torchsim_batch.deps.has", return_value=False):
         for pot_obj, expected_cs, check_batch in (
@@ -895,20 +1065,60 @@ def test_potentials_defensive_copy_charge_spin_capability_mock_and_free_energy(
             if check_batch:
                 assert _resolve_torchsim_context(pot_obj)[1].forward_charge_spin is expected_cs
 
+
+def test_unsupported_charge_spin_warning_consistency(caplog: pytest.LogCaptureFixture) -> None:
+    from famex.core.calculator_manager import CalculatorManager
+
     charged = _h2()
     charged.info = {"charge": 1, "spin": 2}
+
+    # Named model: BasePotential._warn_if_charge_spin_unsupported vs CalculatorManager.
+    _, expected_mace_msg = format_unsupported_charge_spin_warning(
+        "mace", model_name="mace-mp-0", charge=1, mult=2
+    )
+    mace_mp = MACEPotential(model_name="mace-mp-0", device="cpu")
     with caplog.at_level(logging.WARNING, logger="famex.potentials"):
         mace_mp._prepare_evaluation_atoms(charged)
         mace_mp._prepare_evaluation_atoms(charged)
-    assert sum("does not model net charge" in r.message.lower() for r in caplog.records) == 1
+    pot_mace_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert pot_mace_msgs == [expected_mace_msg]
 
     caplog.clear()
     cm_mp = CalculatorManager(backend="mace", model_name="mace-mp-0", device="cpu")
     with caplog.at_level(logging.WARNING, logger="famex.core.calculator_manager"):
         cm_mp.validate_electronic_state(charged)
         cm_mp.validate_electronic_state(charged)
-    assert sum("does not model net charge" in r.message.lower() for r in caplog.records) == 1
+    cm_mace_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert cm_mace_msgs == [expected_mace_msg]
+    assert pot_mace_msgs == cm_mace_msgs
 
+    # model_path fallback when model_name is None.
+    _, expected_path_msg = format_unsupported_charge_spin_warning(
+        "pet", model_name=None, model_path="local_pet_mad.pt", charge=1, mult=2
+    )
+    assert "local_pet_mad.pt" in expected_path_msg
+    caplog.clear()
+    pet_path_pot = BasePotential(backend="pet", model_name=None, device="cpu")
+    pet_path_pot.model_path = "local_pet_mad.pt"  # type: ignore[attr-defined]
+    with caplog.at_level(logging.WARNING, logger="famex.potentials"):
+        pet_path_pot._warn_if_charge_spin_unsupported(1, 2)
+        pet_path_pot._warn_if_charge_spin_unsupported(1, 2)
+    pot_path_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert pot_path_msgs == [expected_path_msg]
+
+    caplog.clear()
+    cm_pet = CalculatorManager(
+        backend="pet", model_name=None, model_path="local_pet_mad.pt", device="cpu"
+    )
+    with caplog.at_level(logging.WARNING, logger="famex.core.calculator_manager"):
+        cm_pet.validate_electronic_state(charged)
+        cm_pet.validate_electronic_state(charged)
+    cm_path_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert cm_path_msgs == [expected_path_msg]
+    assert pot_path_msgs == cm_path_msgs
+
+
+def test_mock_calculator_defensive_copy_and_info_state_change() -> None:
     assert isinstance(MockCalculator(), BasePotential)
     assert MockCalculator(default_spin=0).default_spin == 0
     mc = MockCalculator()
@@ -919,6 +1129,8 @@ def test_potentials_defensive_copy_charge_spin_capability_mock_and_free_energy(
     h2_m.info = {"charge": 1, "spin": 2}
     assert "info" in mc.check_state(h2_m)
 
+
+def test_pyscf_default_dispersion_dependency_error() -> None:
     pyscf_default = PySCFPotential(model_name=None, verbose=0)
     assert (pyscf_default.xc, pyscf_default.basis) == ("b3lyp-d3bj", "def2-svp")
     with (

@@ -21,25 +21,11 @@ from famex.utils.path_security import (
     validate_output_path,
     validate_safe_path,
 )
+from tests.constants import ALL_UNSAFE_PATH_PAYLOADS
 
 
 class TestHasUnsafeComponents:
-    @pytest.mark.parametrize(
-        "unsafe_path",
-        [
-            "../etc/passwd",
-            "subdir/../../secret",
-            "file\x00name.txt",
-            "file%2e%2e/etc",
-            "dir%2ffile.txt",
-            "dir%5cfile.txt",
-            "file%00.txt",
-            "model$PATH.jpt",
-            "out_${USER}.xyz",
-            "file$(id).xyz",
-            "~/secret.xyz",
-        ],
-    )
+    @pytest.mark.parametrize("unsafe_path", ALL_UNSAFE_PATH_PAYLOADS)
     def test_detects_unsafe_components(self, unsafe_path: str):
         assert has_unsafe_components(unsafe_path) is True
 
@@ -56,7 +42,8 @@ class TestValidateSafePath:
         test_file.write_text("test")
 
         result = validate_safe_path("subdir/test.txt", base_dir=tmp_path)
-        assert result == test_file.resolve() and result.exists()
+        assert result == test_file.resolve()
+        assert result.exists()
 
     def test_rejects_null_bytes_and_invalid_types(self, tmp_path: Path):
         with pytest.raises(PathSecurityError, match="null bytes"):
@@ -140,7 +127,8 @@ class TestValidateOutputPathAndException:
             validate_output_path(None)  # type: ignore[arg-type]
 
         error = PathSecurityError("Unsafe path detected")
-        assert isinstance(error, ValueError) and str(error) == "Unsafe path detected"
+        assert isinstance(error, ValueError)
+        assert str(error) == "Unsafe path detected"
 
 
 class TestAtomicWrites:
@@ -177,7 +165,8 @@ class TestAtomicWrites:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         umask_val = _current_process_umask()
-        assert isinstance(umask_val, int) and 0 <= umask_val <= 0o777
+        assert isinstance(umask_val, int)
+        assert 0 <= umask_val <= 0o777
 
         monkeypatch.setattr("builtins.open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError()))
         assert _current_process_umask() == umask_val

@@ -111,7 +111,8 @@ class TestCalculatorCache:
 
         assert all(not t.is_alive() for t in threads)
         assert calls == 1
-        assert len(results) == 4 and all(r is results[0] for r in results)
+        assert len(results) == 4
+        assert all(r is results[0] for r in results)
         assert cache._inflight_locks == {}
 
     def test_get_or_create_does_not_reinsert_after_concurrent_clear(self) -> None:

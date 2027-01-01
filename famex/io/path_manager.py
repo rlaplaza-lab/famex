@@ -271,18 +271,22 @@ class PathManager:
 
     @staticmethod
     def rank_ts_candidate_indices(energies: Sequence[float]) -> list[tuple[int, float]]:
-        """Rank interior image indices: local energy peaks first, then remaining interior."""
+        """Rank finite interior image indices: local energy peaks first, then remaining interior.
+
+        Returns ``[]`` for paths with ``<= 2`` images (no interior) or when no interior
+        image has a finite energy.
+        """
         nimages = len(energies)
-        start, end = (1, nimages - 1) if nimages > 2 else (0, nimages)
+        if nimages <= 2:
+            return []
         peaks: list[tuple[int, float]] = []
         non_peaks: list[tuple[int, float]] = []
-        for idx in range(start, end):
+        for idx in range(1, nimages - 1):
             e_i = float(energies[idx])
             if not np.isfinite(e_i):
                 continue
             is_peak = (
-                0 < idx < nimages - 1
-                and np.isfinite(energies[idx - 1])
+                np.isfinite(energies[idx - 1])
                 and np.isfinite(energies[idx + 1])
                 and e_i >= energies[idx - 1]
                 and e_i >= energies[idx + 1]
@@ -290,23 +294,22 @@ class PathManager:
             (peaks if is_peak else non_peaks).append((idx, e_i))
         peaks.sort(key=operator.itemgetter(1), reverse=True)
         non_peaks.sort(key=operator.itemgetter(1), reverse=True)
-        ranked = peaks + non_peaks
-        if not ranked and nimages > 0:
-            mid = nimages // 2
-            return [(mid, float(energies[mid]))]
-        return ranked
+        return peaks + non_peaks
 
     @staticmethod
     def find_ts_guess(path: Sequence[Atoms]) -> tuple[Atoms, int]:
         """Return the best TS guess image of a path (interior local peaks preferred)."""
         path_list = list(path)
+        if not path_list:
+            raise ValueError("Path must contain at least one image")
         energies = PathManager.path_energies(path_list)
         for index, energy in enumerate(energies):
             if not np.isfinite(energy):
                 raise RuntimeError(
                     f"Non-finite energy ({energy}) encountered for path image {index}"
                 )
-        ts_index = PathManager.rank_ts_candidate_indices(energies)[0][0]
+        ranked = PathManager.rank_ts_candidate_indices(energies)
+        ts_index = ranked[0][0] if ranked else int(np.argmax(energies))
         return path_list[ts_index], ts_index
 
     @staticmethod

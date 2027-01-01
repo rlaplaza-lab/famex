@@ -65,7 +65,8 @@ def _epoxide_pair(mapped: bool) -> tuple[Geometry, Geometry]:
 class TestUnifiedPairMapping:
     def test_explicit_maps_and_unmapped_graph_mapping(self) -> None:
         r_map, p_map, syms = _pair_symbols("[CH3:1][CH2:2][OH:3]", "[OH:3][CH2:2][CH3:1]")
-        assert syms.count("C") == 2 and syms.count("O") == 1
+        assert syms.count("C") == 2
+        assert syms.count("O") == 1
         assert r_map.info["atom_map"] == p_map.info["atom_map"]
         assert set(get_bonds(r_map)) == set(get_bonds(p_map))
 
@@ -73,7 +74,8 @@ class TestUnifiedPairMapping:
         assert set(get_bonds(r_eth)) == set(get_bonds(p_eth))
 
         r_iso, p_iso, elements = _pair_symbols("CCO", "COC")
-        assert elements.count("C") == 2 and elements.count("O") == 1
+        assert elements.count("C") == 2
+        assert elements.count("O") == 1
         assert len(set(get_bonds(r_iso)) & set(get_bonds(p_iso))) >= 6
 
     def test_map_and_charge_errors(self) -> None:
@@ -112,13 +114,16 @@ class TestUnifiedPairMapping:
     def test_substituted_epoxide_opening(self) -> None:
         r_mapped, p_mapped = _epoxide_pair(mapped=True)
         mapped = list(r_mapped.get_chemical_symbols())
-        assert mapped == list(p_mapped.get_chemical_symbols()) and len(mapped) == 13
-        assert mapped.count("C") == 3 and mapped.count("O") == 2
+        assert mapped == list(p_mapped.get_chemical_symbols())
+        assert len(mapped) == 13
+        assert mapped.count("C") == 3
+        assert mapped.count("O") == 2
         assert r_mapped.info["atom_map"] == p_mapped.info["atom_map"]
 
         r_unmapped, p_unmapped = _epoxide_pair(mapped=False)
         mcs = list(r_unmapped.get_chemical_symbols())
-        assert mcs == list(p_unmapped.get_chemical_symbols()) and len(mcs) == 13
+        assert mcs == list(p_unmapped.get_chemical_symbols())
+        assert len(mcs) == 13
         # Methyl carbon (CH3) on the reactant must pair with a CH3 on the product.
         for idx, sym in enumerate(mcs):
             if sym == "C" and _n_h(r_unmapped, idx) == 3:
@@ -138,7 +143,8 @@ class TestUnifiedPairMapping:
 class TestEmbedAndCLI:
     def test_embed_pairs(self) -> None:
         mapped_r, mapped_p = _epoxide_pair(mapped=True)
-        assert list(mapped_r.symbols) == list(mapped_p.symbols) and len(mapped_r) == 13
+        assert list(mapped_r.symbols) == list(mapped_p.symbols)
+        assert len(mapped_r) == 13
         assert mapped_r.info["atom_map"] == mapped_p.info["atom_map"]
         assert sorted(m for m in mapped_r.info["atom_map"] if m is not None) == list(range(1, 8))
 
@@ -181,14 +187,15 @@ class TestEmbedAndCLI:
 
     def test_unmapped_h2_and_proton_hydrogens_pair_via_leftovers(self) -> None:
         r_eth, p_eth, elements = _pair_symbols("C=C.[H][H]", "CC")
-        assert elements.count("C") == 2 and elements.count("H") == 6
+        assert elements.count("C") == 2
+        assert elements.count("H") == 6
         assert len(set(get_bonds(r_eth)) & set(get_bonds(p_eth))) == 5
 
         r_h2, p_h2, h2_elements = _pair_symbols("[H][H]", "[H][H]")
-        assert h2_elements == ["H", "H"] and set(get_bonds(r_h2)) == set(get_bonds(p_h2)) == {
-            (0, 1)
-        }
+        assert h2_elements == ["H", "H"]
+        assert set(get_bonds(r_h2)) == set(get_bonds(p_h2)) == {(0, 1)}
 
         r_prot, p_prot, proton_elements = _pair_symbols("O.[H+]", "[OH3+]")
-        assert proton_elements.count("O") == 1 and proton_elements.count("H") == 3
+        assert proton_elements.count("O") == 1
+        assert proton_elements.count("H") == 3
         assert len(set(get_bonds(r_prot)) & set(get_bonds(p_prot))) == 2

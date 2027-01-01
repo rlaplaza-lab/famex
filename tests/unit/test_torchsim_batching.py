@@ -25,11 +25,16 @@ from famex.constraints.constraints import HarmonicAngleASEConstraint, HarmonicBo
 from famex.core.exceptions import ConfigurationError
 from famex.io.path_manager import PathManager
 from famex.optimizers.ase_wrappers import SymmetryCalculatorWrapper
-from famex.optimizers.batched_opt import BatchedMLIPEvaluator
+from famex.optimizers.batched_opt import BatchedMLIPEvaluator, relax_batch_unrestrained
 from famex.potentials import torchsim_batch as tsb
 from famex.strategies.growing_string import MultiStructureGrowingStringStrategy
 from famex.strategies.neb import NEBOptimizer
-from tests.helpers import CountingBatchCalculator, h2_atoms, water_simple_atoms
+from tests.helpers import (
+    ConstantForceCalculator,
+    CountingBatchCalculator,
+    h2_atoms,
+    water_simple_atoms,
+)
 
 _harmonic_energy_forces = CountingBatchCalculator._eval
 
@@ -54,24 +59,22 @@ def _make_fake_torchsim(*, optimize_state: Any = None) -> SimpleNamespace:
 
 
 class _DeterministicTorchSimModel:
-    """Minimal TorchSim-like model matching CountingBatchCalculator._eval."""
+    """Minimal pure-NumPy TorchSim-like model matching CountingBatchCalculator._eval."""
 
     def __init__(self) -> None:
-        import torch
-
-        self.device, self.dtype = torch.device("cpu"), torch.float64
+        self.device, self.dtype = "cpu", np.float64
 
     def __call__(self, state: Any) -> dict[str, Any]:
-        import torch
-
-        energies: list[Any] = []
-        forces = torch.zeros_like(state.positions)
+        positions = np.asarray(state.positions, dtype=np.float64)
+        system_idx = np.asarray(state.system_idx, dtype=np.int64)
+        energies: list[float] = []
+        forces = np.zeros_like(positions)
         for system_i in range(int(state.n_systems)):
-            mask = state.system_idx == system_i
-            pos = state.positions[mask]
-            energies.append(0.05 * (pos**2).sum())
-            forces[mask] = -0.1 * (pos - pos.mean(dim=0, keepdim=True))
-        return {"energy": torch.stack(energies), "forces": forces}
+            mask = system_idx == system_i
+            pos = positions[mask]
+            energies.append(float(0.05 * np.sum(pos**2)))
+            forces[mask] = -0.1 * (pos - pos.mean(axis=0, keepdims=True))
+        return {"energy": np.asarray(energies, dtype=np.float64), "forces": forces}
 
 
 class _CapacityAwarePotential(CountingBatchCalculator):
@@ -108,21 +111,14 @@ def _patch_torchsim(
 
 
 def _ensure_sim_state_builder(monkeypatch: pytest.MonkeyPatch) -> None:
-    if tsb.deps.get("torch_sim") is not None:
-        return
-    import torch
-
     def _stub(atoms_list: list[Atoms], device: Any = None, dtype: Any = None, **_kw: Any) -> Any:
-        positions = torch.cat(
-            [torch.as_tensor(a.get_positions(), device=device, dtype=dtype) for a in atoms_list],
-            dim=0,
+        positions = np.concatenate(
+            [np.asarray(a.get_positions(), dtype=np.float64) for a in atoms_list],
+            axis=0,
         )
-        system_idx = torch.cat(
-            [
-                torch.full((len(a),), i, device=device, dtype=torch.int64)
-                for i, a in enumerate(atoms_list)
-            ],
-            dim=0,
+        system_idx = np.concatenate(
+            [np.full((len(a),), i, dtype=np.int64) for i, a in enumerate(atoms_list)],
+            axis=0,
         )
         return SimpleNamespace(
             positions=positions, system_idx=system_idx, n_systems=len(atoms_list), device=device
@@ -136,7 +132,8 @@ def test_neb_and_gsm_issue_one_batch_per_iteration() -> None:
     neb_calc = neb_images[0].calc
     assert isinstance(neb_calc, CountingBatchCalculator)
     NEBOptimizer(neb_images, fmax=1e-12, steps=3, spring_constant=1.0).optimize()
-    assert neb_calc.batch_calls == 4 and neb_calc.single_calls == 0
+    assert neb_calc.batch_calls == 4
+    assert neb_calc.single_calls == 0
 
     gsm_images = _h2_band(5)
     gsm_calc = gsm_images[0].calc
@@ -149,7 +146,8 @@ def test_neb_and_gsm_issue_one_batch_per_iteration() -> None:
     )
     strategy.supports_batch = True
     strategy.optimize_perpendicular(fmax=1e-12, max_steps=4)
-    assert gsm_calc.batch_calls == 5 and gsm_calc.single_calls == 0
+    assert gsm_calc.batch_calls == 5
+    assert gsm_calc.single_calls == 0
 
 
 def test_symmetry_wrapper_projection_and_reduced_fd(water_c2v: Atoms) -> None:
@@ -176,7 +174,8 @@ def test_symmetry_wrapper_projection_and_reduced_fd(water_c2v: Atoms) -> None:
     assert displacement_set is not None
     n_unique = int(displacement_set.n)
     assert n_unique < 3 * len(water_c2v)
-    assert len(displacement_set.plus) == n_unique and len(displacement_set.minus) == n_unique
+    assert len(displacement_set.plus) == n_unique
+    assert len(displacement_set.minus) == n_unique
 
     hessian = HessianCalculator(
         water_c2v,
@@ -187,19 +186,20 @@ def test_symmetry_wrapper_projection_and_reduced_fd(water_c2v: Atoms) -> None:
         adaptive_delta=False,
         verbose=0,
     ).calculate_numerical_hessian()
-    assert hessian.shape == (9, 9) and calc.eval_count == 2 * n_unique
+    assert hessian.shape == (9, 9)
+    assert calc.eval_count == 2 * n_unique
 
     calc.eval_count = 0
     batch_hessian = FrequencyAnalysis(
         atoms=water_c2v, calculator=wrapped, verbose=0, delta=1e-3
     ).calculate_hessian(method="batch")
-    assert batch_hessian is not None and batch_hessian.shape == (9, 9)
+    assert batch_hessian is not None
+    assert batch_hessian.shape == (9, 9)
     assert calc.eval_count == 2 * n_unique
     np.testing.assert_allclose(hessian, batch_hessian, atol=1e-8)
 
 
 def test_capacity_gate_oom_fallback_and_state_clearing(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("torch")
     _ensure_sim_state_builder(monkeypatch)
 
     atoms_list = [h2_atoms(0.74 + 0.02 * i) for i in range(3)]
@@ -211,14 +211,18 @@ def test_capacity_gate_oom_fallback_and_state_clearing(monkeypatch: pytest.Monke
     pot_packed.results = {"energy": -99.0}
     monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
     packed = tsb.calculate_batch_via_torchsim(pot_packed, [a.copy() for a in atoms_list])
-    assert pot_packed.single_calls == 0 and pot_packed.atoms is None and pot_packed.results == {}
+    assert pot_packed.single_calls == 0
+    assert pot_packed.atoms is None
+    assert pot_packed.results == {}
 
     pot_serial = _CapacityAwarePotential()
     pot_serial.atoms = atoms_list[0].copy()
     pot_serial.results = {"energy": -99.0}
     monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: False)
     serial = tsb.calculate_batch_via_torchsim(pot_serial, [a.copy() for a in atoms_list])
-    assert pot_serial.single_calls == 3 and pot_serial.atoms is None and pot_serial.results == {}
+    assert pot_serial.single_calls == 3
+    assert pot_serial.atoms is None
+    assert pot_serial.results == {}
 
     _compare_batch_results(packed, serial)
     for atoms, result in zip(atoms_list, packed, strict=True):
@@ -241,7 +245,6 @@ def test_capacity_gate_oom_fallback_and_state_clearing(monkeypatch: pytest.Monke
 def test_heterogeneous_batch_torchsim(
     monkeypatch: pytest.MonkeyPatch, methane_molecule: Atoms
 ) -> None:
-    pytest.importorskip("torch")
     _ensure_sim_state_builder(monkeypatch)
     het_atoms = [h2_atoms(0.74), water_simple_atoms(), methane_molecule.copy(), h2_atoms(0.85)]
     for a in het_atoms:
@@ -392,11 +395,14 @@ def test_unsupported_properties_missing_payloads_and_periodic_guards(
                 self.results["hessian"] = np.eye(3 * len(atoms), dtype=np.float64)
 
     pot = _HessianPot()
-    assert tsb.calculate_batch_via_torchsim(pot, []) == [] and pot.single_calls == 0
+    assert tsb.calculate_batch_via_torchsim(pot, []) == []
+    assert pot.single_calls == 0
 
     monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
     res = tsb.calculate_batch_via_torchsim(pot, [h2], properties=["energy", "hessian"])
-    assert len(res) == 1 and "hessian" in res[0] and pot.single_calls == 1
+    assert len(res) == 1
+    assert "hessian" in res[0]
+    assert pot.single_calls == 1
 
     missing_energy_calc = SimpleNamespace(
         supports_batch_evaluation=True,
@@ -467,9 +473,12 @@ def test_batch_and_serial_do_not_double_count_harmonic_constraints(water_c2v: At
     e_b, f_b = ev_b.evaluate_strict(_pair(batch_calc))
     ev_s = BatchedMLIPEvaluator(serial_calc, allow_batch=False)
     e_s, f_s = ev_s.evaluate_strict(_pair(serial_calc))
-    assert ev_b.supports_batch is True and ev_s.supports_batch is False
-    assert batch_calc.batch_calls == 1 and batch_calc.single_calls == 0
-    assert serial_calc.batch_calls == 0 and serial_calc.single_calls == 2
+    assert ev_b.supports_batch is True
+    assert ev_s.supports_batch is False
+    assert batch_calc.batch_calls == 1
+    assert batch_calc.single_calls == 0
+    assert serial_calc.batch_calls == 0
+    assert serial_calc.single_calls == 2
     np.testing.assert_allclose(e_b, e_s, atol=1e-12, rtol=0.0)
     for fb, fs in zip(f_b, f_s, strict=True):
         np.testing.assert_allclose(fb, fs, atol=1e-12, rtol=0.0)
@@ -521,9 +530,11 @@ class TestTorchSimMemoryCapacityAndErrors:
         monkeypatch.setitem(sys.modules, "torch_sim.autobatching", fake_ab)
         monkeypatch.setattr(tsb, "free_cuda_memory_bytes", lambda _d: int(1.5 * 1024**3))
 
-        assert tsb.packed_forward_fits(cuda_model, [h2, h2.copy()]) is False and calls["n"] == 1
+        assert tsb.packed_forward_fits(cuda_model, [h2, h2.copy()]) is False
+        assert calls["n"] == 1
         monkeypatch.setattr(tsb, "free_cuda_memory_bytes", lambda _d: int(10 * 1024**3))
-        assert tsb.packed_forward_fits(cuda_model, [h2, h2.copy()]) is True and calls["n"] == 1
+        assert tsb.packed_forward_fits(cuda_model, [h2, h2.copy()]) is True
+        assert calls["n"] == 1
 
         fake_ab.measure_model_memory_forward = lambda *_a: (_ for _ in ()).throw(
             RuntimeError("boom")
@@ -535,7 +546,8 @@ class TestTorchSimMemoryCapacityAndErrors:
     ) -> None:
         assert tsb._split_by_system(np.zeros((0, 3)), np.zeros(0, dtype=int), 0) == []
         empty_parts = tsb._split_by_system(np.zeros((0, 3)), np.zeros(0, dtype=int), 2)
-        assert len(empty_parts) == 2 and all(p.shape == (0, 3) for p in empty_parts)
+        assert len(empty_parts) == 2
+        assert all(p.shape == (0, 3) for p in empty_parts)
 
         vals = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=np.float64)
         parts = tsb._split_by_system(vals, np.array([2, 0, 0], dtype=np.int64), 3)
@@ -589,7 +601,8 @@ class TestTorchSimMemoryCapacityAndErrors:
             opt_atoms, converged, steps = tsb.optimize_independent_lbfgs(
                 _DeterministicTorchSimModel(), atoms_list, fmax=0.05, max_steps=10
             )
-            assert len(opt_atoms) == 2 and converged == [True, True]
+            assert len(opt_atoms) == 2
+            assert converged == [True, True]
             assert steps == [int(step_value.item())] * 2
 
     def test_optimize_lbfgs_zero_steps_and_mixin_branches(
@@ -612,7 +625,9 @@ class TestTorchSimMemoryCapacityAndErrors:
         opt_a, conv, steps = tsb.optimize_independent_lbfgs(
             object(), atoms_list, fmax=0.05, max_steps=0
         )
-        assert len(opt_a) == 2 and conv == [True, True] and steps == [0, 0]
+        assert len(opt_a) == 2
+        assert conv == [True, True]
+        assert steps == [0, 0]
 
         for state, expected in (
             (SimpleNamespace(), [5, 6]),
@@ -635,11 +650,122 @@ class TestTorchSimMemoryCapacityAndErrors:
 
         _patch_torchsim(monkeypatch, available=True)
         oom_mixin = _DummyMixin(RuntimeError("CUDA out of memory"))
-        assert oom_mixin.get_torchsim_model() is None and oom_mixin._torchsim_probe_failed is False
+        assert oom_mixin.get_torchsim_model() is None
+        assert oom_mixin._torchsim_probe_failed is False
 
         perm_mixin = _DummyMixin(ValueError("bad wrapper"))
-        assert perm_mixin.get_torchsim_model() is None and perm_mixin._torchsim_probe_failed is True
-        assert (
-            perm_mixin.get_torchsim_model() is None
-            and perm_mixin.supports_batch_evaluation is False
+        assert perm_mixin.get_torchsim_model() is None
+        assert perm_mixin._torchsim_probe_failed is True
+        assert perm_mixin.get_torchsim_model() is None
+        assert perm_mixin.supports_batch_evaluation is False
+
+
+class TestRelaxBatchUnrestrained:
+    def test_zero_max_steps_produces_zero_movement(self) -> None:
+        calc = ConstantForceCalculator(np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]), energy=-1.5)
+        items = [h2_atoms(1.0), h2_atoms(1.3)]
+        steps_out: list[int] = []
+
+        relaxed, energies, converged, valid = relax_batch_unrestrained(
+            items, calc, fmax=0.05, max_steps=0, steps_out=steps_out
         )
+        assert steps_out == [0, 0]
+        assert valid.tolist() == [True, True]
+        assert converged.tolist() == [False, False]
+        np.testing.assert_allclose(energies, [-1.5, -1.5])
+        for orig, out in zip(items, relaxed, strict=True):
+            np.testing.assert_array_equal(out.positions, orig.positions)
+
+    def test_small_max_steps_stops_unconverged_with_exact_step_count(self) -> None:
+        calc = ConstantForceCalculator(np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]), energy=-1.0)
+        items = [h2_atoms(1.0), h2_atoms(1.3)]
+        steps_out: list[int] = []
+
+        relaxed, _energies, converged, valid = relax_batch_unrestrained(
+            items, calc, fmax=0.05, max_steps=2, steps_out=steps_out
+        )
+        assert steps_out == [2, 2]
+        assert valid.tolist() == [True, True]
+        assert converged.tolist() == [False, False]
+        for orig, out in zip(items, relaxed, strict=True):
+            assert not np.allclose(out.positions, orig.positions)
+
+    def test_small_max_step_caps_per_atom_displacement_on_batched_fire(self) -> None:
+        calc = ConstantForceCalculator(
+            np.array([[100.0, 0.0, 0.0], [-100.0, 0.0, 0.0]]), energy=-1.0
+        )
+        items = [h2_atoms(1.0), h2_atoms(1.3)]
+        steps_out: list[int] = []
+
+        relaxed, _energies, _converged, valid = relax_batch_unrestrained(
+            items, calc, fmax=0.05, max_steps=1, max_step=0.02, steps_out=steps_out
+        )
+        assert steps_out == [1, 1]
+        assert valid.tolist() == [True, True]
+        for orig, out in zip(items, relaxed, strict=True):
+            atom_disps = np.linalg.norm(out.positions - orig.positions, axis=1)
+            assert float(atom_disps.max()) == pytest.approx(0.02, rel=1e-12)
+            assert float(atom_disps.max()) <= 0.02 + 1e-12
+
+    def test_max_step_forwarding_and_invalid_max_step_rejection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _ensure_sim_state_builder(monkeypatch)
+        items = [h2_atoms(0.74), h2_atoms(0.80)]
+        pot = _CapacityAwarePotential()
+        captured_kwargs: dict[str, Any] = {}
+
+        fake_state = SimpleNamespace(
+            positions=np.array(
+                [[0.0, 0.0, 0.0], [0.74, 0.0, 0.0], [0.0, 0.0, 0.0], [0.80, 0.0, 0.0]],
+                dtype=np.float64,
+            ),
+            system_idx=np.array([0, 0, 1, 1], dtype=np.int64),
+            forces=np.zeros((4, 3), dtype=np.float64),
+            n_systems=2,
+            device="cpu",
+            step=1,
+        )
+
+        def _fake_ts_optimize(*_args: Any, **kwargs: Any) -> Any:
+            captured_kwargs.update(kwargs)
+            return fake_state
+
+        fake_ts = SimpleNamespace(
+            Optimizer=SimpleNamespace(lbfgs="lbfgs"),
+            io=SimpleNamespace(
+                atoms_to_state=lambda atoms, **_kw: SimpleNamespace(n_systems=len(atoms))
+            ),
+            optimize=_fake_ts_optimize,
+            typing=SimpleNamespace(SystemExtras=SimpleNamespace(CHARGE="charge", SPIN="spin")),
+        )
+        _patch_torchsim(monkeypatch, fake_ts)
+        monkeypatch.setattr(tsb, "packed_forward_fits", lambda *_a, **_k: True)
+        monkeypatch.setattr(
+            tsb, "_max_atomic_force_convergence_fn", lambda _tol: lambda _state, _last=None: None
+        )
+
+        steps_out: list[int] = []
+        relaxed, _energies, _converged, valid = relax_batch_unrestrained(
+            items, pot, fmax=0.05, max_steps=5, max_step=0.03, steps_out=steps_out
+        )
+        assert len(relaxed) == 2
+        assert valid.tolist() == [True, True]
+        assert steps_out == [1, 1]
+        assert captured_kwargs["max_step"] == pytest.approx(0.03)
+
+        for bad_max_step in (0.0, -0.1, float("nan")):
+            with pytest.raises(ValueError, match="max_step"):
+                relax_batch_unrestrained(items, pot, fmax=0.05, max_steps=5, max_step=bad_max_step)
+            with pytest.raises(ValueError, match="max_step"):
+                tsb.try_optimize_independent_lbfgs(
+                    pot, items, fmax=0.05, max_steps=5, max_step=bad_max_step
+                )
+            with pytest.raises(ValueError, match="max_step"):
+                tsb.optimize_independent_lbfgs(
+                    pot.get_torchsim_model(),
+                    items,
+                    fmax=0.05,
+                    max_steps=5,
+                    max_step=bad_max_step,
+                )

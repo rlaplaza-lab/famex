@@ -9,27 +9,28 @@ import pytest
 from famex.utils.profiler import MemoryInfo, PerformanceProfiler, TimingEntry
 
 
-@pytest.fixture(autouse=True)
-def synthetic_clock(monkeypatch):
-    """Advance a synthetic clock on sleep; avoid real wall-clock waits."""
+@pytest.fixture
+def synthetic_clock(monkeypatch: pytest.MonkeyPatch):
+    """Patch time.perf_counter with a deterministic clock and return an advance(dt) helper."""
     state = {"t": 1000.0}
 
     def perf_counter() -> float:
         return state["t"]
 
-    def sleep(seconds: float) -> None:
+    def advance(seconds: float) -> float:
         state["t"] += float(seconds)
+        return state["t"]
 
     monkeypatch.setattr(time, "perf_counter", perf_counter)
-    monkeypatch.setattr(time, "sleep", sleep)
-    monkeypatch.setattr("famex.utils.profiler.time.perf_counter", perf_counter)
+    return advance
 
 
 class TestPerformanceProfiler:
-    def test_timing_entry_and_has_recorded_activity(self):
+    def test_timing_entry_and_has_recorded_activity(self, synthetic_clock):
         entry = TimingEntry(name="test", start_time=time.perf_counter())
-        assert entry.end_time is None and entry.duration is None
-        time.sleep(0.01)
+        assert entry.end_time is None
+        assert entry.duration is None
+        synthetic_clock(0.01)
         duration = entry.finish()
         assert duration == entry.duration == pytest.approx(0.01)
 
@@ -49,7 +50,7 @@ class TestPerformanceProfiler:
         p_snap.snapshot_memory()
         assert p_snap.has_recorded_activity() is True
 
-    def test_increment_call_and_profile_sections(self):
+    def test_increment_call_and_profile_sections(self, synthetic_clock):
         profiler = PerformanceProfiler()
         profiler.increment_call("energy")
         profiler.increment_call("energy", count=2)
@@ -58,12 +59,12 @@ class TestPerformanceProfiler:
         assert profiler._calculator_calls["custom_call"] == 5
 
         with profiler.profile_section("parent"), profiler.profile_section("child"):
-            time.sleep(0.01)
+            synthetic_clock(0.01)
         assert profiler._timings["parent"][0].duration == pytest.approx(0.01)
         assert profiler._timings["child"][0].duration == pytest.approx(0.01)
 
         with profiler.profile_section("outer"), profiler.profile_section("outer"):
-            time.sleep(0.01)
+            synthetic_clock(0.01)
         assert len(profiler._timings["outer"]) == 2
 
         with pytest.raises(ValueError, match="Test exception"):  # noqa: SIM117
@@ -71,7 +72,7 @@ class TestPerformanceProfiler:
                 raise ValueError("Test exception")
         assert len(profiler._timings["exception_test"]) == 1
 
-    def test_get_summary_timing_and_exact_memory_stats(self):
+    def test_get_summary_timing_and_exact_memory_stats(self, synthetic_clock):
         snaps = iter(
             [
                 MemoryInfo(ram_mb=100.0, gpu_mb=20.0),
@@ -86,16 +87,15 @@ class TestPerformanceProfiler:
 
             for dt in (0.01, 0.02, 0.03):
                 with profiler.profile_section("repeated"):
-                    time.sleep(dt)
+                    synthetic_clock(dt)
             profiler.snapshot_memory()
-            time.sleep(0.01)
+            synthetic_clock(0.01)
             profiler.snapshot_memory()
 
         # Snapshots have strictly monotonic timestamps.
         timestamps = [ts for ts, _ in profiler._memory_snapshots]
-        assert len(timestamps) >= 3 and all(
-            a < b for a, b in zip(timestamps, timestamps[1:], strict=False)
-        )
+        assert len(timestamps) >= 3
+        assert all(a < b for a, b in zip(timestamps, timestamps[1:], strict=False))
 
         summary = profiler.get_summary()
         assert summary["calculator_calls"]["energy"] == 5

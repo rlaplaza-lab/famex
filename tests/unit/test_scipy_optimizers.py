@@ -85,7 +85,8 @@ class TestSciPyOptimizersBasic:
             opt.run(fmax=LOOSE_FMAX, steps=QUICK_STEPS)
 
         options = mock_min.call_args.kwargs["options"]
-        assert options["initial_trust_radius"] == 0.1 and options["max_trust_radius"] == 0.3
+        assert options["initial_trust_radius"] == 0.1
+        assert options["max_trust_radius"] == 0.3
 
     def test_hessian_no_periodic_recompute_when_update_freq_none(
         self, h2o_molecule_perturbed_with_mock
@@ -156,7 +157,8 @@ class TestConvergedErrorAndEdgeCases:
         orig_pos = atoms_zero.get_positions().copy()
         opt_zero = _opt(atoms_zero, "trust-exact", verbose=0)
         assert opt_zero.run(fmax=TIGHT_FMAX, steps=0) is False
-        assert opt_zero.nsteps == 0 and opt_zero.hessian_calls == 0
+        assert opt_zero.nsteps == 0
+        assert opt_zero.hessian_calls == 0
         np.testing.assert_allclose(atoms_zero.get_positions(), orig_pos)
 
         opt_unconv = _opt(_dup(h2o_molecule_perturbed_with_mock), verbose=1)
@@ -210,7 +212,8 @@ class TestSciPyTSOptimizers:
         opt = _opt(
             _dup(h2o_molecule_perturbed_with_mock), method, ts_search=True, hessian_update_freq=1
         )
-        assert opt.ts_search is True and opt._ts_step_mode == expected_mode
+        assert opt.ts_search is True
+        assert opt._ts_step_mode == expected_mode
         with (
             patch("famex.optimizers.hessian_optimizer_base.minimize") as mock_min,
             patch.object(
@@ -219,7 +222,8 @@ class TestSciPyTSOptimizers:
         ):
             opt.run(fmax=0.5, steps=2)
         mock_min.assert_not_called()
-        assert opt.nsteps > 0 and mock_full_raw.called is expect_full_raw
+        assert opt.nsteps > 0
+        assert mock_full_raw.called is expect_full_raw
         assert (opt._raw_hessian is not None) is expect_full_raw
 
     def test_newton_cg_ts_raises_and_trust_radius_grows_and_budget_exact(
@@ -248,7 +252,8 @@ class TestSciPyTSOptimizers:
         calc = CHDoubleWellCalculator(r_ts=1.5, k=4.0, beta=16.0)
         atoms.calc = calc
         opt = _opt(atoms, method, ts_search=True, hessian_update_freq=1, max_trust_radius=0.2)
-        assert opt.run(fmax=1e-4, steps=40) is True and opt.nsteps > 0
+        assert opt.run(fmax=1e-4, steps=40) is True
+        assert opt.nsteps > 0
         assert float(atoms.get_distance(0, 1)) == pytest.approx(1.5, abs=1e-4)
         assert float(atoms.get_potential_energy()) == pytest.approx(0.0, abs=1e-7)
         assert int(np.sum(FrequencyAnalysis(atoms, calc, verbose=0).get_frequencies() < -10.0)) == 1
@@ -306,7 +311,8 @@ class TestAdaptiveHessianAndBFGS:
 
         with patch.object(atoms, "get_forces", side_effect=_spy_forces):
             opt.hessian_func(x1)
-        assert len(seen_positions) == 1 and np.allclose(seen_positions[0], x1)
+        assert len(seen_positions) == 1
+        assert np.allclose(seen_positions[0], x1)
 
     def test_bfgs_secant_uses_cartesian_gradient_and_updates_immediately(self):
         atoms = h2_atoms(axis="z")
@@ -315,7 +321,8 @@ class TestAdaptiveHessianAndBFGS:
         x0 = atoms.get_positions().ravel()
         opt.gradient(x0)
         opt.hessian_func(x0)
-        assert opt.hessian_calls == 1 and opt._last_gradient is not None
+        assert opt.hessian_calls == 1
+        assert opt._last_gradient is not None
         g0 = opt._last_gradient.copy()
 
         opt.nsteps = 1
@@ -323,7 +330,8 @@ class TestAdaptiveHessianAndBFGS:
         x1[2] += 0.05
         opt.gradient(x1)
         opt.hessian_func(x1)
-        assert opt.hessian_calls == 1 and opt.bfgs_updates == 1
+        assert opt.hessian_calls == 1
+        assert opt.bfgs_updates == 1
         assert np.linalg.norm(opt.hessian @ (x1 - x0) - (opt._last_gradient - g0)) == pytest.approx(
             0.0, abs=1e-8
         )
@@ -341,6 +349,7 @@ class TestAdaptiveHessianAndBFGS:
                 opt.hessian = np.zeros((len(x), len(x)))
             atoms.set_positions(x_next.reshape(-1, 3))
             opt.hessian_func(x_next)
-            assert opt.bfgs_updates == 0 and opt.hessian_calls == 1
+            assert opt.bfgs_updates == 0
+            assert opt.hessian_calls == 1
             if zero_h:
                 assert np.allclose(opt.hessian, 0.0)

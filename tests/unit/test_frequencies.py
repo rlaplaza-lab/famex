@@ -167,12 +167,10 @@ class TestFrequencyAnalysis:
 
         scale[0] = 4.0
         fa.calculate_hessian(method="direct")
-        assert (
-            fa._frequencies is None
-            and fa._normal_modes is None
-            and fa._zero_point_energy is None
-            and fa._is_calculated is False
-        )
+        assert fa._frequencies is None
+        assert fa._normal_modes is None
+        assert fa._zero_point_energy is None
+        assert fa._is_calculated is False
         np.testing.assert_allclose(fa.get_frequencies(), freqs_1 * 2.0, rtol=1e-6)
         assert fa.get_zero_point_energy() == pytest.approx(zpe_1 * 2.0, rel=1e-6)
 
@@ -183,29 +181,33 @@ class TestFrequencyAnalysis:
         )
         # With threshold=20.0, -30.0 must be preserved by select_vibrational_indices
         ts_res = fa.is_transition_state(threshold=20.0)
-        assert ts_res["is_transition_state"] is True and ts_res["n_imaginary_frequencies"] == 1
+        assert ts_res["is_transition_state"] is True
+        assert ts_res["n_imaginary_frequencies"] == 1
 
         min_res = fa.is_minimum(threshold=20.0)
-        assert (
-            min_res["is_minimum"] is False and min_res["n_significant_imaginary_frequencies"] == 1
-        )
+        assert min_res["is_minimum"] is False
+        assert min_res["n_significant_imaginary_frequencies"] == 1
 
         # get_normal_modes(imag_threshold=...) works without relying on _keep_indices side effect
         modes_20 = fa.get_normal_modes(imag_threshold=20.0)
-        assert modes_20.shape == (9, 3) and np.any(np.isclose(modes_20[6, :], 1.0))
+        assert modes_20.shape == (9, 3)
+        assert np.any(np.isclose(modes_20[6, :], 1.0))
 
     def test_auto_method_uses_batch_when_richardson_enabled(self, h2o_molecule):
         calc = BatchEMTCalculator()
         fa = FrequencyAnalysis(h2o_molecule.copy(), calc, delta=0.01, richardson=True, verbose=0)
         hessian = fa.calculate_hessian(method="auto")
-        assert hessian is not None and hessian.shape == (9, 9)
-        assert fa.last_method_used == "batch" and calc.batch_calls == 2
+        assert hessian is not None
+        assert hessian.shape == (9, 9)
+        assert fa.last_method_used == "batch"
+        assert calc.batch_calls == 2
 
     def test_batch_hessian_requests_forces_only(self, h2o_molecule):
         calc = BatchEMTCalculator()
         fa = FrequencyAnalysis(h2o_molecule.copy(), calc, delta=0.005, verbose=0)
         hessian = fa.calculate_hessian(method="batch")
-        assert hessian is not None and hessian.shape == (9, 9)
+        assert hessian is not None
+        assert hessian.shape == (9, 9)
         assert calc.seen_properties == [("forces",)]
 
     def test_autoselect_caps_energy_fd_above_20_atoms(self):
@@ -243,7 +245,8 @@ class TestFrequencyAnalysis:
         h_unsorted = fa_unsorted.calculate_hessian(method="finite_differences")
         f_unsorted, m_unsorted = fa_unsorted.diagonalize_hessian()
 
-        assert h_sorted is not None and h_unsorted is not None
+        assert h_sorted is not None
+        assert h_unsorted is not None
         perm = [3, 4, 5, 0, 1, 2]
         np.testing.assert_allclose(h_unsorted, h_sorted[np.ix_(perm, perm)], atol=1e-8)
         np.testing.assert_allclose(f_unsorted, f_sorted, atol=1e-3)
@@ -426,7 +429,8 @@ class TestNormalizeFrequenciesCm1:
 
         contaminated = np.array([60.0, 55.0, 50.0, 45.0, 40.0, 35.0, -80.0, 200.0, 300.0])
         vib_contam = contaminated[select_vibrational_indices(contaminated, nfree=6)]
-        assert -80.0 in vib_contam and len(vib_contam) == 3
+        assert -80.0 in vib_contam
+        assert len(vib_contam) == 3
 
 
 def test_select_vibrational_indices_sorts_imaginary_first() -> None:
@@ -443,7 +447,8 @@ def test_direct_frequencies_calculator_works_with_diagonalize_and_validate_ts() 
     atoms.calc = _prop_calc([-350.0, 1200.0, 1500.0])
     exp = Explorer(atoms, backend="mock", symmetry=False)
     ts_info = validate_ts_structure(atoms, exp)
-    assert isinstance(ts_info, dict) and ts_info["is_transition_state"] is True
+    assert isinstance(ts_info, dict)
+    assert ts_info["is_transition_state"] is True
     assert ts_info["n_imaginary_frequencies"] == 1
     assert ts_info["imaginary_frequencies"] == pytest.approx([-350.0])
 
@@ -512,19 +517,36 @@ def test_frequency_analysis_nfree_zero_skips_tr_projection() -> None:
         atoms, MockCalculator(), delta=0.02, method="central", richardson=True, verbose=0
     )
     hc.calculate_numerical_hessian()
-    assert hc.last_estimated_noise is not None and 0.0 <= hc.last_estimated_noise < 1e-3
+    assert hc.last_estimated_noise is not None
+    assert 0.0 <= hc.last_estimated_noise < 1e-3
     assert HessianCalculator(
         water_c2v_atoms(), MockCalculator(), delta=1e-8, richardson=True, verbose=0
     ).delta2 == pytest.approx(5e-9)
 
-    # Regression: near-linear CO2 preserves DOF conservation (nfree=6 -> nonlinear thermo).
+    # Regression: near-linear CO2 (Θ_A ~ 1.1e5 K >> T) freezes the axial rotor in K=0
+    # without the unphysical classical asymmetric-top entropy cliff, while genuinely bent
+    # CO2 (Θ_A << T) recovers the classical 3/2 RT rotational enthalpy.
     bent_co2 = Atoms("CO2", positions=[[0.0, 0.005, 0.005], [0.0, 0.0, -1.16], [0.0, 0.0, 1.16]])
     fa_bent = FrequencyAnalysis(bent_co2, _prop_calc(np.eye(9), prop="hessian"), verbose=0)
-    assert fa_bent.nfree == 6 and len(fa_bent.get_frequencies()) == 3
+    assert fa_bent.nfree == 6
+    assert len(fa_bent.get_frequencies()) == 3
     thermo = fa_bent.get_thermodynamic_properties(
         temperature=298.15, symmetry_tolerance=0.05, energy=-10.0
     )
-    assert thermo["enthalpy_rot"] == pytest.approx(1.5 * units.kB * 298.15, rel=1e-6)
+    assert thermo["enthalpy_rot"] == pytest.approx(1.0 * units.kB * 298.15, rel=1e-6)
+    linear_co2 = Atoms("CO2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, -1.16], [0.0, 0.0, 1.16]])
+    fa_lin = FrequencyAnalysis(linear_co2, _prop_calc(np.eye(9), prop="hessian"), verbose=0)
+    thermo_lin = fa_lin.get_thermodynamic_properties(
+        temperature=298.15, symmetry_tolerance=0.05, energy=-10.0
+    )
+    assert thermo["entropy_rot"] == pytest.approx(thermo_lin["entropy_rot"], rel=1e-3)
+
+    wide_bent_co2 = Atoms("CO2", positions=[[0.0, 0.4, 0.0], [0.0, 0.0, -1.16], [0.0, 0.0, 1.16]])
+    fa_wide = FrequencyAnalysis(wide_bent_co2, _prop_calc(np.eye(9), prop="hessian"), verbose=0)
+    thermo_wide = fa_wide.get_thermodynamic_properties(
+        temperature=298.15, symmetry_tolerance=0.05, energy=-10.0
+    )
+    assert thermo_wide["enthalpy_rot"] == pytest.approx(1.5 * units.kB * 298.15, rel=1e-6)
 
 
 def test_frequency_analysis_honors_fix_atoms_and_soft_constraints() -> None:
@@ -535,9 +557,11 @@ def test_frequency_analysis_honors_fix_atoms_and_soft_constraints() -> None:
     water.set_constraint(FixAtoms(indices=[0]))
 
     fa = FrequencyAnalysis(water, other_calc, verbose=0, respect_constraints=True)
-    assert water.calc is orig_calc and fa.atoms.calc is other_calc
+    assert water.calc is orig_calc
+    assert fa.atoms.calc is other_calc
     np.testing.assert_allclose(water.get_positions(), orig_pos, atol=1e-15)
-    assert fa.indices == [1, 2] and fa.nfree == 0
+    assert fa.indices == [1, 2]
+    assert fa.nfree == 0
     assert fa.require_hessian(method="direct").shape == (6, 6)
     assert len(fa.get_frequencies()) == 6
 
@@ -555,7 +579,8 @@ def test_frequency_analysis_honors_fix_atoms_and_soft_constraints() -> None:
     fa_teth = FrequencyAnalysis(
         water_teth, QuadraticCalculator(k=2.0), verbose=0, respect_constraints=True
     )
-    assert fa_teth.nfree == 0 and len(fa_teth.get_frequencies()) == 9
+    assert fa_teth.nfree == 0
+    assert len(fa_teth.get_frequencies()) == 9
 
     water_strip = water_c2v_atoms()
     water_strip.set_constraint(
@@ -712,7 +737,8 @@ def test_is_transition_state_moderate_negative_and_uncovered_fallbacks() -> None
     noisy_calc = NoisyCalculator(noise_level=5e-3, seed=7)
     fa_auto = FrequencyAnalysis(h2, calculator=noisy_calc, delta=0.01, verbose=0)
     h_auto = fa_auto.calculate_hessian(method="autoselect")
-    assert h_auto is not None and h_auto.shape == (6, 6)
+    assert h_auto is not None
+    assert h_auto.shape == (6, 6)
     assert fa_auto.last_method_used == "energy_finite_differences"
     assert fa_auto._last_raw_asymmetry is None
 
@@ -725,8 +751,10 @@ def test_is_transition_state_moderate_negative_and_uncovered_fallbacks() -> None
     )
     h_sym = hc_sym.calculate_numerical_hessian(allow_batch=False)
     assert h_sym.shape == (9, 9)
-    assert hc_sym.last_estimated_noise is not None and np.isfinite(hc_sym.last_estimated_noise)
-    assert hc_sym.last_raw_asymmetry is not None and np.isfinite(hc_sym.last_raw_asymmetry)
+    assert hc_sym.last_estimated_noise is not None
+    assert np.isfinite(hc_sym.last_estimated_noise)
+    assert hc_sym.last_raw_asymmetry is not None
+    assert np.isfinite(hc_sym.last_raw_asymmetry)
 
     # #54: isotope_mass_amu RDKit path and ImportError integer fallback.
     with patch.dict("sys.modules", {"rdkit": None, "rdkit.Chem": None}):
@@ -739,3 +767,52 @@ def test_is_transition_state_moderate_negative_and_uncovered_fallbacks() -> None
         "sys.modules", {"rdkit": SimpleNamespace(Chem=fake_chem), "rdkit.Chem": fake_chem}
     ):
         assert isotope_mass_amu("Fe", 56) == pytest.approx(55.934937)
+
+
+@pytest.mark.parametrize(
+    "atoms",
+    [
+        Atoms("OCO", positions=[[-1.162, 0.0, 0.0], [0.0, 0.0, 0.0], [1.162, 0.0, 0.0]]),
+        h2_atoms(0.74),
+    ],
+    ids=["CO2", "H2"],
+)
+def test_linear_molecules_default_thermodynamic_properties(atoms: Atoms) -> None:
+    """FrequencyAnalysis with linear=None yields nfree=5, H_rot=RT, and analytical linear S_rot."""
+    import math
+
+    from tests.constants import (
+        SI_BOLTZMANN_KB,
+        SI_GAS_CONSTANT,
+        SI_J_PER_MOL_TO_EV,
+        SI_PLANCK_H,
+    )
+
+    dim = 3 * len(atoms)
+    calc = SimpleNamespace(
+        implemented_properties=["hessian"],
+        get_property=lambda name, _a=None: np.eye(dim),
+        get_potential_energy=lambda *_a, **_kw: -1.0,
+    )
+    fa = FrequencyAnalysis(atoms.copy(), calculator=calc, verbose=0)
+    assert fa.nfree == 5
+
+    temperature = 298.15
+    thermo = fa.get_thermodynamic_properties(temperature=temperature, linear=None)
+    assert thermo["symmetry_number"] == 2
+    assert thermo["point_group"] == "Dinfh"
+    assert thermo["enthalpy_rot"] == pytest.approx(
+        SI_GAS_CONSTANT * temperature * SI_J_PER_MOL_TO_EV, rel=1e-6
+    )
+
+    masses = atoms.get_masses()
+    pos = atoms.get_positions()
+    com = np.sum(pos * masses[:, None], axis=0) / float(np.sum(masses))
+    rel = pos - com
+    inertia_amu_ang2 = float(np.sum(masses * np.sum(rel * rel, axis=1)))
+    inertia_kg_m2 = inertia_amu_ang2 * AMU_TO_KG * 1e-20
+    theta_rot = (SI_PLANCK_H**2) / (8.0 * math.pi**2 * inertia_kg_m2 * SI_BOLTZMANN_KB)
+    expected_s_rot = (
+        SI_GAS_CONSTANT * (math.log((temperature / theta_rot) / 2.0) + 1.0) * SI_J_PER_MOL_TO_EV
+    )
+    assert thermo["entropy_rot"] == pytest.approx(expected_s_rot, rel=1e-6)

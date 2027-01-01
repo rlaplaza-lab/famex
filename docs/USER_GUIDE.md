@@ -149,8 +149,8 @@ FAMEX assembles each side into one complex and aligns endpoints. For SMILES-embe
   - `None`
   - Enforce this point group (e.g. `C2v`). Projects input geometry onto the group within `--symmetry-tolerance`, or errors if incompatible
 * - `--symmetry-tolerance`
-  - `1e-3`
-  - libmolsymm primary geometry tolerance in Å
+  - `1e-3` (PES) / `0.05` (thermo)
+  - libmolsymm geometry tolerance in Å; defaults to `DEFAULT_SYMMETRY_TOLERANCE` (`1e-3` Å) for PES force/Hessian symmetrization and `DEFAULT_THERMO_SYMMETRY_TOLERANCE` (`0.05` Å) for thermochemistry symmetry detection (passing an explicit value overrides both)
 * - `--freq`, `--frequencies`
   - `False`
   - `minima` and `ts` only. Perform frequency analysis after optimization (includes thermodynamic properties)
@@ -498,7 +498,7 @@ Generate and optimize reaction pathways.
   - Initial interpolation method (same names as `INTERPOLATION_REGISTRY`)
 * - `--spring-constant`
   - `5.0`
-  - Spring constant for NEB/CI-NEB (same default as the Python strategies)
+  - Spring constant for NEB/CI-NEB (same default as the Python strategies; in Python, `spring_constant_lower` can also be passed to `path:neb`, `path:cineb`, or `ts:cineb` to set the lower energy-weighted spring bound)
 * - `--step-size`
   - `0.1`
   - IRC step size in amu^(1/2) Å (IRC only)
@@ -741,14 +741,14 @@ With `--freq`, the CLI prints a thermochemistry summary: ZPE, thermal correction
   - Low modes are damped toward a free rotor (cutoff 100 cm⁻¹) for entropy, energy, and vibrational heat capacity (`Cv = dU_vib/dT`). `zpe` here is 0; that energy is already in `enthalpy_vib`. The frequency report keeps the harmonic zero-point energy
 ```
 
-Gas phase uses the ideal-gas concentration at `pressure`. Solution defaults to 1.0 mol/L (`pv_term=0`). A set `concentration` overrides both. Solvents: `none`, `H2O`, `toluene`, `DMF`, `AcOH`, `chloroform`. Shakhnovich–Whitesides free-volume translational entropy scaling is opt-in via `use_free_volume=True` (default `False`, matching GoodVibes `--freespace`). The symmetry number comes from the geometry unless `symmetry_number` is set. A linear molecule uses one rotational temperature. See `examples/thermochemistry.py`.
+Gas phase uses the ideal-gas concentration at `pressure`. Solution defaults to 1.0 mol/L (`pv_term=0`). A set `concentration` overrides both. Solvents: `none`, `H2O`, `toluene`, `DMF`, `AcOH`, `chloroform`. Shakhnovich–Whitesides free-volume translational entropy scaling is opt-in via `use_free_volume=True` (default `False`, matching GoodVibes `--freespace`). The rotational symmetry number $\sigma$ is detected from the geometry with `libmolsymm` using `DEFAULT_THERMO_SYMMETRY_TOLERANCE` (`0.05` Å, exported from `famex.analysis.physics_constants`) unless `symmetry_number` or `point_group` is set explicitly. This looser thermochemistry default absorbs typical `1e-3`–`5e-3` Å optimization noise so high-symmetry molecules do not silently collapse to $C_1$; if you need to distinguish genuinely asymmetric conformers whose structural asymmetry is smaller than `0.05` Å, tighten `symmetry_tolerance` / `--symmetry-tolerance` (e.g. `0.01` Å) or pass `symmetry_number` / `point_group` directly. A linear molecule uses one rotational temperature (and quasi-linear geometries smoothly transition via an exact 1D axial quantum rotor sum). See `examples/thermochemistry.py`.
 
 ### Point-group force and Hessian symmetrization
 
 By default, FAMEX uses [libmolsymm](https://github.com/rlaplaza-lab/libmolsymm/) (3.3+) to detect the molecular point group and project forces and Hessians onto that group. Coordinates are left unchanged in auto mode.
 
 - Disable with `--no-symmetry` / `Explorer(..., symmetry=False)`.
-- Enforce a group with `--point-group C2v` / `point_group="C2v"`: the input must fit within `--symmetry-tolerance` (default `1e-3` Å); FAMEX then projects the geometry onto that group, or raises a clear error if it does not fit.
+- Enforce a group with `--point-group C2v` / `point_group="C2v"`: the input must fit within `--symmetry-tolerance` (default `DEFAULT_SYMMETRY_TOLERANCE = 1e-3` Å for PES symmetrization; thermochemistry separately defaults to `DEFAULT_THERMO_SYMMETRY_TOLERANCE = 0.05` Å unless `--symmetry-tolerance` is explicitly passed); FAMEX then projects the geometry onto that group, or raises a clear error if it does not fit.
 - When point-group symmetry is active, finite-difference Hessians automatically use `libmolsymm` `DisplacementSet` to reduce the number of displaced force evaluations.
 - Multi-endpoint path strategies (NEB, CI-NEB, GSM, DHS, interpolate) only keep projection active when the endpoints share the same point group and principal axis; otherwise path forces/Hessians are left alone (single-structure `IRC` keeps symmetry active).
 

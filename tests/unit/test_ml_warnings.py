@@ -296,24 +296,25 @@ def test_multithreaded_suppress_ml_warnings_and_handler_filter_cleanup(
     def _worker_one() -> None:
         try:
             with suppress_ml_warnings():
-                assert sys.stderr.writable() is True and isinstance(sys.stderr.encoding, str)
+                assert sys.stderr.writable() is True
+                assert isinstance(sys.stderr.encoding, str)
                 with pytest.raises(io.UnsupportedOperation, match="fileno"):
                     sys.stderr.fileno()
                 t1_entered.set()
-                t2_entered.wait(timeout=5.0)
+                assert t2_entered.wait(timeout=5.0), "t2_entered timed out"
                 sys.stderr.write("NumExpr defaulting to 8 threads\n")
                 sys.stderr.write("legitimate warning from worker 1\n")
-                t1_can_exit.wait(timeout=5.0)
+                assert t1_can_exit.wait(timeout=5.0), "t1_can_exit timed out"
         except BaseException as exc:
             errors.append(exc)
 
     def _worker_two() -> None:
         try:
-            t1_entered.wait(timeout=5.0)
+            assert t1_entered.wait(timeout=5.0), "t1_entered timed out"
             with suppress_ml_warnings():
                 t2_entered.set()
                 t1_can_exit.set()
-                t2_can_exit.wait(timeout=5.0)
+                assert t2_can_exit.wait(timeout=5.0), "t2_can_exit timed out"
                 sys.stderr.write("cuequivariance is not available\n")
                 sys.stderr.write("legitimate warning from worker 2\n")
         except BaseException as exc:
@@ -323,15 +324,18 @@ def test_multithreaded_suppress_ml_warnings_and_handler_filter_cleanup(
     t1, t2 = threading.Thread(target=_worker_one), threading.Thread(target=_worker_two)
     t1.start()
     t2.start()
-    t2_entered.wait(timeout=5.0)
+    assert t2_entered.wait(timeout=5.0), "t2_entered timed out"
     t1.join(timeout=5.0)
+    assert not t1.is_alive()
     assert sys.stderr is not real_stderr
     t2_can_exit.set()
     t2.join(timeout=5.0)
+    assert not t2.is_alive()
     assert not errors, f"Worker thread errors: {errors!r}"
     assert sys.stderr is real_stderr
     rendered = real_stderr.getvalue()
-    assert "NumExpr defaulting to" not in rendered and "cuequivariance" not in rendered
+    assert "NumExpr defaulting to" not in rendered
+    assert "cuequivariance" not in rendered
     assert "legitimate warning from worker 1" in rendered
     assert "legitimate warning from worker 2" in rendered
 

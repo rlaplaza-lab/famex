@@ -241,7 +241,8 @@ class TestEmbedMolecules:
             for j in b_carbons[left + 1 :]
             if _dist(benzene, i, j) < 1.7
         ]
-        assert len(cc) == 6 and all(1.28 < d < 1.55 for d in cc)
+        assert len(cc) == 6
+        assert all(1.28 < d < 1.55 for d in cc)
         centered = benzene.positions[b_carbons] - benzene.positions[b_carbons].mean(axis=0)
         normal = np.linalg.svd(centered)[2][-1]
         assert float(np.sqrt(np.mean(np.square(centered @ normal)))) < 0.05
@@ -249,10 +250,13 @@ class TestEmbedMolecules:
 
     def test_salt_and_noble_gas(self) -> None:
         salt = famex.smiles_to_atoms("[Na+].[Cl-]", seed=0)
-        assert isinstance(salt, Geometry) and salt.charge == 0 and len(salt) == 2
+        assert isinstance(salt, Geometry)
+        assert salt.charge == 0
+        assert len(salt) == 2
         assert 1.8 < _dist(salt, 0, 1) < 6.0
         xenon = famex.smiles_to_atoms("[Xe]", seed=0)
-        assert isinstance(xenon, Geometry) and _symbols(xenon) == ["Xe"]
+        assert isinstance(xenon, Geometry)
+        assert _symbols(xenon) == ["Xe"]
 
     def test_nickel_carbonyl(self) -> None:
         geom = famex.smiles_to_atoms("[Ni](C#[O])(C#[O])(C#[O])C#[O]", seed=0)
@@ -265,7 +269,8 @@ class TestEmbedMolecules:
         for c in carbons:
             assert 1.45 < _dist(geom, ni, c) < 2.40
             ox = min(oxygens, key=lambda idx: _dist(geom, c, idx))
-            assert 1.00 < _dist(geom, c, ox) < 1.35 and float(geom.get_angle(ni, c, ox)) > 150.0
+            assert 1.00 < _dist(geom, c, ox) < 1.35
+            assert float(geom.get_angle(ni, c, ox)) > 150.0
         assert min_geometry_distance(geom) > 0.6
 
     def test_charge_spin_and_multiple_conformers(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -277,19 +282,25 @@ class TestEmbedMolecules:
 
         # Default add_h=True radical keeps explicit H count without inferring spin.
         methyl = famex.smiles_to_atoms("[CH3]", seed=0)
-        assert isinstance(methyl, Geometry) and len(methyl) == 4 and methyl.charge == 0
-        assert "spin" not in methyl.info and "spin_inferred" not in methyl.info
+        assert isinstance(methyl, Geometry)
+        assert len(methyl) == 4
+        assert methyl.charge == 0
+        assert "spin" not in methyl.info
+        assert "spin_inferred" not in methyl.info
 
         # Rigid 3-heavy-atom ethanol collapses to 1 unique heavy-atom conformer and warns.
         with caplog.at_level("WARNING", logger="famex.embed.api"):
             cco_confs = famex.smiles_to_atoms("CCO", n_conf=2, seed=0)
-        assert isinstance(cco_confs, list) and len(cco_confs) == 1
-        assert len(cco_confs[0]) == 9 and min_geometry_distance(cco_confs[0]) > 0.6
+        assert isinstance(cco_confs, list)
+        assert len(cco_confs) == 1
+        assert len(cco_confs[0]) == 9
+        assert min_geometry_distance(cco_confs[0]) > 0.6
         assert "found only 1 unique conformer(s)" in caplog.text
 
         # Flexible alkane produces >=2 distinct conformers respecting symmetry-aware RMSD.
         conformers = famex.smiles_to_atoms("CCCC", n_conf=3, seed=0)
-        assert isinstance(conformers, list) and len(conformers) >= 2
+        assert isinstance(conformers, list)
+        assert len(conformers) >= 2
         assert all(
             np.isfinite(c.positions).all() and min_geometry_distance(c) > 0.6 for c in conformers
         )
@@ -312,10 +323,12 @@ class TestEmbedMolecules:
 
     def test_tetrahedral_and_double_bond_stereo(self) -> None:
         counter, clockwise = parse_smiles("[C@H](Br)(Cl)F"), parse_smiles("[C@@H](Br)(Cl)F")
-        assert len(counter.chiral) == 1 and len(clockwise.chiral) == 1
+        assert len(counter.chiral) == 1
+        assert len(clockwise.chiral) == 1
         emb_at = famex.smiles_to_atoms("[C@H](Br)(Cl)F", seed=1)
         emb_atat = famex.smiles_to_atoms("[C@@H](Br)(Cl)F", seed=1)
-        assert isinstance(emb_at, Geometry) and isinstance(emb_atat, Geometry)
+        assert isinstance(emb_at, Geometry)
+        assert isinstance(emb_atat, Geometry)
 
         def volume(geom: Geometry) -> float:
             syms = _symbols(geom)
@@ -324,7 +337,8 @@ class TestEmbedMolecules:
             return float(np.dot(p[br] - p[c], np.cross(p[cl] - p[c], p[fl] - p[c])))
 
         # Absolute OpenSMILES signs: looking H->C, Br->Cl->F is CCW for @ (<0) and CW for @@ (>0)
-        assert volume(emb_at) < -0.5 and volume(emb_atat) > 0.5
+        assert volume(emb_at) < -0.5
+        assert volume(emb_atat) > 0.5
         assert _parsed_volume(emb_at, counter.chiral[0].center, counter.chiral[0].neighbors) > 0.0
         assert (
             _parsed_volume(emb_atat, clockwise.chiral[0].center, clockwise.chiral[0].neighbors)
@@ -332,12 +346,16 @@ class TestEmbedMolecules:
         )
 
         trans, cis = parse_smiles(r"F/C=C/F"), parse_smiles(r"F/C=C\F")
-        assert trans.ez and trans.ez[0].kind == "trans" and cis.ez and cis.ez[0].kind == "cis"
+        assert trans.ez
+        assert trans.ez[0].kind == "trans"
+        assert cis.ez
+        assert cis.ez[0].kind == "cis"
         trans_g, cis_g = (
             famex.smiles_to_atoms(r"F/C=C/F", seed=0),
             famex.smiles_to_atoms(r"F/C=C\F", seed=0),
         )
-        assert isinstance(trans_g, Geometry) and isinstance(cis_g, Geometry)
+        assert isinstance(trans_g, Geometry)
+        assert isinstance(cis_g, Geometry)
         f_dist = lambda g: _dist(g, *[i for i, s in enumerate(_symbols(g)) if s == "F"])  # noqa: E731
         assert f_dist(trans_g) > f_dist(cis_g) + 0.4
 
@@ -617,27 +635,35 @@ def test_embedder_parity_water_charge_repeatability_and_cli(embedder: str) -> No
     from famex.embed.api import smiles_pair_to_atoms
 
     water = famex.smiles_to_atoms("O", seed=0, embedder=embedder)
-    assert isinstance(water, Geometry) and water.info["embedder"] == embedder
-    assert _symbols(water) == ["O", "H", "H"] and (water.charge, water.mult) == (0, 1)
+    assert isinstance(water, Geometry)
+    assert water.info["embedder"] == embedder
+    assert _symbols(water) == ["O", "H", "H"]
+    assert (water.charge, water.mult) == (0, 1)
     assert all(0.90 < _dist(water, 0, h) < 1.12 for h in (1, 2))
     assert 95.0 < float(water.get_angle(1, 0, 2)) < 115.0
     assert min_geometry_distance(water) > 0.7
 
     ammonium = famex.smiles_to_atoms("[NH4+]", seed=0, embedder=embedder)
-    assert isinstance(ammonium, Geometry) and len(ammonium) == 5
+    assert isinstance(ammonium, Geometry)
+    assert len(ammonium) == 5
     assert (ammonium.charge, ammonium.mult) == (1, 1)
 
     first = famex.smiles_to_atoms("CO", seed=2, embedder=embedder)
     second = famex.smiles_to_atoms("CO", seed=2, embedder=embedder)
-    assert isinstance(first, Geometry) and isinstance(second, Geometry)
+    assert isinstance(first, Geometry)
+    assert isinstance(second, Geometry)
     np.testing.assert_allclose(first.positions, second.positions)
 
     radical = famex.smiles_to_atoms("[CH3]", add_h=False, seed=0, embedder=embedder)
-    assert isinstance(radical, Geometry) and radical.charge == 0
-    assert "spin" not in radical.info and "spin_inferred" not in radical.info
+    assert isinstance(radical, Geometry)
+    assert radical.charge == 0
+    assert "spin" not in radical.info
+    assert "spin_inferred" not in radical.info
 
     radical_d = famex.smiles_to_atoms("[CH3]", add_h=False, seed=0, embedder=embedder, spin=2)
-    assert isinstance(radical_d, Geometry) and radical_d.mult == 2 and radical_d.info["spin"] == 2
+    assert isinstance(radical_d, Geometry)
+    assert radical_d.mult == 2
+    assert radical_d.info["spin"] == 2
 
     r_geom, p_geom = smiles_pair_to_atoms("CO", "OC", seed=0, embedder=embedder)
     assert _symbols(r_geom) == _symbols(p_geom)
@@ -666,7 +692,8 @@ def test_embedder_parity_water_charge_repeatability_and_cli(embedder: str) -> No
             "--dry-run",
         ],
     )
-    assert res.exit_code == 0 and "Dry-run analysis" in res.output
+    assert res.exit_code == 0
+    assert "Dry-run analysis" in res.output
 
 
 def test_dry_run_non_mlip_warns_and_smiles_pair_supports_dry_run(caplog) -> None:
@@ -678,17 +705,20 @@ def test_dry_run_non_mlip_warns_and_smiles_pair_supports_dry_run(caplog) -> None
     assert "dry_run=True only applies to embedder='mlip'" in caplog.text
 
     r_dry, p_dry = smiles_pair_to_atoms("O", "O", embedder="mlip", dry_run=True)
-    assert len(r_dry) == 3 and len(p_dry) == 3
+    assert len(r_dry) == 3
+    assert len(p_dry) == 3
 
     bad_cli = CliRunner().invoke(main, ["minima", "O", "--embedder", "obabel", "--dry-run"])
-    assert bad_cli.exit_code == 2 and "Invalid value for '--embedder'" in bad_cli.output
+    assert bad_cli.exit_code == 2
+    assert "Invalid value for '--embedder'" in bad_cli.output
 
 
 @pytest.mark.skipif(not _has_rdkit(), reason="rdkit is not installed")
 class TestRDKitSpecific:
     def test_rdkit_multi_conformer_embedding(self) -> None:
         confs = famex.smiles_to_atoms("CCCC", n_conf=2, seed=0, embedder="rdkit")
-        assert isinstance(confs, list) and len(confs) == 2
+        assert isinstance(confs, list)
+        assert len(confs) == 2
         assert all(
             isinstance(c, Geometry) and len(c) == 14 and min_geometry_distance(c) > 0.6
             for c in confs
@@ -785,7 +815,8 @@ def test_embed_public_helpers_typing_relax_and_smiles_validation() -> None:
     params = assign_parameters(graph)
     raw = np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [0.0, 1.4, 0.0]], dtype=float)
     relaxed = relax_coordinates(raw, graph, params)
-    assert relaxed.shape == (3, 3) and np.all(np.isfinite(relaxed))
+    assert relaxed.shape == (3, 3)
+    assert np.all(np.isfinite(relaxed))
     assert float(np.linalg.norm(relaxed[1] - relaxed[0])) < 1.2
 
     assert validate_smiles_text(" CCO ") == "CCO"
@@ -793,3 +824,117 @@ def test_embed_public_helpers_typing_relax_and_smiles_validation() -> None:
         validate_smiles_text("   ")
     with pytest.raises(ValueError, match="exceeds limit"):
         validate_smiles_text("C" * 50, max_atoms=2)
+
+
+@pytest.mark.parametrize(
+    "smiles",
+    [
+        # All 7 reported ring-closure stereocenter SMILES
+        "C[C@@H]1CCOC1",
+        "C[C@H]1CCOC1",
+        "C[C@@H]1CCCCO1",
+        "C[C@@H]1CSCCC1",
+        "CC[C@@H]1COCC1",
+        "F[C@@H]1CCCCO1",
+        "c1ccc([C@@H]2CCOC2)cc1",
+        # Non-H ring closure, closing-end stereocenter, explicit [H], multi-ring, disconnected
+        "C[C@]1(F)CCOC1",
+        "C1CCO[C@H]1F",
+        "C[C@]1([H])CCOC1",
+        "[C@H]12CC(O2)CC1",
+        "C.[C@H](F)(Cl)Br",
+        # Acyclic controls and E/Z alkenes
+        "F[C@H](Cl)Br",
+        "[C@H](F)(Cl)Br",
+        r"F/C=C/F",
+        r"F/C=C\F",
+    ],
+)
+def test_pysmiles_embed_cip_and_ez_matches_rdkit_2d(smiles: str) -> None:
+    """Differential check: pysmiles 3D embedding matches RDKit 2D CIP and E/Z perception."""
+    rdkit_chem = pytest.importorskip("rdkit.Chem")
+
+    ref_2d = rdkit_chem.MolFromSmiles(smiles)
+    assert ref_2d is not None
+    rdkit_chem.AssignStereochemistry(ref_2d, force=True, cleanIt=True)
+    expected_cip = dict(rdkit_chem.FindMolChiralCenters(ref_2d, includeUnassigned=False))
+    expected_ez = {
+        tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))): b.GetStereo()
+        for b in ref_2d.GetBonds()
+        if b.GetBondType() == rdkit_chem.BondType.DOUBLE
+        and b.GetStereo() != rdkit_chem.BondStereo.STEREONONE
+    }
+    assert expected_cip or expected_ez
+
+    geom = famex.smiles_to_atoms(smiles, seed=0, embedder="pysmiles")
+    assert isinstance(geom, Geometry)
+    graph = parse_smiles(smiles, add_h=True)
+
+    bo_map = {
+        1.0: rdkit_chem.BondType.SINGLE,
+        1.5: rdkit_chem.BondType.AROMATIC,
+        2.0: rdkit_chem.BondType.DOUBLE,
+        3.0: rdkit_chem.BondType.TRIPLE,
+    }
+    rw = rdkit_chem.RWMol()
+    heavy_idx_to_ordinal: dict[int, int] = {}
+    heavy_ordinal = 0
+    for idx, (z_num, chg, aro) in enumerate(
+        zip(graph.numbers, graph.charges, graph.aromatic, strict=True)
+    ):
+        atom = rdkit_chem.Atom(int(z_num))
+        atom.SetFormalCharge(int(chg))
+        atom.SetIsAromatic(bool(aro))
+        rw.AddAtom(atom)
+        if int(z_num) != 1:
+            heavy_idx_to_ordinal[idx] = heavy_ordinal
+            heavy_ordinal += 1
+    for i, j, bo in graph.bonds:
+        rw.AddBond(int(i), int(j), bo_map[bo])
+
+    mol_3d = rw.GetMol()
+    conf = rdkit_chem.Conformer(len(geom))
+    for idx, xyz in enumerate(geom.positions):
+        conf.SetAtomPosition(idx, tuple(float(v) for v in xyz))
+    mol_3d.AddConformer(conf, assignId=True)
+    rdkit_chem.SanitizeMol(mol_3d)
+    rdkit_chem.AssignStereochemistryFrom3D(mol_3d)
+    rdkit_chem.DetectBondStereochemistry(mol_3d)
+    rdkit_chem.AssignStereochemistry(mol_3d, force=True, cleanIt=True)
+
+    cip_3d_by_heavy = {
+        heavy_idx_to_ordinal[idx]: code
+        for idx, code in rdkit_chem.FindMolChiralCenters(mol_3d, includeUnassigned=True)
+        if idx in heavy_idx_to_ordinal
+    }
+    for heavy_idx, cip_code in expected_cip.items():
+        assert cip_3d_by_heavy.get(heavy_idx) == cip_code
+
+    ez_3d_by_heavy = {
+        tuple(
+            sorted(
+                (
+                    heavy_idx_to_ordinal[b.GetBeginAtomIdx()],
+                    heavy_idx_to_ordinal[b.GetEndAtomIdx()],
+                )
+            )
+        ): b.GetStereo()
+        for b in mol_3d.GetBonds()
+        if b.GetBondType() == rdkit_chem.BondType.DOUBLE
+        and b.GetBeginAtomIdx() in heavy_idx_to_ordinal
+        and b.GetEndAtomIdx() in heavy_idx_to_ordinal
+    }
+    for bond_pair, ez_stereo in expected_ez.items():
+        assert ez_3d_by_heavy.get(bond_pair) == ez_stereo
+
+
+def test_parse_smiles_explicit_h_ring_closure_add_h_false() -> None:
+    """Explicit [H] on ring-closure chiral center folds cleanly to center placeholder when add_h=False."""
+    graph = parse_smiles("C[C@]1([H])CCOC1", add_h=False)
+    assert len(graph.chiral) == 1
+    spec = graph.chiral[0]
+    assert spec.center == 1
+    assert spec.center in spec.neighbors
+    assert len(set(spec.neighbors)) == 4
+    assert spec.neighbors == (0, 5, 1, 2)
+    assert graph.implicit_h[spec.center] == 1

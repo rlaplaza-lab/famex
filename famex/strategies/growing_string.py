@@ -715,9 +715,11 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
             )
             else PathManager.path_energies(full_path, image_label="growing-string")
         )
-        if not any(np.isfinite(e) for e in energies):
-            raise RuntimeError("Growing String path produced no finite image energies")
         ts_candidates = PathManager.rank_ts_candidate_indices(energies)
+        if not ts_candidates:
+            raise RuntimeError(
+                "Growing String path produced no finite interior TS candidate energies"
+            )
         logger.info(
             "Growing String: Selected TS guess at image %s (E = %.6f eV)",
             ts_candidates[0][0],

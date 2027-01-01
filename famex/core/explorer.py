@@ -11,6 +11,7 @@ from ase import Atoms
 from famex.analysis.physics_constants import (
     DEFAULT_FD_HESSIAN_DELTA,
     DEFAULT_SYMMETRY_TOLERANCE,
+    DEFAULT_THERMO_SYMMETRY_TOLERANCE,
     STANDARD_TEMPERATURE_K,
 )
 from famex.backends.constants import (
@@ -56,7 +57,7 @@ from famex.utils.validation import (
     optional_int,
     require_compatible_structures,
     require_int_at_least,
-    require_non_periodic,
+    require_non_empty_molecular_atoms,
     require_positive_float,
 )
 
@@ -183,7 +184,7 @@ class Explorer:
         dftd3_functional: str | None = None,
         symmetry: bool = True,
         point_group: str | None = None,
-        symmetry_tolerance: float = DEFAULT_SYMMETRY_TOLERANCE,
+        symmetry_tolerance: float | None = None,
         dock_mode: str = "geometric",
         dock_config: Any = None,
     ) -> None:
@@ -194,7 +195,7 @@ class Explorer:
             )
         self.atoms_list: list[Atoms] = [atoms] if isinstance(atoms, Atoms) else list(atoms)
         for struct in self.atoms_list:
-            require_non_periodic(struct, "Explorer")
+            require_non_empty_molecular_atoms(struct, "Explorer")
         if len(self.atoms_list) > 1:
             require_compatible_structures(
                 self.atoms_list, [f"structure {i}" for i in range(len(self.atoms_list))]
@@ -221,9 +222,16 @@ class Explorer:
 
         from famex.analysis.symmetry import MolecularSymmetryPolicy, is_path_workflow
 
-        require_positive_float("symmetry_tolerance", symmetry_tolerance)
+        pes_sym_tol = (
+            DEFAULT_SYMMETRY_TOLERANCE
+            if symmetry_tolerance is None
+            else require_positive_float("symmetry_tolerance", symmetry_tolerance)
+        )
+        self._thermo_symmetry_tolerance = (
+            DEFAULT_THERMO_SYMMETRY_TOLERANCE if symmetry_tolerance is None else pes_sym_tol
+        )
         self._symmetry_policy = MolecularSymmetryPolicy(
-            enabled=symmetry, point_group=point_group, primary=symmetry_tolerance
+            enabled=symmetry, point_group=point_group, primary=pes_sym_tol
         )
         self.atoms_list, self.molecular_symmetry = self._build_symmetry(
             self.atoms_list,
@@ -442,6 +450,8 @@ class Explorer:
             reasons.append(f"Unknown backend '{self.backend}'")
         if not self.atoms_list:
             reasons.append("No structures loaded")
+        elif any(len(a) == 0 for a in self.atoms_list):
+            reasons.append("Structure contains no atoms")
         elif meta.requires_multiple_structures and len(self.atoms_list) < 2:
             reasons.append(
                 f"Strategy '{strategy_name}' requires at least 2 structures, "
@@ -721,7 +731,7 @@ class Explorer:
         atoms_result = coerce_single_atoms(
             geom, source_label=f"Explorer.load_structure({source_desc})"
         )
-        require_non_periodic(atoms_result, "Explorer.load_structure")
+        require_non_empty_molecular_atoms(atoms_result, "Explorer.load_structure")
         new_atoms_list, new_symmetry = self._build_symmetry(
             [atoms_result], is_path=is_path_workflow(target=self.target, strategy=self.strategy)
         )
@@ -843,7 +853,7 @@ class Explorer:
             if not self.atoms_list:
                 raise RuntimeError("No structure available for frequency calculation")
             atoms = self.atoms_list[0]
-        require_non_periodic(atoms, "Explorer.calculate_frequencies")
+        require_non_empty_molecular_atoms(atoms, "Explorer.calculate_frequencies")
         validate_atoms_info_charge_spin(atoms)
 
         is_managed = any(atoms is stored for stored in self.atoms_list)
@@ -909,7 +919,7 @@ class Explorer:
             temperature,
             symmetry_number=sym.symmetry_number if use_enforced_pg else None,
             point_group=sym.resolved_point_group if use_enforced_pg else None,
-            symmetry_tolerance=self._symmetry_policy.primary,
+            symmetry_tolerance=self._thermo_symmetry_tolerance,
             linear=linear,
             multiplicity=max(1, int(multiplicity)),
         )

@@ -9,6 +9,7 @@ from typing import Literal
 DEFAULT_CHARGE: int = 0
 DEFAULT_MULTIPLICITY: int = 1
 DEFAULT_SYMMETRY_TOLERANCE: float = 1e-3
+DEFAULT_THERMO_SYMMETRY_TOLERANCE: float = 0.05
 STANDARD_TEMPERATURE_K: float = 298.15
 
 EmbedderName = Literal["pysmiles", "rdkit", "mlip"]

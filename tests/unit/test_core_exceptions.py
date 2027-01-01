@@ -22,19 +22,25 @@ class TestFAMEXErrorFamily:
     def test_famex_error_basic_and_suggestion(self):
         basic = FAMEXError("Test error")
         assert str(basic) == "Test error"
-        assert basic.message == "Test error" and basic.suggestion is None
+        assert basic.message == "Test error"
+        assert basic.suggestion is None
 
         error = FAMEXError("Test error", "Try this instead")
         assert str(error) == "Test error\n\n💡 Suggestion: Try this instead"
-        assert error.message == "Test error" and error.suggestion == "Try this instead"
+        assert error.message == "Test error"
+        assert error.suggestion == "Try this instead"
 
     def test_backend_error_attributes_and_import_error(self):
         available = ["uma", "aimnet2", "mace"]
         error = BackendError("so3lr", available, "optimization")
-        assert isinstance(error, FAMEXError) and isinstance(error, ImportError)
-        assert error.backend == "so3lr" and error.available_backends == available
-        assert error.operation == "optimization" and error.suggestion is not None
-        assert "Available backends" in error.suggestion and "uma" in str(error)
+        assert isinstance(error, FAMEXError)
+        assert isinstance(error, ImportError)
+        assert error.backend == "so3lr"
+        assert error.available_backends == available
+        assert error.operation == "optimization"
+        assert error.suggestion is not None
+        assert "Available backends" in error.suggestion
+        assert "uma" in str(error)
         with pytest.raises(ImportError, match="so3lr"):
             raise error
 
@@ -46,8 +52,10 @@ class TestFAMEXErrorFamily:
         from famex.backends.dependencies import DependencyManager
 
         error = DependencyError("torch", "calculations", "pip install torch")
-        assert isinstance(error, FAMEXError) and isinstance(error, ImportError)
-        assert error.dependency == "torch" and error.purpose == "calculations"
+        assert isinstance(error, FAMEXError)
+        assert isinstance(error, ImportError)
+        assert error.dependency == "torch"
+        assert error.purpose == "calculations"
         assert error.install_command == "pip install torch"
         assert error.suggestion == "Install with: pip install torch"
 
@@ -60,18 +68,22 @@ class TestFAMEXErrorFamily:
     def test_download_and_configuration_errors(self):
         dl_err = DownloadError("HTTP 503", "Retry later")
         assert isinstance(dl_err, FAMEXError)
-        assert "HTTP 503" in str(dl_err) and "Retry later" in str(dl_err)
+        assert "HTTP 503" in str(dl_err)
+        assert "Retry later" in str(dl_err)
 
         cfg_err = ConfigurationError("Bad option", "Use --cpu")
         assert issubclass(ConfigurationError, ValueError)
-        assert isinstance(cfg_err, FAMEXError) and isinstance(cfg_err, ValueError)
-        assert "Bad option" in str(cfg_err) and "Use --cpu" in str(cfg_err)
+        assert isinstance(cfg_err, FAMEXError)
+        assert isinstance(cfg_err, ValueError)
+        assert "Bad option" in str(cfg_err)
+        assert "Use --cpu" in str(cfg_err)
 
 
 class TestStrategyErrors:
     def test_strategy_error_and_not_found(self):
         base = StrategyError("Test error")
-        assert isinstance(base, FAMEXError) and str(base) == "Test error"
+        assert isinstance(base, FAMEXError)
+        assert str(base) == "Test error"
 
         for available in (None, []):
             err = StrategyNotFoundError("nonexistent:strategy", available_strategies=available)
@@ -89,7 +101,8 @@ class TestStrategyErrors:
 
 def test_ts_validation_error_and_exception_pickling() -> None:
     ts_err = TSValidationError("Expected 1 imaginary frequency, got 0")
-    assert isinstance(ts_err, StrategyError) and isinstance(ts_err, RuntimeError)
+    assert isinstance(ts_err, StrategyError)
+    assert isinstance(ts_err, RuntimeError)
 
     for exc in (
         FAMEXError("msg", "hint"),

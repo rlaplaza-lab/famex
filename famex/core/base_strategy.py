@@ -11,7 +11,10 @@ from ase import Atoms
 
 from famex.core.charge_spin import reconcile_electronic_states
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import require_compatible_structures, require_non_periodic
+from famex.utils.validation import (
+    require_compatible_structures,
+    require_non_empty_molecular_atoms,
+)
 
 logger = get_famex_logger(__name__)
 
@@ -62,7 +65,7 @@ class BaseStrategy(ABC):
         if not atoms_list:
             raise ValueError("No atoms provided")
         for atoms in atoms_list:
-            require_non_periodic(atoms, context=f"Strategy '{self.metadata.name}'")
+            require_non_empty_molecular_atoms(atoms, context=f"Strategy '{self.metadata.name}'")
         if self.metadata.requires_multiple_structures and len(atoms_list) < 2:
             raise ValueError(
                 f"Strategy '{self.metadata.name}' requires multiple structures "

@@ -107,7 +107,8 @@ class TestNumericalHessianAndRichardson:
         hc_7pt_rich = HessianCalculator(
             atoms, calc, delta=delta, method="7point", richardson=True, delta2=0.025, verbose=0
         )
-        assert hc_7pt_rich.richardson is True and hc_7pt_rich._stencil_order == 6
+        assert hc_7pt_rich.richardson is True
+        assert hc_7pt_rich._stencil_order == 6
 
         err_central = float(np.max(np.abs(h_central - h_exact)))
         err_5point = float(np.max(np.abs(h_5point - h_exact)))
@@ -143,7 +144,8 @@ class TestMockCalculatorCopyAndParallelFD:
 
         hc = HessianCalculator(atoms, calc, delta=0.01, method="central", n_workers=2, verbose=0)
         displaced = hc._calculator_for_displacement()
-        assert displaced is not calc and isinstance(displaced, MockCalculator)
+        assert displaced is not calc
+        assert isinstance(displaced, MockCalculator)
         assert displaced.k_angle == calc.k_angle
 
     def test_n_workers_parallel_central_hessian(self, water_molecule) -> None:
@@ -190,7 +192,8 @@ class TestAdaptiveAndNoisyHessians:
             max_iterations=4,
             verbose=0,
         ).calculate_numerical_hessian(allow_batch=False)
-        assert h_adapt.shape == (9, 9) and np.all(np.isfinite(h_adapt))
+        assert h_adapt.shape == (9, 9)
+        assert np.all(np.isfinite(h_adapt))
         np.testing.assert_allclose(h_adapt, h_adapt.T, atol=HESSIAN_SYMMETRY_TOL)
         if noise_level < 1e-4:
             np.testing.assert_allclose(h_adapt, np.eye(9), atol=1e-3)
@@ -203,7 +206,8 @@ class TestAdaptiveAndNoisyHessians:
         h_energy = EnergyBasedHessianCalculator(
             noisy_atoms, calc, delta=DEFAULT_DELTA, verbose=0
         ).calculate_energy_hessian()
-        assert h_energy.shape == (9, 9) and np.all(np.isfinite(h_energy))
+        assert h_energy.shape == (9, 9)
+        assert np.all(np.isfinite(h_energy))
         np.testing.assert_allclose(h_energy, np.eye(9), atol=1e-5)
 
     def test_adaptive_delta_forwards_allow_batch_false(self) -> None:
@@ -220,7 +224,8 @@ class TestAdaptiveAndNoisyHessians:
             search_optimal_delta(
                 h2, QuadraticCalculator(k=1.0), max_iterations=1, allow_batch=False
             )
-        assert seen_allow_batch and all(flag is False for flag in seen_allow_batch)
+        assert seen_allow_batch
+        assert all(flag is False for flag in seen_allow_batch)
 
 
 class TestEnergyBasedAndConstrainedFDHessians:
@@ -310,7 +315,8 @@ class TestEnergyBasedAndConstrainedFDHessians:
             ).calculate_hessian(method="batch")
             for w in (w_free, w_fixed)
         )
-        assert h_batch_free is not None and h_batch_fixed is not None
+        assert h_batch_free is not None
+        assert h_batch_fixed is not None
         np.testing.assert_allclose(h_batch_fixed, h_batch_free, atol=1e-10, rtol=1e-10)
 
 

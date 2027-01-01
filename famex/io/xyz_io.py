@@ -330,7 +330,7 @@ def _extract_raw_xyz_comments(
     blank_separated = False
     try:
         with open(filename, encoding="utf-8", errors="replace") as handle:
-            while max_frames is None or len(comments) < max_frames:
+            while True:
                 count_line = handle.readline()
                 if not count_line:
                     break
@@ -348,7 +348,7 @@ def _extract_raw_xyz_comments(
                 cleaned = comment_line.rstrip("\r\n")
                 if last_only:
                     last_comment = cleaned
-                else:
+                elif max_frames is None or len(comments) < max_frames:
                     comments.append(cleaned)
                 for _ in range(n_atoms):
                     if not handle.readline():
@@ -574,15 +574,13 @@ def _hydrate_geometry_from_frame(
         else (raw_line if raw_line is not None and not is_extxyz else "")
     )
 
-    if (
-        not is_extxyz
-        and raw_line is not None
-        and "comment" not in geom.info
-        and _extract_free_text_comment(raw_line)
-    ):
-        geom.info["comment"] = raw_line.strip()
-
     metadata = parse_xyz_comment(comment_source)
+    if isinstance(info_comment, str) or (not is_extxyz and raw_line is not None):
+        free_text = _extract_free_text_comment(comment_source)
+        if free_text:
+            geom.info["comment"] = free_text
+        else:
+            geom.info.pop("comment", None)
     comment_energy = optional_finite_float(metadata.get("energy"))
     energy_candidates = (
         (spc_energy, optional_finite_float(orig_info.get("energy")), comment_energy)

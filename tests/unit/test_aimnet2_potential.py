@@ -54,8 +54,10 @@ class TestAimnet2RoutingAndGuardrails:
         assert canonicalize_aimnet_model_name(name) == expected
 
     def test_detectors_validation_and_install_specs(self) -> None:
-        assert is_aimnet2_rxn_model("aimnet2-rxn") and is_aimnet2_rxn_model("aimnet2_rxn_2")
-        assert not is_aimnet2_rxn_model("aimnet2-nse") and not is_aimnet2_rxn_model("aimnet2")
+        assert is_aimnet2_rxn_model("aimnet2-rxn")
+        assert is_aimnet2_rxn_model("aimnet2_rxn_2")
+        assert not is_aimnet2_rxn_model("aimnet2-nse")
+        assert not is_aimnet2_rxn_model("aimnet2")
 
         assert is_closed_shell_aimnet2_model("aimnet2")
         assert is_closed_shell_aimnet2_model("aimnet2-rxn")
@@ -110,7 +112,8 @@ class TestAimnet2PackageEvaluation:
         atoms.info.update({"charge": 0, "spin": 1})
 
         pot._prepare_evaluation_atoms(atoms)
-        assert atoms.info["charge"] == -1 and atoms.info["spin"] == 2
+        assert atoms.info["charge"] == -1
+        assert atoms.info["spin"] == 2
         assert "mult" not in atoms.info
         pot._calc.set_charge.assert_called_once_with(-1)
         pot._calc.set_mult.assert_called_once_with(2)

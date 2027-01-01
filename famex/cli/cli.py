@@ -16,7 +16,6 @@ from famex.backends.constants import (
     DEFAULT_CHARGE,
     DEFAULT_EMBEDDER,
     DEFAULT_MULTIPLICITY,
-    DEFAULT_SYMMETRY_TOLERANCE,
     EMBEDDERS,
     STANDARD_TEMPERATURE_K,
     UMA_TASKS,
@@ -672,6 +671,17 @@ def _filter_strategy_run_kwargs(
     return {k: candidates[k] for k in allowed if k in candidates and candidates[k] is not None}
 
 
+def _configure_cli_logging(opts: Mapping[str, Any]) -> int:
+    """Configure FAMEX logging and ML noise filters early (before structure loading)."""
+    from famex.utils.logging import setup_famex_logging
+    from famex.utils.ml_warnings import install_runtime_ml_filters
+
+    verbose = int(opts.get("verbose", 0))
+    setup_famex_logging(verbosity=verbose)
+    install_runtime_ml_filters(verbosity=verbose)
+    return verbose
+
+
 def _execute_target(
     *,
     target: str,
@@ -687,9 +697,7 @@ def _execute_target(
     from famex.cli.cli_helpers import input_stem, parse_kv_pairs
     from famex.core.exceptions import FAMEXError
     from famex.io.run_output import validate_run_output_paths, write_run_outputs
-    from famex.utils.ml_warnings import install_runtime_ml_filters
 
-    verbose = int(opts.get("verbose", 0))
     output = opts.get("output")
     history = bool(opts.get("history", False))
     dry_run = bool(opts.get("dry_run", False))
@@ -709,7 +717,7 @@ def _execute_target(
     if require_ts:
         ts_kwargs["require_ts"] = True
 
-    install_runtime_ml_filters(verbosity=verbose)
+    verbose = _configure_cli_logging(opts)
     _warn_ignored_cli_options(
         target,
         strategy,
@@ -851,6 +859,7 @@ def _run_two_ended_target(
     require_ts: bool = False,
     ts_kw: tuple[str, ...] = (),
 ) -> None:
+    _configure_cli_logging(opts)
     atoms_list = _load_two_ended_inputs(inputs, opts, strategy=strategy, target=target)
     _execute_target(
         target=target,
@@ -1058,8 +1067,8 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     ),
     _float_opt(
         "--symmetry-tolerance",
-        default=DEFAULT_SYMMETRY_TOLERANCE,
-        help="libmolsymm primary geometry tolerance in Å",
+        default=None,
+        help="libmolsymm geometry tolerance in Å (default: 1e-3 for PES symmetrization, 0.05 for thermochemistry)",
     ),
 )
 
@@ -1469,6 +1478,8 @@ def path(
 ) -> None:
     """Reaction path optimization using various strategies."""
     from famex.cli.cli_helpers import load_path_structures, translate_load_errors
+
+    _configure_cli_logging(opts)
 
     if strategy in {"neb", "cineb"} and opts["npoints"] < 3:
         raise click.BadParameter(

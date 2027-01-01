@@ -42,7 +42,8 @@ class TestDependencyManager:
     def test_has_get_require_and_case_insensitivity(self, manager: DependencyManager) -> None:
         import json
 
-        assert manager._cache == {} and manager._availability_cache == {}
+        assert manager._cache == {}
+        assert manager._availability_cache == {}
         assert manager.has("json") is True
         mod = manager.get("json")
         assert mod is json
@@ -106,7 +107,8 @@ class TestDependencyManager:
         monkeypatch.setattr(
             deps_mod.importlib.util, "find_spec", lambda pkg: seen.append(pkg) or None
         )
-        assert manager.has("MixedCasePkg") is False and seen == ["MixedCasePkg"]
+        assert manager.has("MixedCasePkg") is False
+        assert seen == ["MixedCasePkg"]
 
     def test_generic_load_invalid_names_and_namespace_subpackage(
         self, manager: DependencyManager, tmp_path, monkeypatch: pytest.MonkeyPatch

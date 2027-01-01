@@ -1,4 +1,12 @@
-"""Kabsch rigid alignment (row-vector convention: ``mov @ R + t ≈ ref``)."""
+"""Kabsch rigid alignment and SO(3) rotation utilities.
+
+Convention note:
+- Kabsch alignment helpers (``proper_rotation_about_origin``, ``kabsch_transform``,
+  ``align_rigid_with_roll``, ``kabsch_rmsd``) use the **row-vector** convention
+  (``mov @ R + t ≈ ref``).
+- ``rodrigues_rotation_matrix`` uses the standard SO(3) **column-vector** convention
+  (``R @ v``), so row-vector callers apply ``@ R.T``.
+"""
 
 from __future__ import annotations
 
@@ -194,3 +202,15 @@ def greedy_rmsd_dedup(
             kept.append(item)
             kept_energies.append(energy)
     return kept, n_dups, n_window
+
+
+__all__ = [
+    "AXIS_NORM_TOL",
+    "align_rigid_with_roll",
+    "fibonacci_sphere",
+    "greedy_rmsd_dedup",
+    "kabsch_rmsd",
+    "kabsch_transform",
+    "proper_rotation_about_origin",
+    "rodrigues_rotation_matrix",
+]

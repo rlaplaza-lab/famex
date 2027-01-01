@@ -132,9 +132,12 @@ class TestMultiStructureTSGuessAndCINEB:
                 [reactant, product], npoints=5, fmax=VERY_LOOSE_FMAX, steps=5, record_history=True
             )
 
-        assert result.get("climb") is True and result.get("ts_guess_index") is not None
-        assert neb_record_flags == [False] and ts_record_flags == [True]
-        assert "search_path" in result and "optimization_trajectory" in result
+        assert result.get("climb") is True
+        assert result.get("ts_guess_index") is not None
+        assert neb_record_flags == [False]
+        assert ts_record_flags == [True]
+        assert "search_path" in result
+        assert "optimization_trajectory" in result
 
 
 class TestMultiStructureTSDHSStrategy:
@@ -215,7 +218,9 @@ class TestMultiStructureTSDHSStrategy:
         ok, micro_steps, energy, _ = _distance_constrained_minimize_with_steps(
             m_atom, p_atom, fmax=0.1, max_steps=10, trust_radius=0.1
         )
-        assert ok is True and micro_steps >= 1 and energy < 1e-4
+        assert ok is True
+        assert micro_steps >= 1
+        assert energy < 1e-4
         assert len({tuple(np.round(p.ravel(), 10)) for p in calc.seen_positions}) == len(
             calc.seen_positions
         )
@@ -238,7 +243,8 @@ class TestMultiStructureTSDHSStrategy:
         ok, micro_steps, _e, _f = _distance_constrained_minimize_with_steps(
             moving, pivot, fmax=0.05, max_steps=3, trust_radius=0.1
         )
-        assert ok is False and micro_steps == 0
+        assert ok is False
+        assert micro_steps == 0
 
     def test_dhs_step_validation_default_opt_and_cleanup_forwarding(self, water_molecule):
         reactant = water_molecule.copy()
@@ -278,7 +284,8 @@ class TestMultiStructureTSDHSStrategy:
             )
 
         assert isinstance(result["optimized_atoms"], Atoms)
-        assert result["dhs_converged"] is False and result["converged"] is True
+        assert result["dhs_converged"] is False
+        assert result["converged"] is True
         assert captured_ts_kwargs["cleanup_frequencies"] is True
         assert captured_ts_kwargs["local_optimizer_name"] == "rfo"
         assert captured_ts_kwargs["fmax"] == pytest.approx(0.017)
@@ -317,7 +324,8 @@ class TestMultiStructureTSDHSStrategy:
         ok, _, _, _ = _distance_constrained_minimize_with_steps(
             moving, pivot, fmax=1e-3, max_steps=80, trust_radius=0.1
         )
-        assert ok is True and not np.allclose(moving.positions[1:], init_free)
+        assert ok is True
+        assert not np.allclose(moving.positions[1:], init_free)
         np.testing.assert_allclose(moving.positions[0], frozen_pos, atol=1e-14)
         assert _euclidean_distance(moving, pivot) == pytest.approx(target_dist, rel=1e-10)
 
@@ -365,10 +373,13 @@ class TestMultiStructureTSDHSStrategy:
             record_history=True,
             validate_ts=True,
         )
-        assert result["dhs_converged"] is True and result["dhs_distance"] <= 0.15
-        assert result["converged"] is True and result["steps_taken"] > 0
+        assert result["dhs_converged"] is True
+        assert result["dhs_distance"] <= 0.15
+        assert result["converged"] is True
+        assert result["steps_taken"] > 0
         assert float(result["optimized_atoms"].get_distance(0, 1)) == pytest.approx(1.5, abs=1e-3)
-        assert len(result["search_path"]) >= 4 and "performance" in result
+        assert len(result["search_path"]) >= 4
+        assert "performance" in result
 
         # Edge cases: >2 structures, zero target distance, NaN initial/macro energy, all-frozen
         a1, a2 = h2_atoms(), h2_atoms(1.5)
@@ -498,7 +509,8 @@ class TestMultiStructureTSDHSStrategy:
             [r, p], backend="mock", target="ts", strategy="interpolate", symmetry=False
         )
         res_interp = MultiStructureTSGuessStrategy(exp_interp).run([r, p], npoints=3, steps=5)
-        assert "ts_guess_index" in res_interp and isinstance(res_interp["ts_guess_index"], int)
+        assert "ts_guess_index" in res_interp
+        assert isinstance(res_interp["ts_guess_index"], int)
 
         # #30: ts:growing_string always publishes perp_converged and string_converged
         exp_gsm = Explorer(
@@ -507,5 +519,7 @@ class TestMultiStructureTSDHSStrategy:
         res_gsm = MultiStructureGrowingStringStrategy(exp_gsm).run(
             [r, p], npoints=4, steps=2, optimize_endpoints=False, refine_ts=False
         )
-        assert "perp_converged" in res_gsm and isinstance(res_gsm["perp_converged"], bool)
-        assert "string_converged" in res_gsm and isinstance(res_gsm["string_converged"], bool)
+        assert "perp_converged" in res_gsm
+        assert isinstance(res_gsm["perp_converged"], bool)
+        assert "string_converged" in res_gsm
+        assert isinstance(res_gsm["string_converged"], bool)

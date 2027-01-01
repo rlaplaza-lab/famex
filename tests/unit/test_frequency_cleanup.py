@@ -183,9 +183,8 @@ class TestPerturbations:
             0.1,
             rng,
         )
-        assert np.allclose(h3.positions[0], start_h3[0]) and not np.allclose(
-            h3.positions[1], start_h3[1]
-        )
+        assert np.allclose(h3.positions[0], start_h3[0])
+        assert not np.allclose(h3.positions[1], start_h3[1])
 
         assert not _perturb_along_modes(
             h2_atoms(axis="z"),
@@ -214,9 +213,8 @@ class TestPerturbations:
                 assert _perturb_along_modes(
                     atoms, {"frequencies": [-250.0], "normal_modes": _H2_Z_MODE}, "minima", 0.1, rng
                 )
-            assert np.allclose(atoms.positions[0], start[0]) and not np.allclose(
-                atoms.positions[1], start[1]
-            )
+            assert np.allclose(atoms.positions[0], start[0])
+            assert not np.allclose(atoms.positions[1], start[1])
 
         # Mode localized purely on fixed atom returns False; cleanup prefers mode then falls back to random
         atoms_fix = h2_atoms(axis="z")
@@ -230,9 +228,8 @@ class TestPerturbations:
             atoms_fix, [freq_fixed, _minima_freq(0)], max_attempts=1
         )
         assert sum_fix["attempts"][0]["perturbation"] == "random"
-        assert np.allclose(atoms_fix.positions[0], start_fix[0]) and not np.allclose(
-            atoms_fix.positions[1], start_fix[1]
-        )
+        assert np.allclose(atoms_fix.positions[0], start_fix[0])
+        assert not np.allclose(atoms_fix.positions[1], start_fix[1])
 
         for freq, expected in (
             (_minima_freq(1, mode=_H2_Z_MODE), "mode"),
@@ -278,7 +275,9 @@ class TestRunFrequencyCleanup:
         atoms = h2_equilibrium_molecule.copy()
         atoms.calc = QuadraticCalculator(k=0.01)
         _, freq_res, steps, summary, explorer = _run_mock_cleanup(atoms, [_minima_freq(0)])
-        assert freq_res["is_minimum"] is True and steps == 0 and summary["skipped"] is True
+        assert freq_res["is_minimum"] is True
+        assert steps == 0
+        assert summary["skipped"] is True
         assert summary["target_imaginary_count"] == 0
         explorer.calculate_frequencies.assert_called_once()
 
@@ -288,8 +287,11 @@ class TestRunFrequencyCleanup:
         res1, freq1, steps1, summary1, exp1 = _run_mock_cleanup(
             atoms1, [_minima_freq(1), _minima_freq(0)], max_attempts=1, cleanup_steps=2
         )
-        assert res1 is atoms1 and steps1 == 2 and summary1["is_clean"] is True
-        assert freq1["is_minimum"] is True and exp1.calculate_frequencies.call_count == 2
+        assert res1 is atoms1
+        assert steps1 == 2
+        assert summary1["is_clean"] is True
+        assert freq1["is_minimum"] is True
+        assert exp1.calculate_frequencies.call_count == 2
 
         atoms2 = h2_equilibrium_molecule.copy()
         atoms2.calc = QuadraticCalculator()
@@ -310,7 +312,8 @@ class TestRunFrequencyCleanup:
         assert len(summary2["attempts"]) == 2
         assert summary2["attempts"][0]["perturbation"] is None
         assert summary2["attempts"][1]["perturbation"] == "mode"
-        assert positions_before_2 and not np.allclose(positions_before_2[0], start)
+        assert positions_before_2
+        assert not np.allclose(positions_before_2[0], start)
 
     def test_skips_redundant_hessian_on_attempt_1_zero_steps_and_records_best_converged(
         self, h2_equilibrium_molecule
@@ -330,7 +333,9 @@ class TestRunFrequencyCleanup:
             atoms, [_minima_freq(1), _minima_freq(0)], opt_factory=_factory, max_attempts=2
         )
         assert explorer.calculate_frequencies.call_count == 2
-        assert total_steps == 2 and freq_res["is_minimum"] is True and summary["is_clean"] is True
+        assert total_steps == 2
+        assert freq_res["is_minimum"] is True
+        assert summary["is_clean"] is True
 
         atoms2 = h2_equilibrium_molecule.copy()
         atoms2.calc = QuadraticCalculator()
@@ -338,7 +343,8 @@ class TestRunFrequencyCleanup:
         _, _, _, summary_zero, _ = _run_mock_cleanup(
             atoms2, [_minima_freq(1)], opt_factory=_factory, max_attempts=1
         )
-        assert summary_zero["is_clean"] is False and summary_zero["converged"] is True
+        assert summary_zero["is_clean"] is False
+        assert summary_zero["converged"] is True
 
     def test_keeps_best_attempt_drops_init_hessian_and_resets_before_retry(
         self, h2_equilibrium_molecule
@@ -368,7 +374,8 @@ class TestRunFrequencyCleanup:
             max_attempts=2,
             prepare_kwargs=lambda _n, _e: {"initial_hessian": np.eye(6)},
         )
-        assert res_atoms is atoms and seen_init_hess == [True, False]
+        assert res_atoms is atoms
+        assert seen_init_hess == [True, False]
         assert summary["final_imaginary_count"] == 1
         assert freq_res["minima_analysis"]["n_significant_imaginary_frequencies"] == 1
         np.testing.assert_allclose(atoms.positions, attempt1_pos["pos"])
@@ -394,7 +401,8 @@ class TestRunFrequencyCleanup:
                 ),
                 max_attempts=2,
             )
-        assert summary2["is_clean"] is True and summary2["attempts"][1]["n_imaginary_before"] == 1
+        assert summary2["is_clean"] is True
+        assert summary2["attempts"][1]["n_imaginary_before"] == 1
         np.testing.assert_allclose(retry_start[0], initial_pos)
 
     def test_step_recorder_monotonic_across_cleanup_attempts(self, h2_equilibrium_molecule):
@@ -501,9 +509,12 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
     cleaned_atoms, freq_res, steps_taken, summary = _run_ch_cleanup(
         saddle_atoms, calc, monkeypatch, cleanup_steps=40, fmax=0.01
     )
-    assert summary["skipped"] is False and len(summary["attempts"]) == 1
-    assert summary["attempts"][0]["perturbation"] == "mode" and steps_taken > 0
-    assert summary["is_clean"] is True and freq_res["is_minimum"] is True
+    assert summary["skipped"] is False
+    assert len(summary["attempts"]) == 1
+    assert summary["attempts"][0]["perturbation"] == "mode"
+    assert steps_taken > 0
+    assert summary["is_clean"] is True
+    assert freq_res["is_minimum"] is True
     assert abs(float(cleaned_atoms.get_distance(0, 1)) - 1.5) == pytest.approx(0.5, abs=1e-2)
 
     # Unconverged 1-step attempt: no stale initial_hessian injected, input geometry preserved
@@ -525,7 +536,8 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
         fmax=1e-4,
         initial_hessian=99.0 * np.eye(6, dtype=float),
     )
-    assert len(observed_kwargs) == 1 and "initial_hessian" not in observed_kwargs[0]
+    assert len(observed_kwargs) == 1
+    assert "initial_hessian" not in observed_kwargs[0]
     assert summary2["attempts"][0]["perturbation"] == "mode"
     np.testing.assert_allclose(cleaned2.get_positions(), saddle_atoms.get_positions(), atol=1e-12)
 
@@ -555,9 +567,9 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
         verbose=0,
         prepare_optimizer_kwargs=lambda _n, _e: {},
     )
-    assert (
-        c_steps == 0 and c_summary["skipped"] is True and c_summary["target_imaginary_count"] == 1
-    )
+    assert c_steps == 0
+    assert c_summary["skipped"] is True
+    assert c_summary["target_imaginary_count"] == 1
 
     # Regression: all-fixed atoms return False from displacement and stop cleanup immediately.
     frozen = h2_equilibrium_molecule.copy()
@@ -571,8 +583,6 @@ def test_frequency_cleanup_perturbs_attempt_one_and_preserves_converged_candidat
     _, _, f_steps, f_summary, f_exp = _run_mock_cleanup(
         frozen, [_minima_freq(1), _minima_freq(1)], max_attempts=3, cleanup_steps=2
     )
-    assert (
-        f_steps == 2
-        and len(f_summary["attempts"]) == 1
-        and f_exp.calculate_frequencies.call_count == 2
-    )
+    assert f_steps == 2
+    assert len(f_summary["attempts"]) == 1
+    assert f_exp.calculate_frequencies.call_count == 2
