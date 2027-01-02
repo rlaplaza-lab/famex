@@ -96,6 +96,7 @@ filterwarnings = [
     "ignore::DeprecationWarning:warp\\..*",
     "ignore:warp\\.config\\.quiet is deprecated.*:DeprecationWarning:nvalchemiops.*",
     "ignore:CUDA initialization.*:UserWarning:torch\\.cuda.*",
+    "ignore:AIMNet2Calculator instances from different families.*:UserWarning:aimnet\\..*",
 ]
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",

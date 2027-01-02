@@ -64,7 +64,7 @@ class TestTBLiteMainPaths:
         res = exp.run(fmax=0.05, steps=50, calculate_frequencies=True)
         assert res["converged"] is True
         assert res["steps_taken"] >= 1
-        assert np.isfinite(float(res["final_energy"]))
+        assert np.isfinite(float(res["optimized_atoms"].get_potential_energy()))
         np.testing.assert_allclose(res["optimized_atoms"].positions[0], water.positions[0])
         freq = res["frequency_analysis"]
         assert freq["is_minimum"] is True
@@ -152,8 +152,9 @@ class TestTBLiteMainPaths:
                 verbose=0,
             )
             neb_res = exp_neb.run(npoints=5, fmax=0.1, steps=40)
-            assert len(neb_res["path"]) == 5
-            assert all(np.all(np.isfinite(img.get_positions())) for img in neb_res["path"])
+            neb_frames = neb_res["optimized_atoms"]
+            assert len(neb_frames) == 5
+            assert all(np.all(np.isfinite(img.get_positions())) for img in neb_frames)
 
         # path:irc from converged TS
         exp_irc = Explorer(
@@ -165,7 +166,7 @@ class TestTBLiteMainPaths:
             verbose=0,
         )
         irc_res = exp_irc.run(direction="both", steps=25, step_size=0.1)
-        irc_path = irc_res["path"]
+        irc_path = irc_res["optimized_atoms"]
         assert len(irc_path) > 2
         e_ts = float(ts_atoms.get_potential_energy())
         for end in (irc_path[0], irc_path[-1]):
@@ -325,7 +326,7 @@ def test_mlip_end_to_end_minima_ts_neb_irc_smoke(backend: str) -> None:
             verbose=0,
         )
         neb_res = neb_exp.run(npoints=5, fmax=0.1, steps=30)
-        assert len(neb_res["path"]) == 5
+        assert len(neb_res["optimized_atoms"]) == 5
 
         # 4. path:irc descending from TS
         irc_exp = Explorer(
@@ -338,9 +339,10 @@ def test_mlip_end_to_end_minima_ts_neb_irc_smoke(backend: str) -> None:
             verbose=0,
         )
         irc_res = irc_exp.run(direction="both", steps=20, step_size=0.1)
-        assert len(irc_res["path"]) > 2
+        irc_frames = irc_res["optimized_atoms"]
+        assert len(irc_frames) > 2
         e_ts = float(ts_atoms.get_potential_energy())
-        end_a = irc_res["path"][0].copy()
+        end_a = irc_frames[0].copy()
         end_a.calc = ts_atoms.calc
         assert float(end_a.get_potential_energy()) < e_ts
     finally:
