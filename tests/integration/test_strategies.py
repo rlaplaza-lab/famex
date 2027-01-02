@@ -88,7 +88,7 @@ class TestTBLiteMainPaths:
             [r, p], backend="tblite", target="minima", strategy="interpolate", verbose=0
         )
         mi_res = exp_mi.run(npoints=3, fmax=0.05, steps=40)
-        assert mi_res["converged"] is True
+        assert mi_res["converged"] == [True, True, True]
         assert len(mi_res["optimized_atoms"]) == 3
 
     def test_minima_global_conformer_search(self) -> None:
@@ -136,7 +136,7 @@ class TestTBLiteMainPaths:
             verbose=0,
         )
         pi_res = exp_pi.run(npoints=5)
-        frames = pi_res["path"]
+        frames = pi_res["optimized_atoms"]
         assert len(frames) == 5
         np.testing.assert_allclose(frames[0].get_positions(), r_nh3.get_positions(), atol=1e-6)
         np.testing.assert_allclose(frames[-1].get_positions(), p_nh3.get_positions(), atol=1e-6)
