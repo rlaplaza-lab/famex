@@ -17,6 +17,7 @@ from famex.core.base_strategy import BaseStrategy, StrategyMetadata
 from famex.core.charge_spin import copy_atoms_preserving_charge_spin
 from famex.core.registry import REGISTRY
 from famex.io.path_manager import PathManager
+from famex.optimizers.ase_wrappers import wrap_calculator_with_profiler
 from famex.optimizers.constants import (
     DEFAULT_FMAX,
     DEFAULT_OPT_STEPS,
@@ -259,6 +260,8 @@ def _try_batched_lbfgs_pass(
     for src, dst in zip(prepared, batched_atoms, strict=True):
         if dst.calc is None and src.calc is not None:
             dst.calc = src.calc
+        if strategy.profiler is not None:
+            wrap_calculator_with_profiler(dst, strategy.profiler)
     if strategy.profiler is not None:
         strategy.profiler.increment_call("optimizer_steps", sum(step_counts_b))
     return (list(batched_atoms), list(step_counts_b), conv_flags, []), prepared

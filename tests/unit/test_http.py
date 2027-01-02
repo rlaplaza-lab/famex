@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import datetime
 import email.utils
-import socket
 from collections.abc import Iterator
-from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,15 +13,16 @@ from requests.structures import CaseInsensitiveDict
 
 from famex.core.exceptions import DownloadError
 from famex.io.http import (
+    PUBCHEM_ALLOWED_HOSTS,
     USER_AGENT,
-    _connect_pinned_public_socket,
     _parse_retry_after_seconds,
-    _PinnedPublicHTTPSAdapter,
     create_session,
     get_with_retries,
     redact_url_for_display,
-    validate_https_public_url,
+    validate_https_url,
 )
+
+_ALLOWED = frozenset({"example.com", ".example.org"})
 
 
 class _StubResponse:
@@ -57,11 +56,10 @@ class _StubResponse:
         self.closed = True
 
 
-def test_create_session_sets_user_agent_and_pinned_adapter() -> None:
+def test_create_session_sets_user_agent() -> None:
     session = create_session()
     try:
         assert session.headers["User-Agent"] == USER_AGENT
-        assert isinstance(session.get_adapter("https://example.com"), _PinnedPublicHTTPSAdapter)
     finally:
         session.close()
 
@@ -75,7 +73,12 @@ def test_get_with_retries_transient_status_and_retry_after(monkeypatch: pytest.M
     session = MagicMock()
     session.get.side_effect = [r1, r2]
 
-    result = get_with_retries("https://example.com/x", session=session, retry_delays=(1.0,))
+    result = get_with_retries(
+        "https://example.com/x",
+        session=session,
+        allowed_hosts=_ALLOWED,
+        retry_delays=(1.0,),
+    )
     assert result.status_code == 200
     assert result._content == b"ok"
     assert sleeps == [60.0]
@@ -87,14 +90,24 @@ def test_get_with_retries_transient_status_and_retry_after(monkeypatch: pytest.M
     session2 = MagicMock()
     session2.get.side_effect = [requests.ConnectionError("transient"), r503]
     with pytest.raises(DownloadError, match="HTTP 503 after retries"):
-        get_with_retries("https://example.com/x", session=session2, retry_delays=(0.0,))
+        get_with_retries(
+            "https://example.com/x",
+            session=session2,
+            allowed_hosts=_ALLOWED,
+            retry_delays=(0.0,),
+        )
     assert r503.closed is True
 
     # Exhausted transport error raises DownloadError.
     session3 = MagicMock()
     session3.get.side_effect = requests.ConnectionError("down")
     with pytest.raises(DownloadError, match="Failed to GET"):
-        get_with_retries("https://example.com/x", session=session3, retry_delays=(0.0,))
+        get_with_retries(
+            "https://example.com/x",
+            session=session3,
+            allowed_hosts=_ALLOWED,
+            retry_delays=(0.0,),
+        )
 
 
 def test_get_with_retries_enforces_max_bytes_and_mid_stream_retries(
@@ -107,7 +120,9 @@ def test_get_with_retries_enforces_max_bytes_and_mid_stream_retries(
     oversized = _StubResponse(chunks=(b"a" * 64,) * 10)
     session.get.return_value = oversized
     with pytest.raises(DownloadError, match="exceeds maximum allowed size"):
-        get_with_retries("https://example.com/big", session=session, max_bytes=100)
+        get_with_retries(
+            "https://example.com/big", session=session, allowed_hosts=_ALLOWED, max_bytes=100
+        )
     assert oversized.closed is True
     assert oversized.consumed == 2
 
@@ -115,19 +130,25 @@ def test_get_with_retries_enforces_max_bytes_and_mid_stream_retries(
     utf8_resp = _StubResponse(chunks=("é" * 4,))
     session.get.return_value = utf8_resp
     with pytest.raises(DownloadError, match="exceeds maximum allowed size"):
-        get_with_retries("https://example.com/utf8", session=session, max_bytes=6)
+        get_with_retries(
+            "https://example.com/utf8", session=session, allowed_hosts=_ALLOWED, max_bytes=6
+        )
     assert utf8_resp.closed is True
 
     # Oversized Content-Length rejected before iterating chunks.
     header_big = _StubResponse(headers={"content-Length": "2048"}, chunks=(b"payload",))
     session.get.return_value = header_big
     with pytest.raises(DownloadError, match="exceeds maximum allowed size of 512 bytes"):
-        get_with_retries("https://example.com/huge", session=session, max_bytes=512)
+        get_with_retries(
+            "https://example.com/huge", session=session, allowed_hosts=_ALLOWED, max_bytes=512
+        )
     assert header_big.closed is True
     assert header_big.consumed == 0
 
     with pytest.raises(ValueError, match="max_bytes must be positive"):
-        get_with_retries("https://example.com/x", session=session, max_bytes=0)
+        get_with_retries(
+            "https://example.com/x", session=session, allowed_hosts=_ALLOWED, max_bytes=0
+        )
 
     # Mid-stream RequestException closes first response and retries cleanly.
     first = _StubResponse(
@@ -137,7 +158,11 @@ def test_get_with_retries_enforces_max_bytes_and_mid_stream_retries(
     second = _StubResponse(chunks=(b"complete",))
     session.get.side_effect = [first, second]
     result = get_with_retries(
-        "https://example.com/stream", session=session, retry_delays=(0.0,), max_bytes=1024
+        "https://example.com/stream",
+        session=session,
+        allowed_hosts=_ALLOWED,
+        retry_delays=(0.0,),
+        max_bytes=1024,
     )
     assert first.closed is True
     assert result._content == b"complete"
@@ -153,7 +178,9 @@ def test_get_with_retries_closes_owned_session(monkeypatch: pytest.MonkeyPatch) 
         return sess
 
     monkeypatch.setattr("famex.io.http.create_session", _fake_create_session)
-    resp = get_with_retries("https://example.com/ok", session=None)
+    resp = get_with_retries(
+        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/962/JSON", session=None
+    )
     assert resp.status_code == 200
     assert len(created) == 1
     created[0].close.assert_called_once()
@@ -173,41 +200,39 @@ def test_redact_url_for_display() -> None:
 @pytest.mark.parametrize(
     "bad_url",
     [
-        "http://example.com/plain",
+        "http://pubchem.ncbi.nlm.nih.gov/plain",
         "file:///etc/passwd",
-        "ftp://example.com/file",
+        "ftp://pubchem.ncbi.nlm.nih.gov/file",
         "https://",
         "not-a-url",
         "https://127.0.0.1/secret",
         "https://localhost/secret",
-        "https://foo.localhost/secret",
-        "https://localhost./secret",
-        "https://10.0.0.1/secret",
-        "https://172.16.0.1/secret",
-        "https://192.168.1.1/secret",
         "https://169.254.169.254/latest/meta-data/",
-        "https://2130706433/secret",
-        "https://2852039166/secret",
-        "https://0x7f000001/secret",
-        "https://0x7f.0.0.1/secret",
-        "https://0177.0.0.1/secret",
-        "https://127.1/secret",
-        "https://08.0.0.1/secret",
-        "https://[::1]/secret",
-        "https://[::]/secret",
-        "https://[::ffff:127.0.0.1]/secret",
-        "https://[::ffff:169.254.169.254]/secret",
-        "https://[fe80::1]/secret",
-        "https://[fc00::1]/secret",
-        "https://[fd00::1]/secret",
-        "https://user:supersecret@example.com/secret",
-        "https://example.com:99999/secret",
+        "https://evil.example.com/secret",
+        "https://pubchem.ncbi.nlm.nih.gov.evil.com/secret",
+        "https://user:supersecret@pubchem.ncbi.nlm.nih.gov/secret",
+        "https://pubchem.ncbi.nlm.nih.gov:99999/secret",
+        "https://pubchem.ncbi.nlm.nih.gov/bad\nline",
     ],
 )
-def test_validate_https_public_url_blocks_ssrf_and_redacts_secrets(bad_url: str) -> None:
+def test_validate_https_url_enforces_scheme_host_allowlist_and_redacts_secrets(
+    bad_url: str,
+) -> None:
     with pytest.raises(DownloadError, match="Refusing|Malformed") as exc_info:
-        validate_https_public_url(bad_url, context_label="PubChem")
+        validate_https_url(bad_url, allowed_hosts=PUBCHEM_ALLOWED_HOSTS, context_label="PubChem")
     assert "supersecret" not in str(exc_info.value)
+
+
+def test_validate_https_url_accepts_exact_and_suffix_hosts() -> None:
+    validate_https_url(
+        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/962/JSON",
+        allowed_hosts=PUBCHEM_ALLOWED_HOSTS,
+    )
+    validate_https_url("https://sub.example.org/x", allowed_hosts=_ALLOWED)
+    # Suffix rule ".example.org" does not match bare "example.org" or "evil-example.org".
+    for rejected in ("https://example.org/x", "https://evil-example.org/x"):
+        with pytest.raises(DownloadError, match="disallowed host"):
+            validate_https_url(rejected, allowed_hosts=_ALLOWED)
 
 
 def test_parse_retry_after_seconds_numeric_and_http_date() -> None:
@@ -224,34 +249,10 @@ def test_parse_retry_after_seconds_numeric_and_http_date() -> None:
     assert 15.0 < parsed <= 35.0
 
 
-def test_dns_rebinding_rejected_on_real_session_and_socket_connect(
+def test_https_redirects_enforce_allowlist_deadline_and_block_downgrade(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = 0
-
-    def _rebind_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
-        nonlocal calls
-        calls += 1
-        _ = (host, port, args, kwargs)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
-
-    monkeypatch.setattr("famex.io.http.socket.getaddrinfo", _rebind_getaddrinfo)
-    session = create_session()
-    try:
-        with pytest.raises(DownloadError, match="non-public IP"):
-            get_with_retries("https://rebind.example.com/data", session=session)
-    finally:
-        session.close()
-    assert calls >= 1
-
-    dummy_conn = MagicMock(host="rebind.example.com", _dns_host="rebind.example.com", port=443)
-    with pytest.raises(DownloadError, match="non-public IP"):
-        _connect_pinned_public_socket(dummy_conn)
-
-
-def test_https_redirects_enforce_shared_deadline_and_block_downgrade(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    # HTTP downgrade blocked
     session = MagicMock()
     session.get.return_value = _StubResponse(
         status_code=302, headers={"Location": "http://example.com/a"}
@@ -259,62 +260,53 @@ def test_https_redirects_enforce_shared_deadline_and_block_downgrade(
     with pytest.raises(DownloadError, match="non-HTTPS redirect"):
         get_with_retries(
             "https://example.com/start",
+            allowed_hosts=_ALLOWED,
             allow_redirects=True,
             max_bytes=1024,
             context_label="PubChem",
             session=session,
         )
 
-    # Cross-host redirect strips Authorization header; missing Location raises.
-    r_hop = _StubResponse(status_code=302, headers={"location": "https://other.example.org/final"})
+    # Disallowed redirect host blocked
+    session_evil = MagicMock()
+    session_evil.get.return_value = _StubResponse(
+        status_code=302, headers={"Location": "https://evil.invalid/steal"}
+    )
+    with pytest.raises(DownloadError, match="disallowed host"):
+        get_with_retries(
+            "https://example.com/start",
+            allowed_hosts=_ALLOWED,
+            allow_redirects=True,
+            session=session_evil,
+        )
+
+    # Missing Location header raises
+    session_noloc = MagicMock()
+    session_noloc.get.return_value = _StubResponse(status_code=302, headers={})
+    with pytest.raises(DownloadError, match="without Location"):
+        get_with_retries(
+            "https://example.com/start",
+            allowed_hosts=_ALLOWED,
+            allow_redirects=True,
+            session=session_noloc,
+        )
+
+    # Valid redirect to allowed host succeeds
+    r_hop = _StubResponse(status_code=302, headers={"location": "https://cdn.example.org/final"})
     r_ok = _StubResponse(status_code=200, chunks=(b"done",))
     session_redir = MagicMock()
     session_redir.get.side_effect = [r_hop, r_ok]
     resp = get_with_retries(
-        "https://example.com/start", allow_redirects=True, max_bytes=1024, session=session_redir
+        "https://example.com/start",
+        allowed_hosts=_ALLOWED,
+        allow_redirects=True,
+        max_bytes=1024,
+        session=session_redir,
     )
     assert resp._content == b"done"
-    redir_headers = session_redir.get.call_args_list[1].kwargs["headers"]
-    assert redir_headers["Authorization"] is None
-    assert redir_headers["Proxy-Authorization"] is None
-    assert redir_headers["Cookie"] is None
-    assert session_redir.get.call_args_list[1].kwargs["auth"] is not None
+    assert r_hop.closed is True
 
-    # Real requests.Session cross-origin redirect must not leak origin-A cookies to origin B.
-    real_sess = create_session()
-    real_sess.cookies.set("secret_tok", "abc", domain="a.example.com")
-    seen_cookie_headers: list[str | None] = []
-    responses = [
-        _StubResponse(status_code=302, headers={"Location": "https://b.example.org/final"}),
-        _StubResponse(status_code=200, chunks=(b"ok",)),
-    ]
-
-    def _fake_send(prep: Any, **_kw: Any) -> Any:
-        seen_cookie_headers.append(prep.headers.get("Cookie"))
-        return responses.pop(0)
-
-    monkeypatch.setattr(real_sess, "send", _fake_send)
-    try:
-        out = get_with_retries(
-            "https://a.example.com/start",
-            allow_redirects=True,
-            max_bytes=1024,
-            session=real_sess,
-        )
-        assert out._content == b"ok"
-    finally:
-        real_sess.close()
-    assert seen_cookie_headers[0] is not None and "secret_tok=abc" in seen_cookie_headers[0]
-    assert seen_cookie_headers[1] is None
-
-    # max_total_seconds enables stream=True even when allow_redirects=False and max_bytes=None.
-    session_stream = MagicMock()
-    session_stream.get.return_value = _StubResponse(status_code=200, chunks=(b"ok",))
-    get_with_retries(
-        "https://example.com/ok", session=session_stream, max_bytes=None, max_total_seconds=10.0
-    )
-    assert session_stream.get.call_args.kwargs["stream"] is True
-
+    # Shared deadline aborts redirect loop
     now = [100.0]
 
     def _advancing_monotonic() -> float:
@@ -329,6 +321,7 @@ def test_https_redirects_enforce_shared_deadline_and_block_downgrade(
     with pytest.raises(DownloadError, match="Timed out"):
         get_with_retries(
             "https://example.com/start",
+            allowed_hosts=_ALLOWED,
             allow_redirects=True,
             max_bytes=1024,
             context_label="PubChem",
@@ -338,199 +331,9 @@ def test_https_redirects_enforce_shared_deadline_and_block_downgrade(
 
     for bad_kw in ({"timeout": float("nan")}, {"max_total_seconds": float("nan")}):
         with pytest.raises(ValueError, match="finite"):
-            get_with_retries("https://example.com/ok", session=session2, **bad_kw)
-
-
-def test_ipv6_transition_ssrf_and_unpinned_session_rejected() -> None:
-    import ipaddress
-    from unittest.mock import patch
-
-    import requests
-
-    from famex.io.http import _is_non_public_ip
-
-    for raw in (
-        "64:ff9b::127.0.0.1",
-        "2002:7f00:0001::1",
-        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
-    ):
-        assert _is_non_public_ip(ipaddress.ip_address(raw)) is True
-
-    plain_session = requests.Session()
-    try:
-        with (
-            patch(
-                "famex.io.http.socket.getaddrinfo",
-                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
-            ),
-            pytest.raises(DownloadError, match="create_session"),
-        ):
-            get_with_retries("https://example.com/ok", session=plain_session)
-    finally:
-        plain_session.close()
-
-
-def test_real_session_pinned_adapter_body_materialization_and_redirect_stripping(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Exercise real requests.Session + pinned adapter guard, real Response bodies, and per-hop headers."""
-    import io
-
-    import requests
-
-    from famex.io.http import _PinnedPublicHTTPSAdapter
-
-    recorded: list[tuple[str, dict[str, str]]] = []
-
-    def _make_resp(
-        status: int, body: bytes, *, headers: dict[str, str] | None = None
-    ) -> requests.Response:
-        resp = requests.Response()
-        resp.status_code = status
-        resp.headers.update(headers or {})
-        resp.raw = io.BytesIO(body)
-        return resp
-
-    class _StubPinnedAdapter(_PinnedPublicHTTPSAdapter):
-        def __init__(self, responses: list[requests.Response]) -> None:
-            super().__init__()
-            self._responses = list(responses)
-
-        def send(self, request: requests.PreparedRequest, **kwargs: object) -> requests.Response:
-            _ = kwargs
-            recorded.append((str(request.url), dict(request.headers)))
-            resp = self._responses.pop(0)
-            resp.url = str(request.url)
-            resp.request = request
-            return resp
-
-    monkeypatch.setattr(
-        "famex.io.http.socket.getaddrinfo",
-        lambda *_a, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
-    )
-
-    session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": "famex-test-agent",
-            "Authorization": "Bearer secret-token",
-            "Cookie": "sid=secret",
-            "X-API-Key": "top-secret",
-        }
-    )
-    session.auth = ("alice", "s3cr3t")
-    session.mount(
-        "https://",
-        _StubPinnedAdapter(
-            [
-                _make_resp(302, b"", headers={"Location": "https://example.com/same-host"}),
-                _make_resp(302, b"", headers={"Location": "https://other.example.org/final"}),
-                _make_resp(200, b"payload-bytes"),
-                _make_resp(200, b"unbounded-streamed-body"),
-            ]
-        ),
-    )
-    try:
-        resp = get_with_retries(
-            "https://example.com/start",
-            allow_redirects=True,
-            max_bytes=1024,
-            session=session,
-        )
-        assert isinstance(resp, requests.Response)
-        assert resp.content == b"payload-bytes"
-        assert resp.text == "payload-bytes"
-        assert resp._content_consumed is True
-
-        # Same-host hops execute session.auth (Basic); cross-host hop drops auth/cookie/custom headers.
-        assert len(recorded) == 3
-        assert recorded[0][1]["Authorization"].startswith("Basic ")
-        assert recorded[1][1]["Authorization"].startswith("Basic ")
-        cross_headers = {k.lower(): v for k, v in recorded[2][1].items()}
-        assert "authorization" not in cross_headers
-        assert "cookie" not in cross_headers
-        assert "x-api-key" not in cross_headers
-        assert cross_headers["user-agent"] == "famex-test-agent"
-        # Caller's session.auth was not mutated.
-        assert session.auth == ("alice", "s3cr3t")
-
-        # Real-body materialization also runs when max_bytes=None with max_total_seconds set.
-        resp2 = get_with_retries(
-            "https://example.com/unbounded",
-            max_bytes=None,
-            max_total_seconds=10.0,
-            session=session,
-        )
-        assert resp2.content == b"unbounded-streamed-body"
-        assert resp2._content_consumed is True
-    finally:
-        session.close()
-
-
-def test_connect_pinned_public_socket_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cover public-IP connect success, gaierror, timeout, OSError, and empty-addrinfo paths."""
-    from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
-
-    conn = MagicMock(
-        host="example.com",
-        _dns_host="example.com",
-        port=443,
-        socket_options=[],
-        timeout=5.0,
-        source_address=("0.0.0.0", 0),
-    )
-    pub_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
-
-    # socket.gaierror -> NameResolutionError
-    monkeypatch.setattr(
-        "famex.io.http._resolve_public_addrinfos",
-        lambda *_a: (_ for _ in ()).throw(socket.gaierror(-2, "no DNS")),
-    )
-    with pytest.raises(NameResolutionError, match="example.com"):
-        _connect_pinned_public_socket(conn)
-
-    # Empty addrinfo list -> NewConnectionError
-    monkeypatch.setattr("famex.io.http._resolve_public_addrinfos", lambda *_a: [])
-    with pytest.raises(NewConnectionError, match="No valid public addresses"):
-        _connect_pinned_public_socket(conn)
-
-    # Happy path: socket options, timeout, source_address bind, and connect
-    created: list[MagicMock] = []
-
-    def _make_sock(*_args: Any) -> MagicMock:
-        s = MagicMock()
-        created.append(s)
-        return s
-
-    monkeypatch.setattr("famex.io.http._resolve_public_addrinfos", lambda *_a: pub_info)
-    monkeypatch.setattr("famex.io.http.socket.socket", _make_sock)
-    sock = _connect_pinned_public_socket(conn)
-    assert sock is created[-1]
-    sock.settimeout.assert_called_once_with(5.0)
-    sock.bind.assert_called_once_with(("0.0.0.0", 0))
-    sock.connect.assert_called_once_with(("93.184.216.34", 443))
-    sock.close.assert_not_called()
-
-    # TimeoutError closes socket and raises ConnectTimeoutError
-    def _timeout_sock(*_args: Any) -> MagicMock:
-        s = MagicMock()
-        s.connect.side_effect = TimeoutError("timed out")
-        created.append(s)
-        return s
-
-    monkeypatch.setattr("famex.io.http.socket.socket", _timeout_sock)
-    with pytest.raises(ConnectTimeoutError, match="timed out"):
-        _connect_pinned_public_socket(conn)
-    created[-1].close.assert_called_once()
-
-    # OSError closes socket and raises NewConnectionError
-    def _oserr_sock(*_args: Any) -> MagicMock:
-        s = MagicMock()
-        s.connect.side_effect = OSError("refused")
-        created.append(s)
-        return s
-
-    monkeypatch.setattr("famex.io.http.socket.socket", _oserr_sock)
-    with pytest.raises(NewConnectionError, match="refused"):
-        _connect_pinned_public_socket(conn)
-    created[-1].close.assert_called_once()
+            get_with_retries(
+                "https://example.com/ok",
+                allowed_hosts=_ALLOWED,
+                session=session2,
+                **bad_kw,
+            )

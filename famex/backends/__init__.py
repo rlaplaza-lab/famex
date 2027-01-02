@@ -15,7 +15,6 @@ from famex.backends.constants import (
     BACKEND_SO3LR,
     BACKEND_TBLITE,
     BACKEND_UMA,
-    ML_BACKENDS,
 )
 from famex.utils.validation import lazy_module_getattr
 
@@ -64,7 +63,6 @@ __all__ = sorted(  # noqa: PLE0605
         "BACKEND_SO3LR",
         "BACKEND_TBLITE",
         "BACKEND_UMA",
-        "ML_BACKENDS",
         *_LAZY_IMPORTS,
     ]
 )

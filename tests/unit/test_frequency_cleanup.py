@@ -108,14 +108,18 @@ class TestFrequencyCleanupHelpers:
             ts_kwargs={
                 "cleanup_frequency_max_attempts": 1,
                 "cleanup_frequency_steps": 2,
-                "cleanup_frequency_optimizer": "bfgs",
+                "cleanup_frequency_optimizer": "rfo",
             },
             force_finite_diff_hessian=False,
         )
+        # Strict target isolation: ts_kwargs optimizer never leaks into minima cleanup.
+        assert _resolve_cleanup_settings(exp, "minima") == ("trust-krylov", 5, 50)
+        exp.optimizer_kwargs["cleanup_frequency_optimizer"] = "bfgs"
         assert _resolve_cleanup_settings(exp, "minima") == ("bfgs", 5, 50)
+        # And minima optimizer_kwargs never leaks into ts cleanup.
         exp.ts_kwargs = {}
         exp.optimizer_kwargs = {
-            "cleanup_frequency_optimizer": "rfo",
+            "cleanup_frequency_optimizer": "bfgs",
             "cleanup_frequency_max_attempts": 5,
             "cleanup_frequency_steps": 42,
         }

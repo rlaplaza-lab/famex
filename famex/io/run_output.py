@@ -103,9 +103,8 @@ def expected_history_tags(target: str, strategy: str) -> tuple[str, ...]:
 
 def results_json_path(output_path: str | Path) -> str:
     """Return the companion ``.json`` results path for ``output_path``."""
-    raw = os.fspath(output_path)
-    reject_empty_or_dot_path(str(raw), label="output path")
-    stem_str, ext_str = os.path.splitext(str(raw))
+    cleaned = reject_empty_or_dot_path(str(os.fspath(output_path)), label="output path")
+    stem_str, ext_str = os.path.splitext(cleaned)
     return f"{stem_str}_results.json" if ext_str.lower() == ".json" else f"{stem_str}.json"
 
 
@@ -187,6 +186,7 @@ __all__ = [
     "RunOutputResult",
     "as_atoms_list",
     "default_output_name",
+    "expected_history_tags",
     "results_json_path",
     "select_default_frames",
     "validate_run_output_paths",

@@ -17,6 +17,7 @@ from famex.backends.constants import (
 )
 from famex.backends.model_names import (
     backend_model_supports_charge_spin,
+    backend_model_supports_open_shell_spin,
     format_unsupported_charge_spin_warning,
 )
 from famex.backends.registry import (
@@ -123,25 +124,38 @@ class CalculatorManager:
             allow_zero_spin=self._is_non_omol_uma(),
             return_presence=True,
         )
-        if (
-            warn_unsupported
-            and (charge != DEFAULT_CHARGE or spin != DEFAULT_MULTIPLICITY)
-            and not backend_model_supports_charge_spin(
-                self.backend, model_name=self.model_name, model_path=self.model_path
-            )
-        ):
+        if warn_unsupported:
             backend_key = normalize_backend_name(self.backend)
-            eff_model, msg = format_unsupported_charge_spin_warning(
-                self.backend,
-                model_name=self.model_name,
-                model_path=self.model_path,
-                charge=charge,
-                mult=spin,
-            )
-            warn_key = (backend_key, eff_model)
-            if warn_key not in self._warned_charge_spin_keys:
-                self._warned_charge_spin_keys.add(warn_key)
-                logger.warning("%s", msg)
+            if (
+                charge != DEFAULT_CHARGE or spin != DEFAULT_MULTIPLICITY
+            ) and not backend_model_supports_charge_spin(
+                self.backend, model_name=self.model_name, model_path=self.model_path
+            ):
+                eff_model, msg = format_unsupported_charge_spin_warning(
+                    self.backend,
+                    model_name=self.model_name,
+                    model_path=self.model_path,
+                    charge=charge,
+                    mult=spin,
+                )
+                warn_key = (backend_key, eff_model)
+                if warn_key not in self._warned_charge_spin_keys:
+                    self._warned_charge_spin_keys.add(warn_key)
+                    logger.warning("%s", msg)
+            elif spin > 1 and not backend_model_supports_open_shell_spin(
+                self.backend, model_name=self.model_name, model_path=self.model_path
+            ):
+                eff_model = self.get_effective_model_name()
+                warn_key = (backend_key, f"{eff_model}:spin")
+                if warn_key not in self._warned_charge_spin_keys:
+                    self._warned_charge_spin_keys.add(warn_key)
+                    logger.warning(
+                        "%s model '%s' is closed-shell and does not model open-shell spin "
+                        "(got mult=%d); evaluating closed-shell potential.",
+                        self.backend,
+                        eff_model,
+                        int(spin),
+                    )
         return charge, spin, c_pres, s_pres
 
     def get_effective_model_name(self) -> str:
@@ -179,7 +193,7 @@ class CalculatorManager:
             model_path=self.model_path,
             device=self.device,
             default_charge=self.default_charge,
-            default_spin=self._effective_default_spin(),
+            default_spin=self.default_spin,
             verbose=self.verbose,
             needs_hessian=needs_hessian,
             task_name=self.task_name,

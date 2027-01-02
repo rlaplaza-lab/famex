@@ -1,7 +1,7 @@
 """Pure-NumPy improved-tangent NEB forces and FIRE band stepper.
 
 Shared by :mod:`famex.interpolation.strategies` (IDPP) and
-:mod:`famex.strategies.neb_optimizer` (NEB / CI-NEB) without pulling heavy
+:mod:`famex.strategies.neb` (NEB / CI-NEB) without pulling heavy
 strategy or potential modules into coordinate interpolation.
 """
 

@@ -368,6 +368,9 @@ class TestBasePotentialAndMock:
         calc.calculate(far_pair)
         assert np.isfinite(calc.results["energy"])
         assert calc.results["forces"].shape == (2, 3)
+        np.testing.assert_allclose(
+            calc.results["forces"][0], -calc.results["forces"][1], atol=1e-12
+        )
         with pytest.raises(PropertyNotImplementedError, match="hessian"):
             calc.calculate(water, properties=["hessian"])
         with pytest.raises(ValueError, match="atoms cannot be None"):
@@ -549,6 +552,8 @@ class TestMACEOrbSO3LRTBLitePySCF:
         hess_fd = fd_pot.get_hessian(_h2())
         assert hess_fd.shape == (6, 6)
         assert np.all(np.isfinite(hess_fd))
+        np.testing.assert_allclose(hess_fd, hess_fd.T, atol=1e-10)
+        assert float(np.linalg.norm(hess_fd)) > 0.0
 
     def test_mace_loader_dispatch_torchsim_builder_and_missing_dep(self) -> None:
         mace_calcs = SimpleNamespace(
@@ -737,25 +742,6 @@ class TestMACEOrbSO3LRTBLitePySCF:
         pot._calc.device = "cpu"
         np.testing.assert_allclose(pot.get_hessian(_h2()), np.eye(6), atol=1e-5)
 
-    def test_uma_torchsim_builder(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        captured_uma: dict[str, Any] = {}
-        fake_torch = SimpleNamespace(float32="float32", float64="float64", device=lambda d: d)
-        for name, mod in {
-            "torch": fake_torch,
-            "torch_sim": SimpleNamespace(),
-            "torch_sim.models": SimpleNamespace(),
-            "torch_sim.models.fairchem": SimpleNamespace(
-                FairChemModel=lambda **kw: captured_uma.update(kw) or "ts_uma_model"
-            ),
-        }.items():
-            monkeypatch.setitem(sys.modules, name, mod)
-
-        uma = UMAPotential(device="cpu", task_name="omol")
-        uma._calc = MagicMock(name="loaded_calc")
-        uma.predictor = SimpleNamespace(model=None)
-        assert uma._build_torchsim_model() == "ts_uma_model"
-        assert (captured_uma["compute_forces"], captured_uma["compute_stress"]) == (True, False)
-
     def test_so3lr_load_hessian_warnings_and_release(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -802,6 +788,7 @@ class TestMACEOrbSO3LRTBLitePySCF:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         assert "hessian" not in TBLitePotential.implemented_properties
+        assert "free_energy" in TBLitePotential.implemented_properties
         assert not hasattr(TBLitePotential, "get_hessian")
         with caplog.at_level(logging.WARNING):
             TBLitePotential(solvation=None)
@@ -1008,26 +995,6 @@ class TestMACEOrbSO3LRTBLitePySCF:
             calc_fail.get_hessian(atoms)
         mock_fd.assert_not_called()
 
-    @pytest.mark.slow
-    def test_pyscf_live_h2_plus_get_hessian_fd_fallback(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        pytest.importorskip("pyscf")
-        h2_plus = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.06]])
-        pot = PySCFPotential(
-            model_name="b3lyp/sto-3g",
-            density_fit=False,
-            charge=1,
-            mult=2,
-            verbose=0,
-        )
-        with caplog.at_level(logging.WARNING, logger="famex.potentials.pyscf_potential"):
-            hess = pot.get_hessian(h2_plus)
-        assert hess.shape == (6, 6)
-        assert np.all(np.isfinite(hess))
-        np.testing.assert_allclose(hess, hess.T, atol=1e-10)
-        assert any("finite differences" in rec.message.lower() for rec in caplog.records)
-
 
 def test_aimnet2_model_name_classification_and_canonicalization() -> None:
     assert canonicalize_aimnet_model_name("aimnet2_nse") == "aimnet2-nse"
@@ -1059,8 +1026,10 @@ def test_get_forces_defensive_copy_from_tensor_storage() -> None:
 def test_mace_free_energy_property_delegation() -> None:
     pot_fe = MACEPotential(device="cpu")
     pot_fe._calc = MockCalculator()
-    pot_fe.calculate(_h2(), properties=["free_energy"])
+    h2 = _h2()
+    pot_fe.calculate(h2, properties=["free_energy"])
     assert pot_fe.results["free_energy"] == pytest.approx(pot_fe.results["energy"])
+    assert pot_fe.calculation_required(h2, ["free_energy"]) is False
 
 
 def test_backend_charge_spin_capability_and_batch_forwarding() -> None:

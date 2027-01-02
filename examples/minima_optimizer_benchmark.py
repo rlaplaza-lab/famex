@@ -14,8 +14,7 @@ from ase import Atoms
 from famex import Explorer
 from famex.analysis.physics_constants import DEFAULT_FD_HESSIAN_DELTA, STANDARD_TEMPERATURE_K
 from famex.backends.availability import (
-    filter_available_backends,
-    get_available_ml_backends,
+    get_available_backends,
     is_backend_available,
 )
 from famex.core.file_io import atomic_write_json, write_atoms_safely
@@ -49,7 +48,7 @@ def _split_backend_spec(spec: str, fallback_model: str | None = None) -> tuple[s
 
 
 def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[list[str], str | None]:
-    available = get_available_ml_backends()
+    available = get_available_backends(include_mock=False)
     if not available:
         return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
     if not requested:
@@ -57,7 +56,7 @@ def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[lis
     filtered = [
         s.strip()
         for s in requested
-        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+        if s.strip() and is_backend_available(s.partition(":")[0].strip())
     ]
     return (
         (filtered, None)

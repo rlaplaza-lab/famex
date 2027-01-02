@@ -188,9 +188,14 @@ class PathManager:
             molecular_symmetry_from_calculator,
             unwrap_symmetry_calculator,
         )
+        from famex.optimizers.ase_wrappers import unwrap_profiler_calculator
 
         def _calc_key(calc: Any) -> tuple[Any, Any]:
-            return (unwrap_symmetry_calculator(calc), molecular_symmetry_from_calculator(calc))
+            unwrapped = unwrap_profiler_calculator(calc)
+            return (
+                unwrap_symmetry_calculator(unwrapped),
+                molecular_symmetry_from_calculator(unwrapped),
+            )
 
         calculator = structures[0].calc
         if calculator is None:
@@ -238,25 +243,29 @@ class PathManager:
         batched = PathManager._try_batch_energies([structures[i] for i in pending])
         if batched is not None:
             for idx, energy in zip(pending, batched, strict=True):
-                energies[idx] = energy if (strict or np.isfinite(energy)) else None
+                if strict and not np.isfinite(energy):
+                    raise RuntimeError(f"Non-finite energy for {image_label} image {idx}: {energy}")
+                energies[idx] = energy if np.isfinite(energy) else None
             return energies
 
         for idx in pending:
             atoms = structures[idx]
             try:
                 energy = float(atoms.get_potential_energy())
-                energies[idx] = energy if (strict or np.isfinite(energy)) else None
-                continue
             except CALCULATION_ERRORS as exc:
                 if strict:
                     raise RuntimeError(
                         f"Failed to evaluate energy for {image_label} image {idx}"
                     ) from exc
-            val = cached_atoms_energy(atoms)
-            if val is not None:
-                energies[idx] = val
-            else:
-                logger.debug("Energy unavailable for structure %s", idx + 1)
+                val = cached_atoms_energy(atoms)
+                if val is not None:
+                    energies[idx] = val
+                else:
+                    logger.debug("Energy unavailable for structure %s", idx + 1)
+                continue
+            if strict and not np.isfinite(energy):
+                raise RuntimeError(f"Non-finite energy for {image_label} image {idx}: {energy}")
+            energies[idx] = energy if np.isfinite(energy) else None
         return energies
 
     @staticmethod

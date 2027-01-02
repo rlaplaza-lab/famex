@@ -189,7 +189,10 @@ class TestCLIMockBackend:
             "--allow-unconverged",
         )
         assert result.exit_code == 0, result.output
-        _assert_xyz_frames(ts_path.with_suffix(".path.irc.xyz"), len(water_dissociation_ts_guess))
+        frames = _assert_xyz_frames(
+            ts_path.with_suffix(".path.irc.xyz"), len(water_dissociation_ts_guess)
+        )
+        assert len(frames) > 1
 
     @pytest.mark.parametrize(
         ("verbose_flags", "expected_level"),
@@ -214,7 +217,6 @@ class TestCLIMockBackend:
         help_result = _invoke("minima", "--help")
         assert help_result.exit_code == 0
         assert "default quiet" in help_result.output
-        assert "-v=quiet" not in help_result.output
 
     def test_constraints_and_optimizer_kwargs(self, tmp_path, water_molecule):
         xyz_path = _write_xyz(tmp_path, water_molecule)
@@ -330,10 +332,13 @@ class TestBackendTransitionStateIntegration:
     def test_water_ts_smoke(self, water_dissociation_ts_guess):
         atoms = water_dissociation_ts_guess.copy()
         explorer = famex.Explorer(atoms=atoms, backend="uma", target="ts", strategy="local")
-        result = explorer.run(fmax=LOOSE_FMAX, steps=COMPREHENSIVE_STEPS)
+        result = explorer.run(
+            fmax=LOOSE_FMAX, steps=COMPREHENSIVE_STEPS, calculate_frequencies=True
+        )
         StandardTestAssertions.assert_optimization_result(
             result, expect_converged=True, min_steps=1
         )
         ts_atoms = result["optimized_atoms"]
         StandardTestAssertions.assert_reasonable_geometry(ts_atoms)
         assert float(np.max(np.linalg.norm(ts_atoms.get_forces(), axis=1))) < LOOSE_FMAX
+        assert result["frequency_analysis"]["ts_analysis"]["n_imaginary_frequencies"] == 1

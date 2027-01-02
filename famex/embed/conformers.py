@@ -15,8 +15,7 @@ from ase import Atoms
 from ase.units import kB, kcal, mol
 
 from famex.analysis.physics_constants import STANDARD_TEMPERATURE_K
-from famex.embed.dgeom import rotate_atoms, separate_clashes, split_bond_side
-from famex.embed.mlip_embed import MLIPEmbedConfig, embed_with_mlip
+from famex.embed.mlip_embed import MLIPEmbedConfig
 from famex.embed.parse import MolGraph, parse_smiles
 from famex.embed.restraints import (
     GraphRestraintModel,
@@ -24,6 +23,7 @@ from famex.embed.restraints import (
     check_topology_preserved,
     make_restrained_eval_fn,
 )
+from famex.embed.stereo import rotate_atoms, separate_clashes, split_bond_side
 from famex.io.geometry import Geometry, serialize_bonds
 from famex.io.reaction import covalent_radius_for_z, get_bonds
 from famex.io.reaction_mapping import adjacency_lists
@@ -40,7 +40,7 @@ from famex.utils.validation import bond_key, require_int_at_least, validate_fiel
 
 logger = get_famex_logger(__name__)
 
-ConformerSeedMethod = Literal["mlip", "pysmiles", "rdkit"]
+ConformerSeedMethod = Literal["mlip", "rdkit"]
 ConformerSearchMode = Literal["funnel", "basin_hopping"]
 
 _EV_TO_KCAL_MOL = float(mol / kcal)
@@ -90,16 +90,14 @@ class ConformerConfig:
 
     Notes
     -----
-    Tight-stage deduplication merges two conformers only when both
-    ``heavy_rmsd < rmsd_tol`` and ``|ΔE| <= energy_tol`` (CREST-style
-    ``rthr`` + ``ethr`` semantics). Because heavy-atom RMSD excludes
-    hydrogens, a positive ``energy_tol`` preserves distinct polar-H and
-    intramolecular hydrogen-bond conformers regardless of molecule size,
-    while the default ``0.005`` eV (~0.12 kcal/mol) absorbs residual
-    optimization noise at ``tight_fmax = 0.05`` eV/Å. Coarse and
-    basin-hopping stages always deduplicate with ``energy_tol = 0.0``
-    (pure heavy-atom RMSD). Pass ``energy_tol = 0.0`` to enforce strict
-    heavy-atom RMSD-only deduplication at the tight stage as well.
+    Tight, coarse, and basin-hopping deduplication merge two conformers only
+    when both ``heavy_rmsd < rmsd_tol`` and ``|ΔE| <= energy_tol`` (CREST-style
+    ``rthr`` + ``ethr`` semantics). Because heavy-atom RMSD excludes hydrogens,
+    a positive ``energy_tol`` preserves distinct polar-H and intramolecular
+    hydrogen-bond conformers regardless of molecule size, while the default
+    ``0.005`` eV (~0.12 kcal/mol) absorbs residual optimization noise at
+    ``tight_fmax = 0.05`` eV/Å. Pass ``energy_tol = 0.0`` to enforce strict
+    heavy-atom RMSD-only deduplication.
     """
 
     n_conf: int = 10
@@ -127,10 +125,8 @@ class ConformerConfig:
     seed: int = 0
 
     def __post_init__(self) -> None:
-        if self.seed_method not in {"mlip", "pysmiles", "rdkit"}:
-            raise ValueError(
-                f"Unknown seed_method {self.seed_method!r}. Choose from: mlip, pysmiles, rdkit"
-            )
+        if self.seed_method not in {"mlip", "rdkit"}:
+            raise ValueError(f"Unknown seed_method {self.seed_method!r}. Choose from: mlip, rdkit")
         if self.search_mode not in {"funnel", "basin_hopping"}:
             raise ValueError(
                 f"Unknown search_mode {self.search_mode!r}. Choose from: funnel, basin_hopping"
@@ -571,11 +567,15 @@ def _embed_smiles_seeds(
     spin: int | None = None,
     embed_config: MLIPEmbedConfig | None = None,
 ) -> list[Geometry]:
+    from famex.embed.api import embed_smiles
+
     n_base = min(max(4, cfg.n_conf), 8)
     if cfg.n_init is not None:
         n_base = min(n_base, cfg.n_init)
+    extra: dict[str, Any] = {}
     if cfg.seed_method == "mlip":
-        embed_cfg = (
+        extra["calculator"] = calculator
+        extra["embed_config"] = (
             embed_config
             if embed_config is not None
             else MLIPEmbedConfig(
@@ -587,12 +587,9 @@ def _embed_smiles_seeds(
                 preserve_stereo=cfg.preserve_stereo,
             )
         )
-        return embed_with_mlip(
-            smiles, calculator=calculator, n_conf=n_base, seed=cfg.seed, spin=spin, config=embed_cfg
-        )
-    from famex.embed.api import embed_smiles
-
-    return embed_smiles(smiles, n_conf=n_base, seed=cfg.seed, embedder=cfg.seed_method, spin=spin)
+    return embed_smiles(
+        smiles, n_conf=n_base, seed=cfg.seed, embedder=cfg.seed_method, spin=spin, **extra
+    )
 
 
 def _prepare_base_inputs(

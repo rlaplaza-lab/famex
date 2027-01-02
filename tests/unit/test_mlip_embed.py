@@ -12,8 +12,6 @@ from click.testing import CliRunner
 import famex
 from famex.cli import main
 from famex.embed.api import embed_smiles, smiles_to_atoms
-from famex.embed.bounds import expand_ez_lookup
-from famex.embed.cleanup import signed_tetrahedral_volume
 from famex.embed.mlip_embed import (
     MLIPEmbedConfig,
     embed_with_mlip,
@@ -25,6 +23,7 @@ from famex.embed.restraints import (
     check_stereo_preserved,
     check_topology_preserved,
 )
+from famex.embed.stereo import expand_ez_lookup, signed_tetrahedral_volume
 from famex.optimizers.batched_opt import (
     BatchedMLIPEvaluator,
     relax_batch_unrestrained,
@@ -238,11 +237,16 @@ class TestMLIPDGFreeEmbedding:
             polish_steps=10,
         )
         geoms = embed_with_mlip("CC", calculator=calc, n_conf=1, config=cfg)
+        assert len(geoms) == 1
+        assert geoms[0].info["embedder"] == "mlip"
         assert np.all(np.isfinite(geoms[0].get_positions()))
+        assert np.linalg.norm(geoms[0].positions[0] - geoms[0].positions[1]) > 0.5
 
         dry = embed_with_mlip_dry_run("C[C@H](O)CC", n_conf=1)
         assert len(dry) == 1
         assert dry[0].info["embedder"] == "mlip"
+        assert np.all(np.isfinite(dry[0].get_positions()))
+        assert check_stereo_preserved(dry[0].get_positions(), parse_smiles("C[C@H](O)CC"))
 
         runner = CliRunner()
         res = runner.invoke(
@@ -320,26 +324,25 @@ class TestMLIPDGFreeEmbedding:
         )
         assert np.linalg.norm(res.coords[0]) == pytest.approx(0.1, abs=1e-12)
 
-    def test_restraint_helpers_and_reject_removed_dg_init_mode(self) -> None:
-        """Cover removed init_mode='dg' rejection, resolve_ideal_bonds, make_restrained_eval_fn."""
+    def test_make_restrained_eval_fn_combines_mlip_and_restraints(self) -> None:
         from famex.embed.restraints import make_restrained_eval_fn
-        from famex.embed.typing import assign_parameters, resolve_ideal_bonds
-
-        with pytest.raises(ValueError, match="init_mode"):
-            MLIPEmbedConfig(init_mode="dg")  # type: ignore[arg-type]
 
         calc = BatchedMockCalculator()
-        g_co = parse_smiles("CO")
-        ideal = resolve_ideal_bonds(g_co, assign_parameters(g_co))
-        assert (0, 1) in ideal
-        assert 1.1 < ideal[(0, 1)] < 1.8
-
-        h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
+        # Stretched H2 triggers the harmonic/flat-bottom bond restraint.
+        h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
         model = GraphRestraintModel([1, 1], [(0, 1)])
-        eval_fn = make_restrained_eval_fn(
+        eval_unrestrained = make_restrained_eval_fn(
+            h2, BatchedMLIPEvaluator(calc), model, w_topo=0.0, w_stereo=0.0
+        )
+        eval_restrained = make_restrained_eval_fn(
             h2, BatchedMLIPEvaluator(calc), model, w_topo=1.0, w_stereo=0.0
         )
-        e, f, ok = eval_fn(np.array([0]), h2.get_positions().reshape(1, -1))
-        assert e.shape == (1,)
-        assert f.shape == (1, 6)
-        assert bool(ok[0]) is True
+        x = h2.get_positions().reshape(1, -1)
+        e0, f0, ok0 = eval_unrestrained(np.array([0]), x)
+        e1, f1, ok1 = eval_restrained(np.array([0]), x)
+        e_r, g_r = model.energy_grad(h2.get_positions(), w_topo=1.0, w_stereo=0.0)
+        assert e_r > 0.0
+        assert bool(ok0[0]) is True
+        assert bool(ok1[0]) is True
+        assert e1[0] == pytest.approx(e0[0] + e_r, rel=1e-6)
+        np.testing.assert_allclose(f1[0], f0[0] - g_r.reshape(-1), atol=1e-6)

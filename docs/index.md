@@ -9,7 +9,7 @@
 
 FAMEX is a command-line and Python API for non-periodic molecular geometry
 optimization with machine learning potentials — covering minima, conformers,
-rigid docking, transition states, reaction paths, and thermochemistry.
+transition states, reaction paths, and thermochemistry.
 
 ```{toctree}
 :maxdepth: 2

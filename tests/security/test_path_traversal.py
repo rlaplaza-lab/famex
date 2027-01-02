@@ -15,12 +15,7 @@ from famex.io.modes import write_vibrational_modes
 from famex.potentials.aimnet2_potential import AIMNet2Potential
 from famex.potentials.pet_potential import PETPotential
 from famex.utils.path_security import PathSecurityError
-from tests.constants import (
-    ALL_UNSAFE_PATH_PAYLOADS,
-    ENCODED_AND_SHELL_PAYLOADS,
-    NULL_BYTE_PAYLOADS,
-    TRAVERSAL_PAYLOADS,
-)
+from tests.constants import ALL_UNSAFE_PATH_PAYLOADS
 
 SAFE_OUTPUT_PATHS = [
     "output.xyz",
@@ -122,10 +117,7 @@ class TestOutputBoundaryTraversal:
 
 
 class TestModelBoundaryTraversal:
-    @pytest.mark.parametrize(
-        "evil_name",
-        [*TRAVERSAL_PAYLOADS, *NULL_BYTE_PAYLOADS, *ENCODED_AND_SHELL_PAYLOADS],
-    )
+    @pytest.mark.parametrize("evil_name", ALL_UNSAFE_PATH_PAYLOADS)
     def test_potential_model_paths_reject_traversal(self, evil_name: str) -> None:
         with pytest.raises(PathSecurityError, match="Unsafe model path"):
             AIMNet2Potential(model_path=evil_name, device="cpu")

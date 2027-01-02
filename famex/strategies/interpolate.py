@@ -186,7 +186,7 @@ class MultiStructureTSGuessStrategy(BaseStrategy):
                 "interpolation_converged": interp_converged,
             },
             search_path=path,
-            initial_steps_taken=len(path),
+            initial_steps_taken=0,
         )
 
 

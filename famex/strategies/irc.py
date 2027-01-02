@@ -106,7 +106,11 @@ class LocalIRCStrategy(BaseStrategy):
             self.profiler.snapshot_memory()
 
         ts_atoms = atoms_seq[0].copy()
-        want_hessian_calc = not getattr(self.explorer, "force_finite_diff_hessian", False)
+        from famex.optimizers.constants import is_sella_analytical_optimizer
+
+        want_hessian_calc = not getattr(
+            self.explorer, "force_finite_diff_hessian", False
+        ) or is_sella_analytical_optimizer(local_optimizer_name)
         with profiler_section(self.profiler, "calculator_setup"):
             self.explorer._create_and_attach_calculator(ts_atoms, needs_hessian=want_hessian_calc)
             self.explorer.apply_constraints(ts_atoms)
@@ -324,7 +328,34 @@ class LocalIRCStrategy(BaseStrategy):
             polish_steps += sum_step_counts(step_counts)
             polished.extend(g_pol)
 
-        pol_e, pol_f, pol_ok = evaluator.evaluate(polished)
+        pol_e = np.full(len(polished), np.nan, dtype=float)
+        pol_f: list[np.ndarray] = [np.zeros((len(a), 3), dtype=float) for a in polished]
+        pol_ok = np.zeros(len(polished), dtype=bool)
+        uncached_idx: list[int] = []
+        for idx, p_atoms in enumerate(polished):
+            calc = p_atoms.calc
+            if (
+                calc is not None
+                and callable(req_fn := getattr(calc, "calculation_required", None))
+                and not req_fn(p_atoms, ["energy", "forces"])
+            ):
+                try:
+                    e_cached = float(p_atoms.get_potential_energy())
+                    f_cached = np.asarray(p_atoms.get_forces(), dtype=float)
+                    if np.isfinite(e_cached) and np.all(np.isfinite(f_cached)):
+                        pol_e[idx], pol_f[idx], pol_ok[idx] = e_cached, f_cached, True
+                        continue
+                except (RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+                    pass
+            uncached_idx.append(idx)
+        if uncached_idx:
+            u_e, u_f, u_ok = evaluator.evaluate([polished[i] for i in uncached_idx])
+            for pos, orig_idx in enumerate(uncached_idx):
+                pol_e[orig_idx], pol_f[orig_idx], pol_ok[orig_idx] = (
+                    float(u_e[pos]),
+                    u_f[pos],
+                    bool(u_ok[pos]),
+                )
         for label, p_atoms, e_val, f_val, ok_val in zip(
             p_labels, polished, pol_e, pol_f, pol_ok, strict=True
         ):
@@ -480,13 +511,13 @@ class LocalIRCStrategy(BaseStrategy):
         """Return the imaginary-mode eigenvector, Hessian, and Hessian atom indices."""
         if freq_analysis is not None:
             freq = freq_analysis
-            if freq._hessian is None:
+            if freq.hessian is None:
                 raise RuntimeError("Validated FrequencyAnalysis is missing a Hessian matrix")
         else:
             freq = compute_diagonalized_frequencies(
                 ts_atoms, self.explorer, require_hessian_matrix=True
             )
-        hessian_used = np.asarray(freq._hessian, dtype=np.float64)
+        hessian_used = np.asarray(freq.hessian, dtype=np.float64)
 
         frequencies = freq.get_frequencies(unit="cm-1", imag_threshold=imag_threshold)
         modes = freq.get_normal_modes(imag_threshold=imag_threshold)

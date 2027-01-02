@@ -69,7 +69,7 @@ def _suppress_tblite_output() -> Iterator[None]:
 class TBLitePotential(BasePotential):
     """TBLite semi-empirical quantum chemistry calculator."""
 
-    implemented_properties = ["energy", "forces", "charges", "dipole"]
+    implemented_properties = ["energy", "free_energy", "forces", "charges", "dipole"]
     _default_backend = BACKEND_TBLITE
     _default_model_name = DEFAULT_TBLITE_MODEL
 

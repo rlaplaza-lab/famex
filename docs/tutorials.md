@@ -26,7 +26,6 @@ explorer.save_structure(result["optimized_atoms"], "optimized.xyz")
 ```bash
 famex minima --strategy local "CCO" --backend aimnet2
 famex minima --strategy local "CCO" --embedder rdkit --backend aimnet2
-famex minima --strategy local "CCO" --embedder mlip --backend aimnet2
 famex minima --strategy local pubchem:aspirin --backend aimnet2
 famex minima --strategy local cid:2244 --backend aimnet2
 ```
@@ -63,27 +62,6 @@ ensemble = result["conformers"]
 weights = result["boltzmann_weights"]
 ```
 
-### Rigid Fragment Docking (`minima:dock`)
-
-Optimize relative SE(3) poses of two or more rigid covalent fragments for non-covalent complexes or reaction endpoints:
-
-```bash
-# Non-covalent complex (water dimer)
-famex minima --strategy dock "O.O" --backend aimnet2 --n-refine 8
-
-# Reaction-guided pre-reactive complex + post-dock unconstrained relaxation
-famex minima --strategy dock "C=CC=C.C=C>>C1CCC=CC1" --backend aimnet2 --relax-docked
-```
-
-```python
-import famex
-
-explorer = famex.Explorer.from_reaction(
-    "C=CC=C.C=C>>C1CCC=CC1", backend="aimnet2", target="minima", strategy="dock", embedder="mlip"
-)
-result = explorer.run(n_refine=8, relax_docked=True)
-```
-
 ## Transition States
 
 ### Local TS Optimization
@@ -112,10 +90,6 @@ famex ts --strategy dhs reactant.xyz --product product.xyz
 
 # Growing string (defaults: 15 images, 200 steps, 0.05 Å threshold, 0.1 Å step)
 famex ts --strategy growing_string reactant.xyz --product product.xyz --npoints 20 --require-ts --freq
-
-# End-to-end bimolecular TS directly from reaction SMILES
-famex ts --strategy growing_string "C=CC=C.C=C>>C1CCC=CC1" \
-  --embedder mlip --dock-mode mlip --backend aimnet2 --require-ts --freq
 ```
 
 ```python

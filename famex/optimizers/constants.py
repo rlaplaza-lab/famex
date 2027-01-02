@@ -38,7 +38,6 @@ DEFAULT_TS_INTERPOLATION: str = "idpp"
 DEFAULT_MODE_FRAMES: int = 20
 MIN_MODE_FRAMES: int = 3
 DEFAULT_MODE_AMPLITUDE: float = 0.3
-DOCK_MODES: tuple[str, ...] = ("geometric", "mlip")
 DEFAULT_MIN_TRUST_RADIUS: float = 0.001
 _TRUST_RADIUS_MAX_MULTIPLIER: float = 3.0
 DEFAULT_FORCE_THRESHOLD_RATIO: float = 2.0
@@ -95,12 +94,12 @@ SADDLE_DENSE_HESSIAN_OPTIMIZERS: frozenset[str] = frozenset(
 FORBIDDEN_OPTIMIZERS_FOR_TS: frozenset[str] = frozenset({"lbfgs", "bfgs", "fire", "newton-cg"})
 FORBIDDEN_OPTIMIZERS_FOR_MINIMA: frozenset[str] = frozenset({"rfo"})
 
-_TRUST_RADIUS_BY_MODE: dict[str, tuple[float, float]] = {
-    "rfo": (0.02, 0.06),
-    "trust-krylov-ts": (0.05, 0.15),
-    "trust-krylov-minima": (0.1, 0.3),
-    "trust-ncg-exact": (0.1, 0.3),
-    "default": (0.1, 0.3),
+_TRUST_RADIUS_BY_MODE: dict[str, float] = {
+    "rfo": 0.02,
+    "trust-krylov-ts": 0.05,
+    "trust-krylov-minima": 0.1,
+    "trust-ncg-exact": 0.1,
+    "default": 0.1,
 }
 
 
@@ -151,7 +150,8 @@ def resolve_trust_radii(
 ) -> tuple[float, float]:
     from famex.utils.validation import require_positive_float
 
-    default_trust, default_max = _TRUST_RADIUS_BY_MODE[mode]
+    default_trust = _TRUST_RADIUS_BY_MODE[mode]
+    default_max = round(_TRUST_RADIUS_MAX_MULTIPLIER * default_trust, 10)
     resolved_trust = (
         default_trust
         if trust_radius is None
@@ -159,7 +159,7 @@ def resolve_trust_radii(
     )
     if max_trust_radius is None:
         resolved_max = (
-            max(default_max, _TRUST_RADIUS_MAX_MULTIPLIER * resolved_trust)
+            max(default_max, round(_TRUST_RADIUS_MAX_MULTIPLIER * resolved_trust, 10))
             if trust_radius is not None
             else default_max
         )

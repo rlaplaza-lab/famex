@@ -181,6 +181,17 @@ class Geometry(Atoms):
             super().__init__(**kwargs)
         require_non_periodic(self, context="Geometry")
         self.set_cell(np.zeros((3, 3)), scale_atoms=False)
+        if ase_atoms is None and isinstance(self.info, dict) and self.info:
+            info_charge, info_mult, info_c_pres, info_s_pres = extract_charge_spin_from_atoms(
+                self, include_comment=False, return_presence=True
+            )
+            if not charge_explicit and info_c_pres:
+                resolved_charge, charge_explicit = info_charge, True
+            if not mult_explicit and info_s_pres:
+                if info_mult >= 1:
+                    resolved_mult, mult_explicit = info_mult, True
+                elif info_mult < 0:
+                    self._validate_mult(info_mult)
 
         self._charge = resolved_charge
         self._mult = resolved_mult
@@ -267,8 +278,15 @@ class Geometry(Atoms):
     def get_forces(self, apply_constraint: bool = True, md: bool = False) -> np.ndarray | None:
         """Return the forces in eV/Å."""
         if self.calc is not None:
-            return np.array(super().get_forces(apply_constraint, md))
-        return self._forces
+            return cast(np.ndarray, super().get_forces(apply_constraint, md))
+        if self._forces is None:
+            return None
+        forces = np.array(self._forces, dtype=float, copy=True)
+        if apply_constraint and self.constraints:
+            for constraint in self.constraints:
+                if callable(adj := getattr(constraint, "adjust_forces", None)):
+                    adj(self, forces)
+        return forces
 
     def copy(self) -> Geometry:
         require_non_periodic(self, context="Geometry")
@@ -414,11 +432,15 @@ class Geometry(Atoms):
         seed: int = 0,
         add_h: bool = True,
         embedder: str = DEFAULT_EMBEDDER,
+        **kwargs: Any,
     ) -> Geometry:
         """Build one 3D geometry from a SMILES string."""
         from famex.embed.api import smiles_to_atoms
 
-        return smiles_to_atoms(smiles, n_conf=1, seed=seed, add_h=add_h, embedder=embedder)
+        return cast(
+            Geometry,
+            smiles_to_atoms(smiles, n_conf=1, seed=seed, add_h=add_h, embedder=embedder, **kwargs),
+        )
 
     @staticmethod
     def from_pubchem(
@@ -576,6 +598,8 @@ def _classify_gaussian_route(route_line: str, *, require_opt_route: bool) -> str
     saddle_match = re.search(r"\bsaddle\s*=\s*(\d+)\b", opt_spec)
     if saddle_match is not None:
         order = int(saddle_match.group(1))
+        if order == 0:
+            return "minimize"
         if order != 1:
             if require_opt_route:
                 raise ValueError(

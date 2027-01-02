@@ -41,7 +41,6 @@ def strategy_registry() -> StrategyRegistry:
 
 class TestStrategyRegistry:
     def test_registry_init_bool_contains_and_register(self, strategy_registry: StrategyRegistry):
-        assert "__bool__" not in StrategyRegistry.__dict__
         assert bool(strategy_registry) is False
         assert len(strategy_registry) == 0
         assert "test:strategy" not in strategy_registry
@@ -119,7 +118,6 @@ class TestGlobalRegistry:
         assert isinstance(REGISTRY, StrategyRegistry)
         strategies = REGISTRY.list_strategies()
         assert set(strategies) == {
-            "minima:dock",
             "minima:global",
             "minima:interpolate",
             "minima:local",
@@ -133,13 +131,3 @@ class TestGlobalRegistry:
             "ts:interpolate",
             "ts:local",
         }
-        for removed in (
-            "local:minima",
-            "local-minima",
-            "local:ts",
-            "local-ts",
-            "minima:conformers",
-            "local:irc",
-            "local-irc",
-        ):
-            assert removed not in REGISTRY

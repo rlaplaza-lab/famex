@@ -643,8 +643,8 @@ def make_atoms_hessp(
         if v_norm < ZERO_NORM_TOL:
             return np.zeros_like(projected)
         step = delta * (projected / v_norm)
-        plus_atoms.set_positions((x + step).reshape(-1, 3))
-        minus_atoms.set_positions((x - step).reshape(-1, 3))
+        plus_atoms.set_positions((x + step).reshape(-1, 3), apply_constraint=False)
+        minus_atoms.set_positions((x - step).reshape(-1, 3), apply_constraint=False)
         forces_plus, forces_minus = evaluator.evaluate_forces([plus_atoms, minus_atoms])
         return _project(-(forces_plus.ravel() - forces_minus.ravel()) * (v_norm / (2.0 * delta)))
 

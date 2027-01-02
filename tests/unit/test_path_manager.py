@@ -54,9 +54,15 @@ class TestPathManager:
         np.testing.assert_allclose(path[3].positions, s2.positions)
         np.testing.assert_allclose(path[-1].positions, s3.positions)
 
-    def test_calculate_rmsd_removed(self):
-        """PathManager.calculate_rmsd is removed in favor of famex.utils.kabsch.kabsch_rmsd."""
-        assert not hasattr(famex.PathManager, "calculate_rmsd")
+    def test_path_energies_strict_rejects_non_finite_energy(self):
+        from unittest.mock import MagicMock
+
+        h2 = h2_atoms(0.74)
+        bad_calc = MagicMock(supports_batch_evaluation=False)
+        bad_calc.get_potential_energy.return_value = float("nan")
+        h2.calc = bad_calc
+        with pytest.raises(RuntimeError, match="Non-finite energy"):
+            famex.PathManager.path_energies([h2])
 
     def test_interpolate_segment_preserves_end_bonds_on_final_frame(self, mock_backend):
         r = h2_atoms(0.7)

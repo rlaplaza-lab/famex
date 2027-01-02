@@ -155,7 +155,7 @@ class BatchedMLIPEvaluator:
             unwrap_symmetry_calculator,
         )
         from famex.optimizers.ase_wrappers import (
-            ProfilerCalculatorWrapper,
+            profiler_from_calculator,
             unwrap_profiler_calculator,
             wrap_calculator_with_profiler,
         )
@@ -183,12 +183,12 @@ class BatchedMLIPEvaluator:
         if shared and profiler is None:
             if all(img.calc is images[0].calc for img in images):
                 calc = images[0].calc
-            elif isinstance(images[0].calc, ProfilerCalculatorWrapper) and all(
-                isinstance(img.calc, ProfilerCalculatorWrapper)
-                and img.calc.profiler is images[0].calc.profiler
-                for img in images
-            ):
-                effective_profiler = images[0].calc.profiler
+            else:
+                first_prof = profiler_from_calculator(images[0].calc)
+                if first_prof is not None and all(
+                    profiler_from_calculator(img.calc) is first_prof for img in images
+                ):
+                    effective_profiler = first_prof
         return cls(
             calc,
             allow_batch=(False if not shared else enabled),
@@ -723,8 +723,14 @@ def relax_batch_unrestrained(
                 steps_out.extend(int(s) for s in lbfgs_steps)
             return list(opt_atoms), energies, conv_arr, valid
 
-    init_coords = [np.asarray(a.get_positions(), dtype=np.float64) for a in items]
+    from famex.constraints import apply_holonomic_force_constraints
+
     has_constraints = any(bool(a.constraints) for a in items)
+    if has_constraints:
+        for atoms_i in items:
+            if atoms_i.constraints:
+                atoms_i.set_positions(atoms_i.get_positions(), apply_constraint=True)
+    init_coords = [np.asarray(a.get_positions(), dtype=np.float64) for a in items]
 
     def _eval(
         active_idx: np.ndarray, x_active: np.ndarray
@@ -732,9 +738,13 @@ def relax_batch_unrestrained(
         batch_atoms: list[Atoms] = []
         for row_i, traj_i in enumerate(active_idx):
             work = items[int(traj_i)]
-            work.set_positions(x_active[row_i].reshape(-1, 3))
+            work.set_positions(x_active[row_i].reshape(-1, 3), apply_constraint=False)
             batch_atoms.append(work)
         e_arr, f_list, ok_arr = ev.evaluate(batch_atoms, properties=("energy", "forces"))
+        if has_constraints:
+            for row_i, work in enumerate(batch_atoms):
+                if ok_arr[row_i] and len(work.constraints) > 1:
+                    apply_holonomic_force_constraints(work, f_list[row_i])
         return e_arr, np.stack([f.reshape(-1) for f in f_list], axis=0), ok_arr
 
     def _retract(traj_i: int, x_row: np.ndarray, _v_row: np.ndarray) -> None:

@@ -165,19 +165,29 @@ class BasePotential(Calculator):
     def _load_context(
         self, *, label: str | None = None, quiet: bool = True
     ) -> AbstractContextManager[None]:
+        import logging
+
+        from famex.utils.logging import get_famex_logger
+
+        famex_debug = get_famex_logger("famex").getEffectiveLevel() <= logging.DEBUG
         return load_backend_calculator(
-            self.backend, self.model_name if label is None else label, quiet=quiet
+            self.backend,
+            self.model_name if label is None else label,
+            quiet=quiet and not famex_debug,
         )
 
     def _release_for_reload(self) -> None:
         """Evict from calculator cache, clear loaded handles, and release CUDA memory."""
         from famex.backends.cache import evict_cached_calculator
+        from famex.utils.device import is_cuda_device
 
         evict_cached_calculator(self)
         self._calc = None
+        self._backend_charge_mult = None
         for attr in (*self._extra_calc_attrs, *self._reload_clear_attrs):
             setattr(self, attr, None)
-        release_cuda_cache(run_gc=True)
+        if is_cuda_device(self.device):
+            release_cuda_cache(run_gc=True)
 
     def _upgrade_for_hessian(self, *, attr_updates: dict[str, Any], needs_reload: bool) -> Any:
         """Update attributes and load/reload the backend calculator for Hessian evaluation."""
@@ -368,6 +378,14 @@ class BasePotential(Calculator):
             )
         return props
 
+    def _aliases_free_energy_to_energy(self, backend: Any = None) -> bool:
+        """Return True when ``free_energy`` is aliased to ``energy`` for this potential/backend."""
+        if backend is not None:
+            backend_impl = getattr(backend, "implemented_properties", None)
+            if isinstance(backend_impl, (list, tuple, set, frozenset)):
+                return "free_energy" not in backend_impl
+        return "free_energy" not in self.implemented_properties
+
     def calculate(
         self,
         atoms: Atoms | None = None,
@@ -384,7 +402,7 @@ class BasePotential(Calculator):
 
         target = self._require_atoms()
         ef_props = [p for p in props if p != "hessian"]
-        want_fe = "free_energy" in ef_props and "free_energy" not in self.implemented_properties
+        want_fe_alias = "free_energy" in ef_props and self._aliases_free_energy_to_energy()
 
         if self._calculate_hessian_first and hessian_fn is not None:
             hessian_fn(target)
@@ -392,21 +410,24 @@ class BasePotential(Calculator):
                 p
                 for p in ef_props
                 if p not in self.results
-                and not (p == "free_energy" and want_fe and "energy" in self.results)
+                and not (p == "free_energy" and want_fe_alias and "energy" in self.results)
             ]
 
         if ef_props:
             eval_atoms = self._prepare_evaluation_atoms(target, charge_mult=cm)
             calc = self._backend_for_property(target) or self._require_calc()
+            want_fe_alias = "free_energy" in ef_props and self._aliases_free_energy_to_energy(calc)
             backend_props = list(
-                dict.fromkeys("energy" if (p == "free_energy" and want_fe) else p for p in ef_props)
+                dict.fromkeys(
+                    "energy" if (p == "free_energy" and want_fe_alias) else p for p in ef_props
+                )
             )
             self._invoke_backend_call(lambda: calc.calculate(eval_atoms, backend_props, changes))
             self._record_requested_results(
                 target, getattr(calc, "results", None), backend_props, charge_mult=cm
             )
 
-        if want_fe and "free_energy" not in self.results and "energy" in self.results:
+        if want_fe_alias and "free_energy" not in self.results and "energy" in self.results:
             self._record_results(target, charge_mult=cm, free_energy=float(self.results["energy"]))
 
         if not self._calculate_hessian_first and hessian_fn is not None:
@@ -448,11 +469,7 @@ class BasePotential(Calculator):
         target = atoms if atoms is not None else self._require_atoms()
         if not self._results_are_stale(target):
             cached = self.results.get(prop)
-            if (
-                cached is None
-                and prop == "free_energy"
-                and "free_energy" not in self.implemented_properties
-            ):
+            if cached is None and prop == "free_energy" and self._aliases_free_energy_to_energy():
                 cached = self.results.get("energy")
             if cached is not None:
                 self.atoms = target
@@ -466,16 +483,9 @@ class BasePotential(Calculator):
         if backend is not None and callable(getter := getattr(backend, backend_method, None)):
             eval_atoms = self._prepare_evaluation_atoms(target, charge_mult=cm)
             call_args = extra_args
-            if prop == "free_energy":
-                backend_impl = getattr(backend, "implemented_properties", None)
-                backend_has_fe = (
-                    "free_energy" in backend_impl
-                    if isinstance(backend_impl, (list, tuple, set, frozenset))
-                    else ("free_energy" in self.implemented_properties)
-                )
-                if not backend_has_fe:
-                    alias_fe_to_energy = True
-                    call_args = ()
+            if prop == "free_energy" and self._aliases_free_energy_to_energy(backend):
+                alias_fe_to_energy = True
+                call_args = ()
             raw = self._invoke_backend_call(lambda: getter(eval_atoms, *call_args))
             if (
                 prop in {"energy", "free_energy", "forces"}
@@ -569,10 +579,13 @@ class BasePotential(Calculator):
 
     def calculation_required(self, atoms: Atoms | None, quantities: Sequence[str]) -> bool:
         target = atoms if atoms is not None else self.atoms
-        return (
-            target is None
-            or self._results_are_stale(target)
-            or any(self.results.get(prop) is None for prop in quantities)
+        if target is None or self._results_are_stale(target):
+            return True
+        alias_fe = self._aliases_free_energy_to_energy()
+        return any(
+            self.results.get(prop) is None
+            and not (prop == "free_energy" and alias_fe and self.results.get("energy") is not None)
+            for prop in quantities
         )
 
     def get_property(

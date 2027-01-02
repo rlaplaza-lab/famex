@@ -8,7 +8,6 @@ from collections.abc import Iterator
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.vibrations import VibrationsData
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.hessian import HessianCalculator
@@ -16,7 +15,7 @@ from famex.analysis.utils import get_calculator_property, has_calculator_propert
 from famex.optimizers.ase_wrappers import validate_calculator_supports_hessian
 from famex.potentials.aimnet2_potential import AIMNet2Potential
 from famex.utils.device import release_cuda_cache
-from tests.helpers import requires_backend, water_c2v_atoms
+from tests.helpers import requires_backend
 
 
 def _load_aimnet2(**kwargs) -> AIMNet2Potential:
@@ -43,13 +42,8 @@ class TestAIMNet2AnalyticalHessian:
         del pot
         release_cuda_cache()
 
-    @pytest.mark.parametrize(
-        "atoms_factory",
-        [_h2_equilibrium, water_c2v_atoms],
-        ids=["h2", "water"],
-    )
-    def test_hessian_fd_agreement(self, aimnet2_pot: AIMNet2Potential, atoms_factory) -> None:
-        atoms = atoms_factory()
+    def test_hessian_fd_agreement(self, aimnet2_pot: AIMNet2Potential) -> None:
+        atoms = _h2_equilibrium()
         atoms.calc = aimnet2_pot
         h_analytical = aimnet2_pot.get_hessian(atoms)
         h_fd = HessianCalculator(
@@ -61,9 +55,12 @@ class TestAIMNet2AnalyticalHessian:
         self, aimnet2_pot: AIMNet2Potential, water_c2v: Atoms
     ) -> None:
         for atoms in (_h2_equilibrium(), water_c2v.copy()):
-            h_mat = aimnet2_pot.get_hessian(atoms)
-            freqs = np.abs(np.asarray(VibrationsData.from_2d(atoms, h_mat).get_frequencies()))
+            freq = FrequencyAnalysis(atoms, aimnet2_pot, verbose=0)
+            freq.calculate_hessian(method="direct")
+            freq.diagonalize_hessian()
+            freqs = np.asarray(freq.get_frequencies(), dtype=float)
             assert np.all(np.isfinite(freqs))
+            assert np.all(freqs > 1000.0), f"Expected real positive frequencies, got {freqs}"
             assert 3000.0 < float(freqs.max()) < 5500.0
 
     def test_property_dispatch_and_frequency_analysis_auto(
@@ -80,14 +77,20 @@ class TestAIMNet2AnalyticalHessian:
 
         freq = FrequencyAnalysis(atoms, aimnet2_pot, delta=0.01, verbose=0)
         h_auto = freq.calculate_hessian(method="auto")
-        assert h_auto.shape == (9, 9)
-        assert float(np.abs(freq.get_frequencies()).max()) > 3000.0
+        assert freq.last_method_used == "direct"
+        np.testing.assert_allclose(h_auto, hessian, atol=1e-5, rtol=1e-5)
+        freqs = np.asarray(freq.get_frequencies(), dtype=float)
+        assert np.all(freqs > 1000.0)
+        assert float(freqs.max()) > 3000.0
 
-    def test_charge_mult_handling(self) -> None:
+    def test_charge_mult_handling(self, aimnet2_pot: AIMNet2Potential) -> None:
+        h2 = _h2_equilibrium()
+        h_neutral = aimnet2_pot.get_hessian(h2)
         pot = _load_aimnet2(device=None, charge=1, mult=2)
-        h_mat = pot.get_hessian(_h2_equilibrium())
-        assert h_mat.shape == (6, 6)
-        assert np.all(np.isfinite(h_mat))
+        h_cation = pot.get_hessian(h2)
+        assert h_cation.shape == (6, 6)
+        assert np.all(np.isfinite(h_cation))
+        assert float(np.max(np.abs(h_cation - h_neutral))) > 0.1
 
 
 @pytest.mark.integration

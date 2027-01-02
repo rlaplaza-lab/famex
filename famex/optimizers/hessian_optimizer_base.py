@@ -435,6 +435,8 @@ class HessianOptimizerBase(Optimizer):
             basis = self._get_ts_basis(forces_flat=forces_flat)
             if self._raw_hessian is not None:
                 self.hessian = project_hessian(self._raw_hessian, basis)
+            elif self.hessian is not None and basis.size > 0:
+                self.hessian = project_hessian(self.hessian, basis)
             if log_reuse:
                 logger.info("Reusing Hessian (computed %s steps ago)", steps_since_full)
 
@@ -444,7 +446,9 @@ class HessianOptimizerBase(Optimizer):
         eigvals, eigvecs = np.linalg.eigh(sym_h)
         return grad, sym_h, basis, (eigvals, eigvecs)
 
-    def _compute_ts_step(self, x: np.ndarray) -> TSStepResult:
+    def _compute_ts_step(
+        self, x: np.ndarray, *, forces_flat: np.ndarray | None = None
+    ) -> TSStepResult:
         is_dense = self._ts_step_mode == "dense"
         cached = self._ts_cache
         cache = (
@@ -459,8 +463,9 @@ class HessianOptimizerBase(Optimizer):
             if is_dense
             else cache.mf_eigenpair is None
         ):
-            self.atoms.set_positions(x.reshape(-1, 3))
-            forces_flat = self._constrained_forces().ravel()
+            if forces_flat is None:
+                self.atoms.set_positions(x.reshape(-1, 3))
+                forces_flat = self._constrained_forces().ravel()
             if is_dense:
                 grad, hessian, basis, eigendecomp = self._prepare_dense_ts_model(
                     x, forces_flat, log_reuse=(self.method == "rfo")
@@ -503,9 +508,9 @@ class HessianOptimizerBase(Optimizer):
                     if cached_eigenpair[2] is not None:
                         self.hessian_calls += 1
                         self.hessian = cached_eigenpair[2].copy()
+                        self._last_full_hessian_step = self.nsteps
                         if basis.size == 0:
                             self._raw_hessian = cached_eigenpair[2].copy()
-                            self._last_full_hessian_step = self.nsteps
                 cache = _TSStepCache(
                     step=self.nsteps,
                     x=x.copy(),
@@ -710,6 +715,8 @@ class HessianOptimizerBase(Optimizer):
             pending.full_step = self.nsteps if pending.full_step is not None else None
             self._apply_hessian_state(pending, store_raw=True, preserve_gradient_if_none=True)
         forces = self._constrained_forces()
+        self._cached_cart_grad_x = x.copy()
+        self._cached_cart_grad = -forces.ravel().copy()
         self._prev_step_fmax = self._previous_fmax
         self._previous_fmax = max_atomic_force(forces)
         self.log(forces)
@@ -719,7 +726,7 @@ class HessianOptimizerBase(Optimizer):
         if self.nsteps >= self.max_steps:
             self._scipy_maxiter_reached = True
 
-    def _run_ts_search(self) -> bool:
+    def _run_ts_search(self, *, initial_forces: np.ndarray | None = None) -> bool:
         x = cast(np.ndarray, self.atoms.get_positions().ravel())
         step_limit = int(self.max_steps)
         current_trust = float(self.trust_radius)
@@ -728,7 +735,7 @@ class HessianOptimizerBase(Optimizer):
         logger.debug("Starting %s transition-state search (%s)", self.method, self._ts_step_mode)
         self._ts_cache = None
 
-        forces: np.ndarray | None = None
+        forces: np.ndarray | None = initial_forces
         consecutive_rejections = 0
         last_rejected_step: np.ndarray | None = None
         total_trials = 0
@@ -742,7 +749,9 @@ class HessianOptimizerBase(Optimizer):
         try:
             while self.nsteps < step_limit and total_trials < trial_cap:
                 total_trials += 1
-                step_result = self._compute_ts_step(x)
+                step_result = self._compute_ts_step(
+                    x, forces_flat=(forces.ravel() if forces is not None else None)
+                )
                 step = step_result.step
                 step_norm = float(np.linalg.norm(step))
                 if not np.isfinite(step_norm) or step_norm < ZERO_NORM_TOL:
@@ -896,7 +905,7 @@ class HessianOptimizerBase(Optimizer):
                 return False
 
             if self.ts_search:
-                return self._run_ts_search()
+                return self._run_ts_search(initial_forces=forces)
 
             self._last_callback_x = x0.copy()
             logger.debug(

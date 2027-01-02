@@ -89,17 +89,6 @@ GLOBAL_MINIMA_RUN_KEYS: frozenset[str] = frozenset(
     }
 )
 
-DOCK_MINIMA_RUN_KEYS: frozenset[str] = frozenset(
-    {
-        "reactive_pairs",
-        "relax_docked",
-        "record_history",
-        "temperature",
-        "verbose",
-        "local_optimizer_name",
-    }
-)
-
 
 def pick_pass_through_kwargs(kwargs: Mapping[str, Any], allowed: frozenset[str]) -> dict[str, Any]:
     """Return only keyword arguments that are allowed for downstream pass-through."""
@@ -140,7 +129,6 @@ def take_allowed_kwargs(
 
 
 __all__ = [
-    "DOCK_MINIMA_RUN_KEYS",
     "FREQUENCY_UNSUPPORTED_STRATEGIES",
     "GLOBAL_MINIMA_RUN_KEYS",
     "IRC_RUN_KEYS",

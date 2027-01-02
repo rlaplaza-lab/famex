@@ -74,9 +74,13 @@ class PerformanceProfiler:
         }
         self._start_time = time.perf_counter()
         self._device_index = parse_cuda_device_index(device) if isinstance(device, str) else None
-        self._gpu_available = (
-            is_cuda_available() if (device is None or is_cuda_device(device)) else False
-        )
+        if device is None:
+            import sys
+
+            torch_mod = sys.modules.get("torch")
+            self._gpu_available = bool(torch_mod is not None and is_cuda_available())
+        else:
+            self._gpu_available = is_cuda_available() if is_cuda_device(device) else False
         self._psutil_module: ModuleType | None = None
         self._psutil_errors: tuple[type[BaseException], ...] = _BASE_PSUTIL_ERRORS
         self._process: Any = None
@@ -193,6 +197,8 @@ class PerformanceProfiler:
         if snapshots is None:
             with self._lock:
                 snapshots = list(self._memory_snapshots)
+        if not snapshots:
+            return {"snapshots": 0}
         ram_values = [snap.ram_mb for _, snap in snapshots]
         gpu_values = [snap.gpu_mb for _, snap in snapshots if snap.gpu_mb is not None]
         stats: dict[str, Any] = _series_stats(ram_values, self._initial_memory.ram_mb)

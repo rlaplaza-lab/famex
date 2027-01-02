@@ -73,7 +73,6 @@ jobs:
 
           pkg_dir = Path(famex.__file__).resolve().parent
           assert (pkg_dir / "py.typed").is_file(), "py.typed missing from wheel"
-          assert (pkg_dir / "embed" / "uff_params.json").is_file(), "uff_params.json missing from wheel"
           PY
 
       - name: Upload verified distributions

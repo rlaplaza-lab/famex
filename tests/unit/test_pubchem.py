@@ -197,11 +197,11 @@ class TestPubChemDownload:
 
     def test_embeds_when_3d_is_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_water(monkeypatch, sdf=_Response(404, text="No conformers"))
-        geom = fetch_pubchem("water")
+        geom = fetch_pubchem("water", embed_kwargs={"backend": "mock"})
         assert len(geom) == 3
         assert geom.info["coordinates"] == "embedded"
         assert geom.info["pubchem_cid"] == 962
-        assert geom.info["embedder"] == "pysmiles"
+        assert geom.info["embedder"] == "mlip"
 
     def test_modern_and_connectivity_smiles_properties(
         self, monkeypatch: pytest.MonkeyPatch
@@ -275,7 +275,7 @@ class TestPubChemAPI:
             raise AssertionError("PubChem was called for a SMILES string")
 
         monkeypatch.setattr("famex.io.pubchem.fetch_pubchem", fail)
-        atoms = load_structure_or_smiles("O")
+        atoms = load_structure_or_smiles("O", embed_kwargs={"backend": "mock"})
         assert len(atoms) == 3
 
     @pytest.mark.parametrize(

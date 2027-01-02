@@ -43,10 +43,11 @@ class TestCalculatorRegistry:
 
         assert not registry.is_registered("custom_x")
         assert "custom_x" not in registry
-        registry.register("Custom_X", lambda **_kw: MagicMock())
+        sentinel_calc = MagicMock()
+        registry.register("Custom_X", lambda **_kw: sentinel_calc)
         assert registry.is_registered("custom_x")
         assert "CUSTOM_X" in registry
-        assert registry.create_calculator("CUSTOM_X") is not None
+        assert registry.create_calculator("CUSTOM_X") is sentinel_calc
 
     def test_lazy_loading_errors_and_case_normalization(
         self, caplog: pytest.LogCaptureFixture, registry: CalculatorRegistry
@@ -266,6 +267,35 @@ def test_canonicalize_model_name_and_cache_kwargs() -> None:
     # Regression: whitespace-only orb model_name falls back to DEFAULT_ORB_MODEL (omol) -> True.
     assert backend_model_supports_charge_spin("orb", model_name="   ") is True
 
+    # Non-string task_name / version / dftd3_functional raise TypeError.
+    with pytest.raises(TypeError, match="task_name"):
+        normalize_backend_cache_kwargs(
+            BACKEND_UMA,
+            None,
+            model_path=None,
+            default_spin=1,
+            verbose=0,
+            factory_kwargs={"task_name": 123},
+        )
+    # UMA default_spin=None canonicalizes identically to effective_uma_default_spin.
+    _, _, kw_none = normalize_backend_cache_kwargs(
+        BACKEND_UMA,
+        None,
+        model_path=None,
+        default_spin=None,
+        verbose=0,
+        factory_kwargs={"task_name": "omat"},
+    )
+    _, _, kw_zero = normalize_backend_cache_kwargs(
+        BACKEND_UMA,
+        None,
+        model_path=None,
+        default_spin=0,
+        verbose=0,
+        factory_kwargs={"task_name": "omat"},
+    )
+    assert kw_none == kw_zero
+
 
 def test_backend_specs_match_pyproject_extras_and_validation() -> None:
     """Validate BackendSpec invariants against pyproject.toml."""
@@ -285,7 +315,7 @@ def test_backend_specs_match_pyproject_extras_and_validation() -> None:
     for spec in BACKEND_SPECS:
         assert len(spec.requirements) == len(spec.packages)
         if spec.name != BACKEND_MOCK:
-            assert spec.install_cmd.strip()
+            assert spec.install_cmd.strip() or spec.full_install_cmd.strip()
             if spec.install_cmd.startswith("famex[") and spec.install_cmd.endswith("]"):
                 extra_key = spec.install_cmd[len("famex[") : -1]
                 assert extra_key in extras

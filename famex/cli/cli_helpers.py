@@ -70,8 +70,6 @@ _SKIP_JSON_KEYS = frozenset(
         "forward_string",
         "backward_string",
         "conformers",
-        "poses",
-        "docked_endpoints",
     }
 )
 
@@ -261,14 +259,15 @@ def validate_frequency_analysis(frequency_analysis: Any) -> list[str]:
         except (ValueError, TypeError):
             warnings.append("Frequencies contain invalid values")
 
-    zpe = frequency_analysis.get("zero_point_energy")
-    if zpe is None:
-        warnings.append("Zero-point energy is missing")
-    elif not is_finite_number(zpe):
-        if isinstance(zpe, (float, np.floating)):
-            warnings.append("Zero-point energy is NaN or infinite")
-        else:
-            warnings.append(f"Zero-point energy should be numeric, got {type(zpe)}")
+    if "zero_point_energy" in frequency_analysis:
+        zpe = frequency_analysis.get("zero_point_energy")
+        if zpe is None:
+            warnings.append("Zero-point energy is missing")
+        elif not is_finite_number(zpe):
+            if isinstance(zpe, (float, np.floating)):
+                warnings.append("Zero-point energy is NaN or infinite")
+            else:
+                warnings.append(f"Zero-point energy should be numeric, got {type(zpe)}")
 
     thermo = frequency_analysis.get("thermodynamic_properties", {})
     if not isinstance(thermo, dict):
@@ -338,20 +337,29 @@ def _print_thermochemistry_summary(
 
     click.echo(f"\n  G − E breakdown ({temperature:.2f} K, {method_label}):")
     h_trans = float(thermo["enthalpy_trans"])
-    breakdown: list[tuple[str, float]] = [
-        *(("ZPE", float(zpe)) for _ in (1,) if method != "grimme" and is_finite_number(zpe)),
-        ("U_trans" if pv > 0.0 else "H_trans", h_trans - pv if pv > 0.0 else h_trans),
-        ("H_rot", float(thermo["enthalpy_rot"])),
+    breakdown: list[tuple[str, float]] = []
+    if method != "grimme" and is_finite_number(zpe):
+        breakdown.append(("ZPE", float(zpe)))
+    breakdown.extend(
         (
-            "H_vib (incl. ZPE, Grimme qRRHO)" if method == "grimme" else "H_vib (thermal)",
-            float(thermo["enthalpy_vib"]),
-        ),
-        *(("PV (= kT)", pv) for _ in (1,) if pv > 0.0),
-        ("−T·S_trans", -temperature * float(thermo["entropy_trans"])),
-        ("−T·S_rot", -temperature * float(thermo["entropy_rot"])),
-        ("−T·S_vib", -temperature * float(thermo["entropy_vib"])),
-        ("−T·S_elec", -temperature * float(thermo["entropy_elec"])),
-    ]
+            ("U_trans" if pv > 0.0 else "H_trans", h_trans - pv if pv > 0.0 else h_trans),
+            ("H_rot", float(thermo["enthalpy_rot"])),
+            (
+                "H_vib (incl. ZPE, Grimme qRRHO)" if method == "grimme" else "H_vib (thermal)",
+                float(thermo["enthalpy_vib"]),
+            ),
+        )
+    )
+    if pv > 0.0:
+        breakdown.append(("PV (= kT)", pv))
+    breakdown.extend(
+        (
+            ("−T·S_trans", -temperature * float(thermo["entropy_trans"])),
+            ("−T·S_rot", -temperature * float(thermo["entropy_rot"])),
+            ("−T·S_vib", -temperature * float(thermo["entropy_vib"])),
+            ("−T·S_elec", -temperature * float(thermo["entropy_elec"])),
+        )
+    )
     for label, val in breakdown:
         click.echo(f"    {label:<{_THERMO_LABEL_WIDTH}}{val:+.4f} eV")
     click.echo(f"    {_THERMO_DIVIDER}")

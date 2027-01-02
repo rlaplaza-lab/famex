@@ -61,7 +61,6 @@ jobs:
 
           pkg_dir = Path(famex.__file__).resolve().parent
           assert (pkg_dir / "py.typed").is_file(), "py.typed missing from wheel"
-          assert (pkg_dir / "embed" / "uff_params.json").is_file(), "uff_params.json missing from wheel"
           PY
 
   test:
@@ -69,6 +68,7 @@ jobs:
     timeout-minutes: 30
     needs: lint-and-typecheck
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
 
@@ -87,6 +87,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,rdkit]"
           pytest --version
+
+      - name: Cache mypy (Python 3.11)
+        if: matrix.python-version == '3.11'
+        uses: actions/cache@v4
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-3.11-${{ hashFiles('pyproject.toml') }}
+          restore-keys: mypy-${{ runner.os }}-3.11-
 
       - name: Type check Python 3.11 floor with mypy
         if: matrix.python-version == '3.11'
@@ -142,9 +150,11 @@ jobs:
             --cov-report=term-missing \
             --cov-fail-under=0 \
             tests/unit/test_aimnet2_potential.py \
+            tests/unit/test_hessian_ops.py::test_autograd_hessian_rows_from_forces \
             tests/unit/test_potentials_basic.py \
             tests/unit/test_torchsim_batching.py \
             tests/unit/test_uma_potential.py \
+            tests/integration/test_strategies.py \
             tests/integration/test_backend_hessians.py::TestTBLiteIntegration \
             tests/integration/test_aimnet2.py::TestAIMNet2PackageSmoke::test_aimnet2_2025_energy_forces \
             tests/integration/test_aimnet2.py::TestAIMNet2PackageSmoke::test_aimnet2_2025_analytical_hessian_matches_fd

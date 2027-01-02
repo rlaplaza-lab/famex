@@ -38,23 +38,20 @@ Shared across `minima`, `ts`, and `path`. Frequency and mode-animation flags app
   - `1`
   - Fallback spin multiplicity (`>= 0`; auto `0` for non-`omol` UMA tasks). Open-shell systems require explicit spin
 * - `--embedder`
-  - `pysmiles`
-  - SMILES 3D method: `pysmiles`, `rdkit`, or `mlip` (see [Structure Inputs](getting-started.md#smiles-embedding))
+  - `mlip`
+  - SMILES 3D method: `mlip` (default DG-free MLIP homotopy) or `rdkit` (ETKDGv3; see [Structure Inputs](getting-started.md#smiles-embedding))
 * - `--seed`
   - `None`
-  - Non-negative random seed for SMILES embedding, `minima:global`, and `minima:dock`
+  - Non-negative random seed for SMILES embedding and `minima:global`
 * - `--embed-kw`
   - `None`
   - `MLIPEmbedConfig` kwargs as `key=value`, repeatable (used by `--embedder mlip` and `minima:global`)
-* - `--dock-mode`
-  - `geometric`
-  - Multi-fragment reaction endpoint docking: `geometric` (fast Kabsch/vdW) or `mlip` (SE(3) MLIP rigid docking)
 * - `--remap-atoms/--no-remap-atoms`
   - `--no-remap-atoms`
   - Opt in to graph-based atom reordering across pre-indexed 3D single-complex endpoints
 * - `--local-optimizer`
   - `default`
-  - Canonical optimizer name (see [Optimizers](python-api.md#optimizers)); ignored by `path:neb`/`cineb`/`interpolate` and `minima:global` (or `minima:dock` without `--relax-docked`)
+  - Canonical optimizer name (see [Optimizers](python-api.md#optimizers)); ignored by `path:neb`/`cineb`/`interpolate` and `minima:global`
 * - `--optimizer-kw`
   - `None`
   - Local optimizer kwargs as `key=value`, repeatable
@@ -93,7 +90,7 @@ Shared across `minima`, `ts`, and `path`. Frequency and mode-animation flags app
   - `minima` and `ts` only. Thermochemistry temperature in Kelvin (`> 0`)
 * - `--cleanup-frequencies`
   - `False`
-  - `minima` and `ts` only (ignored by `minima:global` and `minima:dock` without `--relax-docked`). Iteratively refine until 0 (minima) or 1 (TS) imaginary modes remain
+  - `minima` and `ts` only (ignored by `minima:global`). Iteratively refine until 0 (minima) or 1 (TS) imaginary modes remain
 * - `--write-modes`
   - `False`
   - `minima` and `ts` only. Write multi-frame XYZ mode animations (implies `--freq`)
@@ -169,16 +166,16 @@ Command-specific options (in addition to [Global Options](#global-options)):
   - Description
 * - `INPUT...`
   - required
-  - Structure file(s), SMILES, `pubchem:NAME`, `cid:`, or reaction SMILES `R>>P`
+  - Structure file(s), SMILES, `pubchem:NAME`, or `cid:`
 * - `--strategy`
   - `local`
-  - `local`, `interpolate`, `global`, `dock`
+  - `local`, `interpolate`, `global`
 * - `--product`
   - none
-  - Product structure(s)/SMILES (repeatable; required for `interpolate`, optional for `dock`)
+  - Product structure(s) (repeatable; required for `interpolate`)
 * - `--steps`
   - strategy default
-  - `1000` (`local`, `interpolate`), `150` (`global`), `80` (`dock`)
+  - `1000` (`local`, `interpolate`), `150` (`global`)
 * - `--npoints`
   - `11`
   - Interpolation images (`>= 2`; `interpolate` only)
@@ -192,32 +189,17 @@ Command-specific options (in addition to [Global Options](#global-options)):
   - `0.25`
   - Conformer window above global minimum in eV (`global` only)
 * - `--rmsd-tol`
-  - `0.25` / `0.35`
-  - Heavy-atom RMSD deduplication threshold in Å (`0.25` for `global`, `0.35` for `dock`)
+  - `0.25`
+  - Heavy-atom RMSD deduplication threshold in Å (`global` only)
 * - `--search-mode`
   - `funnel`
   - `funnel` or `basin_hopping` (`global` only)
 * - `--seed-method`
   - `mlip`
-  - Initial SMILES seeder for `global`: `pysmiles`, `rdkit`, `mlip`
-* - `--n-poses`
-  - auto
-  - Initial rigid poses to screen (`dock` only)
-* - `--n-refine`
-  - `8`
-  - Top rigid poses refined in SE(3) (`dock` only)
-* - `--reactive-pair`
-  - `None`
-  - Cross-fragment reactive atom pair `'i,j'` (repeatable; `dock` only)
-* - `--polish/--no-polish`
-  - `--polish`
-  - Short unbiased rigid polish after biased SE(3) docking (`dock` only)
-* - `--relax-docked`
-  - `False`
-  - Follow rigid docking with unconstrained local minima relaxation (`dock` only)
+  - Initial SMILES seeder for `global`: `mlip` or `rdkit`
 ```
 
-**Outputs:** `{stem}.minima.xyz` (`local`) or `{stem}.minima.{strategy}.xyz` (`interpolate`, `global`, `dock`). `--history` writes `{stem}.minima[_strategy]_trajectory.xyz`. Frequency runs write a companion `{output_stem}.json`, and `--write-modes` writes animations under `{output_stem}_modes/`.
+**Outputs:** `{stem}.minima.xyz` (`local`) or `{stem}.minima.{strategy}.xyz` (`interpolate`, `global`). `--history` writes `{stem}.minima[_strategy]_trajectory.xyz`. Frequency runs write a companion `{output_stem}.json`, and `--write-modes` writes animations under `{output_stem}_modes/`.
 
 ## `famex ts`
 
@@ -232,13 +214,13 @@ Command-specific options (in addition to [Global Options](#global-options)):
   - Description
 * - `INPUT...`
   - required
-  - Structure file(s), SMILES, `pubchem:NAME`, `cid:`, or reaction SMILES `R>>P`
+  - Structure file(s), SMILES, `pubchem:NAME`, or `cid:`
 * - `--strategy`
   - `local`
   - `local`, `interpolate`, `cineb`, `growing_string`, `dhs`
 * - `--product`
   - none
-  - Product structure(s)/SMILES (repeatable; required for non-`local` strategies unless `INPUT` has `>>`)
+  - Product structure(s) (repeatable; required for non-`local` strategies)
 * - `--steps`
   - strategy default
   - `1000` (`local`, `interpolate`, `cineb`), `200` (`growing_string`, `dhs`)

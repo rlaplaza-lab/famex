@@ -79,7 +79,6 @@ include = ["famex*"]
 
 [tool.setuptools.package-data]
 famex = ["py.typed"]
-"famex.embed" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -262,16 +261,6 @@ module = [
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["torch", "torch.*", "jax", "jax.*", "matplotlib", "matplotlib.*"]
-ignore_missing_imports = true
-follow_imports = "skip"
-
-# Optional GPU/JAX backends using Python 3.12+ PEP 695 syntax in installed wheels.
-[[tool.mypy.overrides]]
-module = [
-    "torch_sim.*",
-    "jax",
-    "jax.*",
-]
+module = ["torch", "torch.*", "torch_sim.*", "jax", "jax.*", "matplotlib", "matplotlib.*"]
 ignore_missing_imports = true
 follow_imports = "skip"

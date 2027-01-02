@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import operator
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, overload
 
 import numpy as np
 
@@ -15,19 +14,7 @@ from famex.backends.constants import (
     EMBEDDERS,
     EmbedderName,
 )
-from famex.embed.dgeom import (
-    MAX_EZ_PENALTY,
-    compute_ez_penalty,
-    count_chiral_violations,
-    embed_coordinates,
-    geometry_score,
-    prepare_embed_context,
-)
-from famex.embed.parse import parse_smiles
-from famex.embed.typing import assign_parameters
-from famex.io.geometry import Geometry, apply_isotope_masses, serialize_bonds
-from famex.io.reaction import forbid_multi_arg_reaction_smiles, split_reaction_smiles
-from famex.utils.kabsch import greedy_rmsd_dedup
+from famex.io.geometry import Geometry, apply_isotope_masses
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import require_int_at_least
 
@@ -35,10 +22,6 @@ if TYPE_CHECKING:
     from famex.embed.mlip_embed import MLIPEmbedConfig
 
 logger = get_famex_logger(__name__)
-
-_MIN_CONFORMER_TRIALS = 4
-_TRIALS_PER_CONFORMER = 3
-_ROUGH_SCORE_PER_ATOM = 0.5
 
 
 def normalize_embedder(embedder: str) -> EmbedderName:
@@ -80,106 +63,6 @@ def to_geometry(
     if bonds is not None:
         geom.info["bonds"] = [list(pair) for pair in bonds]
     return geom
-
-
-def _embed_pysmiles(
-    smiles: str,
-    *,
-    n_conf: int,
-    seed: int,
-    add_h: bool,
-    spin: int | None = None,
-) -> list[Geometry]:
-    graph = parse_smiles(smiles, add_h=add_h)
-    params = assign_parameters(graph)
-    context = prepare_embed_context(graph, params)
-    n_trials = max(_MIN_CONFORMER_TRIALS, n_conf * _TRIALS_PER_CONFORMER)
-    ranked: list[tuple[float, np.ndarray]] = []
-    for attempt in range(n_trials):
-        rng = np.random.default_rng((seed, attempt))
-        try:
-            coords = embed_coordinates(
-                graph,
-                params,
-                rng,
-                deterministic=(attempt == 0),
-                context=context,
-            )
-        except (np.linalg.LinAlgError, ValueError, FloatingPointError) as exc:
-            logger.debug("SMILES embed attempt %s failed: %s", attempt, exc)
-            continue
-        if np.isfinite(coords).all():
-            ranked.append(
-                (geometry_score(coords, graph, params, ideal_bonds=context.ideal_bonds), coords)
-            )
-    if not ranked:
-        raise RuntimeError(f"Distance geometry failed for SMILES {smiles!r}")
-    if len(ranked) < n_conf:
-        raise RuntimeError(
-            f"Distance geometry produced {len(ranked)} conformer(s) for {smiles!r}; "
-            f"requested {n_conf}"
-        )
-    ranked.sort(key=operator.itemgetter(0))
-    if n_conf > 1:
-        from famex.embed.conformers import (
-            PRE_DEDUP_RMSD,
-            compute_heavy_automorphisms,
-            symmetry_aware_rmsd,
-        )
-
-        bonds_list = list(graph.bond_orders.keys())
-        heavy_indices, automorphisms = compute_heavy_automorphisms(graph.elements, bonds_list)
-        unique, _n_dups, _n_win = greedy_rmsd_dedup(
-            ranked,
-            lambda a, b: symmetry_aware_rmsd(a[1], b[1], heavy_indices, automorphisms),
-            PRE_DEDUP_RMSD,
-            max_keep=n_conf,
-        )
-        if len(unique) < n_conf:
-            logger.warning(
-                "Distance-geometry embedding for %s found only %d unique conformer(s) "
-                "(rmsd_tol=%.2f Å); requested up to %d.",
-                smiles,
-                len(unique),
-                PRE_DEDUP_RMSD,
-                n_conf,
-            )
-        selected = unique
-    else:
-        selected = ranked[:n_conf]
-    worst_score = max(score for score, _coords in selected)
-    if worst_score > _ROUGH_SCORE_PER_ATOM * max(graph.n_atoms, 1):
-        logger.warning(
-            "Distance-geometry embedding for %s is a rough guess (score %.3f). "
-            "Relax it with UMA or PET before production use.",
-            smiles,
-            worst_score,
-        )
-    max_chiral_bad = max(count_chiral_violations(coords, graph) for _score, coords in selected)
-    max_ez_bad = max(compute_ez_penalty(coords, graph) for _score, coords in selected)
-    if max_chiral_bad > 0 or max_ez_bad > MAX_EZ_PENALTY:
-        logger.warning(
-            "Distance-geometry embedding for %s could not satisfy all stereo annotations "
-            "(chiral_violations=%d, ez_penalty=%.3f).",
-            smiles,
-            max_chiral_bad,
-            max_ez_bad,
-        )
-    bonds = serialize_bonds(graph.bond_orders)
-    return [
-        to_geometry(
-            smiles.strip(),
-            graph.total_charge,
-            graph.elements,
-            coords,
-            embedder="pysmiles",
-            spin=spin,
-            atom_maps=graph.atom_maps,
-            bonds=bonds,
-            isotopes=graph.isotopes,
-        )
-        for _score, coords in selected
-    ]
 
 
 def extract_mlip_embed_kwargs(
@@ -246,12 +129,7 @@ def embed_smiles(
     dry_run: bool = False,
     **calc_kwargs: Unpack[_MLIPCalcKwargs],
 ) -> list[Geometry]:
-    """Embed up to ``n_conf`` 3D geometries from a SMILES string.
-
-    ``len(result)`` is at most ``n_conf`` (for ``embedder='pysmiles'``, symmetry-aware
-    deduplication may return fewer distinct conformers with a warning, whereas raw
-    distance-geometry failure raises ``RuntimeError``).
-    """
+    """Embed up to ``n_conf`` 3D geometries from a SMILES string."""
     n_conf = require_int_at_least("n_conf", n_conf, 1)
     seed = require_int_at_least("seed", seed, 0)
     resolved_spin = require_int_at_least("spin", spin, 1) if spin is not None else None
@@ -261,8 +139,6 @@ def embed_smiles(
             "dry_run=True only applies to embedder='mlip'; ignoring for embedder=%r.",
             chosen,
         )
-    if chosen == "pysmiles":
-        return _embed_pysmiles(smiles, n_conf=n_conf, seed=seed, add_h=add_h, spin=resolved_spin)
     if chosen == "mlip":
         if dry_run:
             from famex.embed.mlip_embed import embed_with_mlip_dry_run
@@ -304,60 +180,3 @@ def smiles_to_atoms(
     """Build one (``n_conf=1``) or ``n_conf`` 3D geometries from SMILES."""
     geoms = embed_smiles(smiles, n_conf=n_conf, **kwargs)
     return geoms[0] if n_conf == 1 else geoms
-
-
-def smiles_pair_to_atoms(
-    reactant: str,
-    product: str | None = None,
-    *,
-    seed: int = 0,
-    add_h: bool = True,
-    embedder: str = DEFAULT_EMBEDDER,
-    spin: int | None = None,
-    embed_config: MLIPEmbedConfig | None = None,
-    dry_run: bool = False,
-    **calc_kwargs: Unpack[_MLIPCalcKwargs],
-) -> tuple[Geometry, Geometry]:
-    """Embed a reactant/product SMILES pair onto one shared atom index and aligned 3D pose.
-
-    Pass a single reaction SMILES ``R>>P``, or both sides separately. Do not mix
-    ``R>>P`` with a second argument.
-    """
-    from famex.io.reaction_align import align_endpoints
-
-    if product is None:
-        split = split_reaction_smiles(reactant)
-        if split is None:
-            raise ValueError(
-                f"Expected reactant and product SMILES, or a single 'R>>P' string; got {reactant!r}"
-            )
-        reactant, product = split
-    else:
-        forbid_multi_arg_reaction_smiles((reactant, product))
-
-    seed = require_int_at_least("seed", seed, 0)
-    resolved_spin = require_int_at_least("spin", spin, 1) if spin is not None else None
-    chosen = normalize_embedder(embedder)
-    if dry_run and chosen != "mlip":
-        logger.warning(
-            "dry_run=True only applies to embedder='mlip'; ignoring for embedder=%r.",
-            chosen,
-        )
-    resolved_calc = (
-        _resolve_mlip_calculator(**calc_kwargs)
-        if chosen == "mlip" and not dry_run
-        else calc_kwargs.get("calculator")
-    )
-    embed_kwargs: _EmbedKwargs = {
-        "seed": seed,
-        "add_h": add_h,
-        "embedder": chosen,
-        "spin": resolved_spin,
-        "calculator": resolved_calc,
-        "embed_config": embed_config,
-        "dry_run": dry_run if chosen == "mlip" else False,
-    }
-    reactant_geom = embed_smiles(reactant.strip(), n_conf=1, **embed_kwargs)[0]
-    product_geom = embed_smiles(product.strip(), n_conf=1, **embed_kwargs)[0]
-    aligned_r, aligned_p = align_endpoints([reactant_geom, product_geom])
-    return cast(Geometry, aligned_r), cast(Geometry, aligned_p)

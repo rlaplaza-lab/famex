@@ -383,12 +383,18 @@ class IDPPInterpolation(_DistanceInterpolation):
             return normalize_flat_tangent(active)
 
         step_counter = [0]
+        cached_pairs: list[tuple[np.ndarray, np.ndarray] | None] = [None] * npoints
 
         def _interior_forces() -> list[np.ndarray]:
             energies: list[float] = [0.0]
             true_forces: list[np.ndarray] = [zero_forces]
             for idx in range(1, npoints - 1):
-                diffs, dists = _pairwise_diffs_and_dists(path[idx])
+                pair = cached_pairs[idx]
+                if pair is None:
+                    diffs, dists = _pairwise_diffs_and_dists(path[idx])
+                else:
+                    diffs, dists = pair
+                    cached_pairs[idx] = None
                 energy, forces = idpp_energy_and_forces(
                     path[idx], targets[idx], diffs_and_dists=(diffs, dists)
                 )
@@ -410,14 +416,19 @@ class IDPPInterpolation(_DistanceInterpolation):
 
         def _apply_interior(positions: list[np.ndarray]) -> None:
             step_counter[0] += 1
-            path[1:-1] = [
-                _separate_overlapping_atoms(
+            new_interior: list[np.ndarray] = []
+            for offset, pos in enumerate(positions):
+                idx = offset + 1
+                diffs, dists = _pairwise_diffs_and_dists(pos)
+                separated = _separate_overlapping_atoms(
                     pos,
                     seed=_IDPP_RELAX_SEED_OFFSET + step_counter[0] * npoints + offset,
                     frozen_mask=frozen_mask,
+                    dists=dists,
                 )
-                for offset, pos in enumerate(positions)
-            ]
+                new_interior.append(separated)
+                cached_pairs[idx] = (diffs, dists) if separated is pos else None
+            path[1:-1] = new_interior
 
         converged = run_interior_fire_relaxation(
             fmax=self.fmax,

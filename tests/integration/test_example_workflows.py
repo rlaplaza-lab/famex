@@ -53,7 +53,7 @@ def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> dict[str, Any
         assert not np.all(np.abs(frequencies) < 1e-6)
         assert np.all(np.abs(frequencies) <= 10000)
         zpe = float(freq["zero_point_energy"])
-        assert 0.0 <= zpe <= 100.0
+        assert 0.0 < zpe <= 100.0
         thermo = freq["thermodynamic_properties"]
         assert "temperature" in thermo
         assert "entropy_total" in thermo
@@ -61,6 +61,8 @@ def _assert_frequency_json(json_path: Path, *, expect_ts: bool) -> dict[str, Any
             assert freq.get("is_ts") is True
             assert "ts_analysis" in freq
             assert freq["ts_analysis"]["n_imaginary_frequencies"] == 1
+        else:
+            assert freq.get("is_minimum") is True
     return data
 
 

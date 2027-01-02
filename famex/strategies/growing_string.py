@@ -406,7 +406,7 @@ class MultiStructureGrowingStringStrategy(BaseStrategy):
                 ):
                     del active[image_i]
                     continue
-                pending_steps[image_i] = float(state["step_size"]) * (perp / perp_norm)
+                pending_steps[image_i] = float(state["step_size"]) * (perp / max_perp)
 
             for image_i, step in pending_steps.items():
                 atoms = self.images[image_i]

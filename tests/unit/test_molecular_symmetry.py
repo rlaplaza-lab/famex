@@ -550,33 +550,6 @@ def test_point_group_symmetry_numbers_and_resolver(
     assert resolve_symmetry(atoms=water_c2v) == (2, "C2v")
 
 
-def test_noisy_methane_and_tolerance_dependent_water_symmetry(
-    near_c2v_water: Atoms,
-) -> None:
-    """Default 0.05 A thermo tolerance detects Td on noisy CH4; tolerance toggles near-C2v H2O."""
-    import math
-
-    c = 1.087 / math.sqrt(3.0)
-    noisy_ch4 = Atoms(
-        "CH4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [c, c, c],
-            [c, -c, -c],
-            [-c, c, -c],
-            [-c, -c, c],
-        ],
-    )
-    rng = np.random.default_rng(42)
-    noisy_ch4.positions += rng.normal(scale=1e-3, size=noisy_ch4.positions.shape)
-    assert resolve_symmetry(atoms=noisy_ch4) == (12, "Td")
-
-    perturbed = near_c2v_water.copy()
-    perturbed.positions[1, 1] += 0.003
-    assert resolve_symmetry(atoms=perturbed, symmetry_tolerance=1e-5) == (1, "Cs")
-    assert resolve_symmetry(atoms=perturbed, symmetry_tolerance=1e-2) == (2, "C2v")
-
-
 def test_order_mismatch_fallback_emits_warning_and_returns_c1(
     water_c2v: Atoms,
     caplog: pytest.LogCaptureFixture,

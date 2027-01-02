@@ -11,10 +11,9 @@ from ase import Atoms
 
 from famex.analysis.frequency import FrequencyAnalysis
 from famex.analysis.hessian import EnergyBasedHessianCalculator, HessianCalculator
-from famex.analysis.noise_estimation import estimate_force_noise, estimate_optimal_delta
+from famex.analysis.noise_estimation import estimate_force_noise, search_optimal_delta
 from famex.backends.availability import (
-    filter_available_backends,
-    get_available_ml_backends,
+    get_available_backends,
     is_backend_available,
 )
 from famex.backends.registry import create_calculator
@@ -49,7 +48,7 @@ def _create_methane_molecule() -> Atoms:
 def _select_backends(
     requested: list[str] | None, *, preferred: list[str] | None = None, verbose: int = 1
 ) -> tuple[list[str], str | None]:
-    available = get_available_ml_backends()
+    available = get_available_backends(include_mock=False)
     if not available:
         return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
     if not requested:
@@ -57,7 +56,7 @@ def _select_backends(
     filtered = [
         s.strip()
         for s in requested
-        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+        if s.strip() and is_backend_available(s.partition(":")[0].strip())
     ]
     return (
         (filtered, None)
@@ -417,14 +416,14 @@ def benchmark_adaptive_features(atoms: Atoms, calc, verbose: bool = False) -> di
         print("\nTesting noise estimation...")
     try:
         force_noise = estimate_force_noise(atoms, calc, n_samples=5)
-        optimal_delta, expected_noise = estimate_optimal_delta(
+        delta_result = search_optimal_delta(
             atoms, calc, delta_range=(0.001, 0.05), max_iterations=3, verbose=0
         )
         results["noise_estimation"] = {
             "success": True,
             "force_noise": float(force_noise),
-            "optimal_delta": float(optimal_delta),
-            "expected_noise": float(expected_noise),
+            "optimal_delta": float(delta_result.half_delta),
+            "expected_noise": float(delta_result.estimated_noise),
         }
     except Exception as e:
         results["noise_estimation"] = {"success": False, "error": str(e)}

@@ -20,7 +20,12 @@ from famex.backends.constants import DEFAULT_EMBEDDER
 from famex.core.exceptions import DownloadError
 from famex.embed.api import smiles_to_atoms
 from famex.io.geometry import Geometry, apply_isotope_masses, serialize_bonds
-from famex.io.http import TRANSIENT_STATUS_CODES, create_session, get_with_retries
+from famex.io.http import (
+    PUBCHEM_ALLOWED_HOSTS,
+    TRANSIENT_STATUS_CODES,
+    create_session,
+    get_with_retries,
+)
 from famex.io.xyz_io import CTRL_CHARS_RE
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import bond_key, optional_int, require_finite_positions
@@ -345,10 +350,14 @@ def _stamp(geom: Geometry, *, cid: int, title: str, smiles: str, coordinates: st
         geom.info["smiles"] = smiles
 
 
+_PUBCHEM_ALLOWED_HOSTS = frozenset({*PUBCHEM_ALLOWED_HOSTS, ".ncbi.nlm.nih.gov"})
+
+
 def _get(session: requests.Session, url: str) -> requests.Response:
     response = get_with_retries(
         url,
         session=session,
+        allowed_hosts=_PUBCHEM_ALLOWED_HOSTS,
         retry_status_codes=_PUBCHEM_RETRY_STATUSES,
         allow_redirects=True,
         context_label="PubChem",
@@ -375,6 +384,15 @@ def _raise_for_status(response: requests.Response, query: str) -> None:
         return
     snippet = " ".join(response.text.split())[:_ERROR_SNIPPET_LEN]
     msg = f"PubChem lookup failed for {query!r} (HTTP {response.status_code}): {snippet}"
-    if response.status_code >= 500 or response.status_code in {408, 429}:
+    if response.status_code >= 500:
         raise DownloadError(msg)
     raise ValueError(msg)
+
+
+__all__ = [
+    "QueryKind",
+    "fetch_pubchem",
+    "has_pubchem_prefix",
+    "is_pubchem_query",
+    "parse_pubchem_query",
+]

@@ -305,6 +305,7 @@ class TestUMAHessianMethodsAndReload:
         auto_h = FrequencyAnalysis(atoms, calc, verbose=0).calculate_hessian(method="autoselect")
         assert auto_h.shape == (9, 9)
         assert float(np.max(np.abs(auto_h - auto_h.T))) < ADAPTIVE_HESSIAN_ASYMMETRY_TOL
+        np.testing.assert_allclose(auto_h, hessian, rtol=1e-2, atol=5e-2)
 
     @requires_backend("uma")
     def test_bh28_ts_detects_imaginary_mode_with_uma(self):
@@ -325,7 +326,7 @@ class TestUMAHessianMethodsAndReload:
         assert result["is_transition_state"] is True
         assert min(result["imaginary_frequencies"]) < -IMAGINARY_MODE_THRESHOLD_CM
 
-        vib = VibrationsData.from_2d(atoms, freq._hessian, indices=freq.indices)
+        vib = VibrationsData.from_2d(atoms, freq.hessian, indices=freq.indices)
         raw = vib.get_frequencies()
         assert np.any(np.imag(raw) != 0)
         assert np.any(normalize_frequencies_cm1(raw) < -IMAGINARY_MODE_THRESHOLD_CM)
@@ -389,9 +390,10 @@ class TestTBLiteIntegration:
         assert forces.shape == (3, 3)
         assert np.all(np.isfinite(forces))
         freq = famex.FrequencyAnalysis(atoms, calc, delta=0.005, verbose=0)
-        freqs = freq.get_frequencies()
+        freqs = np.asarray(freq.get_frequencies(), dtype=float)
         assert len(freqs) == 3
         assert np.all(np.isfinite(freqs))
+        assert np.all(freqs > 1000.0)
         assert float(np.max(freqs)) > 3000.0
 
 
@@ -443,11 +445,15 @@ def test_torchsim_packed_forward_and_batched_lbfgs_smoke(
         opt_atoms, _conv_flags, steps = batched
         assert len(opt_atoms) == 2
         assert len(steps) == 2
-        for init_a, opt_a in zip((atoms_a, atoms_b), opt_atoms, strict=True):
+        assert all(s >= 1 for s in steps)
+        for init_a, opt_a, init_res in zip((atoms_a, atoms_b), opt_atoms, serial, strict=True):
             pos = opt_a.get_positions()
             assert np.all(np.isfinite(pos))
             max_disp = float(np.max(np.linalg.norm(pos - init_a.get_positions(), axis=1)))
             assert max_disp <= max_steps * max_step + 1e-3
+            opt_check = opt_a.copy()
+            opt_check.calc = pot
+            assert float(opt_check.get_potential_energy()) <= float(init_res["energy"]) + 1e-3
     finally:
         release_cuda_cache()
 
@@ -505,3 +511,27 @@ def test_pyscf_h2o_absolute_frequencies_against_nist() -> None:
     # B3LYP/def2-SVP harmonic scale factor (~0.961) accounts for anharmonicity + basis set.
     scaled_freqs = freqs * 0.961
     np.testing.assert_allclose(scaled_freqs, nist_fundamentals_cm1, rtol=0.03, atol=15.0)
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+@requires_backend("pyscf")
+def test_pyscf_live_h2_plus_get_hessian_fd_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from famex.potentials.pyscf_potential import PySCFPotential
+
+    h2_plus = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.06]])
+    pot = PySCFPotential(
+        model_name="b3lyp/sto-3g",
+        density_fit=False,
+        charge=1,
+        mult=2,
+        verbose=0,
+    )
+    with caplog.at_level(logging.WARNING, logger="famex.potentials.pyscf_potential"):
+        hess = pot.get_hessian(h2_plus)
+    assert hess.shape == (6, 6)
+    assert np.all(np.isfinite(hess))
+    np.testing.assert_allclose(hess, hess.T, atol=1e-10)
+    assert any("finite differences" in rec.message.lower() for rec in caplog.records)

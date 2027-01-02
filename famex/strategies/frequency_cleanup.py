@@ -148,6 +148,7 @@ def _resolve_cleanup_settings(
 ) -> tuple[str, int, int]:
     ts_kwargs = getattr(explorer, "ts_kwargs", {}) or {}
     opt_kwargs = getattr(explorer, "optimizer_kwargs", {}) or {}
+    primary = opt_kwargs if target == "minima" else ts_kwargs
     sources = (opt_kwargs, ts_kwargs) if target == "minima" else (ts_kwargs, opt_kwargs)
 
     def _get(key: str, default: Any = None) -> Any:
@@ -157,7 +158,7 @@ def _resolve_cleanup_settings(
         return default
 
     default_opt = default_cleanup_optimizer_name(target, atoms=atoms)
-    raw_opt = _get("cleanup_frequency_optimizer")
+    raw_opt = primary.get("cleanup_frequency_optimizer")
     cleanup_opt = (
         resolve_and_validate_minima_optimizer(
             raw_opt,
@@ -376,6 +377,7 @@ def run_frequency_cleanup(
     )
 
     best_positions = atoms.positions.copy()
+    best_calc = atoms.calc
     best_freq_result = frequency_result
     best_converged: bool | None = init_converged
     best_key = _cleanup_candidate_rank(
@@ -390,6 +392,7 @@ def run_frequency_cleanup(
     for attempt_idx in range(1, max_attempts + 1):
         if attempt_idx > 1 and best_freq_result is not frequency_result:
             atoms.set_positions(best_positions)
+            atoms.calc = best_calc
             frequency_result = best_freq_result
 
         n_imag_before = relevant_imaginary_count(frequency_result, target)
@@ -468,7 +471,7 @@ def run_frequency_cleanup(
                 desired_count=desired_count,
             )
         ) > best_key:
-            best_key, best_positions = cand_key, atoms.positions.copy()
+            best_key, best_positions, best_calc = cand_key, atoms.positions.copy(), atoms.calc
             best_freq_result, best_converged = frequency_result, current_converged
 
         logger.info(
@@ -487,6 +490,7 @@ def run_frequency_cleanup(
         profiler.increment_call("optimizer_steps", total_cleanup_steps)
     if not found_clean and best_freq_result is not frequency_result:
         atoms.set_positions(best_positions)
+        atoms.calc = best_calc
         frequency_result = best_freq_result
     final_imag = relevant_imaginary_count(frequency_result, target)
     if not found_clean:

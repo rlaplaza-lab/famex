@@ -72,12 +72,16 @@ def _atoms_for_fairchem(
 ) -> Atoms:
     """Return a clean Atoms copy with scalar charge/spin only in ``info``."""
     require_non_periodic(target, "UMAPotential")
-    validate_atoms_info_charge_spin(target)
     clean = Atoms(numbers=target.get_atomic_numbers(), positions=target.get_positions(), pbc=False)
     if target.has("masses"):
         clean.set_masses(target.get_masses())
     if copy_constraints and target.constraints:
         clean.set_constraint(list(target.constraints))
+    if charge_override is not None and spin_override is not None:
+        clean.info["charge"] = int(charge_override)
+        clean.info["spin"] = int(spin_override)
+        return clean
+    validate_atoms_info_charge_spin(target)
     raw_c, raw_s, c_pres, s_pres = extract_charge_spin_from_atoms(
         target, include_comment=True, return_presence=True
     )

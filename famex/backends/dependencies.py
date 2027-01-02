@@ -147,7 +147,9 @@ class DependencyManager:
                 self._availability_cache[package_name] = available
             return available
 
-    def _load_dependency(self, name: str, fallback_value: Any = None) -> Any:
+    def _load_dependency(
+        self, name: str, fallback_value: Any = None, *, _out_error: list[ImportError] | None = None
+    ) -> Any:
         """Load a dependency only when it is actually needed."""
         with self._lock:
             self._invalidate_negative_if_env_changed()
@@ -155,15 +157,22 @@ class DependencyManager:
                 cached = self._cache[name]
                 return fallback_value if cached is _MISSING else cached
             gen = self._cache_generation
+        import_err: ImportError | None = None
         try:
             loaded: Any = importlib.import_module(name)
-        except ImportError:
+        except ImportError as exc:
             loaded = _MISSING
+            import_err = exc
         with self._lock:
             if self._cache_generation == gen:
                 self._cache[name] = loaded
                 if loaded is _MISSING:
+                    prev_avail = self._availability_cache.get(name)
                     self._availability_cache[name] = False
+                    if prev_avail is True:
+                        self._env_generation += 1
+        if import_err is not None and _out_error is not None:
+            _out_error.append(import_err)
         return fallback_value if loaded is _MISSING else loaded
 
     @staticmethod
@@ -186,9 +195,17 @@ class DependencyManager:
             cached = self._cache.get(resolved)
         if cached is not None and cached is not _MISSING:
             return cached
-        value = self._load_dependency(resolved) if self._check_availability_lazy(resolved) else None
+        import_errors: list[ImportError] = []
+        value = (
+            self._load_dependency(resolved, _out_error=import_errors)
+            if self._check_availability_lazy(resolved)
+            else None
+        )
         if value is None:
-            raise DependencyError(name, purpose, format_install_command(name))
+            err = DependencyError(name, purpose, format_install_command(name))
+            if import_errors:
+                raise err from import_errors[0]
+            raise err
         return value
 
 

@@ -32,7 +32,7 @@ from ase import Atoms
 from ase.io import read
 
 from famex import Explorer
-from famex.backends.availability import filter_available_backends, get_available_ml_backends
+from famex.backends.availability import get_available_backends, is_backend_available
 from famex.backends.cache import clear_all_caches
 from famex.core.file_io import atomic_write_json
 from famex.optimizers.constants import max_atomic_force
@@ -60,7 +60,7 @@ def release_cuda_memory() -> None:
 
 
 def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[list[str], str | None]:
-    available = get_available_ml_backends()
+    available = get_available_backends(include_mock=False)
     if not available:
         return [], "No ML backends are installed (e.g. 'pip install famex[uma]')."
     if not requested:
@@ -68,7 +68,7 @@ def _select_backends(requested: list[str] | None, verbose: int = 1) -> tuple[lis
     filtered = [
         s.strip()
         for s in requested
-        if s.strip() and filter_available_backends([s.partition(":")[0].strip()], verbose >= 1)
+        if s.strip() and is_backend_available(s.partition(":")[0].strip())
     ]
     return (
         (filtered, None)

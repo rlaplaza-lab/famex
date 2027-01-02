@@ -12,7 +12,7 @@ from typing import Any, cast
 import numpy as np
 from ase import Atoms
 from numpy.typing import NDArray
-from scipy.spatial.distance import cdist
+from scipy.spatial import cKDTree
 
 from famex.analysis.physics_constants import (
     ADAPTIVE_FD_DELTA_RANGE,
@@ -44,6 +44,7 @@ from famex.potentials.torchsim_batch import check_calculator_batch_support
 from famex.utils.hessian_ops import max_hessian_asymmetry
 from famex.utils.logging import get_famex_logger
 from famex.utils.validation import (
+    require_finite_positions,
     require_non_empty_molecular_atoms,
     require_positive_float,
     require_positive_int,
@@ -92,7 +93,6 @@ def _richardson_extrapolate(
     return np.asarray(fine - err, dtype=np.float64), err
 
 
-_KDTREE_ATOM_THRESHOLD = 50
 _LARGE_DELTA_DIST_RATIO = 0.1
 _SMALL_DELTA_WARN_THRESHOLD = 1e-5
 _ENERGY_FD_PROGRESS_INTERVAL = 10
@@ -176,16 +176,9 @@ class HessianCalculator:
         if not adaptive_delta and not _skip_delta_check:
             if len(self.indices) >= 1 and len(atoms) > 1:
                 all_pos = np.asarray(atoms.positions, dtype=np.float64)
-                sel_pos = all_pos[self.indices]
-                if len(all_pos) > _KDTREE_ATOM_THRESHOLD:
-                    from scipy.spatial import KDTree
-
-                    dists, _ = KDTree(all_pos).query(sel_pos, k=2)
-                    min_distance = float(np.min(np.asarray(dists, dtype=float)[:, 1]))
-                else:
-                    dmat = cdist(sel_pos, all_pos)
-                    dmat[np.arange(len(self.indices)), self.indices] = np.inf
-                    min_distance = float(np.min(dmat))
+                require_finite_positions(all_pos, "HessianCalculator positions")
+                dists, _ = cKDTree(all_pos).query(all_pos[self.indices], k=2)
+                min_distance = float(np.min(np.asarray(dists, dtype=float)[:, 1]))
                 if delta > _LARGE_DELTA_DIST_RATIO * min_distance:
                     logger.warning(
                         "delta (%.4f Å) is large compared to minimum interatomic distance (%.4f Å). "
@@ -262,7 +255,11 @@ class HessianCalculator:
         return self._calculate_hessian_fixed()
 
     def _batch_stencil_raw_hessians(
-        self, deltas: Sequence[float], raw_calculator: Any
+        self,
+        deltas: Sequence[float],
+        raw_calculator: Any,
+        *,
+        precomputed_ref: NDArray[np.float64] | None = None,
     ) -> list[NDArray[np.float64]]:
         """Evaluate raw FD Hessians at one or more ``deltas`` in one deduplicated batch pass."""
         nonzero_terms = [(mult, weight) for mult, weight in self._stencil_terms if mult != 0]
@@ -286,8 +283,9 @@ class HessianCalculator:
             for direction in range(3)
             for disp in unique_offsets
         ]
+        need_ref_eval = zero_weight != 0.0 and precomputed_ref is None
         batch_inputs = (
-            [unconstrained_atoms_copy(self.atoms), *displaced] if zero_weight != 0.0 else displaced
+            [unconstrained_atoms_copy(self.atoms), *displaced] if need_ref_eval else displaced
         )
         forces_all = BatchedMLIPEvaluator(
             raw_calculator,
@@ -295,9 +293,11 @@ class HessianCalculator:
             chunk_size=DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
         ).evaluate_forces(batch_inputs)
         selected = np.asarray(self.indices, dtype=np.intp)
-        if zero_weight != 0.0:
+        if need_ref_eval:
             forces_ref: NDArray[np.float64] | None = forces_all[0][selected].ravel()
             disp_forces = forces_all[1:]
+        elif zero_weight != 0.0:
+            forces_ref, disp_forces = precomputed_ref, forces_all
         else:
             forces_ref, disp_forces = None, forces_all
 
@@ -359,7 +359,7 @@ class HessianCalculator:
                 return sym_pair
         if use_batch:
             coarse_h, fine_h = self._batch_stencil_raw_hessians(
-                (self.delta, fine_delta), raw_calculator
+                (self.delta, fine_delta), raw_calculator, precomputed_ref=forces_ref
             )
             return coarse_h, fine_h
 
@@ -372,16 +372,21 @@ class HessianCalculator:
         n_coords = 3 * len(self.indices)
         coarse_h = np.zeros((n_coords, n_coords), dtype=np.float64)
         fine_h = np.zeros((n_coords, n_coords), dtype=np.float64)
-        for idx_pos, atom_idx in enumerate(self.indices):
-            for direction in range(3):
-                col = 3 * idx_pos + direction
-                col_cache: dict[tuple[int, int, str], np.ndarray] = {}
-                coarse_h[:, col] = self._compute_derivative_at_delta(
-                    atom_idx, direction, self.delta, ref, cache=col_cache
-                )
-                fine_h[:, col] = self._compute_derivative_at_delta(
-                    atom_idx, direction, fine_delta, ref, cache=col_cache
-                )
+        prev_parallel = self._in_parallel_execution
+        self._in_parallel_execution = False
+        try:
+            for idx_pos, atom_idx in enumerate(self.indices):
+                for direction in range(3):
+                    col = 3 * idx_pos + direction
+                    col_cache: dict[tuple[int, int, str], np.ndarray] = {}
+                    coarse_h[:, col] = self._compute_derivative_at_delta(
+                        atom_idx, direction, self.delta, ref, cache=col_cache
+                    )
+                    fine_h[:, col] = self._compute_derivative_at_delta(
+                        atom_idx, direction, fine_delta, ref, cache=col_cache
+                    )
+        finally:
+            self._in_parallel_execution = prev_parallel
         return coarse_h, fine_h
 
     def calculate_batch_hessian(self) -> np.ndarray:
@@ -840,5 +845,7 @@ __all__ = [
     "EnergyBasedHessianCalculator",
     "HessianCalculator",
     "is_valid_richardson_delta2",
+    "richardson_error",
+    "rms_error",
     "validate_richardson_delta2",
 ]

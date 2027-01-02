@@ -214,11 +214,18 @@ def remap_constraints(
             else:
                 _reject(cname, f"Cannot remap constraint {cname}")
             continue
-        if isinstance(constraint, Hookean) and skip_unsupported:
+        if is_external_lab_tether(constraint) and skip_unsupported:
             skipped.append(cname)
             continue
 
         cloned = clone_constraint(constraint)
+        if isinstance(cloned, FixBondLengths):
+            pairs = np.asarray(cloned.pairs, dtype=int)
+            cloned.pairs = np.asarray(
+                [[index_fn(int(a)), index_fn(int(b))] for a, b in pairs], dtype=int
+            )
+            remapped.append(cloned)
+            continue
         if order_list is not None and callable(shuffle := getattr(cloned, "index_shuffle", None)):
             try:
                 shuffle(ref_atoms, order_list)
@@ -735,9 +742,12 @@ def linear_frozen_mask(
     probe: np.ndarray | None = None
     for constraint in active:
         if isinstance(constraint, FixAtoms):
-            idx = np.asarray(constraint.index, dtype=int).ravel()
-            if idx.size:
-                mask[idx, :] = True
+            raw = np.asarray(constraint.index, dtype=int).ravel()
+            if raw.size:
+                norm = np.where(raw < 0, raw + n_atoms, raw)
+                valid = norm[(norm >= 0) & (norm < n_atoms)]
+                if valid.size:
+                    mask[valid, :] = True
         elif isinstance(constraint, FixCartesian):
             if probe is None:
                 probe = np.ones((n_atoms, 3), dtype=float)
@@ -757,11 +767,14 @@ def _is_additive_restraint(constraint: Any) -> bool:
 
 
 def apply_ase_force_constraints(atoms: Atoms, forces: np.ndarray) -> np.ndarray:
-    """Return a copy of ``forces`` with all ASE constraint ``adjust_forces`` hooks applied."""
+    """Return a copy of ``forces`` with additive restraints and holonomic projections applied."""
     forces_out = np.asarray(forces, dtype=np.float64).copy()
     for constraint in atoms.constraints:
-        if callable(adjust := getattr(constraint, "adjust_forces", None)):
+        if _is_additive_restraint(constraint) and callable(
+            adjust := getattr(constraint, "adjust_forces", None)
+        ):
             adjust(atoms, forces_out)
+    apply_holonomic_force_constraints(atoms, forces_out)
     return forces_out
 
 
@@ -892,9 +905,13 @@ def _try_exact_orthogonal_projection(
 
 
 def _try_exact_bondlengths_projection(
-    atoms: Atoms, holonomic: list[Any], forces: np.ndarray
+    atoms: Atoms,
+    holonomic: list[Any],
+    forces: np.ndarray,
+    *,
+    mass_weighted: bool = True,
 ) -> bool:
-    """Solve coupled ``FixBondLengths`` + Cartesian freezes exactly in mass-weighted metric."""
+    """Exact 1-pass projection for ``FixBondLengths`` (+ optional Cartesian freezes)."""
     bond_constraints = [c for c in holonomic if isinstance(c, FixBondLengths)]
     if not bond_constraints:
         return False
@@ -909,9 +926,12 @@ def _try_exact_bondlengths_projection(
         return True
 
     positions = np.asarray(atoms.positions, dtype=np.float64)
-    masses = np.asarray(atoms.get_masses(), dtype=np.float64)
-    safe_masses = np.where((masses > 0.0) & np.isfinite(masses), masses, np.inf)
-    inv_masses_dof = np.repeat(1.0 / safe_masses, 3)[free_dof]
+    if mass_weighted:
+        masses = np.asarray(atoms.get_masses(), dtype=np.float64)
+        safe_masses = np.where((masses > 0.0) & np.isfinite(masses), masses, np.inf)
+        inv_masses_dof: np.ndarray | None = np.repeat(1.0 / safe_masses, 3)[free_dof]
+    else:
+        inv_masses_dof = None
     n_atoms = len(atoms)
     jac_rows: list[np.ndarray] = []
     for bc in bond_constraints:
@@ -930,10 +950,10 @@ def _try_exact_bondlengths_projection(
         return True
     j_free = np.vstack(jac_rows)
     f_free = forces.ravel()[free_dof]
-    # Solve (J M^-1 J^T) lambda = J M^-1 f, then f_free <- f_free - J^T lambda.
-    j_minv = j_free * inv_masses_dof[None, :]
-    gram = j_minv @ j_free.T
-    rhs = j_minv @ f_free
+    # Solve (J W J^T) lambda = J W f, then f_free <- f_free - J^T lambda (W = M^-1 or I).
+    j_weighted = j_free * inv_masses_dof[None, :] if inv_masses_dof is not None else j_free
+    gram = j_weighted @ j_free.T
+    rhs = j_weighted @ f_free
     lam, *_ = np.linalg.lstsq(gram, rhs, rcond=_HOLONOMIC_SUBSPACE_SVD_RTOL)
     f_free = f_free - j_free.T @ lam
     flat = forces.ravel()
@@ -942,7 +962,12 @@ def _try_exact_bondlengths_projection(
     return True
 
 
-def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
+def apply_holonomic_force_constraints(
+    atoms: Atoms,
+    forces: np.ndarray,
+    *,
+    mass_weighted: bool = True,
+) -> None:
     """Apply non-additive (holonomic) ``adjust_forces`` constraints in place."""
     holonomic = [
         constraint
@@ -952,15 +977,21 @@ def apply_holonomic_force_constraints(atoms: Atoms, forces: np.ndarray) -> None:
     ]
     if not holonomic or forces.size == 0:
         return
-    # Single constraint or commuting Cartesian freezes are exact in one pass.
-    if len(holonomic) == 1 or not any(is_nonlinear_holonomic_constraint(c) for c in holonomic):
+    # Always route FixInternals (and unweighted FixBondLengths tangents) through exact
+    # SVD/linear solvers: ASE's FixInternals.adjust_forces divides by zero on linear molecules.
+    needs_exact_solver = any(isinstance(c, FixInternals) for c in holonomic) or (
+        not mass_weighted and any(isinstance(c, FixBondLengths) for c in holonomic)
+    )
+    if not needs_exact_solver and (
+        len(holonomic) == 1 or not any(is_nonlinear_holonomic_constraint(c) for c in holonomic)
+    ):
         for constraint in holonomic:
             constraint.adjust_forces(atoms, forces)
         return
     # Exact 1-pass subspace / mass-weighted solves for all standard ASE holonomic constraints.
     if _try_exact_orthogonal_projection(atoms, holonomic, forces):
         return
-    if _try_exact_bondlengths_projection(atoms, holonomic, forces):
+    if _try_exact_bondlengths_projection(atoms, holonomic, forces, mass_weighted=mass_weighted):
         return
     # Alternating projection fallback for custom / non-Euclidean holonomic constraints.
     ordered = sorted(holonomic, key=lambda c: isinstance(c, CARTESIAN_FREEZE_CONSTRAINT_TYPES))
@@ -990,7 +1021,7 @@ def project_holonomic_tangent(atoms: Atoms, tangent_flat: np.ndarray) -> np.ndar
     """Project a flattened path tangent onto ``atoms``'s holonomic tangent space and renormalize."""
     active = np.asarray(tangent_flat, dtype=float).reshape(-1, 3).copy()
     if atoms.constraints:
-        apply_holonomic_force_constraints(atoms, active)
+        apply_holonomic_force_constraints(atoms, active, mass_weighted=False)
     norm = float(np.linalg.norm(active))
     if norm <= CONSTRAINT_TANGENT_NORM_FLOOR:
         return np.zeros(active.size, dtype=float)

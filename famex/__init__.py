@@ -6,12 +6,12 @@ machine-learning potentials, and optional TBLite or PySCF.
 Key features:
 
 - Minima, transition-state, and reaction-path workflows
-- Minima strategies: local, interpolate, global (conformer search), and dock (SE(3) rigid docking)
+- Minima strategies: local, interpolate, and global (conformer search)
 - Path strategies: NEB, CI-NEB, IRC, and interpolation
 - TS strategies: local, interpolate, CI-NEB, DHS, and growing string
 - Frequency analysis and thermochemistry
 - Backends: UMA, AIMNet2, MACE, Orb, SO3LR, PET; optional TBLite and PySCF
-- Geometry I/O via ASE (non-periodic molecular formats: XYZ, PDB, Gaussian, and others); SMILES (pysmiles, RDKit, or MLIP homotopy) and PubChem inputs
+- Geometry I/O via ASE (non-periodic molecular formats: XYZ, PDB, Gaussian, and others); SMILES (MLIP homotopy or RDKit) and PubChem inputs
 - Mock calculator for tests without ML dependencies
 
 See :doc:`/getting-started` and :doc:`/tutorials` for usage examples; the
@@ -45,13 +45,7 @@ if TYPE_CHECKING:
         StrategyNotFoundError,
         TSValidationError,
     )
-    from famex.dock import (
-        DockResult,
-        RigidDockConfig,
-        dock_complex_mlip,
-        dock_reaction_mlip,
-    )
-    from famex.embed.api import embed_smiles, smiles_pair_to_atoms, smiles_to_atoms
+    from famex.embed.api import embed_smiles, smiles_to_atoms
     from famex.embed.conformers import ConformerConfig, ConformerEnsemble, generate_conformers
     from famex.embed.mlip_embed import MLIPEmbedConfig, embed_with_mlip
     from famex.io.geometry import Geometry, read_gaussian_input, read_geometry, write_geometry
@@ -86,17 +80,12 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "Geometry": (f"{__name__}.io.geometry", "Geometry"),
     "read_geometry": (f"{__name__}.io.geometry", "read_geometry"),
     "smiles_to_atoms": (f"{__name__}.embed.api", "smiles_to_atoms"),
-    "smiles_pair_to_atoms": (f"{__name__}.embed.api", "smiles_pair_to_atoms"),
     "embed_smiles": (f"{__name__}.embed.api", "embed_smiles"),
     "embed_with_mlip": (f"{__name__}.embed.mlip_embed", "embed_with_mlip"),
     "MLIPEmbedConfig": (f"{__name__}.embed.mlip_embed", "MLIPEmbedConfig"),
     "ConformerConfig": (f"{__name__}.embed.conformers", "ConformerConfig"),
     "ConformerEnsemble": (f"{__name__}.embed.conformers", "ConformerEnsemble"),
     "generate_conformers": (f"{__name__}.embed.conformers", "generate_conformers"),
-    "DockResult": (f"{__name__}.dock.rigid_dock", "DockResult"),
-    "RigidDockConfig": (f"{__name__}.dock.rigid_dock", "RigidDockConfig"),
-    "dock_complex_mlip": (f"{__name__}.dock.rigid_dock", "dock_complex_mlip"),
-    "dock_reaction_mlip": (f"{__name__}.dock.rigid_dock", "dock_reaction_mlip"),
     "fetch_pubchem": (f"{__name__}.io.pubchem", "fetch_pubchem"),
     "write_geometry": (f"{__name__}.io.geometry", "write_geometry"),
     "read_gaussian_input": (f"{__name__}.io.geometry", "read_gaussian_input"),

@@ -31,7 +31,6 @@ from famex.core.charge_spin import (
     DEFAULT_MULTIPLICITY,
     copy_atoms_preserving_charge_spin,
     resolve_charge_and_spin,
-    set_explicit_charge_spin,
 )
 from famex.core.exceptions import CALCULATION_ERRORS, DependencyError
 from famex.optimizers.constants import max_atomic_force
@@ -44,7 +43,12 @@ from famex.utils.device import (
     tensor_to_numpy,
 )
 from famex.utils.logging import get_famex_logger
-from famex.utils.validation import ZERO_NORM_TOL, require_non_periodic, require_positive_float
+from famex.utils.validation import (
+    ZERO_NORM_TOL,
+    require_int_at_least,
+    require_non_periodic,
+    require_positive_float,
+)
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -55,7 +59,7 @@ _TORCHSIM_PROBE_ERRORS = (ImportError, TypeError, *CALCULATION_ERRORS)
 _TORCHSIM_SUPPORTED_PROPERTIES = frozenset({"energy", "forces"})
 _MAX_FORWARD_CACHE_ENTRIES = 128
 # Reserve 30% GPU VRAM headroom for CUDA allocator fragmentation and autograd intermediates.
-GPU_CAPACITY_SAFETY: float = 0.70
+_GPU_CAPACITY_SAFETY: float = 0.70
 _ZERO_CELL = np.zeros((3, 3), dtype=np.float64)
 
 _SINGLE_FORWARD_BYTES_CACHE: weakref.WeakKeyDictionary[Any, dict[tuple[Any, ...], int]] = (
@@ -123,7 +127,7 @@ def packed_forward_fits(
     model: Any,
     atoms_list: list[Atoms],
     *,
-    safety_factor: float = GPU_CAPACITY_SAFETY,
+    safety_factor: float = _GPU_CAPACITY_SAFETY,
     charge_spin: _BatchChargeSpinConfig = _DEFAULT_BATCH_CHARGE_SPIN,
 ) -> bool:
     """Return whether a packed forward should fit in free GPU memory (CPU always True)."""
@@ -299,7 +303,6 @@ def atoms_to_sim_state(
         atoms_copy = atoms.copy()
         atoms_copy.set_cell(_ZERO_CELL, scale_atoms=False)
         if charge_spin.forward_charge_spin:
-            set_explicit_charge_spin(atoms_copy, charge=charge, spin=spin)
             atoms_copy.info["charge"] = charge
             atoms_copy.info["spin"] = spin
         prepared_atoms.append(atoms_copy)
@@ -334,7 +337,7 @@ def _split_by_system(values: Any, system_idx: Any, n_systems: int) -> list[np.nd
     if idx_np.size > 1 and not bool(np.all(idx_np[1:] >= idx_np[:-1])):
         order = np.argsort(idx_np, kind="stable")
         idx_np, values_np = idx_np[order], values_np[order]
-    counts = np.bincount(idx_np, minlength=n_systems)[:n_systems]
+    counts = np.bincount(idx_np, minlength=n_systems)
     return list(np.split(values_np, np.cumsum(counts)[:-1]))
 
 
@@ -349,6 +352,8 @@ def forward_energies_forces(
     if not atoms_list:
         return []
     requested = set(properties) if properties is not None else {"energy", "forces"}
+    if not requested:
+        return [{} for _ in atoms_list]
     state = atoms_to_sim_state(
         atoms_list,
         device=getattr(model, "device", None),
@@ -424,10 +429,11 @@ def optimize_independent_lbfgs(
         raise DependencyError("torch_sim", "batched LBFGS", format_install_command("torch_sim"))
     if max_step is not None:
         max_step = require_positive_float("max_step", max_step)
+    max_steps = require_int_at_least("max_steps", max_steps, 0)
     if not atoms_list:
         return [], [], []
     fits = packed_forward_fits(model, atoms_list, charge_spin=charge_spin)
-    if max_steps <= 0:
+    if max_steps == 0:
         props = ["energy", "forces"] if out_results is not None else ["forces"]
         chunks = [atoms_list] if fits else [[a] for a in atoms_list]
         evaluated = [
@@ -470,9 +476,7 @@ def optimize_independent_lbfgs(
     )
 
     system_idx = tensor_to_numpy(final_state.system_idx, dtype=np.int64)
-    split_positions = _split_by_system(
-        tensor_to_numpy(final_state.positions), system_idx, len(atoms_list)
-    )
+    split_positions = _split_by_system(final_state.positions, system_idx, len(atoms_list))
     optimized = _apply_positions_and_reset_calcs(atoms_list, split_positions)
     moved_flags = [
         not np.allclose(opt_a.positions, orig_a.positions, atol=ZERO_NORM_TOL, rtol=0.0)
@@ -616,6 +620,8 @@ def try_optimize_independent_lbfgs(
     if model is None:
         return None
 
+    local_results: list[dict[str, Any]] | None = [] if out_results is not None else None
+
     def _run_lbfgs() -> tuple[list[Atoms], list[bool], list[int]]:
         with ctx_fn() if ctx_fn is not None else contextlib.nullcontext():
             optimized, converged, steps = optimize_independent_lbfgs(
@@ -625,7 +631,7 @@ def try_optimize_independent_lbfgs(
                 max_steps=max_steps,
                 max_step=max_step,
                 charge_spin=charge_spin,
-                out_results=out_results,
+                out_results=local_results,
             )
         clear_calculator_state(calculator)
         return optimized, converged, steps
@@ -635,6 +641,8 @@ def try_optimize_independent_lbfgs(
     )
     if res is None:
         logger.debug("Batched LBFGS unavailable; caller should fall back: %s", exc)
+    elif out_results is not None and local_results is not None:
+        out_results.extend(local_results)
     return res
 
 

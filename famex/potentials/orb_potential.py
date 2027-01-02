@@ -94,7 +94,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Analytical Hessian (3N x 3N, eV/Å²) for conservative Orb models, else FD fallback."""
-        target, cached_hessian, _ = self._prepare_hessian_request(atoms)
+        target, cached_hessian, charge_mult = self._prepare_hessian_request(atoms)
         if cached_hessian is not None:
             return cached_hessian
         model_lower = (self.model_name or "").strip().lower()
@@ -130,15 +130,15 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
 
             with _ORB_HESSIAN_PATCH_LOCK, torch._dynamo.config.patch(disable=True):
                 original = orb_regressor.compute_gradient_forces_and_stress
+                was_training = calc.model.training
 
                 def _keep_force_graph(*args: Any, **kwargs: Any) -> Any:
                     kwargs["training"] = True
                     return original(*args, **kwargs)
 
-                orb_regressor.compute_gradient_forces_and_stress = _keep_force_graph
-                was_training = calc.model.training
-                calc.model.eval()
                 try:
+                    orb_regressor.compute_gradient_forces_and_stress = _keep_force_graph
+                    calc.model.eval()
                     prediction = calc.model(batch)
                     forces = prediction[calc.model.grad_forces_name]
                     positions = batch.node_features["positions"]
@@ -147,6 +147,7 @@ class OrbPotential(TorchSimBatchMixin, BasePotential):
                         target,
                         {"energy": prediction.get("energy"), "forces": forces},
                         ("energy", "forces"),
+                        charge_mult=charge_mult,
                     )
                 finally:
                     orb_regressor.compute_gradient_forces_and_stress = original

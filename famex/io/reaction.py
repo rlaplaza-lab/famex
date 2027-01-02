@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import math
 import operator
-import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from functools import partial
@@ -70,11 +69,6 @@ _GEOM_SUFFIXES = frozenset(
     }
 )
 
-_NON_DATIVE_ARROW_RE = re.compile(r"(?<!-)>(?!>)")
-_MULTI_ARG_REACTION_SMILES_MSG = (
-    "Reaction SMILES (R>>P) must be a single string; do not pass '>>' or '>' on either "
-    "side when reactant and product are given separately"
-)
 _HANDLED_INFO_KEYS: frozenset[str] = frozenset(
     {
         "charge",
@@ -102,12 +96,10 @@ __all__ = [
     "COVALENT_SCALE",
     "concatenate_fragments",
     "covalent_radius_for_z",
-    "forbid_multi_arg_reaction_smiles",
     "formula",
     "fragment_vdw_gap",
     "get_atom_map",
     "get_bonds",
-    "is_reaction_smiles",
     "load_atoms_from_path",
     "load_complex",
     "load_reaction_endpoints",
@@ -116,44 +108,7 @@ __all__ = [
     "perceive_bonds",
     "perceive_bonds_from_arrays",
     "split_fragment_token",
-    "split_reaction_smiles",
 ]
-
-
-def is_reaction_smiles(text: str) -> bool:
-    """Return True if ``text`` contains reaction-SMILES arrow syntax (``>>`` or non-dative ``>``)."""
-    stripped = text.strip()
-    return ">>" in stripped or bool(_NON_DATIVE_ARROW_RE.search(stripped))
-
-
-def split_reaction_smiles(text: str) -> tuple[str, str] | None:
-    """Split ``reactant>>product`` into the two sides, or return ``None``."""
-    stripped = text.strip()
-    if ">>" not in stripped:
-        if _NON_DATIVE_ARROW_RE.search(stripped):
-            raise ValueError(
-                f"Reaction SMILES {text!r} uses '>' agent/reagent syntax; "
-                "use 'reactant>>product' without middle agents"
-            )
-        return None
-    left, _, right = stripped.partition(">>")
-    reactant = left.strip()
-    product = right.strip()
-    if not reactant or not product:
-        raise ValueError(f"Reaction SMILES {text!r} must have non-empty reactant and product sides")
-    if (
-        ">>" in product
-        or _NON_DATIVE_ARROW_RE.search(reactant)
-        or _NON_DATIVE_ARROW_RE.search(product)
-    ):
-        raise ValueError(f"Reaction SMILES {text!r} must contain exactly one '>>' separator")
-    return reactant, product
-
-
-def forbid_multi_arg_reaction_smiles(tokens: Sequence[str]) -> None:
-    """Reject reaction SMILES inside a multi-argument structure sequence."""
-    if len(tokens) > 1 and any(is_reaction_smiles(text) for text in tokens):
-        raise ValueError(_MULTI_ARG_REACTION_SMILES_MSG)
 
 
 def load_atoms_from_path(path: str | Path) -> Atoms:
@@ -190,10 +145,10 @@ def load_structure_or_smiles(
     if pubchem.is_pubchem_query(stripped):
         return pubchem.fetch_pubchem(stripped, embedder=embedder, embed_kwargs=embed_kwargs)
 
-    if split_reaction_smiles(stripped) is not None:
+    if ">>" in stripped:
         raise ValueError(
-            f"{stripped!r} looks like a reaction SMILES (R>>P). Pass it as a single "
-            "path endpoint, or provide reactant and product separately."
+            f"{stripped!r} looks like a reaction SMILES (R>>P), which is not supported; "
+            "provide 3D reactant and product structures separately."
         )
     try:
         extra = dict(embed_kwargs or {})
@@ -594,9 +549,6 @@ def load_reaction_endpoints(
     overwrite_charge: bool = False,
     overwrite_spin: bool = False,
     remap: bool = False,
-    dock_mode: str = "geometric",
-    calculator: Any = None,
-    dock_config: Any = None,
     embed_kwargs: dict[str, Any] | None = None,
 ) -> list[Atoms]:
     """Load reactant (and optional product) complexes, then align atom indices."""
@@ -611,13 +563,6 @@ def load_reaction_endpoints(
     reactant_tokens = list(reactants)
     product_tokens = list(products) if products else []
 
-    if len(reactant_tokens) == 1:
-        reaction = split_reaction_smiles(reactant_tokens[0])
-        if reaction is not None:
-            if product_tokens:
-                raise ValueError("Do not combine a reaction SMILES (>>) with --product")
-            reactant_tokens, product_tokens = [reaction[0]], [reaction[1]]
-
     common_kwargs: dict[str, Any] = {
         "embedder": embedder,
         "charge": charge,
@@ -631,11 +576,5 @@ def load_reaction_endpoints(
         from famex.io.reaction_align import align_endpoints as _align_endpoints
 
         atoms_list.append(load_complex(product_tokens, **common_kwargs))
-        atoms_list = _align_endpoints(
-            atoms_list,
-            remap=remap,
-            dock_mode=dock_mode,
-            calculator=calculator,
-            dock_config=dock_config,
-        )
+        atoms_list = _align_endpoints(atoms_list, remap=remap)
     return atoms_list

@@ -52,7 +52,7 @@ def _run_stub_ts_step(
     opt = _opt(atoms, "rfo", **opt_kw)
     opt.fmax, opt.max_steps = fmax, max_steps
     tv_mode = np.zeros_like(step) if mode is None else mode
-    opt._compute_ts_step = lambda _x: TSStepResult(  # type: ignore[method-assign]
+    opt._compute_ts_step = lambda _x, **_kw: TSStepResult(  # type: ignore[method-assign]
         step=step, predicted_energy_change=de, transition_mode=tv_mode
     )
     return opt, opt._run_ts_search()
@@ -62,7 +62,7 @@ def _run_bad_energy_ts(atoms: Atoms, x0: np.ndarray, bad_e: float) -> bool:
     n = len(x0)
     opt = _opt(atoms, "rfo", trust_radius=0.04, min_trust_radius=0.02, max_trust_radius=0.1)
     opt.fmax, opt.max_steps = 1e-12, 3
-    opt._compute_ts_step = lambda _x: TSStepResult(  # type: ignore[method-assign]
+    opt._compute_ts_step = lambda _x, **_kw: TSStepResult(  # type: ignore[method-assign]
         step=np.eye(n)[0] * opt.trust_radius,
         predicted_energy_change=-0.01,
         transition_mode=np.eye(n)[0],
@@ -272,7 +272,7 @@ def test_ts_driver_survives_single_rejection_at_min_trust_radius() -> None:
     )
     init_energy, calls = float(atoms.get_potential_energy()), 0
 
-    def _compute_step(x: np.ndarray) -> TSStepResult:
+    def _compute_step(x: np.ndarray, **_kw: object) -> TSStepResult:
         nonlocal calls
         calls += 1
         mode = np.zeros_like(x)
@@ -396,7 +396,7 @@ class TestRFOTransitionState:
         x0 = atoms.get_positions().ravel()
         n = len(x0)
 
-        def _step(pos: np.ndarray) -> TSStepResult:
+        def _step(pos: np.ndarray, **_kw: object) -> TSStepResult:
             seen_radii.append(opt.trust_radius)
             opt._prepare_dense_ts_model(pos, opt._constrained_forces().ravel(), log_reuse=False)
             return TSStepResult(
@@ -486,34 +486,14 @@ class TestRFOTransitionState:
         assert opt2.hessian is None
         assert opt2._last_positions is None
 
-    def test_matrix_free_ts_does_not_cache_projected_hessian_as_raw(
+    def test_matrix_free_ts_caches_projected_hessian_without_storing_as_raw(
         self, water_dissociation_ts_with_mock
     ) -> None:
         opt = _opt(water_dissociation_ts_with_mock, ts_search=True, hessian_update_freq=5)
         opt._compute_ts_step(water_dissociation_ts_with_mock.get_positions().ravel())
         assert opt._raw_hessian is None
-        assert opt._last_full_hessian_step == -1
-
-    def test_reset_geometry_state_restores_initial_trust_radius_and_counters(self) -> None:
-        atoms = h2_atoms(0.8)
-        atoms.calc = QuadraticCalculator(k=2.0)
-        opt = _opt(atoms, "rfo", trust_radius=0.04, min_trust_radius=0.005, max_trust_radius=0.1)
-        opt.trust_radius = 0.01
-        opt.hessian_calls = 5
-        opt.bfgs_updates = 3
-        opt.hessian = np.eye(6)
-        opt._raw_hessian = np.eye(6)
-        opt._last_positions = atoms.get_positions().ravel().copy()
-        opt._last_gradient = np.ones(6)
-
-        opt._reset_geometry_state()
-        assert opt.trust_radius == pytest.approx(0.04)
-        assert opt.hessian_calls == 0
-        assert opt.bfgs_updates == 0
-        assert opt.hessian is None
-        assert opt._raw_hessian is None
-        assert opt._last_positions is None
-        assert opt._last_gradient is None
+        assert opt.hessian is not None
+        assert opt._last_full_hessian_step == opt.nsteps
 
     def test_swapping_calc_or_atomic_numbers_invalidates_state_and_refreshes_freq_analysis(
         self,

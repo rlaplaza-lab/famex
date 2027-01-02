@@ -205,10 +205,10 @@ class NEBOptimizer:
                     all_energies, all_forces = self._evaluator.evaluate_strict(self.images)
                     endpoint_energies = (float(all_energies[0]), float(all_energies[-1]))
                     return list(self.compute_forces(all_energies, all_forces)[1:-1])
-                endpoint_energies = (
-                    float(self.images[0].get_potential_energy()),
-                    float(self.images[-1].get_potential_energy()),
+                ep_energies, _ = self._evaluator.evaluate_strict(
+                    [self.images[0], self.images[-1]], properties=("energy",)
                 )
+                endpoint_energies = (float(ep_energies[0]), float(ep_energies[1]))
             int_energies, int_forces = self._evaluator.evaluate_strict(self.images[1:-1])
             energies = [endpoint_energies[0], *int_energies, endpoint_energies[1]]
             forces_list = [zero_endpoint_force, *int_forces, zero_endpoint_force]
@@ -429,11 +429,6 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
     ) -> dict[str, Any]:
         npoints = _require_neb_npoints(npoints, "CI-NEB")
         spring_constant = require_non_negative_float("spring_constant", spring_constant)
-        band_fmax = (
-            max(DEFAULT_CINEB_BAND_FMAX, float(fmax))
-            if path_fmax is None
-            else require_positive_float("path_fmax", path_fmax)
-        )
         setup = prepare_ts_run(
             self,
             atoms_list,
@@ -444,6 +439,11 @@ class MultiStructureTSCINEBStrategy(BaseStrategy):
             context="ts:cineb",
             ts_refinement_steps=ts_refinement_steps,
             ts_refinement_fmax=ts_refinement_fmax,
+        )
+        band_fmax = (
+            max(DEFAULT_CINEB_BAND_FMAX, setup.fmax)
+            if path_fmax is None
+            else require_positive_float("path_fmax", path_fmax)
         )
 
         neb_kwargs = pick_pass_through_kwargs(

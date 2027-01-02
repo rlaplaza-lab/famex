@@ -165,9 +165,12 @@ def search_optimal_delta(
     forward_ref_forces: NDArray[np.float64] | None = None
     if method == "forward":
         ref_atoms = unconstrained_atoms_copy(atoms, calc=unwrap_symmetry_calculator(calculator))
-        raw_ref = np.asarray(ref_atoms.get_forces(), dtype=np.float64)
-        if np.all(np.isfinite(raw_ref)):
-            forward_ref_forces = raw_ref[indices].ravel()
+        try:
+            raw_ref = np.asarray(ref_atoms.get_forces(), dtype=np.float64)
+            if np.all(np.isfinite(raw_ref)):
+                forward_ref_forces = raw_ref[indices].ravel()
+        except CALCULATION_ERRORS as exc:
+            logger.debug("Initial forward-FD reference forces failed: %s", exc)
 
     def _eval_pair(
         coarse_d: float, fine_d: float

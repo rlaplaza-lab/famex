@@ -1,9 +1,7 @@
 """SMILES to 3D embedding and MLIP conformer generation.
 
-``embedder='pysmiles'`` (default, included with ``famex``) is distance geometry
-from UFF bounds. ``embedder='rdkit'`` is optional RDKit ETKDGv3
-(``pip install famex[rdkit]``). ``embedder='mlip'`` uses DG-free MLIP graph
-homotopy.
+``embedder='mlip'`` (default) uses DG-free MLIP graph homotopy.
+``embedder='rdkit'`` is optional RDKit ETKDGv3 (``pip install famex[rdkit]``).
 """
 
 from __future__ import annotations
@@ -13,11 +11,7 @@ from typing import TYPE_CHECKING, Any
 from famex.utils.validation import lazy_module_getattr
 
 if TYPE_CHECKING:
-    from famex.embed.api import (
-        embed_smiles,
-        smiles_pair_to_atoms,
-        smiles_to_atoms,
-    )
+    from famex.embed.api import embed_smiles, smiles_to_atoms
     from famex.embed.conformers import (
         ConformerConfig,
         ConformerEnsemble,
@@ -32,7 +26,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "embed_smiles": ("famex.embed.api", "embed_smiles"),
     "embed_with_mlip": ("famex.embed.mlip_embed", "embed_with_mlip"),
     "generate_conformers": ("famex.embed.conformers", "generate_conformers"),
-    "smiles_pair_to_atoms": ("famex.embed.api", "smiles_pair_to_atoms"),
     "smiles_to_atoms": ("famex.embed.api", "smiles_to_atoms"),
 }
 

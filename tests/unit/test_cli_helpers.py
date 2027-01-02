@@ -400,10 +400,8 @@ class TestStrategyDefaults:
         assert minima_defaults["rmsd_tol"] is None
         assert ts_defaults["steps"] is None
         assert ts_defaults["npoints"] is None
-        assert "max_images" not in ts_defaults
         assert path_defaults["steps"] is None
         assert path_defaults["spring_constant"] == 5.0
-        assert "torchsim_mace" not in CliRunner().invoke(main, ["--help"]).output
 
         omitted = _filter_strategy_run_kwargs(
             "ts",
@@ -557,10 +555,10 @@ class TestCLIRegressions:
             lambda *_a, **_kw: [Atoms("O")],
         )
         _load_two_ended_inputs(
-            ("O>>O",),
+            ("O",),
             {
                 "product": ("O",),
-                "embedder": "pysmiles",
+                "embedder": "mlip",
                 "default_charge": 0,
                 "default_spin": 1,
                 "remap_atoms": False,
@@ -569,7 +567,6 @@ class TestCLIRegressions:
             target="minima",
         )
         err = capsys.readouterr().err
-        assert "reaction SMILES product side ignored" in err
         assert "--product ignored for local strategy" in err
 
         # IRC ignores --product without calling load_reaction_endpoints.
@@ -671,7 +668,7 @@ def test_cli_static_strategy_and_interp_choices_match_registries() -> None:
         ("{tm} --local-optimizer bfgs", 1, "not supported for target='ts'"),
         ("{tm} --local-optimizer fire", 1, "not supported for target='ts'"),
         ("{tm} --local-optimizer newton-cg", 1, "not supported for target='ts'"),
-        ("ts --strategy interpolate C>>C>>C --dry-run", 2, "exactly one '>>'"),
+        ("ts --strategy interpolate C>>C --dry-run", 2, "reaction smiles"),
         ("ts --strategy interpolate {a} --product {b} --npoints 2", 2, "--npoints"),
         ("path --strategy neb {a} {b} --npoints 2", 2, "at least 3"),
         ("minima --backend mock --constraints 'bogus 0,1' {a}", 1, "invalid --constraints"),
@@ -695,10 +692,9 @@ def test_cli_static_strategy_and_interp_choices_match_registries() -> None:
             0,
             "strategy: global",
         ),
-        ("{mm} --strategy dock --no-polish --polish --relax-docked", 0, "strategy: dock"),
         (
             "{tu} --strategy dhs --product {b} --dhs-small-step 0.02 --dhs-switch-thresh 1.0 "
-            "--ts-kw trust_radius=0.05 --remap-atoms --dock-mode geometric",
+            "--ts-kw trust_radius=0.05 --remap-atoms",
             0,
             "strategy: dhs",
         ),
@@ -706,9 +702,6 @@ def test_cli_static_strategy_and_interp_choices_match_registries() -> None:
         ("minima --backend mock --dry-run {rad}", 1, "incompatible with spin multiplicity 1"),
         ("minima --backend mock --default-spin 2 --dry-run {rad}", 0, "valid: true"),
         ("{mu} --task-name bogus", 2, "invalid value for '--task-name'"),
-        ("{mm} --strategy dock --reactive-pair bad", 2, "invalid --reactive-pair"),
-        ("{mm} --strategy dock --reactive-pair 0,00", 2, "invalid --reactive-pair"),
-        ("{mm} --strategy dock --reactive-pair 0,²", 2, "invalid --reactive-pair"),
     ],
 )
 def test_cli_dry_run_flags_and_validation(
@@ -991,23 +984,22 @@ def test_cli_double_verbose_configures_logging_before_structure_loading(
             None,
         ),
         ("{m} --strategy global --temperature 350", None, "--temperature ignored"),
+        (
+            "{m} --strategy global --cleanup-frequencies",
+            "--cleanup-frequencies ignored by minima 'global' strategy",
+            None,
+        ),
         ("ts {a} --backend uma --require-ts --temperature 350", None, "--temperature ignored"),
-        ("ts --strategy local {a} --backend aimnet2 --dock-mode mlip", "--dock-mode ignored", None),
+        (
+            "ts {a} --backend uma --ts-kw validate_ts=true --temperature 350",
+            None,
+            "--temperature ignored",
+        ),
         ("{m} --task-name omat", "--task-name ignored", None),
         ("path --strategy interpolate {a} {b} --backend mock --history", "--history ignored", None),
         ("path --strategy irc {a} --backend mock --history", None, "--history ignored"),
         ("{m} --embed-kw n_trials=3", "--embed-kw ignored", None),
         ("{m} --strategy global --seed 42 --embed-kw n_trials=3", None, "--embed-kw ignored"),
-        (
-            "{m} --strategy dock --local-optimizer lbfgs",
-            "--local-optimizer ignored by minima 'dock' strategy without --relax-docked",
-            None,
-        ),
-        (
-            "{m} --strategy dock --local-optimizer lbfgs --relax-docked",
-            None,
-            "--local-optimizer ignored",
-        ),
     ],
 )
 def test_cli_ignored_flag_warnings(

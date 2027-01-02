@@ -12,9 +12,9 @@ DEFAULT_SYMMETRY_TOLERANCE: float = 1e-3
 DEFAULT_THERMO_SYMMETRY_TOLERANCE: float = 0.05
 STANDARD_TEMPERATURE_K: float = 298.15
 
-EmbedderName = Literal["pysmiles", "rdkit", "mlip"]
-EMBEDDERS: tuple[EmbedderName, ...] = ("pysmiles", "rdkit", "mlip")
-DEFAULT_EMBEDDER: EmbedderName = "pysmiles"
+EmbedderName = Literal["mlip", "rdkit"]
+EMBEDDERS: tuple[EmbedderName, ...] = ("mlip", "rdkit")
+DEFAULT_EMBEDDER: EmbedderName = "mlip"
 CALCULATOR_OPTION_KEYS: tuple[str, ...] = (
     "backend",
     "model_name",
@@ -60,13 +60,13 @@ class BackendSpec:
     module: str
     cls_name: str
     default_model: str
-    is_ml: bool = True
     cpu_only: bool = False
     supports_model_path: bool = False
     requirements: tuple[str, ...] = ()
     packages: tuple[str, ...] = ()
     import_module: str = ""
     install_cmd: str = ""
+    full_install_cmd: str = ""
 
     def __post_init__(self) -> None:
         for field_name in ("name", "module", "cls_name", "default_model"):
@@ -78,8 +78,10 @@ class BackendSpec:
                 f"BackendSpec '{self.name}' requirements ({len(self.requirements)}) and "
                 f"packages ({len(self.packages)}) must have equal length"
             )
-        if self.name != BACKEND_MOCK and not self.install_cmd.strip():
-            raise ValueError(f"BackendSpec '{self.name}' must define a non-empty install_cmd")
+        if self.name != BACKEND_MOCK and not (
+            self.install_cmd.strip() or self.full_install_cmd.strip()
+        ):
+            raise ValueError(f"BackendSpec '{self.name}' must define a non-empty install command")
 
 
 BACKEND_SPECS: tuple[BackendSpec, ...] = (
@@ -88,7 +90,6 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         module="famex.potentials.mock_potential",
         cls_name="MockCalculator",
         default_model=DEFAULT_MOCK_MODEL,
-        is_ml=False,
     ),
     BackendSpec(
         name=BACKEND_AIMNET2,
@@ -129,7 +130,10 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         requirements=("so3lr", "jax"),
         packages=("so3lr", "jax"),
         import_module="so3lr",
-        install_cmd="so3lr",
+        full_install_cmd=(
+            "git clone https://github.com/general-molecular-simulations/so3lr.git"
+            " && cd so3lr && pip install ."
+        ),
     ),
     BackendSpec(
         name=BACKEND_ORB,
@@ -146,7 +150,6 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         module="famex.potentials.tblite_potential",
         cls_name="TBLitePotential",
         default_model=DEFAULT_TBLITE_MODEL,
-        is_ml=False,
         cpu_only=True,
         requirements=("tblite",),
         packages=("tblite",),
@@ -169,7 +172,6 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         module="famex.potentials.pyscf_potential",
         cls_name="PySCFPotential",
         default_model=DEFAULT_PYSCF_MODEL,
-        is_ml=False,
         cpu_only=True,
         requirements=("pyscf",),
         packages=("pyscf",),
@@ -179,7 +181,6 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
 )
 
 ALL_BACKENDS: tuple[str, ...] = tuple(spec.name for spec in BACKEND_SPECS)
-ML_BACKENDS: tuple[str, ...] = tuple(spec.name for spec in BACKEND_SPECS if spec.is_ml)
 CPU_ONLY_BACKENDS: frozenset[str] = frozenset(spec.name for spec in BACKEND_SPECS if spec.cpu_only)
 FORBIDDEN_BACKENDS_FOR_TS: frozenset[str] = frozenset({BACKEND_MOCK})
 MODEL_PATH_BACKENDS: frozenset[str] = frozenset(
@@ -209,11 +210,11 @@ INSTALL_COMMANDS: dict[str, str] = {
     },
 }
 
-BACKEND_FULL_INSTALL_COMMANDS: dict[str, str] = {
-    BACKEND_SO3LR: (
-        "git clone https://github.com/general-molecular-simulations/so3lr.git"
-        " && cd so3lr && pip install ."
-    ),
+_FULL_INSTALL_COMMANDS: dict[str, str] = {
+    key: spec.full_install_cmd
+    for spec in BACKEND_SPECS
+    if spec.full_install_cmd
+    for key in (spec.name, *spec.requirements[:1])
 }
 
 
@@ -227,6 +228,6 @@ def format_install_command(name: str) -> str:
     key = normalize_backend_name(name)
     if key == BACKEND_MOCK:
         return "built-in (no installation required)"
-    if key in BACKEND_FULL_INSTALL_COMMANDS:
-        return BACKEND_FULL_INSTALL_COMMANDS[key]
+    if key in _FULL_INSTALL_COMMANDS:
+        return _FULL_INSTALL_COMMANDS[key]
     return f"pip install {INSTALL_COMMANDS.get(key, key)}"

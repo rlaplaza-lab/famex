@@ -17,7 +17,6 @@ from scipy.linalg import eigh as scipy_eigh
 from scipy.optimize import minimize
 
 from famex.embed.api import to_geometry
-from famex.embed.dgeom import enforce_ez, fix_chirality, pack_fragments_along_x
 from famex.embed.parse import ChiralCenter, EZBond, MolGraph, parse_smiles
 from famex.embed.restraints import (
     METAL_ATOMIC_NUMBERS,
@@ -26,6 +25,7 @@ from famex.embed.restraints import (
     check_topology_preserved,
     make_restrained_eval_fn,
 )
+from famex.embed.stereo import enforce_ez, fix_chirality, pack_fragments_along_x
 from famex.io.geometry import Geometry, apply_isotope_masses, serialize_bonds
 from famex.io.reaction import covalent_radius_for_z
 from famex.optimizers.batched_opt import (

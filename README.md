@@ -30,13 +30,12 @@ Install a machine learning backend separately. When `--model-name` is omitted, e
 
 Optional classical quantum chemistry, CPU only: `tblite` (`pip install tblite` or `pip install famex[tblite]`, default method `GFN2-xTB`, finite-difference Hessians) and `pyscf` (`pip install famex[pyscf]`, default `b3lyp-d3bj/def2-svp`, analytical Hessian). Both reject `--device cuda`.
 
-SMILES and PubChem are built-in structure inputs (not separate CLI modes). Pass SMILES or `pubchem:NAME` / `cid:` / a numeric CID directly to `minima`, `ts`, or `path` (`pysmiles` UFF distance geometry is included with `famex`; install `famex[rdkit]` optionally for ETKDGv3):
+SMILES and PubChem are built-in structure inputs (not separate CLI modes). Pass SMILES or `pubchem:NAME` / `cid:` / a numeric CID directly to `minima`, `ts`, or `path` (`--embedder mlip` is the default DG-free MLIP homotopy embedder; install `famex[rdkit]` optionally for ETKDGv3):
 
 ```bash
 pip install famex[rdkit]    # optional RDKit ETKDGv3 embedder
 famex minima --strategy local "CCO" --backend aimnet2
 famex minima --strategy local "CCO" --embedder rdkit --backend aimnet2
-famex minima --strategy local "CCO" --embedder mlip --backend aimnet2
 famex minima --strategy local pubchem:aspirin --backend aimnet2
 ```
 
@@ -78,13 +77,13 @@ print(f"Final energy: {result['optimized_atoms'].get_potential_energy():.6f} eV"
 - Multiple machine learning backends (UMA, AIMNet2 with native multi-structure batching, MACE, SO3LR, Orb, PET); optional xTB/DFT via TBLite/PySCF
 - CUDA for the machine-learning backends (`tblite` and `pyscf` are CPU-only)
 - Target/strategy commands (`minima`, `ts`, `path`)
-- Minima strategies: local, interpolate, global (MLIP conformer search), dock (differentiable SE(3) rigid fragment docking)
+- Minima strategies: local, interpolate, global (MLIP conformer search)
 - Transition-state strategies: local, interpolate, CI-NEB, DHS, growing string
 - Path strategies: NEB, CI-NEB, IRC, interpolate
 - Frequency analysis, thermodynamics, and vibrational-mode XYZ animations
 - Command-line and Python API
 - Geometry files via the Atomic Simulation Environment (ASE) for non-periodic molecules (XYZ, extxyz, PDB, Gaussian `.gjf`/`.com`, and others)
-- SMILES / PubChem as structure and reaction inputs (`--embedder pysmiles|rdkit|mlip`, `pubchem:NAME`, `cid:`, numeric CIDs, or reaction SMILES `A.B>>C` with automatic fragment charge summation and geometric or MLIP SE(3) rigid docking via `--dock-mode`)
+- SMILES / PubChem as structure inputs (`--embedder mlip|rdkit`, `pubchem:NAME`, `cid:`, numeric CIDs) and 3D endpoint atom-order alignment (`--remap-atoms`)
 
 ## Examples
 

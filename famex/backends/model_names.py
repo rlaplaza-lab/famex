@@ -20,6 +20,7 @@ from famex.backends.constants import (
     DEFAULT_MACE_MODEL,
     DEFAULT_MACE_SIZE,
     DEFAULT_MODELS,
+    DEFAULT_MULTIPLICITY,
     DEFAULT_ORB_MODEL,
     DEFAULT_PET_MODEL,
     DEFAULT_PET_VERSION,
@@ -82,7 +83,7 @@ def parse_mace_model_name(model_name: str | None) -> tuple[str, str | None]:
 
 
 # --- Orb ---
-ORB_CANONICAL_NAMES: dict[str, str] = {
+_ORB_CANONICAL_NAMES: dict[str, str] = {
     "orb-v3-conservative-omol": "orb-v3-conservative-omol",
     "orb-v3-omol": "orb-v3-conservative-omol",
     "omol": "orb-v3-conservative-omol",
@@ -98,8 +99,8 @@ ORB_CANONICAL_NAMES: dict[str, str] = {
 def canonicalize_orb_model_name(model_name: str | None) -> str:
     """Resolve an Orb alias to its canonical model name."""
     raw = (model_name or "").strip() or DEFAULT_ORB_MODEL
-    if (canonical := ORB_CANONICAL_NAMES.get(raw.lower())) is None:
-        valid = ", ".join(sorted(ORB_CANONICAL_NAMES))
+    if (canonical := _ORB_CANONICAL_NAMES.get(raw.lower())) is None:
+        valid = ", ".join(sorted(_ORB_CANONICAL_NAMES))
         raise ValueError(f"Unknown Orb model '{model_name}'. Valid models: {valid}")
     return canonical
 
@@ -140,16 +141,16 @@ def parse_pet_model_name(model_name: str | None) -> tuple[str, str]:
 
 
 # --- PySCF ---
-DEFAULT_PYSCF_XC, DEFAULT_PYSCF_BASIS = DEFAULT_PYSCF_MODEL.split("/", 1)
+_DEFAULT_PYSCF_XC, _DEFAULT_PYSCF_BASIS = DEFAULT_PYSCF_MODEL.split("/", 1)
 
 
 def parse_pyscf_model_name(model_name: str | None = None) -> tuple[str, str]:
     """Parse ``xc/basis`` (e.g. ``b3lyp-d3bj/def2-svp``) into ``(xc, basis)``."""
     name = (model_name or "").strip() or DEFAULT_PYSCF_MODEL
     if "/" not in name:
-        return name or DEFAULT_PYSCF_XC, DEFAULT_PYSCF_BASIS
+        return name or _DEFAULT_PYSCF_XC, _DEFAULT_PYSCF_BASIS
     xc, basis = name.split("/", 1)
-    return (xc.strip() or DEFAULT_PYSCF_XC), (basis.strip() or DEFAULT_PYSCF_BASIS)
+    return (xc.strip() or _DEFAULT_PYSCF_XC), (basis.strip() or _DEFAULT_PYSCF_BASIS)
 
 
 # --- UMA ---
@@ -172,19 +173,16 @@ def normalize_uma_dftd3_functional(dftd3_functional: str | None) -> str | None:
 _PET_CHECKPOINT_SUFFIXES: tuple[str, ...] = (".pt", ".pth", ".ckpt")
 
 
-def is_pet_checkpoint_spec(candidate: str, *, must_exist: bool = False) -> bool:
+def is_pet_checkpoint_spec(candidate: str) -> bool:
     """Return True if ``candidate`` looks like a local PET checkpoint file path."""
     cleaned = candidate.strip()
     if not cleaned:
         return False
     lowered = cleaned.lower()
-    looks_like_path = (
-        os.path.sep in cleaned or "/" in cleaned or lowered.endswith(_PET_CHECKPOINT_SUFFIXES)
-    )
-    if not looks_like_path and lowered.startswith("pet-"):
-        return False
-    if not must_exist and looks_like_path:
+    if os.path.sep in cleaned or "/" in cleaned or lowered.endswith(_PET_CHECKPOINT_SUFFIXES):
         return True
+    if lowered.startswith("pet-"):
+        return False
     if safe_is_file(cleaned):
         return True
     with contextlib.suppress(ValueError, OSError):
@@ -269,12 +267,16 @@ def normalize_backend_cache_kwargs(
     model_name: str | None,
     *,
     model_path: str | None,
-    default_spin: int,
+    default_spin: int | None,
     verbose: int,
     factory_kwargs: dict[str, Any],
 ) -> tuple[str | None, str | None, dict[str, Any]]:
     """Normalize backend cache key components ``(model_name, model_path, cache_kwargs)``."""
-    from famex.core.charge_spin import normalize_uma_task_name, resolve_spin_alias_kwargs
+    from famex.core.charge_spin import (
+        effective_uma_default_spin,
+        normalize_uma_task_name,
+        resolve_spin_alias_kwargs,
+    )
 
     backend_key = normalize_backend_name(backend)
     cache_model_path = model_path
@@ -313,14 +315,27 @@ def normalize_backend_cache_kwargs(
             cache_kwargs["compile_model"] = True
     elif backend_key == BACKEND_UMA:
         raw_task = cache_kwargs.get("task_name")
-        cache_kwargs["task_name"] = normalize_uma_task_name(
-            raw_task if isinstance(raw_task, str) else None
-        )
-        if cache_kwargs.get("default_spin") is None:
-            if (spin_arg := optional_int(default_spin)) is None:
+        if raw_task is not None and not isinstance(raw_task, str):
+            raise TypeError(
+                f"UMA task_name must be a string or None, got {type(raw_task).__name__}"
+            )
+        norm_task = normalize_uma_task_name(raw_task)
+        cache_kwargs["task_name"] = norm_task
+        raw_spin = cache_kwargs.get("default_spin")
+        if raw_spin is None:
+            if default_spin is None:
+                cache_kwargs["default_spin"] = effective_uma_default_spin(
+                    norm_task, DEFAULT_MULTIPLICITY
+                )
+            elif (spin_arg := optional_int(default_spin)) is None:
                 raise ValueError(f"Invalid default_spin value: {default_spin!r}")
-            cache_kwargs["default_spin"] = spin_arg
-        if isinstance(dftd3 := cache_kwargs.get("dftd3_functional"), str):
+            else:
+                cache_kwargs["default_spin"] = spin_arg
+        if (dftd3 := cache_kwargs.get("dftd3_functional")) is not None:
+            if not isinstance(dftd3, str):
+                raise TypeError(
+                    f"UMA dftd3_functional must be a string or None, got {type(dftd3).__name__}"
+                )
             cache_kwargs["dftd3_functional"] = normalize_uma_dftd3_functional(dftd3)
 
     resolved_mult = resolve_spin_alias_kwargs(cache_kwargs)
@@ -330,11 +345,13 @@ def normalize_backend_cache_kwargs(
         cache_kwargs["mult"] = resolved_mult
 
     raw_version = cache_kwargs.pop("version", None) if backend_key == BACKEND_PET else None
+    if raw_version is not None and not isinstance(raw_version, str):
+        raise TypeError(f"PET version must be a string or None, got {type(raw_version).__name__}")
     cache_model_name = canonicalize_model_name(
         backend_key,
         model_name,
         model_path=cache_model_path,
-        version=raw_version if isinstance(raw_version, str) else None,
+        version=raw_version,
     )
     return cache_model_name, cache_model_path, cache_kwargs
 
@@ -356,12 +373,36 @@ def backend_model_supports_charge_spin(
         return "omol" in name or "orbmol" in name
     if backend_key == BACKEND_PET:
         clean_path = clean_optional_str(model_path)
-        target = (
-            Path(clean_path).name
-            if clean_path is not None
-            else (clean_optional_str(model_name) or DEFAULT_PET_MODEL)
-        ).lower()
+        if clean_path is not None:
+            target = Path(clean_path).name.lower()
+        else:
+            raw_name = clean_optional_str(model_name) or DEFAULT_PET_MODEL
+            target = (Path(raw_name).name if is_pet_checkpoint_spec(raw_name) else raw_name).lower()
         return "omol" in target
+    return True
+
+
+def backend_model_supports_open_shell_spin(
+    backend: str,
+    model_name: str | None = None,
+    model_path: str | None = None,
+) -> bool:
+    """Return True if ``(backend, model_name, model_path)`` models open-shell spin (mult > 1)."""
+    if not backend_model_supports_charge_spin(
+        backend, model_name=model_name, model_path=model_path
+    ):
+        return False
+    backend_key = normalize_backend_name(backend)
+    if backend_key == "so3lr":
+        return False
+    if backend_key == BACKEND_AIMNET2 and clean_optional_str(model_path) is None:
+        lowered = canonicalize_aimnet_model_name(model_name).lower()
+        normalized = lowered.replace("_", "-")
+        return (
+            normalized == "aimnet2-nse"
+            or normalized.startswith("aimnet2-nse-")
+            or lowered.startswith("aimnet2nse")
+        )
     return True
 
 
@@ -388,12 +429,10 @@ def format_unsupported_charge_spin_warning(
 
 
 __all__ = [
-    "DEFAULT_PYSCF_BASIS",
-    "DEFAULT_PYSCF_XC",
-    "ORB_CANONICAL_NAMES",
     "TBLITE_EXTRA_KWARGS",
     "UMA_DFTD3_FUNCTIONALS",
     "backend_model_supports_charge_spin",
+    "backend_model_supports_open_shell_spin",
     "canonicalize_aimnet_model_name",
     "canonicalize_model_name",
     "canonicalize_orb_model_name",

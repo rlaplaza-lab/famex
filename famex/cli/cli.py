@@ -16,6 +16,8 @@ from famex.backends.constants import (
     DEFAULT_CHARGE,
     DEFAULT_EMBEDDER,
     DEFAULT_MULTIPLICITY,
+    DEFAULT_SYMMETRY_TOLERANCE,
+    DEFAULT_THERMO_SYMMETRY_TOLERANCE,
     EMBEDDERS,
     STANDARD_TEMPERATURE_K,
     UMA_TASKS,
@@ -41,7 +43,6 @@ from famex.optimizers.constants import (
     DEFAULT_PATH_NPOINTS,
     DEFAULT_STRATEGY_STEPS,
     DEFAULT_TS_INTERPOLATION,
-    DOCK_MODES,
     MIN_MODE_FRAMES,
 )
 from famex.utils.path_security import validate_optional_model_path, validate_output_path
@@ -72,7 +73,6 @@ _EXPLORER_OPT_KEYS: tuple[str, ...] = (
     "symmetry",
     "point_group",
     "symmetry_tolerance",
-    "dock_mode",
 )
 _STRATEGY_BASE_RUN_KEYS: tuple[str, ...] = (
     "calculate_frequencies",
@@ -87,14 +87,13 @@ class _CLIStrategySpec(NamedTuple):
     requires_product: bool = False
     min_structures: int = 1
     supports_local_opt: bool = True
-    supports_dock_mode: bool = True
     supports_force_fd: bool = True
     supports_cleanup_freq: bool = True
 
 
 _S = _CLIStrategySpec
 _STRATEGY_SPECS: dict[tuple[str, str], _CLIStrategySpec] = {
-    ("minima", "local"): _S(_MINIMA_TS_BASE, supports_dock_mode=False),
+    ("minima", "local"): _S(_MINIMA_TS_BASE),
     ("minima", "interpolate"): _S(("npoints", "method", *_MINIMA_TS_BASE), requires_product=True),
     ("minima", "global"): _S(
         (
@@ -108,24 +107,9 @@ _STRATEGY_SPECS: dict[tuple[str, str], _CLIStrategySpec] = {
             "embed_config",
         ),
         supports_local_opt=False,
-        supports_dock_mode=False,
         supports_cleanup_freq=False,
     ),
-    ("minima", "dock"): _S(
-        (
-            *_MINIMA_TS_BASE,
-            "n_poses",
-            "n_refine",
-            "reactive_pairs",
-            "polish_unbiased",
-            "relax_docked",
-            "rmsd_tol",
-            "seed",
-        ),
-        supports_dock_mode=False,
-        supports_cleanup_freq=False,
-    ),
-    ("ts", "local"): _S(_MINIMA_TS_BASE, supports_dock_mode=False),
+    ("ts", "local"): _S(_MINIMA_TS_BASE),
     ("ts", "interpolate"): _S(("npoints", "method", *_MINIMA_TS_BASE), requires_product=True),
     ("ts", "cineb"): _S(
         ("npoints", "method", *_MINIMA_TS_BASE, "spring_constant", "path_fmax"),
@@ -153,7 +137,7 @@ _STRATEGY_SPECS: dict[tuple[str, str], _CLIStrategySpec] = {
         supports_local_opt=False,
         supports_force_fd=False,
     ),
-    ("path", "irc"): _S(("fmax", "steps", "step_size", "direction"), supports_dock_mode=False),
+    ("path", "irc"): _S(("fmax", "steps", "step_size", "direction")),
 }
 CLI_TARGET_STRATEGIES: dict[str, tuple[str, ...]] = {
     t: tuple(s for tgt, s in _STRATEGY_SPECS if tgt == t) for t in ("minima", "ts", "path")
@@ -350,22 +334,6 @@ def _handle_frequency_results(
                 click.echo(f"Saved vibrational mode: {written_path}")
 
 
-def _validate_reactive_pairs_option(
-    _ctx: Any, _param: Any, value: tuple[str, ...]
-) -> tuple[str, ...]:
-    for spec in value:
-        parts = [p.strip() for p in spec.split(",")]
-        if (
-            len(parts) != 2
-            or not all(p.isascii() and p.isdigit() for p in parts)
-            or int(parts[0]) == int(parts[1])
-        ):
-            raise click.BadParameter(
-                f"Invalid --reactive-pair {spec!r}: expected two distinct 0-based integers 'i,j'"
-            )
-    return value
-
-
 def _check_strategy_requirements(
     *,
     strategy: str,
@@ -404,7 +372,7 @@ def _parse_embed_config(opts: Mapping[str, Any]) -> Any:
         raise click.BadParameter(f"Invalid --embed-kw: {exc}") from exc
 
 
-def _cli_load_kwargs(opts: Mapping[str, Any]) -> dict[str, Any]:
+def _cli_load_kwargs(opts: Mapping[str, Any], *, embed_config: Any = None) -> dict[str, Any]:
     charge_explicit = _cli_param_was_explicit("default_charge")
     spin_explicit = _cli_param_was_explicit("default_spin")
     embedder = str(opts["embedder"])
@@ -419,7 +387,7 @@ def _cli_load_kwargs(opts: Mapping[str, Any]) -> dict[str, Any]:
                 opts,
                 embedder=embedder,
                 dry_run=bool(opts.get("dry_run", False)),
-                embed_config=_parse_embed_config(opts),
+                embed_config=embed_config,
             )
         )
     return {
@@ -433,36 +401,17 @@ def _cli_load_kwargs(opts: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _parse_reaction_inputs(
+def _parse_product_inputs(
     inputs: tuple[str, ...], product_opts: Sequence[str]
-) -> tuple[tuple[str, ...] | None, tuple[str, str] | None]:
-    """Parse ``--product`` entries and optional single-arg reaction SMILES."""
-    from famex.io.reaction import forbid_multi_arg_reaction_smiles, split_reaction_smiles
-
-    product_paths = tuple(p for p in product_opts if p) or None
-    try:
-        forbid_multi_arg_reaction_smiles(inputs)
-        reaction = split_reaction_smiles(inputs[0]) if len(inputs) == 1 else None
-    except ValueError as exc:
-        raise click.BadParameter(str(exc)) from exc
-    return product_paths, reaction
-
-
-def _strip_ignored_product(
-    inputs: tuple[str, ...],
-    reaction: tuple[str, str] | None,
-    product_paths: tuple[str, ...] | None,
-    strategy_label: str,
-) -> tuple[str, ...]:
-    if reaction is not None:
-        click.echo(
-            f"Warning: reaction SMILES product side ignored for {strategy_label} strategy",
-            err=True,
-        )
-        inputs = (reaction[0],)
-    if product_paths:
-        click.echo(f"Warning: --product ignored for {strategy_label} strategy", err=True)
-    return inputs
+) -> tuple[str, ...] | None:
+    """Validate positional inputs and return normalized ``--product`` entries."""
+    for token in (*inputs, *product_opts):
+        if ">>" in token:
+            raise click.BadParameter(
+                f"Reaction SMILES ({token!r}) is not supported; pass 3D reactant and "
+                "product structures separately (e.g. reactant.xyz --product product.xyz)."
+            )
+    return tuple(p for p in product_opts if p) or None
 
 
 def _load_two_ended_inputs(
@@ -471,29 +420,27 @@ def _load_two_ended_inputs(
     *,
     strategy: str,
     target: str,
+    embed_config: Any = None,
 ) -> list[Atoms]:
-    """Shared minima/ts loading for reaction SMILES and ``--product`` fragments."""
+    """Shared minima/ts loading for reactant and optional ``--product`` structures."""
     from famex.cli.cli_helpers import translate_load_errors
     from famex.io.reaction import load_reaction_endpoints
 
-    product_paths, reaction = _parse_reaction_inputs(inputs, opts["product"])
+    product_paths = _parse_product_inputs(inputs, opts["product"])
     _check_strategy_requirements(
         strategy=strategy,
         target=target,
-        has_product=bool(product_paths) or reaction is not None,
+        has_product=bool(product_paths),
     )
 
     ignore_product = strategy in {"local", "global"}
-    reactant_inputs = (
-        _strip_ignored_product(inputs, reaction, product_paths, strategy)
-        if ignore_product
-        else inputs
-    )
+    if ignore_product and product_paths:
+        click.echo(f"Warning: --product ignored for {strategy} strategy", err=True)
     with translate_load_errors():
         return load_reaction_endpoints(
-            reactant_inputs,
-            product_paths if not ignore_product else None,
-            **_cli_load_kwargs(opts),
+            inputs,
+            None if ignore_product else product_paths,
+            **_cli_load_kwargs(opts, embed_config=embed_config),
         )
 
 
@@ -526,10 +473,6 @@ _STRATEGY_PARAM_ALIASES: dict[str, tuple[str, ...]] = {
     "step_size": ("step_size", "large_step"),
     "dhs_small_step": ("small_step",),
     "dhs_switch_thresh": ("switch_thresh",),
-}
-_STRATEGY_FLAG_OVERRIDES: dict[str, str] = {
-    "reactive_pairs": "--reactive-pair",
-    "polish_unbiased": "--polish/--no-polish",
 }
 _LOCAL_OPT_FLAGS: tuple[tuple[str, str], ...] = (
     ("local_optimizer", "--local-optimizer"),
@@ -593,6 +536,7 @@ def _warn_ignored_cli_options(
     calculate_frequencies: bool = False,
     cleanup_frequencies: bool = False,
     temperature_used: bool = False,
+    used_mlip_embed: bool = False,
 ) -> None:
     """Warn on stderr when explicitly supplied CLI flags are unused by the active command."""
     from famex.io.run_output import expected_history_tags
@@ -606,7 +550,7 @@ def _warn_ignored_cli_options(
     allowed = _allowed_cli_run_keys(target, strategy)
     history_supported = "record_history" in allowed or bool(expected_history_tags(target, strategy))
     strategy_ignored: list[tuple[str, str]] = [
-        (p, _STRATEGY_FLAG_OVERRIDES.get(p, f"--{p.replace('_', '-')}"))
+        (p, f"--{p.replace('_', '-')}")
         for p in _STRATEGY_CHECK_PARAMS
         if not (
             history_supported
@@ -617,25 +561,16 @@ def _warn_ignored_cli_options(
     if spec is not None:
         if not spec.supports_local_opt:
             strategy_ignored.extend(_LOCAL_OPT_FLAGS)
-        if not spec.supports_dock_mode:
-            strategy_ignored.append(("dock_mode", "--dock-mode"))
         if not spec.supports_force_fd:
             strategy_ignored.append(("force_finite_diff_hessian", "--force-finite-diff-hessian"))
-        if not spec.supports_cleanup_freq and (target, strategy) != ("minima", "dock"):
+        if not spec.supports_cleanup_freq:
             strategy_ignored.append(("cleanup_frequencies", "--cleanup-frequencies"))
     _warn_explicit(strategy_ignored, f"by {target} '{strategy}' strategy")
 
-    if (target, strategy) == ("minima", "dock") and not (opts or {}).get("relax_docked"):
-        _warn_explicit(
-            (*_LOCAL_OPT_FLAGS, ("cleanup_frequencies", "--cleanup-frequencies")),
-            "by minima 'dock' strategy without --relax-docked",
-        )
-
-    embedder = str((opts or {}).get("embedder", DEFAULT_EMBEDDER)).strip().lower()
-    if embedder != "mlip" and (target, strategy) != ("minima", "global"):
+    if not used_mlip_embed and (target, strategy) != ("minima", "global"):
         _warn_explicit(
             (("embed_kw", "--embed-kw"),),
-            "without --embedder mlip or minima 'global' strategy",
+            "without SMILES input using --embedder mlip or minima 'global' strategy",
         )
 
     if dry_run and opts is not None:
@@ -702,6 +637,7 @@ def _execute_target(
     require_ts: bool = False,
     ts_kw: tuple[str, ...] = (),
     logging_configured: bool = False,
+    embed_config: Any = None,
 ) -> None:
     """Build Explorer, run preflight/dry-run or optimization, and save outputs."""
     from famex.cli.cli_helpers import input_stem, parse_kv_pairs
@@ -715,7 +651,9 @@ def _execute_target(
     write_modes = bool(opts.get("write_modes", False))
     calculate_frequencies = True if write_modes else bool(opts.get("calculate_frequencies", False))
     selected_modes = (list(opts.get("mode_indices", ())) or None) if write_modes else None
-    cleanup_frequencies = bool(opts.get("cleanup_frequencies", False))
+    spec = _STRATEGY_SPECS.get((target, strategy))
+    raw_cleanup = bool(opts.get("cleanup_frequencies", False))
+    cleanup_frequencies = raw_cleanup and (spec is None or spec.supports_cleanup_freq)
 
     parsed_opt_kwargs = parse_kv_pairs(opts.get("optimizer_kw", ()))
     parsed_ts_kwargs = parse_kv_pairs(ts_kw)
@@ -727,6 +665,9 @@ def _execute_target(
     if require_ts:
         ts_kwargs["require_ts"] = True
 
+    ts_freq_enabled = bool(
+        require_ts or ts_kwargs.get("validate_ts") or ts_kwargs.get("require_ts")
+    )
     verbose = int(opts.get("verbose", 0)) if logging_configured else _configure_cli_logging(opts)
     _warn_ignored_cli_options(
         target,
@@ -736,7 +677,8 @@ def _execute_target(
         write_modes=write_modes,
         calculate_frequencies=calculate_frequencies,
         cleanup_frequencies=cleanup_frequencies,
-        temperature_used=require_ts or (target == "minima" and strategy == "global"),
+        temperature_used=ts_freq_enabled or (target == "minima" and strategy == "global"),
+        used_mlip_embed=any(a.info.get("embedder") == "mlip" for a in atoms_list),
     )
 
     stem = input_stem(input_path)
@@ -748,20 +690,14 @@ def _execute_target(
             output=output,
             history=history,
             write_modes=write_modes,
-            write_json=bool(
-                calculate_frequencies
-                or cleanup_frequencies
-                or require_ts
-                or ts_kwargs.get("validate_ts")
-                or ts_kwargs.get("require_ts")
-            ),
+            write_json=bool(calculate_frequencies or cleanup_frequencies or ts_freq_enabled),
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 
     full_run_kwargs = {
         **opts,
-        "embed_config": _parse_embed_config(opts),
+        "embed_config": embed_config if embed_config is not None else _parse_embed_config(opts),
         "calculate_frequencies": calculate_frequencies,
         "cleanup_frequencies": cleanup_frequencies,
         "record_history": history,
@@ -875,7 +811,10 @@ def _run_two_ended_target(
     ts_kw: tuple[str, ...] = (),
 ) -> None:
     _configure_cli_logging(opts)
-    atoms_list = _load_two_ended_inputs(inputs, opts, strategy=strategy, target=target)
+    embed_config = _parse_embed_config(opts)
+    atoms_list = _load_two_ended_inputs(
+        inputs, opts, strategy=strategy, target=target, embed_config=embed_config
+    )
     _execute_target(
         target=target,
         strategy=strategy,
@@ -886,6 +825,7 @@ def _run_two_ended_target(
         require_ts=require_ts,
         ts_kw=ts_kw,
         logging_configured=True,
+        embed_config=embed_config,
     )
 
 
@@ -966,26 +906,19 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
         "--embedder",
         choices=EMBEDDERS,
         default=DEFAULT_EMBEDDER,
-        help="SMILES 3D method: pysmiles (UFF distance geometry), rdkit (ETKDGv3), or mlip (DG-free MLIP homotopy)",
+        help="SMILES 3D method: mlip (DG-free MLIP homotopy) or rdkit (ETKDGv3)",
     ),
     _int_opt(
         "--seed",
         min_val=0,
         default=None,
         show_default=False,
-        help="Random seed for SMILES embedding, global conformer search, and rigid docking",
+        help="Random seed for SMILES embedding and global conformer search",
     ),
     click.option(
         "--embed-kw",
         multiple=True,
         help="MLIPEmbedConfig kwargs as key=value, repeatable (used by --embedder mlip and minima:global)",
-    ),
-    _choice_opt(
-        "--dock-mode",
-        "dock_mode",
-        choices=DOCK_MODES,
-        default="geometric",
-        help="Multi-fragment reaction endpoint docking mode: geometric (fast Kabsch/hard-sphere) or mlip (differentiable SE(3) MLIP rigid docking)",
     ),
     click.option(
         "--backend",
@@ -1084,7 +1017,10 @@ _SHARED_OPTION_DECORATORS: tuple[Callable[[Any], Any], ...] = (
     _float_opt(
         "--symmetry-tolerance",
         default=None,
-        help="libmolsymm geometry tolerance in Å (default: 1e-3 for PES symmetrization, 0.05 for thermochemistry)",
+        help=(
+            f"libmolsymm geometry tolerance in Å (default: {DEFAULT_SYMMETRY_TOLERANCE:g} "
+            f"for PES symmetrization, {DEFAULT_THERMO_SYMMETRY_TOLERANCE:g} for thermochemistry)"
+        ),
     ),
 )
 
@@ -1284,8 +1220,8 @@ def main() -> None:
     "--rmsd-tol",
     default=None,
     non_negative=True,
-    show_default="0.25 (global); 0.35 (dock)",
-    help="Heavy-atom RMSD deduplication threshold in Å (global/dock strategies)",
+    show_default="0.25",
+    help="Heavy-atom RMSD deduplication threshold in Å (global strategy only)",
 )
 @_choice_opt(
     "--search-mode",
@@ -1301,50 +1237,14 @@ def main() -> None:
     show_default="mlip",
     help="Initial SMILES seeding method for global conformer search (global strategy only)",
 )
-@_int_opt(
-    "--n-poses",
-    min_val=1,
-    default=None,
-    show_default=False,
-    help="Initial rigid poses to screen (dock strategy only)",
-)
-@_int_opt(
-    "--n-refine",
-    min_val=1,
-    default=None,
-    show_default="8",
-    help="Top poses to optimize in SE(3) (dock strategy only)",
-)
-@click.option(
-    "--reactive-pair",
-    "reactive_pairs",
-    multiple=True,
-    callback=_validate_reactive_pairs_option,
-    help="Optional cross-fragment reactive atom pair 'i,j' (0-based, repeatable; dock strategy only)",
-)
-@click.option(
-    "--polish/--no-polish",
-    "polish_unbiased",
-    default=None,
-    show_default="True",
-    help="Run short unbiased rigid polish after biased SE(3) docking (dock strategy only)",
-)
-@_flag(
-    "--relax-docked",
-    "relax_docked",
-    help="Follow rigid docking with unconstrained local minima relaxation (dock strategy only)",
-)
 @_common_cli_options(
     target="minima",
     strategy_default="local",
-    strategy_help="Optimization strategy: local, interpolate, global (conformer search), or dock (rigid fragment docking)",
-    product_help=(
-        "Product structure, SMILES, or fragment (repeatable). "
-        "Required for interpolate; optional for dock. A reaction SMILES with >> also supplies the product."
-    ),
+    strategy_help="Optimization strategy: local, interpolate, or global (conformer search)",
+    product_help="Product structure or fragment (repeatable; required for interpolate).",
     output_help="Output optimized XYZ path",
     history_help="Also write the optimizer step history",
-    steps_show_default=f"{DEFAULT_OPT_STEPS} (local, interpolate); 150 (global); 80 (dock)",
+    steps_show_default=f"{DEFAULT_OPT_STEPS} (local, interpolate); 150 (global)",
     npoints_min=2,
     npoints_default=DEFAULT_PATH_NPOINTS,
     npoints_show_default=True,
@@ -1354,8 +1254,6 @@ def main() -> None:
 )
 def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
     """Minima optimization using various strategies."""
-    if not opts.get("reactive_pairs"):
-        opts["reactive_pairs"] = None
     _run_two_ended_target(
         target="minima",
         strategy=strategy,
@@ -1416,9 +1314,8 @@ def minima(strategy: str, inputs: tuple[str, ...], **opts: Any) -> None:
     strategy_default="local",
     strategy_help="Optimization strategy",
     product_help=(
-        "Product structure, SMILES, or fragment (repeatable). "
-        "Required for interpolate/cineb/growing_string/dhs. "
-        "A reaction SMILES with >> also supplies the product."
+        "Product structure or fragment (repeatable). "
+        "Required for interpolate/cineb/growing_string/dhs."
     ),
     output_help="Output TS XYZ path",
     history_help="Also write the search path and the TS optimizer history",
@@ -1507,18 +1404,21 @@ def path(
             param_hint="--npoints",
         )
 
-    product_paths, reaction = _parse_reaction_inputs(inputs, opts["product"])
-    load_kwargs = _cli_load_kwargs(opts)
+    product_paths = _parse_product_inputs(inputs, opts["product"])
+    embed_config = _parse_embed_config(opts)
+    load_kwargs = _cli_load_kwargs(opts, embed_config=embed_config)
 
     if strategy == "irc":
-        irc_structures = _strip_ignored_product(inputs, reaction, product_paths, "IRC")
+        if product_paths:
+            click.echo("Warning: --product ignored for IRC strategy", err=True)
+        irc_structures = inputs
         if len(irc_structures) > 1:
             _check_strategy_requirements(
                 strategy=strategy, target="path", structures_count=len(irc_structures)
             )
             irc_structures = (irc_structures[0],)
         atoms_list = load_path_structures(irc_structures, last_only=True, **load_kwargs)
-    elif product_paths or reaction is not None:
+    elif product_paths:
         from famex.io.reaction import load_reaction_endpoints
 
         with translate_load_errors():
@@ -1535,6 +1435,7 @@ def path(
         completed_message="Path optimization completed.",
         opts=opts,
         logging_configured=True,
+        embed_config=embed_config,
     )
 
 

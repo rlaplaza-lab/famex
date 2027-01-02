@@ -63,7 +63,7 @@ class TestInterpolationStrategies:
         geo = GeodesicInterpolation()
         geo_path = geo.interpolate(start, end, npoints=5)
         assert len(geo_path) == 5
-        assert geo.last_converged is not None
+        assert isinstance(geo.last_converged, bool)
         assert np.allclose(geo_path[0], start, atol=TIGHT_TOL[1])
         assert np.allclose(geo_path[-1], end, atol=TIGHT_TOL[1])
         assert _interior_distance_rms_error(

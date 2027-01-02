@@ -6,7 +6,7 @@ import contextlib
 import math
 import weakref
 from collections import Counter
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -42,18 +42,22 @@ def _restore_managed_tags(snapshot: list[tuple[Any, tuple[Any, Any]]]) -> None:
 
 
 def _clone_constraint_spec(
-    spec: str | list[str] | list[FixConstraint],
-) -> str | list[str] | list[FixConstraint]:
+    spec: str | list[Any],
+) -> str | list[Any]:
     if not isinstance(spec, list):
         return spec
-    if spec and all(hasattr(c, "adjust_positions") for c in spec):
-        seen: set[int] = set()
-        return [
-            clone_constraint(item, preserve_managed_tags=False)
-            for item in spec
-            if not (id(item) in seen or seen.add(id(item)))  # type: ignore[func-returns-value]
-        ]
-    return cast("list[str]", list(spec))
+    seen: set[int] = set()
+    cloned: list[Any] = []
+    for item in spec:
+        if hasattr(item, "adjust_positions"):
+            item_id = id(item)
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+            cloned.append(clone_constraint(item, preserve_managed_tags=False))
+        else:
+            cloned.append(item)
+    return cloned
 
 
 def _freeze_signature_value(value: Any) -> Any:
@@ -113,6 +117,7 @@ class ConstraintManager:
         # Per-Atoms applied managed-constraint state keyed by id(atoms) with a weakref
         # guard/finalizer (ase.Atoms defines __eq__ without __hash__): maps id(atoms) to
         # ``(atoms_ref, spec_token, sig_counts, expected_count)``.
+        self._expected_count_by_token: dict[tuple[Any, ...], int] = {}
         self._applied_by_atoms: dict[
             int, tuple[weakref.ref[Atoms], tuple[Any, ...], Counter[tuple[Any, ...]], int]
         ] = {}
@@ -261,7 +266,11 @@ class ConstraintManager:
 
         spec_token = self._spec_token()
         recorded = self._get_applied(atoms)
-        expected_count = recorded[2] if recorded is not None and recorded[0] == spec_token else None
+        expected_count = (
+            recorded[2]
+            if recorded is not None and recorded[0] == spec_token
+            else self._expected_count_by_token.get(spec_token)
+        )
 
         def _matches_active() -> bool:
             managed = [c for c in existing if is_managed_constraint(c)]
@@ -288,12 +297,9 @@ class ConstraintManager:
         user_constraints = [c for c in existing if not is_managed_constraint(c)]
         atoms.set_constraint([])
         try:
-            spec_to_apply = (
-                _clone_constraint_spec(self.constraints_spec)
-                if isinstance(self.constraints_spec, list)
-                else self.constraints_spec
+            managed_new = parse_constraints(
+                _clone_constraint_spec(self.constraints_spec), atoms, verbose=0
             )
-            managed_new = parse_constraints(spec_to_apply, atoms, verbose=0)
         except BaseException:
             _restore_managed_tags(existing_tags)
             atoms.set_constraint(existing)
@@ -304,6 +310,7 @@ class ConstraintManager:
             if (sig := _constraint_signature(constraint)) is not None:
                 token_counts[sig] += 1
         if managed_new:
+            self._expected_count_by_token[spec_token] = len(managed_new)
             self._set_applied(atoms, spec_token, token_counts, len(managed_new))
         else:
             self._pop_applied(atoms)

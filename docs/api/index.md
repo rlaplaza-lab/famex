@@ -20,18 +20,15 @@ Public Python API generated from `famex` docstrings. Names in the quick-referenc
 * - {py:class}`~famex.io.geometry.Geometry`, {py:func}`~famex.io.geometry.read_geometry`, {py:func}`~famex.io.geometry.write_geometry`, {py:func}`~famex.io.geometry.read_gaussian_input`
   - Structures
   - Structure container and file I/O (XYZ, extxyz, Gaussian, ASE formats)
-* - {py:func}`~famex.embed.api.smiles_to_atoms`, {py:func}`~famex.embed.api.smiles_pair_to_atoms`, {py:func}`~famex.embed.api.embed_smiles`, {py:func}`~famex.io.pubchem.fetch_pubchem`
+* - {py:func}`~famex.embed.api.smiles_to_atoms`, {py:func}`~famex.embed.api.embed_smiles`, {py:func}`~famex.io.pubchem.fetch_pubchem`
   - Embedding
-  - Build 3D structures and reaction pairs from SMILES or PubChem
+  - Build 3D structures from SMILES or PubChem
 * - {py:func}`~famex.embed.mlip_embed.embed_with_mlip`, {py:class}`~famex.embed.mlip_embed.MLIPEmbedConfig`
   - Embedding
   - DG-free MLIP homotopy 2D→3D SMILES embedding
 * - {py:func}`~famex.embed.conformers.generate_conformers`, {py:class}`~famex.embed.conformers.ConformerConfig`, {py:class}`~famex.embed.conformers.ConformerEnsemble`
   - Conformers
   - Global conformer search with batched MLIP relaxation and Boltzmann ranking
-* - {py:func}`~famex.dock.rigid_dock.dock_complex_mlip`, {py:func}`~famex.dock.rigid_dock.dock_reaction_mlip`, {py:class}`~famex.dock.rigid_dock.RigidDockConfig`, {py:class}`~famex.dock.rigid_dock.DockResult`
-  - Docking
-  - Differentiable SE(3) MLIP rigid docking for complexes and reactions
 * - {py:class}`~famex.io.path_manager.PathManager`, {py:func}`~famex.io.reaction.load_complex`, {py:func}`~famex.io.reaction_align.align_endpoints`
   - Paths
   - Path interpolation, multi-fragment assembly, and endpoint mapping

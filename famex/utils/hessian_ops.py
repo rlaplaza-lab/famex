@@ -392,8 +392,6 @@ def frequencies_from_hessian(
     if indices is None:
         indices = list(range(len(atoms)))
     else:
-        from famex.utils.validation import validate_unique_index_list
-
         indices = validate_unique_index_list(indices, len(atoms), name="indices")
 
     working = np.asarray(hessian, dtype=np.float64)
@@ -421,6 +419,12 @@ def frequencies_from_hessian(
         if full_atoms
         else None
     )
+    if extra_basis is not None:
+        eb = np.asarray(extra_basis, dtype=np.float64)
+        if eb.ndim == 1:
+            eb = eb.reshape(-1, 1)
+        if eb.ndim != 2 or eb.shape[0] != expected_dim:
+            raise ValueError(f"extra_basis must have shape ({expected_dim}, k), got {eb.shape}")
     basis = _build_projection_basis(pos, masses, extra_basis, include_tr=full_atoms)
     if basis.size > 0:
         u, s, _ = np.linalg.svd(sqrt_m[:, None] * basis, full_matrices=False)

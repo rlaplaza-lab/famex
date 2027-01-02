@@ -1,144 +1,80 @@
-"""Classical metric distance geometry, plus cis/trans and tetrahedral stereo fixes."""
+"""3D stereochemistry checks/fixes and geometric utilities for SMILES embedding and conformers."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
-from scipy.linalg import eigh as scipy_eigh
 from scipy.spatial import cKDTree
 
-from famex.embed.bounds import distance_bounds
-from famex.embed.cleanup import (
-    UFFModel,
-    accumulate_pair_flat_bottom,
-    relax_coordinates,
-    signed_tetrahedral_volume,
-)
-from famex.embed.parse import ChiralCenter, MolGraph
-from famex.embed.typing import AtomParams, preferred_angle, resolve_ideal_bonds
+from famex.embed.parse import ChiralCenter, EZBond, MolGraph
 from famex.io.reaction import fragment_vdw_gap
 from famex.utils.kabsch import AXIS_NORM_TOL, rodrigues_rotation_matrix
-from famex.utils.validation import bond_key
 
+MAX_EZ_PENALTY = 0.1
 _MIN_CHIRAL_VOLUME = 0.02
-_WIDE_BOUND_THRESHOLD = 0.05
-_POLISH_STEPS = 12
-_POLISH_STEP_SCALE = 0.25
-_POLISH_MAX_DISP = 0.5
 _CLASH_MIN_DIST = 0.70
 _CLASH_PASSES = 3
 _EZ_ROTATE_THRESHOLD = 0.65
-_CHIRAL_FIX_PASSES = 2
-_SCORE_MIN_BOND_ANG = 0.4
-_SCORE_SHORT_BOND_PENALTY = 50.0
-_SCORE_CLASH_CUTOFF_ANG = 0.75
-_SCORE_CLASH_WEIGHT = 100.0
-_SCORE_CHIRAL_WEIGHT = 8.0
-_SCORE_EZ_WEIGHT = 3.0
 
 
-@dataclass(frozen=True)
-class _ComponentCache:
-    indices: list[int]
-    bounds: tuple[np.ndarray, np.ndarray] | None
-    targets: list[tuple[int, int, float]]
+def signed_tetrahedral_volume(
+    coords: np.ndarray,
+    idx_a: int | np.ndarray,
+    idx_b: int | np.ndarray,
+    idx_c: int | np.ndarray,
+    idx_d: int | np.ndarray,
+) -> float | np.ndarray:
+    """Return ``0.25 * (r_a - r_d) · ((r_b - r_d) × (r_c - r_d))`` for scalar or array indices."""
+    v1 = coords[idx_a] - coords[idx_d]
+    v2 = coords[idx_b] - coords[idx_d]
+    v3 = coords[idx_c] - coords[idx_d]
+    cross = np.cross(v2, v3)
+    if v1.ndim == 1:
+        return 0.25 * float(np.dot(v1, cross))
+    return np.asarray(0.25 * np.einsum("ij,ij->i", v1, cross), dtype=float)
 
 
-@dataclass(frozen=True)
-class EmbedContext:
-    """Precomputed bounds and UFF model shared across conformer trials."""
+def expand_ez_lookup(
+    ez: Sequence[EZBond],
+    neigh: Sequence[Sequence[int]],
+) -> dict[tuple[int, int, int, int], str]:
+    """Expand annotated E/Z labels to all four substituent pairs around sp2 double bonds."""
+    lookup: dict[tuple[int, int, int, int], str] = {}
 
-    components: tuple[_ComponentCache, ...]
-    uff_model: UFFModel | None
-    ideal_bonds: Mapping[tuple[int, int], float]
+    def _record(a: int, j: int, k: int, b: int, kind: str) -> None:
+        existing = lookup.get((a, j, k, b))
+        if existing is not None and existing != kind:
+            raise ValueError(
+                f"Contradictory E/Z stereochemistry ({existing!r} vs {kind!r}) on "
+                f"quartet {(a, j, k, b)}"
+            )
+        lookup[(a, j, k, b)] = kind
+        lookup[(b, k, j, a)] = kind
 
+    for spec in ez:
+        _record(spec.ligand_a, spec.anchor_a, spec.anchor_b, spec.ligand_b, spec.kind)
 
-def prepare_embed_context(graph: MolGraph, params: Sequence[AtomParams]) -> EmbedContext:
-    """Precompute ideal bond lengths, per-component distance bounds, and UFF model."""
-    ideal_bonds = resolve_ideal_bonds(graph, params)
-    cached: list[_ComponentCache] = []
-    for component in graph.connected_components():
-        if len(component) == 1:
-            cached.append(_ComponentCache(indices=component, bounds=None, targets=[]))
+    for spec in ez:
+        ja, kb = spec.anchor_a, spec.anchor_b
+        others_a = [nb for nb in neigh[ja] if nb not in {kb, spec.ligand_a}]
+        others_b = [nb for nb in neigh[kb] if nb not in {ja, spec.ligand_b}]
+        if len(others_a) > 1 or len(others_b) > 1:
             continue
-        bounds = distance_bounds(graph, params, component, ideal_bonds=ideal_bonds)
-        g2l = {global_i: local_i for local_i, global_i in enumerate(component)}
-        targets = [
-            (g2l[i], g2l[j], ideal_bonds[bond_key(i, j)])
-            for i, j, _order in graph.bonds
-            if i in g2l and j in g2l
-        ]
-        cached.append(_ComponentCache(indices=component, bounds=bounds, targets=targets))
-    uff_model = UFFModel(graph, params, ideal_bonds=ideal_bonds) if graph.n_atoms > 1 else None
-    return EmbedContext(components=tuple(cached), uff_model=uff_model, ideal_bonds=ideal_bonds)
-
-
-def _sample_distances(
-    lower: np.ndarray,
-    upper: np.ndarray,
-    rng: np.random.Generator,
-    *,
-    deterministic: bool,
-) -> np.ndarray:
-    n = int(lower.shape[0])
-    dist = np.zeros((n, n), dtype=float)
-    if n < 2:
-        return dist
-    iu, ju = np.triu_indices(n, k=1)
-    lo = np.minimum(lower[iu, ju], upper[iu, ju])
-    hi = np.maximum(lower[iu, ju], upper[iu, ju])
-    mid = 0.5 * (lo + hi)
-    if deterministic:
-        vals = mid
-    else:
-        vals = mid.copy()
-        wide = (hi - lo) >= _WIDE_BOUND_THRESHOLD
-        if np.any(wide):
-            vals[wide] = rng.triangular(lo[wide], mid[wide], hi[wide])
-    dist[iu, ju] = vals
-    dist[ju, iu] = vals
-    return dist
-
-
-def _classical_mds(dist: np.ndarray) -> np.ndarray:
-    n = int(dist.shape[0])
-    if n == 1:
-        return np.zeros((1, 3), dtype=float)
-    if n == 2:
-        return np.array([[0.0, 0.0, 0.0], [float(dist[0, 1]), 0.0, 0.0]], dtype=float)
-    d2 = dist * dist
-    b_mat = -0.5 * (
-        d2 - d2.mean(axis=1, keepdims=True) - d2.mean(axis=0, keepdims=True) + float(d2.mean())
-    )
-    evals, evecs = scipy_eigh(b_mat, subset_by_index=[max(0, n - 3), n - 1])
-    order = np.argsort(evals)[::-1][:3]
-    coords = evecs[:, order] * np.sqrt(np.clip(evals[order], 0.0, None))
-    return np.asarray(coords, dtype=float)
-
-
-def _polish(coords: np.ndarray, targets: list[tuple[int, int, float]]) -> np.ndarray:
-    """Pull bonded pairs toward their ideal lengths after the MDS projection."""
-    coords = np.array(coords, dtype=float, copy=True)
-    if not targets:
-        return coords
-    idx_i = np.asarray([t[0] for t in targets], dtype=np.intp)
-    idx_j = np.asarray([t[1] for t in targets], dtype=np.intp)
-    r0 = np.asarray([t[2] for t in targets], dtype=float)
-    for _ in range(_POLISH_STEPS):
-        grad = np.zeros_like(coords)
-        if accumulate_pair_flat_bottom(coords, idx_i, idx_j, r0, r0, 1.0, grad) == 0.0:
-            break
-        disp = -_POLISH_STEP_SCALE * grad
-        atom_norms = np.linalg.norm(disp, axis=1, keepdims=True)
-        coords += disp * np.minimum(1.0, _POLISH_MAX_DISP / np.maximum(atom_norms, 1e-12))
-    return coords
+        opp = "trans" if spec.kind == "cis" else "cis"
+        if others_a:
+            _record(others_a[0], ja, kb, spec.ligand_b, opp)
+        if others_b:
+            _record(spec.ligand_a, ja, kb, others_b[0], opp)
+        if others_a and others_b:
+            _record(others_a[0], ja, kb, others_b[0], spec.kind)
+    return lookup
 
 
 def separate_clashes(coords: np.ndarray, min_dist: float = _CLASH_MIN_DIST) -> None:
+    """Push apart non-bonded atom pairs closer than ``min_dist`` in-place."""
     if len(coords) < 2 or not np.all(np.isfinite(coords)):
         return
     for _ in range(_CLASH_PASSES):
@@ -154,24 +90,6 @@ def separate_clashes(coords: np.ndarray, min_dist: float = _CLASH_MIN_DIST) -> N
             shift = 0.5 * (min_dist - dist) * direction
             coords[i] -= shift
             coords[j] += shift
-
-
-def _embed_component(
-    indices: Sequence[int],
-    rng: np.random.Generator,
-    *,
-    deterministic: bool,
-    bounds: tuple[np.ndarray, np.ndarray] | None,
-    targets: list[tuple[int, int, float]],
-) -> np.ndarray:
-    if len(indices) == 1 or bounds is None:
-        return np.zeros((len(indices), 3), dtype=float)
-    coords = _classical_mds(_sample_distances(*bounds, rng, deterministic=deterministic))
-    if not np.isfinite(coords).all():
-        raise ValueError("non-finite MDS coordinates")
-    coords = _polish(coords, targets)
-    separate_clashes(coords)
-    return coords
 
 
 def pack_fragments_along_x(
@@ -210,7 +128,8 @@ def _wrap(angle: float) -> float:
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
 
-def _dihedral(coords: np.ndarray, i: int, j: int, k: int, atom_l: int) -> float:
+def dihedral(coords: np.ndarray, i: int, j: int, k: int, atom_l: int) -> float:
+    """Signed dihedral angle (radians) for atoms ``(i, j, k, atom_l)``."""
     b0 = coords[j] - coords[i]
     b1 = coords[k] - coords[j]
     b2 = coords[atom_l] - coords[k]
@@ -227,6 +146,7 @@ def _dihedral(coords: np.ndarray, i: int, j: int, k: int, atom_l: int) -> float:
 def rotate_atoms(
     coords: np.ndarray, indices: Sequence[int], origin: np.ndarray, axis: np.ndarray, angle: float
 ) -> None:
+    """Rotate ``coords[indices]`` around ``(origin, axis)`` by ``angle`` radians in-place."""
     if not indices or float(np.linalg.norm(axis)) < AXIS_NORM_TOL or abs(angle) < AXIS_NORM_TOL:
         return
     idx = np.asarray(indices, dtype=np.intp)
@@ -265,7 +185,7 @@ def enforce_ez(coords: np.ndarray, graph: MolGraph) -> bool:
         side_nodes, is_bridge = split_bond_side(neigh, spec.anchor_b, spec.anchor_a)
         if not is_bridge:
             continue
-        phi = _dihedral(coords, spec.ligand_a, spec.anchor_a, spec.anchor_b, spec.ligand_b)
+        phi = dihedral(coords, spec.ligand_a, spec.anchor_a, spec.anchor_b, spec.ligand_b)
         delta = _wrap((0.0 if spec.kind == "cis" else math.pi) - phi)
         if abs(delta) < _EZ_ROTATE_THRESHOLD:
             continue
@@ -292,6 +212,20 @@ def _count_violations(coords: np.ndarray, specs: Sequence[ChiralCenter]) -> int:
 
 def count_chiral_violations(coords: np.ndarray, graph: MolGraph) -> int:
     return _count_violations(coords, graph.chiral)
+
+
+def compute_ez_penalty(coords: np.ndarray, graph: MolGraph) -> float:
+    return sum(
+        (
+            _wrap(
+                dihedral(coords, s.ligand_a, s.anchor_a, s.anchor_b, s.ligand_b)
+                - (0.0 if s.kind == "cis" else math.pi)
+            )
+            / math.pi
+        )
+        ** 2
+        for s in graph.ez
+    )
 
 
 def _try_flip_x(
@@ -358,7 +292,7 @@ def _reflect_one_center(
         return False
 
     def _try_swap_rotate(subset: Sequence[int], unit_a: np.ndarray, unit_b: np.ndarray) -> bool:
-        """Proper 180° rotation (det=+1) swapping two branches while preserving inner chiralities."""
+        """Proper 180 deg rotation (det=+1) swapping two branches while preserving inner chiralities."""
         axis = unit_a + unit_b
         if float(np.linalg.norm(axis)) < AXIS_NORM_TOL:
             e = np.zeros(3, dtype=np.float64)
@@ -407,7 +341,7 @@ def _reflect_one_center(
 
 
 def fix_chirality(coords: np.ndarray, graph: MolGraph) -> bool:
-    """Return True when a substituent reflection needs a recovery minimization."""
+    """Fix inverted tetrahedral stereocenters; return True if substituent inversion occurred."""
     if not graph.chiral or count_chiral_violations(coords, graph) == 0:
         return False
     if _try_flip_x(coords, slice(None), graph.chiral, 0):
@@ -432,122 +366,17 @@ def fix_chirality(coords: np.ndarray, graph: MolGraph) -> bool:
     return reflected
 
 
-MAX_EZ_PENALTY = 0.1
-
-
-def compute_ez_penalty(coords: np.ndarray, graph: MolGraph) -> float:
-    return sum(
-        (
-            _wrap(
-                _dihedral(coords, s.ligand_a, s.anchor_a, s.anchor_b, s.ligand_b)
-                - (0.0 if s.kind == "cis" else math.pi)
-            )
-            / math.pi
-        )
-        ** 2
-        for s in graph.ez
-    )
-
-
-def geometry_score(
-    coords: np.ndarray,
-    graph: MolGraph,
-    params: Sequence[AtomParams],
-    *,
-    ideal_bonds: Mapping[tuple[int, int], float] | None = None,
-) -> float:
-    """Bond, angle, clash, and stereo penalty used to rank embeddings. Lower is better."""
-    score = 0.0
-    if graph.bonds:
-        bi = np.fromiter((i for i, _j, _o in graph.bonds), dtype=np.intp, count=len(graph.bonds))
-        bj = np.fromiter((j for _i, j, _o in graph.bonds), dtype=np.intp, count=len(graph.bonds))
-        resolved_bonds = resolve_ideal_bonds(graph, params, ideal_bonds)
-        r0 = np.asarray([resolved_bonds[bond_key(i, j)] for i, j, _o in graph.bonds], dtype=float)
-        dists = np.linalg.norm(coords[bj] - coords[bi], axis=1)
-        score += float(np.sum(((dists - r0) / r0) ** 2))
-        score += _SCORE_SHORT_BOND_PENALTY * int(np.sum(dists < _SCORE_MIN_BOND_ANG))
-
-    angles = graph.angle_indices()
-    if angles:
-        ang = np.asarray(angles, dtype=np.intp)
-        v1 = coords[ang[:, 0]] - coords[ang[:, 1]]
-        v2 = coords[ang[:, 2]] - coords[ang[:, 1]]
-        n1 = np.linalg.norm(v1, axis=1)
-        n2 = np.linalg.norm(v2, axis=1)
-        valid = (n1 >= AXIS_NORM_TOL) & (n2 >= AXIS_NORM_TOL)
-        theta = np.zeros(len(angles), dtype=float)
-        if np.any(valid):
-            cos_t = np.clip(
-                np.einsum("ij,ij->i", v1[valid], v2[valid]) / (n1[valid] * n2[valid]), -1.0, 1.0
-            )
-            theta[valid] = np.arccos(cos_t)
-        targets = np.asarray(
-            [
-                preferred_angle(float(t), math.radians(params[j].theta), params[j].cn)
-                for t, (_i, j, _k) in zip(theta, angles, strict=True)
-            ],
-            dtype=float,
-        )
-        score += float(np.sum(((theta - targets) / math.pi) ** 2))
-
-    if graph.n_atoms >= 2:
-        clashes = [
-            (i, j)
-            for i, j in cKDTree(coords).query_pairs(r=_SCORE_CLASH_CUTOFF_ANG)
-            if bond_key(i, j) not in graph.bond_orders
-        ]
-        if clashes:
-            clash_arr = np.asarray(clashes, dtype=np.intp)
-            clash_d = np.linalg.norm(coords[clash_arr[:, 1]] - coords[clash_arr[:, 0]], axis=1)
-            score += float(np.sum(_SCORE_CLASH_CUTOFF_ANG - clash_d) * _SCORE_CLASH_WEIGHT)
-
-    return float(
-        score
-        + _SCORE_CHIRAL_WEIGHT * count_chiral_violations(coords, graph)
-        + _SCORE_EZ_WEIGHT * compute_ez_penalty(coords, graph)
-    )
-
-
-def embed_coordinates(
-    graph: MolGraph,
-    params: Sequence[AtomParams],
-    rng: np.random.Generator,
-    *,
-    deterministic: bool,
-    context: EmbedContext | None = None,
-) -> np.ndarray:
-    """Embed every component, clean up, then enforce annotated stereo."""
-    if graph.n_atoms == 0:
-        raise ValueError("Cannot embed an empty molecule")
-    active = context if context is not None else prepare_embed_context(graph, params)
-    pieces = [
-        (
-            comp.indices,
-            _embed_component(
-                comp.indices,
-                rng,
-                deterministic=deterministic,
-                bounds=comp.bounds,
-                targets=comp.targets,
-            ),
-        )
-        for comp in active.components
-    ]
-    coords = pack_fragments_along_x(graph.n_atoms, [p.z for p in params], pieces)
-
-    def _relax(pos: np.ndarray) -> np.ndarray:
-        separate_clashes(pos)
-        return relax_coordinates(pos, graph, params, model=active.uff_model)
-
-    fix_chirality(coords, graph)
-    coords = _relax(coords)
-    if enforce_ez(coords, graph):
-        coords = _relax(coords)
-    for _ in range(_CHIRAL_FIX_PASSES):
-        if not fix_chirality(coords, graph):
-            break
-        coords = _relax(coords)
-        if enforce_ez(coords, graph):
-            coords = _relax(coords)
-    coords -= coords.mean(axis=0)
-    return coords
+__all__ = [
+    "MAX_EZ_PENALTY",
+    "compute_ez_penalty",
+    "count_chiral_violations",
+    "dihedral",
+    "enforce_ez",
+    "expand_ez_lookup",
+    "fix_chirality",
+    "pack_fragments_along_x",
+    "rotate_atoms",
+    "separate_clashes",
+    "signed_tetrahedral_volume",
+    "split_bond_side",
+]

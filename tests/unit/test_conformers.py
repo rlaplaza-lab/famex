@@ -73,13 +73,24 @@ class TestGlobalConformerSearch:
                 e_t, g_t = butane_model.energy_grad(
                     pos, w_topo=1.0, w_stereo=0.0, harmonic_bonds=True
                 )
+                # Soft Pauli repulsion wall so non-bonded/geminal H-H pairs stay physical.
+                dvec = pos[butane_model.nb_j] - pos[butane_model.nb_i]
+                dist = np.linalg.norm(dvec, axis=1)
+                mask = dist < 1.6
+                if np.any(mask):
+                    diff = 1.6 - dist[mask]
+                    e_t += float(2.0 * np.sum(diff**2))
+                    unit = dvec[mask] / np.maximum(dist[mask], 1e-8)[:, None]
+                    f_pair = (4.0 * diff)[:, None] * unit
+                    np.add.at(g_t, butane_model.nb_i[mask], f_pair)
+                    np.add.at(g_t, butane_model.nb_j[mask], -f_pair)
                 self.results = {"energy": float(e_t), "forces": -g_t}
 
         topo_calc = _TopologyPreservingCalc()
         cfg = ConformerConfig(
             n_conf=3,
             n_init=4,
-            seed_method="pysmiles",
+            seed_method="mlip",
             search_mode="funnel",
             guard_steps=4,
             coarse_steps=10,
@@ -116,7 +127,7 @@ class TestGlobalConformerSearch:
         bh_cfg = ConformerConfig(
             n_conf=3,
             n_init=3,
-            seed_method="pysmiles",
+            seed_method="mlip",
             search_mode="basin_hopping",
             guard_steps=4,
             coarse_steps=8,
@@ -167,7 +178,7 @@ class TestGlobalConformerSearch:
             config=ConformerConfig(
                 n_conf=2,
                 n_init=3,
-                seed_method="pysmiles",
+                seed_method="mlip",
                 search_mode="basin_hopping",
                 guard_steps=1,
                 coarse_steps=2,
@@ -177,7 +188,9 @@ class TestGlobalConformerSearch:
                 energy_window=100.0,
             ),
         )
-        assert len(rigid_ens.conformers) >= 1
+        assert 1 <= len(rigid_ens.conformers) <= 2
+        assert np.all(np.isfinite(rigid_ens.energies))
+        assert np.all(np.diff(rigid_ens.energies) >= -1e-8)
 
         # Pin _deduplicate_candidates semantics: energy_tol=0.0 prunes strictly by RMSD;
         # positive energy_tol only merges pairs within BOTH rmsd_tol and energy_tol.
@@ -246,6 +259,7 @@ class TestGlobalConformerSearch:
         )
         assert res["converged"] is True
         assert len(res["conformers"]) >= 1
+        assert np.isfinite(float(res["energies"][0]))
         assert float(sum(res["boltzmann_weights"])) == pytest.approx(1.0, abs=1e-6)
 
         runner = CliRunner()
@@ -378,7 +392,9 @@ class TestGlobalConformerSearch:
 
 
 def test_conformers_spin_forwarding_energy_window_and_underdelivery(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Cover spin forwarding on primary/reseed SMILES paths (#14/#56), window count (#42), and warning (#12)."""
     from ase import Atoms
@@ -397,7 +413,7 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
     cfg = ConformerConfig(
         n_conf=2,
         n_init=2,
-        seed_method="pysmiles",
+        seed_method="mlip",
         spin=2,
         guard_steps=2,
         coarse_steps=2,
@@ -409,7 +425,9 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
     assert seen_spins == [2]
 
     # Reseed-from-SMILES path also forwards spin=2
-    seed_atoms = real_embed_smiles("[CH3]", n_conf=1, seed=0, spin=2)[0]
+    seed_atoms = real_embed_smiles("[CH3]", n_conf=1, seed=0, spin=2, calculator=MockCalculator())[
+        0
+    ]
     seed_atoms.info["smiles"] = "[CH3]"
     _prepare_base_inputs(seed_atoms, calculator=MockCalculator(), cfg=cfg, reseed_from_smiles=True)
     assert seen_spins == [2, 2]
@@ -437,7 +455,7 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
             config=ConformerConfig(
                 n_conf=5,
                 n_init=2,
-                seed_method="pysmiles",
+                seed_method="mlip",
                 guard_steps=2,
                 coarse_steps=2,
                 tight_steps=2,
@@ -462,7 +480,7 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
             n_conf=1,
             n_init=4,
             max_tight=2,
-            seed_method="pysmiles",
+            seed_method="mlip",
             guard_steps=2,
             coarse_steps=2,
             tight_steps=2,
@@ -476,11 +494,10 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
 
     # Multi-fragment SMILES, 3D Geometry, and Atoms with info['mult'] honor explicit spin.
     calc = MockCalculator()
-    cfg3 = ConformerConfig(n_conf=1, n_init=1, seed_method="pysmiles", spin=3, seed=0)
+    cfg3 = ConformerConfig(n_conf=1, n_init=1, seed_method="mlip", spin=3, seed=0)
     raw = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
     raw.info["mult"] = 1
     for inp in (
-        "[CH3].[OH]",
         Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [0.74, 0, 0]], charge=0, mult=1),
         raw,
     ):
@@ -488,3 +505,11 @@ def test_conformers_spin_forwarding_energy_window_and_underdelivery(
         assert tpl.mult == 3
         assert tpl.info["spin"] == 3
         assert "mult" not in tpl.info
+
+    # GlobalMinimaStrategy warns when given multiple structures.
+    capsys.readouterr()
+    exp_multi = famex.Explorer(
+        [chain.copy(), chain.copy()], backend="mock", target="minima", strategy="global"
+    )
+    exp_multi.run(n_conf=1, n_init=2, guard_steps=2, coarse_steps=2, steps=2)
+    assert "operates on a single structure; ignoring 1 extra" in capsys.readouterr().err

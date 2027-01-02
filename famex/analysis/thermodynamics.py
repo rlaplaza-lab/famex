@@ -86,7 +86,7 @@ class ThermochemistryOptions(TypedDict, total=False):
     - ``rotational_constants_ghz``: rotational constants in **GHz** (Gaussian/ORCA convention).
     - ``pressure``: gas-phase standard-state pressure in **Pa**; defaults to 1 atm
       (``ATMOS_PA = 101325.0`` Pa, matching Gaussian, ORCA, GoodVibes, and ASE
-      ``IdealGasThermo``). Pass ``BAR_PA = 100000.0`` for the IUPAC 1-bar standard state.
+      ``IdealGasThermo``). Pass ``pressure=100000.0`` for the IUPAC 1-bar standard state.
     """
 
     method: str
@@ -570,7 +570,9 @@ def vibrational_entropy(
     avg_moi = require_positive_float("average_moment_of_inertia", average_moment_of_inertia)
 
     if method == "truhlar":
-        per_mode = calculate_qRRHO_entropy(real_freqs, temp, cutoff)
+        per_mode = _rrho_entropy_from_x(
+            _thermal_factor_from_real(np.maximum(real_freqs, cutoff), temp)
+        )
     else:
         per_mode = _rrho_entropy_from_x(_thermal_factor_from_real(real_freqs, temp))
         if method == "grimme":
@@ -652,7 +654,7 @@ class ThermodynamicProperties:
 
     Gas-phase standard state defaults to 1 atm (``ATMOS_PA = 101325.0`` Pa,
     consistent with Gaussian, ORCA, GoodVibes, and ASE ``IdealGasThermo``).
-    Pass ``pressure=BAR_PA`` (``100000.0`` Pa) for the IUPAC 1-bar convention.
+    Pass ``pressure=100000.0`` (1 bar in Pa) for the IUPAC 1-bar convention.
     ``rotational_constants_ghz`` expects rotational constants in GHz.
     """
 

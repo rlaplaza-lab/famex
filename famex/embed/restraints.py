@@ -1,29 +1,29 @@
 """Differentiable graph-topology and stereochemistry restraints in eV / (eV/Å).
 
-Shared by DG-free MLIP 2D->3D embedding, global conformer search, and rigid
-docking. Uses only ASE covalent radii and molecular graph connectivity/stereo
-(no UFF atom typing or valence-angle targets), so the MLIP determines all
-equilibrium bond lengths, angles, hybridization, and coordination geometries.
+Shared by DG-free MLIP 2D->3D embedding and global conformer search. Uses only
+ASE covalent radii and molecular graph connectivity/stereo (no UFF atom typing
+or valence-angle targets), so the MLIP determines all equilibrium bond lengths,
+angles, hybridization, and coordination geometries.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 from ase import Atoms
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import shortest_path
 
-from famex.embed.bounds import expand_ez_lookup
-from famex.embed.cleanup import (
-    accumulate_pair_flat_bottom,
-    build_chiral_arrays,
-    chiral_volume_energy,
-    topo_distance_matrix,
-    torsion_energy,
-    unpack_cols,
-)
-from famex.embed.dgeom import MAX_EZ_PENALTY, compute_ez_penalty, count_chiral_violations
 from famex.embed.parse import ChiralCenter, EZBond, MolGraph
+from famex.embed.stereo import (
+    MAX_EZ_PENALTY,
+    compute_ez_penalty,
+    count_chiral_violations,
+    expand_ez_lookup,
+    signed_tetrahedral_volume,
+)
 from famex.io.reaction import COVALENT_SCALE, covalent_radius_for_z, perceive_bonds_from_arrays
 from famex.io.reaction_mapping import adjacency_lists
 from famex.optimizers.batched_opt import (
@@ -31,6 +31,7 @@ from famex.optimizers.batched_opt import (
     BatchEvalFn,
     atoms_batch_from_coords,
 )
+from famex.utils.kabsch import AXIS_NORM_TOL
 from famex.utils.validation import bond_key
 
 _DEFAULT_BOND_K = 15.0  # eV / Å^2
@@ -45,6 +46,9 @@ _MIN_BOND_SCALE = 0.55
 _NB_13_SCALE = 0.70
 _NB_LONG_SCALE = 1.25
 _NB_PRECOND_LONG_SCALE = 0.85
+_TORSION_NORM_SQ_FLOOR = 1e-14
+_CHIRAL_VMIN_EXPLICIT = 0.15
+_CHIRAL_VMIN_IMPLICIT_H = 0.08
 
 METAL_ATOMIC_NUMBERS: frozenset[int] = frozenset(
     {
@@ -71,29 +75,196 @@ _IS_METAL_Z = np.zeros(119, dtype=bool)
 _IS_METAL_Z[list(METAL_ATOMIC_NUMBERS)] = True
 
 
+def _unpack_cols(rows: Sequence[Sequence[Any]], dtypes: Sequence[Any]) -> tuple[np.ndarray, ...]:
+    if not rows:
+        return tuple(np.empty(0, dtype=dt) for dt in dtypes)
+    arr = np.asarray(rows, dtype=float).T
+    return tuple(np.asarray(col, dtype=dt) for col, dt in zip(arr, dtypes, strict=True))
+
+
+def accumulate_pair_flat_bottom(
+    pos: np.ndarray,
+    idx_i: np.ndarray,
+    idx_j: np.ndarray,
+    r_lo: np.ndarray | None,
+    r_hi: np.ndarray | None,
+    k: float | np.ndarray,
+    grad: np.ndarray,
+) -> float:
+    """Accumulate pairwise harmonic/flat-bottom/one-sided wall energy and gradient in-place."""
+    if idx_i.size == 0 or (not isinstance(k, np.ndarray) and k <= 0.0):
+        return 0.0
+    vec = pos[idx_j] - pos[idx_i]
+    dist = np.sqrt(np.einsum("ij,ij->i", vec, vec))
+    diff = np.zeros_like(dist)
+    if r_lo is not None:
+        diff += np.minimum(0.0, dist - r_lo)
+    if r_hi is not None:
+        diff += np.maximum(0.0, dist - r_hi)
+    active = diff != 0.0
+    if not np.any(active):
+        return 0.0
+
+    vec_a, dist_a, diff_a = vec[active], dist[active], diff[active]
+    tiny = dist_a < AXIS_NORM_TOL
+    dist_use = np.where(tiny, AXIS_NORM_TOL, dist_a)
+    hat = np.zeros_like(vec_a)
+    hat[~tiny] = vec_a[~tiny] / dist_use[~tiny, None]
+    hat[tiny, 0] = 1.0
+    k_a: float | np.ndarray = k[active] if isinstance(k, np.ndarray) else k
+    pair_grad = (k_a * diff_a)[:, None] * hat
+    np.add.at(grad, idx_j[active], pair_grad)
+    np.add.at(grad, idx_i[active], -pair_grad)
+    return 0.5 * float(np.sum(k_a * diff_a * diff_a))
+
+
+def _topo_distance_matrix(n: int, bonds: Sequence[tuple[int, int]]) -> np.ndarray:
+    if n == 0 or not bonds:
+        mat = np.full((n, n), -1, dtype=int)
+        np.fill_diagonal(mat, 0)
+        return mat
+    rows = [int(b[0]) for b in bonds] + [int(b[1]) for b in bonds]
+    cols = [int(b[1]) for b in bonds] + [int(b[0]) for b in bonds]
+    adj = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n))
+    dists = shortest_path(adj, directed=False, unweighted=True)
+    return np.asarray(np.where(np.isfinite(dists), dists, -1), dtype=int)
+
+
+def _build_chiral_arrays(
+    chiral: Sequence[ChiralCenter],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    a, b, c, d = (np.asarray([s.neighbors[k] for s in chiral], dtype=np.intp) for k in range(4))
+    vmin = np.asarray(
+        [
+            _CHIRAL_VMIN_IMPLICIT_H if s.center in s.neighbors else _CHIRAL_VMIN_EXPLICIT
+            for s in chiral
+        ],
+        dtype=float,
+    )
+    return a, b, c, d, vmin
+
+
+def _chiral_volume_energy(
+    coords: np.ndarray,
+    grad: np.ndarray,
+    chi_a: np.ndarray,
+    chi_b: np.ndarray,
+    chi_c: np.ndarray,
+    chi_d: np.ndarray,
+    chi_vmin: np.ndarray,
+    k_chiral: float,
+) -> float:
+    """One-sided signed tetrahedral volume penalty ``0.5 * k * max(0, v_min - vol)^2``."""
+    if chi_a.size == 0:
+        return 0.0
+    vol = np.asarray(signed_tetrahedral_volume(coords, chi_a, chi_b, chi_c, chi_d), dtype=float)
+    diff = vol - chi_vmin
+    violated = diff < 0.0
+    if not np.any(violated):
+        return 0.0
+
+    idx_a, idx_b, idx_c, idx_d = chi_a[violated], chi_b[violated], chi_c[violated], chi_d[violated]
+    v1_v = coords[idx_a] - coords[idx_d]
+    v2_v = coords[idx_b] - coords[idx_d]
+    v3_v = coords[idx_c] - coords[idx_d]
+    diff_v = diff[violated]
+    scale = (0.25 * k_chiral * diff_v)[:, None]
+    ga = scale * np.cross(v2_v, v3_v)
+    gb = scale * np.cross(v3_v, v1_v)
+    gc = scale * np.cross(v1_v, v2_v)
+    np.add.at(grad, idx_a, ga)
+    np.add.at(grad, idx_b, gb)
+    np.add.at(grad, idx_c, gc)
+    np.add.at(grad, idx_d, -(ga + gb + gc))
+    return 0.5 * k_chiral * float(np.sum(diff_v * diff_v))
+
+
+def _ez_torsion_energy(
+    coords: np.ndarray,
+    grad: np.ndarray,
+    tor_i: np.ndarray,
+    tor_j: np.ndarray,
+    tor_k: np.ndarray,
+    tor_l: np.ndarray,
+    tor_v1: np.ndarray,
+    tor_v1_sign: np.ndarray,
+    *,
+    v1_scale: float = 1.0,
+) -> float:
+    """Vectorized 1-fold E/Z restraint with Blondel-Karplus gradients."""
+    if tor_i.size == 0:
+        return 0.0
+    b0 = coords[tor_j] - coords[tor_i]
+    b1 = coords[tor_k] - coords[tor_j]
+    b2 = coords[tor_l] - coords[tor_k]
+    n1 = np.cross(b0, b1)
+    n2 = np.cross(b1, b2)
+    n1_sq = np.einsum("ij,ij->i", n1, n1)
+    n2_sq = np.einsum("ij,ij->i", n2, n2)
+    b1_sq = np.einsum("ij,ij->i", b1, b1)
+    valid = (
+        (n1_sq > _TORSION_NORM_SQ_FLOOR)
+        & (n2_sq > _TORSION_NORM_SQ_FLOOR)
+        & (b1_sq > _TORSION_NORM_SQ_FLOOR)
+    )
+    if not np.any(valid):
+        return 0.0
+
+    idx_i, idx_j, idx_k, idx_l = tor_i[valid], tor_j[valid], tor_k[valid], tor_l[valid]
+    b0_v, b1_v, b2_v = b0[valid], b1[valid], b2[valid]
+    n1_v, n2_v = n1[valid], n2[valid]
+    n1_sq_v, n2_sq_v, b1_sq_v = n1_sq[valid], n2_sq[valid], b1_sq[valid]
+    b1_norm_v = np.sqrt(b1_sq_v)
+    v1_v = tor_v1[valid] if v1_scale == 1.0 else v1_scale * tor_v1[valid]
+    s1_v = tor_v1_sign[valid]
+
+    n1_hat = n1_v / np.sqrt(n1_sq_v)[:, None]
+    n2_hat = n2_v / np.sqrt(n2_sq_v)[:, None]
+    m1 = np.cross(n1_hat, b1_v / b1_norm_v[:, None])
+    cos_phi = np.clip(np.einsum("ij,ij->i", n1_hat, n2_hat), -1.0, 1.0)
+    sin_phi = np.clip(np.einsum("ij,ij->i", m1, n2_hat), -1.0, 1.0)
+
+    energy_terms = 0.5 * v1_v * (1.0 + s1_v * cos_phi)
+    d_e_d_phi = -0.5 * v1_v * s1_v * sin_phi
+
+    dphi_dri = (b1_norm_v / n1_sq_v)[:, None] * n1_v
+    dphi_drl = -(b1_norm_v / n2_sq_v)[:, None] * n2_v
+    c01 = np.einsum("ij,ij->i", b0_v, b1_v) / b1_sq_v
+    c21 = np.einsum("ij,ij->i", b2_v, b1_v) / b1_sq_v
+    dphi_drj = (-1.0 - c01)[:, None] * dphi_dri + c21[:, None] * dphi_drl
+    dphi_drk = -(dphi_dri + dphi_drj + dphi_drl)
+
+    scale = d_e_d_phi[:, None]
+    np.add.at(grad, idx_i, scale * dphi_dri)
+    np.add.at(grad, idx_j, scale * dphi_drj)
+    np.add.at(grad, idx_k, scale * dphi_drk)
+    np.add.at(grad, idx_l, scale * dphi_drl)
+    return float(np.sum(energy_terms))
+
+
 def _build_ez_arrays(
     n: int,
     canon_bonds: Sequence[tuple[int, int]],
     ez: Sequence[EZBond],
     v1_ez: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if not ez:
         empty_i = np.empty(0, dtype=np.intp)
         empty_f = np.empty(0, dtype=float)
-        return empty_i, empty_i, empty_i, empty_i, empty_f, empty_f, empty_f
+        return empty_i, empty_i, empty_i, empty_i, empty_f, empty_f
     adj = adjacency_lists(n, canon_bonds)
     lookup = expand_ez_lookup(ez, [tuple(sorted(nbs)) for nbs in adj])
-    quartets: list[tuple[int, int, int, int, float, float, float]] = []
+    quartets: list[tuple[int, int, int, int, float, float]] = []
     seen: set[tuple[int, int, int, int]] = set()
     for (a, j, k, b), label in sorted(lookup.items()):
         if (a, j, k, b) in seen or (b, k, j, a) in seen:
             continue
         seen.add((a, j, k, b))
-        quartets.append((a, j, k, b, 0.0, float(v1_ez), -1.0 if label == "cis" else 1.0))
-    tor_i, tor_j, tor_k, tor_l, tor_v2, tor_v1, tor_v1_sign = unpack_cols(
-        quartets, (np.intp, np.intp, np.intp, np.intp, float, float, float)
+        quartets.append((a, j, k, b, float(v1_ez), -1.0 if label == "cis" else 1.0))
+    tor_i, tor_j, tor_k, tor_l, tor_v1, tor_v1_sign = _unpack_cols(
+        quartets, (np.intp, np.intp, np.intp, np.intp, float, float)
     )
-    return tor_i, tor_j, tor_k, tor_l, tor_v2, tor_v1, tor_v1_sign
+    return tor_i, tor_j, tor_k, tor_l, tor_v1, tor_v1_sign
 
 
 class GraphRestraintModel:
@@ -130,7 +301,7 @@ class GraphRestraintModel:
         hi_scale = np.where(is_metal_bond, _METAL_BOND_FLAT_HI, _BOND_FLAT_HI)
         self.bond_r_hi = hi_scale * self.bond_r0
 
-        topo = topo_distance_matrix(self.n_atoms, canon_bonds)
+        topo = _topo_distance_matrix(self.n_atoms, canon_bonds)
         iu, ju = np.triu_indices(self.n_atoms, k=1)
         nb_mask = topo[iu, ju] != 1
         self.nb_i = np.asarray(iu[nb_mask], dtype=np.intp)
@@ -144,7 +315,7 @@ class GraphRestraintModel:
             np.where(is_13, _NB_13_SCALE * r_nb, _NB_PRECOND_LONG_SCALE * r_nb), dtype=float
         )
 
-        self._chiral = build_chiral_arrays(chiral)
+        self._chiral = _build_chiral_arrays(chiral)
         self._torsions = _build_ez_arrays(self.n_atoms, canon_bonds, ez, _DEFAULT_EZ_V1)
 
     @classmethod
@@ -185,10 +356,10 @@ class GraphRestraintModel:
             )
 
         if w_stereo > 0.0:
-            energy += chiral_volume_energy(
+            energy += _chiral_volume_energy(
                 pos, grad, *self._chiral, k_chiral=w_stereo * _DEFAULT_CHIRAL_K
             )
-            energy += torsion_energy(pos, grad, *self._torsions, v1_scale=w_stereo)
+            energy += _ez_torsion_energy(pos, grad, *self._torsions, v1_scale=w_stereo)
         return float(energy), grad
 
 
@@ -271,6 +442,7 @@ def check_stereo_preserved(coords: np.ndarray, graph: MolGraph) -> bool:
 
 
 __all__ = [
+    "METAL_ATOMIC_NUMBERS",
     "GraphRestraintModel",
     "accumulate_pair_flat_bottom",
     "check_stereo_preserved",

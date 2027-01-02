@@ -60,6 +60,11 @@ class GlobalMinimaStrategy(BaseStrategy):
         """Run global conformer search starting from ``atoms_list[0]``."""
         atoms_seq = list(atoms_list)
         self.validate_inputs(atoms_seq)
+        if len(atoms_seq) > 1:
+            logger.warning(
+                "minima:global operates on a single structure; ignoring %d extra structure(s).",
+                len(atoms_seq) - 1,
+            )
         fmax = require_positive_float("fmax", fmax)
         steps_val = (
             ConformerConfig.tight_steps
@@ -88,19 +93,22 @@ class GlobalMinimaStrategy(BaseStrategy):
             wrap_calculator_with_profiler(source, self.profiler)
             calc = source.calc
 
+        overrides = {
+            k: run_extra[k] for k in _CONFORMER_CONFIG_FIELDS if run_extra.get(k) is not None
+        }
+        eff_tight_fmax = float(overrides.pop("tight_fmax", fmax))
+        eff_tight_steps = int(overrides.pop("tight_steps", steps_val))
         config = ConformerConfig(
             temperature=temperature,
-            **{
-                "tight_fmax": fmax,
-                "tight_steps": steps_val,
-                "coarse_fmax": max(ConformerConfig.coarse_fmax, fmax),
-                "coarse_steps": min(ConformerConfig.coarse_steps, steps_val),
-                **{
-                    k: run_extra[k]
-                    for k in _CONFORMER_CONFIG_FIELDS
-                    if run_extra.get(k) is not None
-                },
-            },
+            tight_fmax=eff_tight_fmax,
+            tight_steps=eff_tight_steps,
+            coarse_fmax=float(
+                overrides.pop("coarse_fmax", max(ConformerConfig.coarse_fmax, eff_tight_fmax))
+            ),
+            coarse_steps=int(
+                overrides.pop("coarse_steps", min(ConformerConfig.coarse_steps, eff_tight_steps))
+            ),
+            **overrides,
         )
 
         raw_smiles = source.info.get("smiles")

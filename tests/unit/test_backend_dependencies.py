@@ -11,14 +11,16 @@ import pytest
 from famex.backends import dependencies as deps_mod
 from famex.backends.constants import (
     BACKEND_AIMNET2,
-    BACKEND_FULL_INSTALL_COMMANDS,
     BACKEND_PET,
     BACKEND_SO3LR,
+    BACKEND_SPECS,
     BACKEND_UMA,
     format_install_command,
 )
 from famex.backends.dependencies import PACKAGE_NAME_MAP, DependencyManager
 from famex.core.exceptions import DependencyError
+
+_SO3LR_INSTALL_CMD = next(s.full_install_cmd for s in BACKEND_SPECS if s.name == BACKEND_SO3LR)
 
 
 @pytest.fixture
@@ -37,7 +39,7 @@ class TestDependencyManager:
         assert format_install_command(BACKEND_UMA) == "pip install famex[uma]"
         assert format_install_command("fairchem") == "pip install famex[uma]"
         assert format_install_command("unknown_package") == "pip install unknown_package"
-        assert format_install_command("SO3LR") == BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR]
+        assert format_install_command("SO3LR") == _SO3LR_INSTALL_CMD
 
     def test_has_get_require_and_case_insensitivity(self, manager: DependencyManager) -> None:
         import json
@@ -77,7 +79,8 @@ class TestDependencyManager:
 
         manager._availability_cache["so3lr"] = False
         with pytest.raises(
-            DependencyError, match=re.escape(BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR])
+            DependencyError,
+            match=re.escape(_SO3LR_INSTALL_CMD),
         ):
             manager.require(BACKEND_SO3LR, purpose="testing")
 
@@ -131,5 +134,5 @@ class TestDependencyManager:
         assert manager._check_availability_lazy("_famex_ns_pkg.sub.inference.missing") is False
         assert "_famex_ns_pkg" not in sys.modules
         assert "_famex_ns_pkg.sub" not in sys.modules
-        assert format_install_command(" so3lr ") == BACKEND_FULL_INSTALL_COMMANDS[BACKEND_SO3LR]
+        assert format_install_command(" so3lr ") == _SO3LR_INSTALL_CMD
         assert format_install_command(" upet ") == "pip install famex[pet]"

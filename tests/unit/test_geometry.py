@@ -63,6 +63,16 @@ class TestGeometryInitialization:
         with pytest.raises(ValueError, match="Must provide 'positions'"):
             Geometry(atoms=["H", "H"])
 
+        # info dict charge/spin syncs attributes when charge/mult kwargs are omitted.
+        from_info = Geometry(
+            atoms=["H", "H"],
+            positions=[[0, 0, 0], [0.74, 0, 0]],
+            info={"charge": -1, "spin": 2},
+        )
+        assert (from_info.charge, from_info.mult) == (-1, 2)
+        assert from_info._charge_explicit is True
+        assert from_info._mult_explicit is True
+
     def test_geometry_hydrogen_isotopes_dysprosium_and_explicit_masses(self):
         pos3 = [[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]]
         pos5 = [[float(i), 0.0, 0.0] for i in range(5)]
@@ -109,9 +119,6 @@ class TestGeometryProperties:
         from unittest.mock import MagicMock
 
         geom = Geometry(atoms=["H", "H"], positions=[[0, 0, 0], [1, 0, 0]])
-        assert not hasattr(geom, "coords")
-        assert not hasattr(geom, "coords3d")
-
         assert geom.energy is None
         assert geom.get_forces() is None
         geom.energy = -2.0
@@ -528,6 +535,15 @@ def test_read_gaussian_input_symbols_freeze_flags_title_and_higher_saddle(tmp_pa
     assert isinstance(geom.constraints[0], FixAtoms)
     assert list(geom.constraints[0].get_indices()) == [0, 2]
 
+    gjf_saddle0 = tmp_path / "min_saddle0.gjf"
+    gjf_saddle0.write_text(
+        "#p b3lyp/6-31g(d) opt=(saddle=0)\n\nZero saddle order\n\n0 1\n"
+        "H 0.0 0.0 0.0\nH 0.0 0.0 0.74\n\n",
+        encoding="utf-8",
+    )
+    _, job_saddle0 = read_gaussian_input(gjf_saddle0)
+    assert job_saddle0 == "minimize"
+
     gjf_saddle2 = tmp_path / "second_order_saddle.gjf"
     gjf_saddle2.write_text(
         "#p b3lyp/6-31g(d) opt=(saddle=2,calcfc)\n\nHigher-order saddle test\n\n0 1\n"
@@ -547,7 +563,7 @@ def test_read_gaussian_input_symbols_freeze_flags_title_and_higher_saddle(tmp_pa
 
 def test_remap_constraints_fallback_paths() -> None:
     """Cover FixCom, scalar/array fallback remapping, and empty-index IndexError skipping."""
-    from ase.constraints import FixCartesian, FixCom
+    from ase.constraints import FixBondLengths, FixCartesian, FixCom
 
     from famex.constraints import remap_constraints
 
@@ -589,6 +605,11 @@ def test_remap_constraints_fallback_paths() -> None:
     assert remapped[2].index == 0
     assert isinstance(remapped[3].indices, np.ndarray)
     assert remapped[3].indices.tolist() == [1, 0]
+
+    # FixBondLengths remaps pairs without relying on index_shuffle.
+    remapped_fbl, skipped_fbl = remap_constraints([FixBondLengths([(0, 2)])], lambda i: inverse[i])
+    assert skipped_fbl == []
+    assert [tuple(int(x) for x in p) for p in remapped_fbl[0].pairs] == [(1, 0)]
 
     with pytest.raises(ValueError, match="Cannot remap constraint"):
         remap_constraints(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import numpy as np
 from ase import Atoms
@@ -14,11 +14,21 @@ from famex.utils.validation import optional_int, require_int
 
 DEFAULT_STAMPED_CHARGE_KEY = "_famex_default_charge_val"
 DEFAULT_STAMPED_SPIN_KEY = "_famex_default_spin_val"
+SPIN_ALIAS_KEYS: tuple[str, ...] = ("spin", "mult", "multiplicity")
 
-# Field tuples: info_key, attr_name, explicit_flag, stamped_key, alt_keys, min_attr_val
-_FIELD_SPECS: tuple[tuple[str, str, str, str, tuple[str, ...], int | None], ...] = (
-    ("charge", "charge", "_charge_explicit", DEFAULT_STAMPED_CHARGE_KEY, (), None),
-    ("spin", "mult", "_mult_explicit", DEFAULT_STAMPED_SPIN_KEY, ("mult", "multiplicity"), 1),
+
+class _FieldSpec(NamedTuple):
+    info_key: str
+    attr_name: str
+    explicit_flag: str
+    stamped_key: str
+    alt_keys: tuple[str, ...]
+    min_attr_val: int | None
+
+
+_FIELD_SPECS: tuple[_FieldSpec, ...] = (
+    _FieldSpec("charge", "charge", "_charge_explicit", DEFAULT_STAMPED_CHARGE_KEY, (), None),
+    _FieldSpec("spin", "mult", "_mult_explicit", DEFAULT_STAMPED_SPIN_KEY, SPIN_ALIAS_KEYS[1:], 1),
 )
 
 
@@ -51,7 +61,7 @@ def resolve_spin_alias_kwargs(
 ) -> int | None:
     """Resolve mutually consistent ``mult``/``spin``/``multiplicity`` keyword aliases."""
     return _resolve_spin_aliases(
-        (("mult", existing_mult), *((k, kwargs.get(k)) for k in ("mult", "spin", "multiplicity")))
+        (("mult", existing_mult), *((k, kwargs.get(k)) for k in SPIN_ALIAS_KEYS))
     )
 
 
@@ -98,23 +108,22 @@ def validate_electron_spin_parity(atoms: Atoms, charge: int, spin: int) -> None:
 
 def _read_info_field(
     info: dict[str, Any],
-    spec: tuple[str, str, str, str, tuple[str, ...], int | None],
+    spec: _FieldSpec,
     *,
     strict: bool = True,
     ignore_stamped: bool = False,
 ) -> int | None:
     """Read (and optionally validate) a charge/spin field from ``atoms.info``."""
-    info_key, _, _, stamped_key, alt_keys, _ = spec
-    raw_primary = info.get(info_key)
+    raw_primary = info.get(spec.info_key)
     parsed_primary = optional_int(raw_primary) if raw_primary is not None else None
     if strict and raw_primary is not None and parsed_primary is None:
-        raise ValueError(f"Invalid {info_key} value in atoms.info: {raw_primary!r}")
-    stamped = info.get(stamped_key)
+        raise ValueError(f"Invalid {spec.info_key} value in atoms.info: {raw_primary!r}")
+    stamped = info.get(spec.stamped_key)
     primary_is_stamped = (
         stamped is not None and parsed_primary is not None and parsed_primary == stamped
     )
-    if alt_keys:
-        keys = alt_keys if primary_is_stamped else (info_key, *alt_keys)
+    if spec.alt_keys:
+        keys = spec.alt_keys if primary_is_stamped else (spec.info_key, *spec.alt_keys)
         if strict:
             val = _resolve_spin_aliases(((k, info.get(k)) for k in keys), context="atoms.info")
         else:
@@ -185,21 +194,20 @@ def extract_charge_spin_from_atoms(
     )
     vals: list[int | None] = []
     for spec in _FIELD_SPECS:
-        info_key, attr_name, explicit_flag = spec[0], spec[1], spec[2]
         info_val = (
             _read_info_field(info_dict, spec, strict=strict, ignore_stamped=True)
             if info_dict is not None
             else None
         )
         cur = (
-            optional_int(getattr(atoms, attr_name))
-            if hasattr(atoms, attr_name) and getattr(atoms, explicit_flag, True)
+            optional_int(getattr(atoms, spec.attr_name))
+            if hasattr(atoms, spec.attr_name) and getattr(atoms, spec.explicit_flag, True)
             else None
         )
         if cur is None:
             cur = info_val
-        if cur is None and info_key in comment_meta:
-            cur = optional_int(comment_meta[info_key])
+        if cur is None and spec.info_key in comment_meta:
+            cur = optional_int(comment_meta[spec.info_key])
         vals.append(cur)
 
     resolved_charge = default_charge if vals[0] is None else vals[0]
@@ -284,29 +292,28 @@ def resolve_charge_and_spin(
 
 def _write_field(
     atoms: Atoms,
-    spec: tuple[str, str, str, str, tuple[str, ...], int | None],
+    spec: _FieldSpec,
     value: int,
     *,
     write_attr: bool,
     write_info: bool,
 ) -> None:
-    info_key, attr_name, explicit_flag, _, alt_keys, min_attr_val = spec
-    has_explicit = hasattr(atoms, explicit_flag)
+    has_explicit = hasattr(atoms, spec.explicit_flag)
     wrote_attr, must_write_info = False, write_info
-    if write_attr and (has_explicit or hasattr(atoms, attr_name)):
-        if not has_explicit or min_attr_val is None or value >= min_attr_val:
+    if write_attr and (has_explicit or hasattr(atoms, spec.attr_name)):
+        if not has_explicit or spec.min_attr_val is None or value >= spec.min_attr_val:
             try:
-                setattr(atoms, attr_name, value)
+                setattr(atoms, spec.attr_name, value)
                 wrote_attr = True
             except AttributeError:
                 pass
         else:
             must_write_info = True
-            setattr(atoms, explicit_flag, False)
+            setattr(atoms, spec.explicit_flag, False)
             wrote_attr = True
     if must_write_info or not wrote_attr or not has_explicit or type(atoms) is Atoms:
-        atoms.info[info_key] = value
-        for alt in alt_keys:
+        atoms.info[spec.info_key] = value
+        for alt in spec.alt_keys:
             atoms.info.pop(alt, None)
 
 
@@ -342,7 +349,7 @@ def copy_atoms_preserving_charge_spin(atoms: Atoms, *, copy_calc: bool = False) 
     own_dict = getattr(atoms, "__dict__", {})
     copied_dict = getattr(copied, "__dict__", {})
     for spec in _FIELD_SPECS:
-        for attr in (spec[1], spec[2]):
+        for attr in (spec.attr_name, spec.explicit_flag):
             if attr in own_dict and attr not in copied_dict:
                 setattr(copied, attr, getattr(atoms, attr))
     return copied
@@ -362,8 +369,10 @@ def set_explicit_charge_spin(
     for spec, raw in zip(_FIELD_SPECS, (charge, spin), strict=True):
         if raw is None:
             continue
-        atoms.info.pop(spec[3], None)
-        _write_field(atoms, spec, require_int(spec[0], raw), write_attr=True, write_info=False)
+        atoms.info.pop(spec.stamped_key, None)
+        _write_field(
+            atoms, spec, require_int(spec.info_key, raw), write_attr=True, write_info=False
+        )
 
 
 def sync_atoms_charge_spin(
@@ -387,22 +396,25 @@ def sync_atoms_charge_spin(
         (force_charge, force_spin),
         strict=True,
     ):
-        val = require_int(spec[0], raw_val)
-        stamped_key = spec[3]
+        val = require_int(spec.info_key, raw_val)
+        stamped_key = spec.stamped_key
         explicit = forced or present
+        wrote_default = False
         if explicit or stamped_key in info:
             _write_field(atoms, spec, val, write_attr=explicit, write_info=True)
+            wrote_default = not explicit
         else:
             existing = _read_info_field(info, spec, strict=True)
             if existing is None:
                 _write_field(atoms, spec, val, write_attr=False, write_info=True)
+                wrote_default = True
             else:
-                info[spec[0]] = existing
-                for alt in spec[4]:
+                info[spec.info_key] = existing
+                for alt in spec.alt_keys:
                     info.pop(alt, None)
         if explicit:
             info.pop(stamped_key, None)
-        else:
+        elif wrote_default:
             info[stamped_key] = val
 
 

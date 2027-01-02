@@ -54,7 +54,7 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
         if (
             self.model_path is None
             and model_name is not None
-            and is_pet_checkpoint_spec(model_name, must_exist=False)
+            and is_pet_checkpoint_spec(model_name)
         ):
             stripped_model = model_name.strip()
             validate_optional_model_path(stripped_model, must_exist=False)
@@ -124,19 +124,21 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return the analytical Hessian (3N x 3N) in eV/Å²."""
-        target, cached, _ = self._prepare_hessian_request(atoms)
+        target, cached, charge_mult = self._prepare_hessian_request(atoms)
         if cached is not None:
             return cached
         if self._exported_atomistic_model is None:
             self._require_calc()
         return self._compute_hessian_with_fd_fallback(
             target,
-            lambda: self._compute_analytical_hessian(target),
+            lambda: self._compute_analytical_hessian(target, charge_mult=charge_mult),
             backend_label="PET",
             extra_exceptions=(ImportError,),
         )
 
-    def _compute_analytical_hessian(self, atoms: Atoms) -> np.ndarray:
+    def _compute_analytical_hessian(
+        self, atoms: Atoms, *, charge_mult: tuple[int, int] | None = None
+    ) -> np.ndarray:
         import torch
         from metatomic.torch import ModelEvaluationOptions, System
         from metatomic_ase._calculator import _ase_to_torch_data, _get_ase_input
@@ -181,6 +183,9 @@ class PETPotential(TorchSimBatchMixin, BasePotential):
             ]
             rows = autograd_hessian_rows_from_forces(forces, positions)
         self._record_requested_results(
-            atoms, {"energy": energy, "forces": forces}, ("energy", "forces")
+            atoms,
+            {"energy": energy, "forces": forces},
+            ("energy", "forces"),
+            charge_mult=charge_mult,
         )
         return tensor_to_numpy(torch.stack(rows))

@@ -234,19 +234,31 @@ class TestSearchOptimalDelta:
         assert res.noise == 0.0
         assert mock_pair.call_count == 1
 
-        for method in ("central", "5point", "7point"):
-            mock_pair.reset_mock()
-            r_m = search_optimal_delta(atoms, calc, method=method, max_iterations=1)
-            assert r_m.half_delta > 0
-            assert mock_pair.call_count == 1
+        from famex.analysis.hessian import HessianCalculator
 
-        water = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
-        mock_pair.reset_mock()
-        r_idx = search_optimal_delta(
-            water, calc, delta_range=(0.001, 0.05), indices=[0, 1], max_iterations=1
-        )
-        assert r_idx.half_delta > 0
-        assert mock_pair.call_count == 1
+        seen_init: list[tuple[str, object]] = []
+        orig_init = HessianCalculator.__init__
+
+        def _spy_init(self, *args, **kwargs):
+            seen_init.append((kwargs.get("method", "central"), kwargs.get("indices")))
+            return orig_init(self, *args, **kwargs)
+
+        with patch.object(HessianCalculator, "__init__", _spy_init):
+            for method in ("central", "5point", "7point"):
+                mock_pair.reset_mock()
+                r_m = search_optimal_delta(atoms, calc, method=method, max_iterations=1)
+                assert r_m.half_delta > 0
+                assert mock_pair.call_count == 1
+                assert seen_init[-1] == (method, [0, 1])
+
+            water = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [0.24, 0.93, 0]])
+            mock_pair.reset_mock()
+            r_idx = search_optimal_delta(
+                water, calc, delta_range=(0.001, 0.05), indices=[0, 1], max_iterations=1
+            )
+            assert r_idx.half_delta > 0
+            assert mock_pair.call_count == 1
+            assert seen_init[-1] == ("central", [0, 1])
 
         calls = {"n": 0}
 

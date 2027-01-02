@@ -335,10 +335,10 @@ def run_ts_refinement(
 
     for rank, candidate in enumerate(candidates):
         run_kwargs = dict(forwarded)
+        run_kwargs["include_explorer_hessian"] = False
         if rank > 0:
-            logger.info("Trying fallback TS candidate #%d", rank + 1)
             run_kwargs.pop("initial_hessian", None)
-            run_kwargs["include_explorer_hessian"] = False
+            logger.info("Trying fallback TS candidate #%d", rank + 1)
         run_kwargs["require_ts"] = False
         ts_result = ts_strategy.run(
             [candidate],
@@ -481,7 +481,7 @@ def compute_diagonalized_frequencies(
     from famex.analysis.frequency import FrequencyAnalysis
 
     work_atoms = copy_atoms_preserving_charge_spin(atoms, copy_calc=True)
-    profiler = profiler_from_calculator(atoms.calc)
+    profiler = profiler_from_calculator(atoms.calc) or getattr(explorer, "profiler", None)
     force_fd = bool(getattr(explorer, "force_finite_diff_hessian", False))
     ensure_fn = getattr(explorer, "_ensure_calculator_for_hessian", None)
     if callable(ensure_fn):

@@ -407,7 +407,7 @@ class TestOptimizerKwargsAndFinalization:
             require_ts=False,
             max_candidates=2,
         )
-        assert seen_explorer_h == [True, True, False]
+        assert seen_explorer_h == [False, False, False]
 
     def test_run_ts_refinement_multi_candidate_ranking_and_freq_stripping(
         self, monkeypatch: pytest.MonkeyPatch

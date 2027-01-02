@@ -240,7 +240,7 @@ class MultiStructureTSDHSStrategy(BaseStrategy):
                 direction = (pivot.positions - moving.positions).copy()
                 apply_holonomic_force_constraints(moving, direction)
                 direction_norm = float(np.linalg.norm(direction))
-                if direction_norm < ZERO_NORM_TOL:
+                if not np.isfinite(direction_norm) or direction_norm < ZERO_NORM_TOL:
                     break
                 actual_step = min(step_size, 0.5 * direction_norm)
                 pre_macro_pos = moving.positions.copy()

@@ -97,13 +97,20 @@ class TestRFOTSOptimizer:
             optimizer.run(fmax=DEFAULT_FMAX, steps=LONG_STEPS)
 
             final_force = _max_force(atoms)
+            freq = FrequencyAnalysis(atoms=atoms, calculator=atoms.calc, verbose=0)
+            freq.calculate_hessian(method="auto")
+            freq.diagonalize_hessian()
+            n_imag = freq.is_transition_state()["n_imaginary_frequencies"]
             results[reaction] = {
                 "initial_force": initial_force,
                 "final_force": final_force,
                 "energy": float(atoms.get_potential_energy()),
+                "n_imaginary": n_imag,
             }
-            if final_force < DEFAULT_FMAX and (
-                initial_force < DEFAULT_FMAX or final_force <= 0.9 * initial_force
+            if (
+                final_force < DEFAULT_FMAX
+                and n_imag == 1
+                and (initial_force < DEFAULT_FMAX or final_force <= 0.9 * initial_force)
             ):
                 successes += 1
 

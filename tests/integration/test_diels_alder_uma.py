@@ -1,4 +1,4 @@
-"""Diels–Alder bimolecular reaction with UMA: SMILES mapping and XYZ fixtures."""
+"""Diels–Alder bimolecular reaction with UMA using saved 3D XYZ fixtures."""
 
 from __future__ import annotations
 
@@ -8,8 +8,6 @@ import pytest
 
 from famex.core.explorer import Explorer
 from famex.io.geometry import read_geometry
-from famex.io.reaction import load_complex, split_reaction_smiles
-from famex.io.reaction_align import align_endpoints
 from tests.helpers import requires_backend
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "diels_alder"
@@ -17,81 +15,7 @@ REACTANT_XYZ = DATA_DIR / "reactant.xyz"
 PRODUCT_XYZ = DATA_DIR / "product.xyz"
 TS_XYZ = DATA_DIR / "ts.xyz"
 
-# Butadiene + ethene → cyclohexene (unmapped; automatic bond-change docking).
-DIELS_ALDER_RXN = "C=CC=C.C=C>>C1CCC=CC1"
-# Same reaction with explicit maps (regression for the OpenSMILES path).
-DIELS_ALDER_RXN_MAPPED = (
-    "[CH2:1]=[CH:2][CH:3]=[CH2:4].[CH2:5]=[CH2:6]>>[CH2:1]1[CH2:6][CH2:5][CH2:4][CH:3]=[CH:2]1"
-)
-
 requires_uma = requires_backend("uma")
-
-
-def _opt_minima(atoms, *, fmax: float = 0.05, steps: int = 200):
-    explorer = Explorer(
-        atoms=atoms,
-        backend="uma",
-        target="minima",
-        strategy="local",
-        device=None,
-        verbose=0,
-        symmetry=False,
-    )
-    result = explorer.run(fmax=fmax, steps=steps)
-    opt = result["optimized_atoms"]
-    return opt, float(opt.get_potential_energy()), bool(result.get("converged"))
-
-
-@requires_uma
-@pytest.mark.slow
-@pytest.mark.integration
-def test_diels_alder_from_smiles_mapping_and_minima():
-    """Assemble unmapped DA from SMILES, dock poses, and optimize both ends with UMA."""
-    left, right = split_reaction_smiles(DIELS_ALDER_RXN)
-    assert left is not None
-    assert right is not None
-
-    reactant = load_complex([left], charge=0, spin=1)
-    product = load_complex([right], charge=0, spin=1)
-    assert len(reactant) == len(product) == 16
-
-    aligned = align_endpoints([reactant, product])
-    assert list(aligned[0].get_chemical_symbols()) == list(aligned[1].get_chemical_symbols())
-    assert "endpoint_map" in aligned[1].info
-
-    explorer = Explorer.from_reaction(
-        DIELS_ALDER_RXN,
-        backend="uma",
-        target="ts",
-        strategy="interpolate",
-        device=None,
-        default_charge=0,
-        default_spin=1,
-        verbose=0,
-        symmetry=False,
-    )
-    assert len(explorer.atoms_list) == 2
-    assert list(explorer.atoms_list[0].symbols) == list(explorer.atoms_list[1].symbols)
-
-    mapped = Explorer.from_reaction(
-        DIELS_ALDER_RXN_MAPPED,
-        backend="uma",
-        target="ts",
-        strategy="interpolate",
-        device=None,
-        default_charge=0,
-        default_spin=1,
-        verbose=0,
-        symmetry=False,
-    )
-    assert len(mapped.atoms_list) == 2
-
-    opt_r, e_r, conv_r = _opt_minima(aligned[0], fmax=0.1, steps=80)
-    opt_p, e_p, conv_p = _opt_minima(aligned[1], fmax=0.05, steps=200)
-    assert conv_r
-    assert conv_p
-    assert e_p < e_r, f"cyclohexene should be below the complex: {e_p} vs {e_r}"
-    assert len(opt_r) == len(opt_p) == 16
 
 
 @requires_uma
@@ -149,16 +73,8 @@ def test_diels_alder_from_xyz_fixtures():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "input_args",
-    [
-        [str(REACTANT_XYZ), "--product", str(PRODUCT_XYZ)],
-        [DIELS_ALDER_RXN],
-    ],
-    ids=["xyz_pair", "reaction_smiles"],
-)
-def test_diels_alder_cli_dry_run(input_args: list[str]):
-    """CLI accepts both XYZ fixture pair and reaction SMILES in dry-run mode."""
+def test_diels_alder_cli_dry_run():
+    """CLI accepts the 3D XYZ fixture pair in dry-run mode."""
     from click.testing import CliRunner
 
     from famex.cli import main
@@ -173,7 +89,9 @@ def test_diels_alder_cli_dry_run(input_args: list[str]):
             "--backend",
             "uma",
             "--no-symmetry",
-            *input_args,
+            str(REACTANT_XYZ),
+            "--product",
+            str(PRODUCT_XYZ),
         ],
     )
     assert res.exit_code == 0, res.output

@@ -1,6 +1,5 @@
 """Strategy implementations for FAMEX (imported for side-effect strategy registration; no public re-exports)."""
 
-import famex.strategies.dock
 import famex.strategies.global_minima
 import famex.strategies.growing_string
 import famex.strategies.interpolate

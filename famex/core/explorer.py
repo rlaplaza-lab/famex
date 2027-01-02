@@ -31,6 +31,7 @@ from famex.core.charge_spin import (
     DEFAULT_MULTIPLICITY,
     copy_atoms_preserving_charge_spin,
     extract_charge_spin_from_atoms,
+    reconcile_electronic_states,
     validate_atoms_info_charge_spin,
 )
 from famex.core.constraint_manager import ConstraintManager
@@ -73,8 +74,16 @@ _NO_LOCAL_OPT_NOTES: dict[str, str] = {
     "path:neb": "Will use Band FIRE path optimizer",
     "path:cineb": "Will use Band FIRE path optimizer",
     "minima:global": "Will run global conformer search (batched MLIP funnel)",
-    "minima:dock": "Will run differentiable SE(3) MLIP rigid docking",
 }
+
+
+def _unwrap_innermost_calculator(calc: Any) -> Any:
+    from famex.analysis.symmetry import iter_unwrapped_calculators
+
+    inner = calc
+    for candidate in iter_unwrapped_calculators(calc):
+        inner = candidate
+    return inner
 
 
 def _spec_has_nonlinear_holonomic(constraints_spec: Any) -> bool:
@@ -149,7 +158,7 @@ class Explorer:
     """High-level entry point for FAMEX molecular geometry optimization, TS search, and paths.
 
     Dispatches by ``(target, strategy)`` where ``target`` is ``minima`` / ``ts`` / ``path``
-    and ``strategy`` is ``local``, ``global``, ``dock``, ``neb``, ``cineb``, ``interpolate``,
+    and ``strategy`` is ``local``, ``global``, ``neb``, ``cineb``, ``interpolate``,
     ``growing_string``, ``dhs``, or ``irc``.
     """
 
@@ -185,8 +194,6 @@ class Explorer:
         symmetry: bool = True,
         point_group: str | None = None,
         symmetry_tolerance: float | None = None,
-        dock_mode: str = "geometric",
-        dock_config: Any = None,
     ) -> None:
         if isinstance(atoms, (str, bytes, Path)):
             raise TypeError(
@@ -214,11 +221,6 @@ class Explorer:
         self.force_finite_diff_hessian = force_finite_diff_hessian
         self.cleanup_frequencies = cleanup_frequencies
         self.initial_hessian = initial_hessian
-
-        from famex.io.reaction_align import normalize_dock_mode
-
-        self.dock_mode = normalize_dock_mode(dock_mode)
-        self.dock_config = dock_config
 
         from famex.analysis.symmetry import MolecularSymmetryPolicy, is_path_workflow
 
@@ -443,7 +445,7 @@ class Explorer:
         meta = strategy_class.metadata
         opt = self.get_effective_optimizer()
         backend_key = normalize_backend_name(self.backend)
-        uses_local_opt = meta.name not in _NO_LOCAL_OPT_NOTES or meta.name == "minima:dock"
+        uses_local_opt = meta.name not in _NO_LOCAL_OPT_NOTES
 
         reasons: list[str] = []
         if backend_key not in ALL_BACKENDS and not calculator_registry.is_registered(self.backend):
@@ -457,6 +459,11 @@ class Explorer:
                 f"Strategy '{strategy_name}' requires at least 2 structures, "
                 f"got {len(self.atoms_list)}"
             )
+        if len(self.atoms_list) > 1:
+            try:
+                reconcile_electronic_states(self.atoms_list)
+            except ValueError as exc:
+                reasons.append(str(exc))
         if self.constraints is not None and self.atoms_list:
             try:
                 ConstraintManager(self.constraints).apply_constraints(self.atoms_list[0].copy())
@@ -495,13 +502,6 @@ class Explorer:
             if reasons
             else _NO_LOCAL_OPT_NOTES.get(meta.name, f"Will use {opt} optimizer")
         )
-        if (
-            not reasons
-            and self.dock_mode == "mlip"
-            and meta.name != "minima:dock"
-            and len(self.atoms_list) >= 2
-        ):
-            notes = f"{notes}; will MLIP-dock multi-fragment reaction endpoints before running"
 
         return {
             "target": meta.target,
@@ -556,12 +556,10 @@ class Explorer:
                 out.setdefault("performance", self.profiler.get_summary())
             return out
 
-        from famex.strategies.kwargs_policy import FREQUENCY_UNSUPPORTED_STRATEGIES
-
         strategy_name = self._resolve_strategy_name()
         strategy_class = REGISTRY.get(strategy_name)
         canonical_name = strategy_class.metadata.name
-        if canonical_name in _NO_LOCAL_OPT_NOTES and canonical_name != "minima:dock":
+        if canonical_name in _NO_LOCAL_OPT_NOTES:
             explicit_opt = kwargs.get("local_optimizer_name")
             if explicit_opt is None and self.local_optimizer_name not in (None, "default"):
                 explicit_opt = self.local_optimizer_name
@@ -571,54 +569,10 @@ class Explorer:
                     explicit_opt,
                     canonical_name,
                 )
-        strategy_supports_freq = canonical_name not in FREQUENCY_UNSUPPORTED_STRATEGIES
-        if (
-            self.dock_mode == "mlip"
-            and canonical_name != "minima:dock"
-            and len(self.atoms_list) >= 2
-        ):
-            self._maybe_mlip_dock_endpoints(
-                needs_hessian=compute_needs_hessian(
-                    target=self.target or "minima",
-                    local_optimizer=call_kwargs["local_optimizer_name"] or "default",
-                    calculate_frequencies=calculate_frequencies and strategy_supports_freq,
-                    cleanup_frequencies=call_kwargs["cleanup_frequencies"]
-                    and strategy_supports_freq,
-                    force_finite_diff_hessian=self.force_finite_diff_hessian,
-                )
-            )
 
         return strategy_class(explorer=self, profiler=self.profiler).run(
             self.atoms_list, **call_kwargs
         )
-
-    def _maybe_mlip_dock_endpoints(self, needs_hessian: bool = False) -> None:
-        """Refine multi-fragment reaction endpoints via MLIP rigid docking once."""
-        if any(
-            isinstance(getattr(a, "info", None), dict) and a.info.get("dock_mode") == "mlip"
-            for a in self.atoms_list
-        ):
-            return
-
-        from famex.analysis.symmetry import is_path_workflow
-        from famex.dock.rigid_dock import dock_reaction_endpoints_mlip
-        from famex.io.reaction import get_bonds
-        from famex.io.reaction_mapping import connected_components
-
-        if not any(len(connected_components(len(a), get_bonds(a))) > 1 for a in self.atoms_list):
-            return
-
-        probe = copy_atoms_preserving_charge_spin(self.atoms_list[0])
-        calc = self._create_and_attach_calculator(
-            probe, needs_hessian=needs_hessian, use_manager_symmetry=False
-        )
-        docked = dock_reaction_endpoints_mlip(
-            self.atoms_list, calculator=calc, config=self.dock_config
-        )
-        self.atoms_list, self.molecular_symmetry = self._build_symmetry(
-            docked, is_path=is_path_workflow(target=self.target, strategy=self.strategy)
-        )
-        self.calculator_manager.molecular_symmetry = self.molecular_symmetry
 
     # --- Alternative Constructors & I/O ---
 
@@ -665,12 +619,10 @@ class Explorer:
         default_spin: int | None = None,
         embedder: str = DEFAULT_EMBEDDER,
         remap: bool = False,
-        dock_mode: str = "geometric",
-        dock_config: Any = None,
         embed_config: Any = None,
         **kwargs: Any,
     ) -> Explorer:
-        """Create an :class:`Explorer` from reactant/product fragments or reaction SMILES."""
+        """Create an :class:`Explorer` from 3D reactant/product structures or fragments."""
         from famex.io.reaction import load_reaction_endpoints
 
         reactant_tokens = (reactants,) if isinstance(reactants, str) else tuple(reactants)
@@ -686,8 +638,8 @@ class Explorer:
             embedder=embedder,
             charge=default_charge,
             spin=default_spin,
-            overwrite_charge=default_charge is not None,
-            overwrite_spin=default_spin is not None,
+            overwrite_charge=False,
+            overwrite_spin=False,
             remap=remap,
             embed_kwargs=embed_extra or None,
         )
@@ -695,8 +647,6 @@ class Explorer:
             atoms=atoms_list,
             default_charge=DEFAULT_CHARGE if default_charge is None else default_charge,
             default_spin=DEFAULT_MULTIPLICITY if default_spin is None else default_spin,
-            dock_mode=dock_mode,
-            dock_config=dock_config,
             **kwargs,
         )
 
@@ -792,6 +742,7 @@ class Explorer:
         want_hessian_calc: bool = True,
         molecular_symmetry: Any = None,
         use_manager_symmetry: bool = True,
+        source_atoms: Atoms | None = None,
     ) -> None:
         """Attach a calculator or upgrade a FAMEX-created calculator to ``needs_hessian=True``."""
         calc = atoms.calc
@@ -805,22 +756,17 @@ class Explorer:
             return
         if not (want_hessian_calc and self.calculator_manager.is_managed_calculator(calc)):
             return
-        from collections import deque
-
-        from famex.analysis.symmetry import iter_unwrapped_calculators
-
-        raw_calc = deque(iter_unwrapped_calculators(calc), maxlen=1)[0]
+        raw_calc = _unwrap_innermost_calculator(calc)
         if getattr(raw_calc, "needs_hessian", True):
             return
         from famex.backends.cache import evict_cached_calculator
         from famex.utils.device import is_cuda_device, release_cuda_cache
 
-        was_cuda = is_cuda_device(getattr(raw_calc, "device", None)) or is_cuda_device(self._device)
-        for stored in self.atoms_list:
-            if (
-                stored.calc is not None
-                and deque(iter_unwrapped_calculators(stored.calc), maxlen=1)[0] is raw_calc
-            ):
+        targets_to_detach = list(self.atoms_list)
+        if source_atoms is not None:
+            targets_to_detach.append(source_atoms)
+        for stored in targets_to_detach:
+            if stored.calc is not None and _unwrap_innermost_calculator(stored.calc) is raw_calc:
                 stored.calc = None
         atoms.calc = None
         release_for_reload = getattr(raw_calc, "_release_for_reload", None)
@@ -828,6 +774,9 @@ class Explorer:
             release_for_reload()
             del calc, raw_calc
         else:
+            was_cuda = is_cuda_device(getattr(raw_calc, "device", None)) or is_cuda_device(
+                self._device
+            )
             evict_cached_calculator(raw_calc)
             del calc, raw_calc
             if was_cuda:
@@ -882,6 +831,7 @@ class Explorer:
             want_hessian_calc=method in {"auto", "autoselect", "direct", "direct_frequencies"},
             molecular_symmetry=sym,
             use_manager_symmetry=False,
+            source_atoms=atoms,
         )
         if not (
             sym.should_project

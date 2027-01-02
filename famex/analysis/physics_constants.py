@@ -93,10 +93,14 @@ _PA_PER_KPA = 1000.0
 ATMOS_PA = 101325.0  # 1 atm in pascal (Gaussian / ORCA / GoodVibes / ASE default)
 
 
+_HYDROGEN_ISOTOPE_SYMBOLS: dict[str, str] = {"D": "H", "T": "H"}
+
+
 def isotope_mass_amu(symbol: str, mass_number: int) -> float:
     """Return exact atomic mass (amu) for ``(symbol, mass_number)`` with integer fallback."""
     mass_int = require_positive_int("mass_number", mass_number)
-    key = (symbol.strip().capitalize(), mass_int)
+    norm_sym = symbol.strip().capitalize()
+    key = (_HYDROGEN_ISOTOPE_SYMBOLS.get(norm_sym, norm_sym), mass_int)
     exact = _EXACT_ISOTOPE_MASSES_AMU.get(key)
     if exact is not None:
         return exact
@@ -123,7 +127,7 @@ def ideal_gas_concentration(temperature: float, pressure: float = ATMOS_PA) -> f
 
     ``pressure`` is in pascal and defaults to 1 atm (``ATMOS_PA = 101325.0`` Pa,
     matching Gaussian, ORCA, GoodVibes, and ASE ``IdealGasThermo``). Pass
-    ``BAR_PA = 100000.0`` for the IUPAC 1-bar standard state. Dividing by 1000
+    ``pressure=100000.0`` for the IUPAC 1-bar standard state. Dividing by 1000
     converts Pa to kPa so ``P / (R T)`` has units of mol/L when ``R`` is in J/(mol·K).
     """
     temp = require_positive_float("temperature", temperature)

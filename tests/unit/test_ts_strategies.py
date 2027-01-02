@@ -80,7 +80,7 @@ class TestMultiStructureTSGuessAndCINEB:
                 Explorer([r_h2, p_h2], backend="mock", target="ts", strategy="interpolate"),
                 profiler=prof,
             ).run([r_h2, p_h2], npoints=5, steps=2)
-        assert interp_res["steps_taken"] == 5 + 2
+        assert interp_res["steps_taken"] == 2
         assert {"interpolation", "ts_guess_selection"} <= prof.get_summary()["timings"].keys()
 
     def test_ts_cineb_metadata_validation_and_history_routing(self, reactant_product_pair):
@@ -396,7 +396,7 @@ class TestMultiStructureTSDHSStrategy:
             "_create_and_attach_calculator",
             lambda atoms, **_kw: setattr(atoms, "calc", nan_calc) or nan_calc,
         )
-        with pytest.raises(RuntimeError, match="non-finite energies"):
+        with pytest.raises(RuntimeError, match="Non-finite energy"):
             strat.run([a1, a2], steps=2, ts_refinement_steps=0)
 
         class _NaNOnStepCalc(Calculator):

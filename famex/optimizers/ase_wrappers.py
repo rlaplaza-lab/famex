@@ -326,9 +326,14 @@ class SymmetryCalculatorWrapper(_CalculatorWrapperBase):
             and self._proj_sig == self._state_sig(target)
         ):
             cached_raw, cached_proj = self._proj_cache[prop]
-            if (
-                not isinstance(wrapped, dict) or prop not in wrapped or wrapped[prop] is cached_raw
-            ) and not self._wrapped_calculation_required(target, [prop], default=False):
+            wrapped_matches = (
+                (prop in wrapped and wrapped[prop] is cached_raw)
+                if isinstance(wrapped, dict)
+                else True
+            )
+            if wrapped_matches and not self._wrapped_calculation_required(
+                target, [prop], default=False
+            ):
                 return cached_proj.copy()
 
         raw = fetch_fn()

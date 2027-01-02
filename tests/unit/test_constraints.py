@@ -502,6 +502,23 @@ def test_holonomic_projections_force_constraints_and_harmonic_bond_fd_forces() -
         atol=1e-12,
     )
 
+    # Unequal masses: geometric tangent projection must remove pure bond stretch (not mass-weighted).
+    hf_fb = Atoms("HF", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    hf_fb.set_constraint(FixBondLengths([(0, 1)]))
+    np.testing.assert_allclose(
+        project_holonomic_tangent(hf_fb, np.array([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
+        0.0,
+        atol=1e-12,
+    )
+
+    # Single-angle FixInternals evaluated at a linear (180 deg) geometry must not produce NaN.
+    linear_co2 = Atoms("OCO", positions=[[-1.16, 0.0, 0.0], [0.0, 0.0, 0.0], [1.16, 0.0, 0.0]])
+    linear_co2.set_constraint(FixInternals(angles_deg=[[120.0, [0, 1, 2]]]))
+    f_proj = apply_ase_force_constraints(
+        linear_co2, np.array([[0.1, 0.2, 0.0], [0.0, -0.4, 0.0], [-0.1, 0.2, 0.0]])
+    )
+    assert np.all(np.isfinite(f_proj))
+
     t_vec = project_holonomic_tangent(
         atoms_fix, np.array([1.0, 2.0, 3.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0])
     )

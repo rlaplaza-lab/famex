@@ -789,7 +789,7 @@ def evaluate_symmetry_reduced_hessian(
         raw_calculator,
         allow_batch=batch,
         chunk_size=DEFAULT_HESSIAN_BATCH_CHUNK_SIZE,
-    ).evaluate_forces([*plus_atoms, *minus_atoms], allow_batch=batch)
+    ).evaluate_forces([*plus_atoms, *minus_atoms])
     g_plus = [-f.reshape(-1) for f in forces_all[:n_unique]]
     g_minus = [-f.reshape(-1) for f in forces_all[n_unique:]]
     raw_hessian = np.asarray(

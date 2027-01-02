@@ -16,19 +16,17 @@ explorer = famex.Explorer(
     local_optimizer="default",
     default_charge=0,
     default_spin=1,
-    dock_mode="geometric",    # geometric | mlip
 )
 ```
 
 Convenience constructors & common methods:
 
 ```python
-# Load from file (last frame on multi-frame files), SMILES, reaction SMILES, or PubChem
+# Load from file (last frame on multi-frame files), SMILES, 3D reaction files, or PubChem
 exp = famex.Explorer.from_file("molecule.xyz", backend="aimnet2", target="minima")
 exp = famex.Explorer.from_smiles("CCO", backend="aimnet2", embedder="mlip")
 exp = famex.Explorer.from_reaction(
-    "C=CC=C.C=C>>C1CCC=CC1", backend="aimnet2", target="ts", strategy="growing_string",
-    embedder="mlip", dock_mode="mlip",
+    "reactant.xyz", "product.xyz", backend="aimnet2", target="ts", strategy="growing_string",
 )
 exp = famex.Explorer.from_pubchem("aspirin", backend="aimnet2")
 
@@ -103,11 +101,9 @@ Every `explorer.run()` dict contains `optimized_atoms` and `strategy`, plus stra
 * - `optimized_atoms`
   - Single `Atoms` (minima/TS) or `list[Atoms]` (path, `minima:interpolate`)
 * - `trajectory`
-  - End-to-end path (`neb`, `cineb`, `irc`, `interpolate`, `growing_string`) or ranked conformers/poses (`minima:global`, `minima:dock`)
+  - End-to-end path (`neb`, `cineb`, `irc`, `interpolate`, `growing_string`) or ranked conformers (`minima:global`)
 * - `conformers`, `energies`, `boltzmann_weights`
   - `minima:global` ensemble, energies (eV), weights, and pruning counts (`n_generated`, `n_rejected_topology`, `n_rejected_stereo`, `n_pruned_duplicates`)
-* - `poses`, `interaction_energies`, `docked_endpoints`
-  - `minima:dock` ranked poses, optional interaction energies, and aligned reaction endpoints
 * - `optimization_trajectory`
   - Step/iteration history when `record_history=True`
 * - `search_path`
@@ -140,4 +136,4 @@ Top-level `famex` exports the full exception hierarchy:
 - **LRU calculator cache**: Calculators are cached in memory via a thread-safe LRU cache (default size `3`, override with `FAMEX_CALCULATOR_CACHE_SIZE`, set `0` to disable; `so3lr` is excluded due to JAX `vmap` shape state). Model downloads are managed by each backend's native library.
 - **Native AIMNet2 batching**: `AIMNet2Potential.calculate_batch()` evaluates size-grouped dense `(B, N, 3)` batches with automatic CUDA OOM chunk halving (no extra packages required).
 - **TorchSim batching**: Installing optional `torch-sim-atomistic` enables packed multi-structure forward passes and batched independent L-BFGS (reusing final-state energies/forces directly without an extra forward pass) for UMA (without `--dftd3-functional`), single-model MACE, Orb, and PET (with `metatomic-torchsim`).
-- **Accelerated workflows**: Batch-capable backends accelerate NEB/CI-NEB, GSM, DHS, IRC, `minima:interpolate`, `minima:global`, `minima:dock`, `--embedder mlip`, `PathManager.path_energies`, and single-pass deduplicated 5-point Richardson FD Hessians (25% fewer MLIP evaluations), with GPU memory gating and automatic serial fallback on OOM.
+- **Accelerated workflows**: Batch-capable backends accelerate NEB/CI-NEB, GSM, DHS, IRC, `minima:interpolate`, `minima:global`, `--embedder mlip`, `PathManager.path_energies`, and single-pass deduplicated 5-point Richardson FD Hessians (25% fewer MLIP evaluations), with GPU memory gating and automatic serial fallback on OOM.

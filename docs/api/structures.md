@@ -1,4 +1,4 @@
-# Structures, Embedding, Docking & I/O
+# Structures, Embedding & I/O
 
 ## Geometry & XYZ I/O
 
@@ -10,20 +10,17 @@
    :members: read_xyz_with_metadata, write_xyz_with_metadata, validate_xyz_structure
 ```
 
-## SMILES Embedding, Conformers & Docking
+## SMILES Embedding & Conformers
 
 ```{eval-rst}
 .. automodule:: famex.embed.api
-   :members: smiles_to_atoms, smiles_pair_to_atoms, embed_smiles
+   :members: smiles_to_atoms, embed_smiles
 
 .. automodule:: famex.embed.mlip_embed
    :members: MLIPEmbedConfig, embed_with_mlip
 
 .. automodule:: famex.embed.conformers
    :members: ConformerConfig, ConformerEnsemble, generate_conformers
-
-.. automodule:: famex.dock.rigid_dock
-   :members: RigidDockConfig, DockResult, dock_complex_mlip, dock_reaction_mlip, dock_reaction_endpoints_mlip
 ```
 
 ## PubChem
@@ -40,7 +37,7 @@
    :members:
 
 .. automodule:: famex.io.reaction
-   :members: load_atoms_from_path, load_structure_or_smiles, load_complex, load_reaction_endpoints, concatenate_fragments, split_reaction_smiles
+   :members: load_atoms_from_path, load_structure_or_smiles, load_complex, load_reaction_endpoints, concatenate_fragments
 
 .. automodule:: famex.io.reaction_align
    :members: align_endpoints

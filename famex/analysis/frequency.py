@@ -236,6 +236,11 @@ class FrequencyAnalysis:
             )
 
     @property
+    def hessian(self) -> np.ndarray | None:
+        """Cached Cartesian Hessian matrix (eV/Å²), or ``None`` if not yet computed."""
+        return self._hessian
+
+    @property
     def last_method_used(self) -> str | None:
         """Resolved Hessian/frequency method used by the most recent calculation."""
         return self._last_method_used

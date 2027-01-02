@@ -90,19 +90,6 @@ class MolGraph:
         )
 
     @cached_property
-    def _angle_indices(self) -> tuple[tuple[int, int, int], ...]:
-        return tuple(
-            (atom_i, center, atom_k)
-            for center, nbs in enumerate(self.neighbor_lists)
-            for left, atom_i in enumerate(nbs)
-            for atom_k in nbs[left + 1 :]
-        )
-
-    def angle_indices(self) -> list[tuple[int, int, int]]:
-        """Return (i, j, k) angles with ``j`` as the central atom."""
-        return list(self._angle_indices)
-
-    @cached_property
     def _connected_components(self) -> tuple[tuple[int, ...], ...]:
         from famex.io.reaction_mapping import connected_components
 

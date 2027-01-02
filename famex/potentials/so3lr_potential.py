@@ -98,7 +98,7 @@ class SO3LRPotential(BasePotential):
 
     def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
         """Return analytical Hessian (3N x 3N, eV/Å²) from SO3LR's JAX second derivatives."""
-        target, cached, _ = self._prepare_hessian_request(atoms)
+        target, cached, charge_mult = self._prepare_hessian_request(atoms)
         if cached is not None:
             return cached
 
@@ -109,7 +109,9 @@ class SO3LRPotential(BasePotential):
             )
             if not hessian_calc.results or hessian_calc.results.get("hessian") is None:
                 raise RuntimeError("SO3LR calculator did not return 'hessian' in results")
-            self._record_requested_results(target, hessian_calc.results, ("energy", "forces"))
+            self._record_requested_results(
+                target, hessian_calc.results, ("energy", "forces"), charge_mult=charge_mult
+            )
             return np.asarray(hessian_calc.results["hessian"], dtype=np.float64)
 
         return self._compute_hessian_with_fd_fallback(

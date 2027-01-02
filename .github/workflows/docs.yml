@@ -10,15 +10,13 @@ on:
 permissions:
   contents: read
 
-# Deploys must not overlap or be cancelled mid-upload.
-concurrency:
-  group: pages-${{ github.repository }}
-  cancel-in-progress: false
-
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: docs-build-${{ github.ref }}
+      cancel-in-progress: true
     permissions:
       contents: read
     steps:
@@ -51,6 +49,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: pages-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

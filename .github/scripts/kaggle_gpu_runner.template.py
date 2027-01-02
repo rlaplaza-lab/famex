@@ -148,19 +148,6 @@ def _dataset_candidates() -> tuple[Path, ...]:
     )
 
 
-def _resolve_dataset_dir() -> Path | None:
-    """Locate the bundled source tree across Kaggle dataset mount layouts."""
-    for cand in _dataset_candidates():
-        if cand.is_dir() and (cand / "pyproject.toml").is_file():
-            return cand
-    root = Path("/kaggle/input")
-    if root.is_dir():
-        for match in sorted(root.rglob(DATASET_SLUG)):
-            if match.is_dir() and (match / "pyproject.toml").is_file():
-                return match
-    return None
-
-
 def _find_dataset_archive() -> Path | None:
     """Locate ``famex-src.tar.gz`` across Kaggle dataset mount layouts."""
     for cand in _dataset_candidates():
@@ -175,44 +162,15 @@ def _find_dataset_archive() -> Path | None:
     return None
 
 
-def _dataset_tree_ready() -> bool:
-    dataset_dir = _resolve_dataset_dir()
-    return dataset_dir is not None and (dataset_dir / "pyproject.toml").is_file()
-
-
-def _copy_dataset_tree() -> None:
-    dataset_dir = _resolve_dataset_dir()
-    if dataset_dir is None:
-        raise RuntimeError("Bundled dataset directory not found")
-    if WORKDIR.exists():
-        shutil.rmtree(WORKDIR)
-    log(f"Copying bundled source tree from {dataset_dir}")
-    shutil.copytree(
-        dataset_dir,
-        WORKDIR,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
-        dirs_exist_ok=True,
-    )
-
-
-def _fetch_repo_from_dataset() -> bool:
-    archive = _find_dataset_archive()
-    if archive is not None:
-        _extract_dataset_archive(archive)
-        return True
-    if _dataset_tree_ready():
-        _copy_dataset_tree()
-        return True
-    return False
-
-
 def _fetch_repo() -> None:
-    if not _fetch_repo_from_dataset():
+    archive = _find_dataset_archive()
+    if archive is None:
         raise FileNotFoundError(
-            "Kaggle dataset bundle 'rlaplaza/famexcisrc' not found in the kernel "
+            "Kaggle dataset archive 'famex-src.tar.gz' not found in the kernel "
             "input; the kaggle-gpu.yml workflow publishes and polls it to "
             "'complete' before launching the kernel."
         )
+    _extract_dataset_archive(archive)
     log("Using CI source bundle from Kaggle dataset input")
 
 

@@ -91,10 +91,7 @@ class TestExplorerInitialization:
             all_strategies
         )
         assert all("description" in metadata for metadata in all_strategies.values())
-        assert "local:minima" not in all_strategies
         assert "minima" in all_strategies["minima:local"]["aliases"]
-        assert "local:minima" not in all_strategies["minima:local"]["aliases"]
-        assert "minima:conformers" not in all_strategies["minima:global"]["aliases"]
         minima_strategies = explorer.list_strategies(kind="minima")
         assert minima_strategies == explorer.list_strategies(kind=" MINIMA ")
         assert {"minima:local", "minima:interpolate"} <= set(minima_strategies)
@@ -141,15 +138,14 @@ class TestExplorerExplainRun:
         assert "invalid constraints" in str(bad_str_info["notes"]).lower()
         assert "holonomic" not in str(bad_str_info["notes"]).lower()
 
-        dock_info = Explorer(
-            [water_molecule.copy(), water_molecule.copy()],
-            backend="mock",
-            target="minima",
-            strategy="dock",
-            dock_mode="mlip",
+        # explain_run catches multi-structure charge/spin conflicts without running.
+        w_pos, w_neg = water_molecule.copy(), water_molecule.copy()
+        w_pos.info["charge"], w_neg.info["charge"] = 1, -1
+        conflict_info = Explorer(
+            [w_pos, w_neg], backend="mock", target="path", strategy="neb"
         ).explain_run()
-        assert dock_info["valid"] is True
-        assert "MLIP-dock" not in str(dock_info["notes"])
+        assert conflict_info["valid"] is False
+        assert "inconsistent explicit charges" in str(conflict_info["notes"]).lower()
 
         # explain_run() must not mutate ConstraintManager or strip user FixAtoms afterwards.
         user_atoms = water_molecule.copy()

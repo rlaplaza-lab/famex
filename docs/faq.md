@@ -20,13 +20,13 @@ No. Importing `famex` does not patch `warnings` or `logging` globally (ML warnin
 ## Usage
 
 ### What is the difference between target and strategy?
-**Target** (`minima`, `ts`, `path`) is what you want; **strategy** (`local`, `global`, `dock`, `neb`, `growing_string`, etc.) is how to find it. See [Core Concepts](getting-started.md#core-concepts).
+**Target** (`minima`, `ts`, `path`) is what you want; **strategy** (`local`, `global`, `neb`, `growing_string`, etc.) is how to find it. See [Core Concepts](getting-started.md#core-concepts).
 
 ### What file formats and structure inputs are supported?
 Any non-periodic ASE format (XYZ, extxyz, PDB, Gaussian `.gjf`/`.com`, etc.), SMILES, `pubchem:NAME`, `cid:`, or a bare numeric CID. Periodic (`pbc=True`) structures are rejected. See [Structure Inputs](getting-started.md#structure-inputs).
 
 ### Do SMILES embedders replace minimization?
-Distance-geometry embedders (`pysmiles`, `rdkit`) only generate starting geometries — always minimize afterward. `--embedder mlip` relaxes on the active MLIP PES during embedding, though running `minima:local` afterward is still recommended for tight convergence or frequencies.
+`--embedder rdkit` generates starting distance-geometry coordinates — always minimize afterward. `--embedder mlip` (default) relaxes on the active MLIP PES during embedding, though running `minima:local` afterward is still recommended for tight convergence or frequencies.
 
 ### How do I specify charge and spin?
 Use `--default-charge`/`--default-spin` (CLI), `Explorer(default_charge=..., default_spin=...)`, or structure metadata (`atoms.info`). FAMEX never infers spin and raises `ValueError` on electron/spin parity mismatches; non-`omol` UMA tasks default to `spin=0`. See [Charge and Spin Semantics](getting-started.md#charge-and-spin-semantics).

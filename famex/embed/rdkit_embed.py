@@ -9,8 +9,8 @@ import numpy as np
 from famex.backends.constants import format_install_command
 from famex.core.exceptions import DependencyError
 from famex.embed.api import to_geometry
-from famex.embed.dgeom import pack_fragments_along_x
 from famex.embed.parse import MAX_SMILES_ATOMS, validate_smiles_text
+from famex.embed.stereo import pack_fragments_along_x
 from famex.io.geometry import Geometry, serialize_bonds
 
 _RDKIT_MAX_SEED = 2**31 - 1

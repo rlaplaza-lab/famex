@@ -61,7 +61,6 @@ class TestPackageDependencies:
         "famex.io",
         "famex.optimizers",
         "famex.constraints",
-        "famex.dock",
         "famex.embed",
         "famex.interpolation",
         "famex.potentials",
